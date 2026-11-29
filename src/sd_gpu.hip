@@ -1799,8 +1799,10 @@ qi21_linear_bf16(const float* __restrict__ x, int T, const uint16_t* __restrict_
             const int e = tid + j * 256;
             const int r = e >> 4, k = e & 15;
             const int t = t0 + r, o = o0 + r;
-            As[k][r] = (t < T) ? x[(size_t)t * in + k0 + k] : 0.0f;
-            Bs[k][r] = (o < out) ? __uint_as_float((uint32_t)W[(size_t)o * in + k0 + k] << 16) : 0.0f;
+            /* the last chunk may run past in (in not a multiple of 16: the patch embedding's 1176) */
+            const bool kin = k0 + k < in;
+            As[k][r] = (t < T && kin) ? x[(size_t)t * in + k0 + k] : 0.0f;
+            Bs[k][r] = (o < out && kin) ? __uint_as_float((uint32_t)W[(size_t)o * in + k0 + k] << 16) : 0.0f;
         }
         __syncthreads();
 #pragma unroll

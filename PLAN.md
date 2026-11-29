@@ -10,8 +10,9 @@ run alone on the machine.
 
 ## ▶ Next
 
-1. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL) on the engine** (item 20; the reference is done, 14 of 14 lines exact). Next: the
-   vision tower and M-RoPE stage checks against `/data/ocr-ref/nanonets-doc`.
+1. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL) on the engine** (item 20; the reference is done, 14 of 14 lines exact; the vision tower
+   matches it, 2026-11-29). Next: the language model's stage check (M-RoPE, the prompt's embeddings with the image, the greedy ids)
+   against `/data/ocr-ref/nanonets-doc`.
 2. **Waiting on the user:** the deployed service check (item 1); the design and the row format of the GLM prefill
    snapshots (item 2).
 
@@ -275,14 +276,17 @@ run alone on the machine.
     720 merged vision tokens of a 40 x 72 patch grid (`vis_merged.f32`), the prompt ids, the transcription. Pitfall: the
     checkpoint sets `tie_word_embeddings` only in `text_config`; transformers then leaves `lm_head` random and the answer is
     noise. The script forces the tie and asserts it.
-    - The engine's path is not started. The vision tower (`vision_config`: 32 blocks, hidden 1280, 16 heads, SwiGLU 3420,
+    - Stage 1, the vision tower (2026-11-29): `src/qwen25vl_vision.{h,cpp}` and `tests/ocr_vision_verify.cpp` (the oracle's own pixel
+      rows, 40 x 72 patches): the merged tokens 4.9e-6 relative to the oracle's, largest difference 2.8e-4, min row cosine 1.000000;
+      2.3 s (the FP32 product kernel: `linear_bf16_f32`, now accepting any input width, the patch embedding's 1176). The tower
+      (`vision_config`: 32 blocks, hidden 1280, 16 heads, SwiGLU 3420,
       RMSNorm, windowed attention of 112 patches except blocks 7, 15, 23, 31; patch 14, temporal 2, merge 2 to 2048; the
       merger has its own RMSNorm). The language model is Qwen2 (36 layers, hidden 2048, 16 / 2 heads, FFN 11008, rope theta
       1e6, tied head) with M-RoPE sections [16, 24, 24] in contiguous blocks (Qwen2-VL's layout, not Qwen3-VL's interleave).
     - The checkpoint is safetensors, loaded as the image models are (decision 2026-11-14): no GGUF conversion.
-    - Stage checks against the oracle, in order: the patch rows, the vision output (`vis_merged.f32`), the prompt's
-      embeddings with the image, the greedy ids, then the transcription. Code to share: the host vision tower of the chat
-      models (the mmproj path) and the device Qwen3-VL tower in `src/qwenimage21_vision.cpp`.
+    - Stages against the oracle, in order: the vision output (done), the prompt's embeddings with the image, the greedy ids,
+      then the transcription (14 of 14 lines). Code to share: the device Qwen3-VL tower in `src/qwenimage21_vision.cpp`, and the
+      device text encoder's M-RoPE positions (`qwenimage21_text.cpp`) for the language model's rotary pieces.
 
 ## Audio, vision and image: what is open per feature
 

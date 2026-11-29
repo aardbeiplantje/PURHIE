@@ -751,7 +751,6 @@ void gated_add(float* h, const float* g, const float* y, size_t n) {
 // Qwen-Image 2.1's BF16 linear with FP32 activations (no rounding of x): y = x W^T, W [out][in] BF16 bits in place, in % 16 == 0
 void linear_bf16_f32(const float* x, int T, const uint16_t* W, int in, int out, float* y) {
     if (out <= 0 || T <= 0) return;
-    if (in % 16 != 0) throw std::runtime_error("linear_bf16_f32: the input width must be a multiple of 16");
     void* a[] = {(void*)&x, (void*)&T, (void*)&W, (void*)&in, (void*)&out, (void*)&y};
     check(hip_launch(f_qi21_lbf, (unsigned)((out + 63) / 64), (unsigned)((T + 63) / 64), 1, 256, 1, 1, 0, nullptr, a, nullptr),
           "qi21_linear_bf16");
