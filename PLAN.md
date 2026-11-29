@@ -238,6 +238,8 @@ run alone on the machine.
       20 launches a layer, each followed by a sync (about 11 us a pair). To reach 40 ms: fuse the residual and bias launches into the
       products, a faster one-row attention (`attn21_row`), fewer syncs per step. Halving the weight bytes needs a quantised weight
       path: a numerics decision.
+      Measured since: the chunked attention (rejected, see the dead ends); the GEMVs' bandwidth is about 170 to 220 GB/s on these shapes, and
+      the 6.2 GB of BF16 weights a token need about 30 ms at best. So 40 ms needs the weight bytes halved.
     - JPEG input decodes with libjpeg-turbo (2026-11-29; `src/image.cpp`, the library in the image's apt lists), at its defaults as PIL
       uses them: the JPEG pixel rows now differ from the oracle's in 0.24% of values (up to 2 levels, the resize's arithmetic); with
       stb_image it was 7%. A describe prompt ("Describe this image in one or two sentences.") on two showcase photos is close to
@@ -446,5 +448,8 @@ choice; FP8 sources stay FP8 in the engine's FP8 operand path.
   memory: device-only now).
 - Qwen-Image's T = 1 modulation products through the one-row kernel (2026-11-29): the BF16 edit fell from 54.55 to 54.25 dB. The
   one-row path is separate (`linear_bf16_rows`); `linear_bf16_f32` keeps the other models' numbers.
+- The one-row attention split over four key chunks with a join kernel (2026-11-29, the OCR decode): 3 ms faster a token (74 against 77),
+  but the greedy transcription changed at character 17 (a near tie in the logits: the rounding order of the softmax's sums moves it).
+  The single-block kernel stays. Its arithmetic matches a double-precision reference to about 1e-7 on random data.
 - Torch's uint8 bicubic reproduced in float (2026-11-29): one 8-bit level off in 1746 values (float) and 789 (double); the Pillow-exact
   resize is 1578 values off after normalisation. Not chased further.
