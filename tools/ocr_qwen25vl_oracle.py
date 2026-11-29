@@ -4,6 +4,9 @@
 #   grid.i32          (t, h, w) of the patch grid
 #   vis_merged.f32    [N / 4][2048] the vision tower's merged output (the language model's image tokens)
 #   ids.i32           the prompt's token ids (the chat template with the picture)
+#   emb.f32           [T][2048] the language model's input embeddings (the image tokens scattered in)
+#   pos.i32           [3][T] the M-RoPE positions of the prompt (temporal, height, width)
+#   logits_last.f32   [151936] the logits at the prompt's last position (the prefill's)
 #   answer.txt        the greedy transcription (max_new_tokens tokens at most)
 # Usage: python3 tools/ocr_qwen25vl_oracle.py --model DIR --image PICTURE --out OUT [--max-new 512] [--prompt TEXT]
 import argparse, os
@@ -44,6 +47,14 @@ save('pixel_values.f32', inputs['pixel_values'])
 with torch.no_grad():
     vis = model.model.visual(inputs['pixel_values'], grid_thw=inputs['image_grid_thw']).pooler_output
     save('vis_merged.f32', vis)
+    # the language model's stage references: the prefill's inputs embeddings and last logits, and the prompt's M-RoPE positions
+    fwd = model(**inputs, output_hidden_states=True)
+    save('emb.f32', fwd.hidden_states[0][0])
+    save('logits_last.f32', fwd.logits[0, -1])
+    mm = inputs['mm_token_type_ids'] if 'mm_token_type_ids' in inputs else (inputs['input_ids'] == model.config.image_token_id).int()
+    pos, _ = model.model.get_rope_index(inputs['input_ids'], mm, inputs['image_grid_thw'], None, None, inputs['attention_mask'])
+    np.asarray(pos[:, 0].cpu().numpy(), dtype=np.int32).tofile(os.path.join(args.out, 'pos.i32'))
+    del fwd
     out = model.generate(**inputs, max_new_tokens=args.max_new, do_sample=False)
 answer = proc.batch_decode(out[:, inputs['input_ids'].shape[1]:], skip_special_tokens=True)[0]
 open(os.path.join(args.out, 'answer.txt'), 'w').write(answer)
