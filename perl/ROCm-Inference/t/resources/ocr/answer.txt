@@ -1,0 +1,15 @@
+Quarterly report, Q3 2026, draft for review.
+
+1. Throughput on the Strix Halo test box rose to 41.7 tok/s.
+2. Memory: 96 GB resident, 3.2 GB free after the KV store.
+3. Invoice INV-20817 was paid on 2026-10-14 (EUR 1,204.50).
+4. The Qwen-Image edit takes about 10 s at 512 x 512, 8 steps.
+5. Contact: ops@example.org, extension 4421, room B-12.
+6. Open items: vision check, OCR model, sub-agent roles.
+7. Build 2bed75a was verified on the image watcher; see log.
+8. Results are indicative only; repeat runs vary by about 3%.
+9. The next review is scheduled for Tuesday, 1 December 2026.
+10. Reference: RFC 9110, section 9.3.1 (GET semantics).
+11. Dimensions: 1024 x 768 px, 300 dpi, sRGB colour space.
+12. Approved by: T. Aerts (pending countersignature).
+13. Appendix A lists every command run and its exit status.

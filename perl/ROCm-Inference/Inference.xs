@@ -29,6 +29,7 @@
 #include "audioldm2_api.h"
 #include "trellis2_api.h"
 #include "qwenimage21_pipe.h"
+#include "qwen25vl_ocr.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -1815,6 +1816,88 @@ _qi21_close(h)
     IV h
   CODE:
     qi21_close(INT2PTR(qi21_pipe_t*, h));
+
+IV
+_ocr_open(shard1, shard2, vocab, merges, rows)
+    const char* shard1
+    const char* shard2
+    SV* vocab
+    SV* merges
+    IV rows
+  CODE:
+    /* Nanonets-OCR2-3B (qwen25vl_ocr.h): the vocabulary and the merges are arrays of strings (the tokenizer.json's) */
+    AV* va;
+    AV* ma;
+    SSize_t nv, nm, i;
+    const char** vp;
+    const char** mp;
+    ocr_model_t* m;
+    if (!SvROK(vocab) || SvTYPE(SvRV(vocab)) != SVt_PVAV || !SvROK(merges) || SvTYPE(SvRV(merges)) != SVt_PVAV)
+        croak("ROCm::Inference: _ocr_open: the vocabulary and the merges are array references");
+    va = (AV*)SvRV(vocab);
+    ma = (AV*)SvRV(merges);
+    nv = av_len(va) + 1;
+    nm = av_len(ma) + 1;
+    vp = (const char**)malloc(sizeof(char*) * (size_t)(nv ? nv : 1));
+    mp = (const char**)malloc(sizeof(char*) * (size_t)(nm ? nm : 1));
+    if (!vp || !mp) croak("ROCm::Inference: out of memory");
+    for (i = 0; i < nv; ++i) vp[i] = SvPV_nolen(*av_fetch(va, i, 0));
+    for (i = 0; i < nm; ++i) mp[i] = SvPV_nolen(*av_fetch(ma, i, 0));
+    m = ocr_open(shard1, shard2, vp, (size_t)nv, mp, (size_t)nm, (int)rows);
+    free(vp);
+    free(mp);
+    if (!m) croak("ROCm::Inference: ocr_open: %s", ocr_last_error());
+    RETVAL = PTR2IV(m);
+  OUTPUT:
+    RETVAL
+
+void
+_ocr_close(h)
+    IV h
+  CODE:
+    ocr_close(INT2PTR(ocr_model_t*, h));
+
+int
+_ocr_start(h, picture, prompt, max_new)
+    IV h
+    SV* picture
+    SV* prompt
+    IV max_new
+  CODE:
+    STRLEN n;
+    const char* p = SvPV(picture, n);
+    const char* pr = SvOK(prompt) ? SvPV_nolen(prompt) : NULL;
+    int r = ocr_start(INT2PTR(ocr_model_t*, h), (const unsigned char*)p, (size_t)n, pr, (int)max_new);
+    if (r < 0) croak("ROCm::Inference: ocr_start: %s", ocr_last_error());
+    RETVAL = r;
+  OUTPUT:
+    RETVAL
+
+int
+_ocr_poll(h)
+    IV h
+  CODE:
+    RETVAL = ocr_poll(INT2PTR(ocr_model_t*, h));
+  OUTPUT:
+    RETVAL
+
+SV*
+_ocr_take(h)
+    IV h
+  CODE:
+    char* text = NULL;
+    if (ocr_take(INT2PTR(ocr_model_t*, h), &text) != 0) croak("ROCm::Inference: ocr_take: %s", ocr_last_error());
+    RETVAL = newSVpv(text, 0);
+    SvUTF8_on(RETVAL);  /* the answer's bytes are the Qwen vocabulary's UTF-8 */
+    ocr_free(text);
+  OUTPUT:
+    RETVAL
+
+void
+_ocr_cancel(h)
+    IV h
+  CODE:
+    ocr_cancel(INT2PTR(ocr_model_t*, h));
 
 int
 _qi21_start(h, prompt, height, width, steps, seed)

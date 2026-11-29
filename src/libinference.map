@@ -20,6 +20,7 @@ LIBINFERENCE_1 {
         aud_*;
         t2_*;
         qi21_*;
+        ocr_*;
     local:
         *;
 };

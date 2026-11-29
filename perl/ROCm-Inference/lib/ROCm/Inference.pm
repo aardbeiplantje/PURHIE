@@ -1047,6 +1047,45 @@ sub DESTROY {
 # dino_v3_L_naf_fp32.safetensors) and, optional, BiRefNet (DIR or DIR/background_removal: birefnet.safetensors; without it only images
 # with an alpha channel are cut out). The pipeline is engine code (src/trellis_image_to_3d.h); a job runs on a background thread, one at
 # a time, so the caller polls it.
+package ROCm::Inference::OCR;
+
+# Nanonets-OCR2-3B (Qwen2.5-VL, 3B) on the engine: a picture (PNG or JPEG) to its transcription, with the checkpoint's chat template and the
+# prompt (the OCR prompt by default). DIR: the checkpoint's directory (the two safetensors files and tokenizer.json). One job at a time:
+# start($picture, prompt => TEXT, max_tokens => N) returns 1 when the job started and 0 while another runs; poll: 0 running, 1 done, -1
+# failed, 2 none; take: the finished job's text (dies on a failure); cancel: the running job stops after its current token. The language
+# model's cache holds the prompt and the answer: 2560 rows.
+my $ROWS = 2560;
+
+sub files {
+    my ($class, $dir) = @_;
+    my %f = (shard1 => "$dir/model-00001-of-00002.safetensors", shard2 => "$dir/model-00002-of-00002.safetensors",
+             tokenizer => "$dir/tokenizer.json");
+    for my $k (qw(shard1 shard2 tokenizer)) { die "ocr: no file $f{$k}\n" unless -f $f{$k} }
+    $f{bytes} = (-s $f{shard1}) + (-s $f{shard2});
+    return \%f;
+}
+
+sub new {
+    my ($class, $dir) = @_;
+    my $f = $class->files($dir);
+    my ($vocab, $merges) = ROCm::Inference::ZImage::_tokenizer($f->{tokenizer});
+    my $h = ROCm::Inference::_ocr_open($f->{shard1}, $f->{shard2}, $vocab, $merges, $ROWS);
+    return bless { h => $h, dir => $dir, files => $f }, $class;
+}
+
+sub start {
+    my ($o, $picture, %opt) = @_;
+    die "ocr: the picture is empty\n" unless defined $picture && length $picture;
+    my $max = $opt{max_tokens} // 512;
+    die "ocr: max_tokens: 1 to 2048, not '$max'\n" unless $max =~ /\A\d+\z/ && $max >= 1 && $max <= 2048;
+    return ROCm::Inference::_ocr_start($o->{h}, $picture, $opt{prompt}, $max) == 0 ? 1 : 0;
+}
+
+sub poll { ROCm::Inference::_ocr_poll($_[0]{h}) }
+sub take { ROCm::Inference::_ocr_take($_[0]{h}) }
+sub cancel { ROCm::Inference::_ocr_cancel($_[0]{h}) }
+sub DESTROY { ROCm::Inference::_ocr_close($_[0]{h}) if $_[0]{h} }
+
 package ROCm::Inference::Trellis2;
 
 my @T2_CKPTS = qw(ss_flow_img_dit_1_3B_64_bf16 slat_flow_img2shape_dit_1_3B_512_bf16 slat_flow_img2shape_dit_1_3B_1024_bf16

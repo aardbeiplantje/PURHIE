@@ -28,14 +28,14 @@ GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'k
            'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'kv-type=s',
            'parallel=i', 'prefill-chunk=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
            'thinking-low=i', 'thinking-medium=i', 'thinking-high=i',
-           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'help')
+           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'help')
     or pod2usage(2);
 # The log: --nolog is level none; --log-level, --log-format, --log-color are checked by the formatter
 our $LOG = eval { ROCm::Inference::Log->new(level => ($o{log} // 1) ? ($o{'log-level'} // 'info') : 'none',
                                               format => $o{'log-format'} // 'text', color => $o{'log-color'} // 'auto') }
     or die "--log-level, --log-format, --log-color: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n";
 pod2usage(-verbose => 2, -exitval => 0) if $o{help};
-pod2usage("--model, --models-dir, --whisper, --tts, --sd, --minimax, --zimage, --qwen-image, --audioldm2 or --trellis2 is required\n") unless $o{model} || $o{'models-dir'} || $o{whisper} || $o{tts} || $o{sd} || $o{minimax} || $o{zimage} || $o{'qwen-image'} || $o{audioldm2} || $o{trellis2};
+pod2usage("--model, --models-dir, --whisper, --tts, --sd, --minimax, --zimage, --qwen-image, --ocr, --audioldm2 or --trellis2 is required\n") unless $o{model} || $o{'models-dir'} || $o{whisper} || $o{tts} || $o{sd} || $o{minimax} || $o{zimage} || $o{'qwen-image'} || $o{ocr} || $o{audioldm2} || $o{trellis2};
 ROCm::Inference::_require_minijinja()
     or die "rocm-inference-server needs the Minijinja module $ROCm::Inference::MINIJINJA_VERSION\n";
 my $no_draft = ($o{draft} // '') eq 'none';  # (no draft head, not even a model's own MTP block)
@@ -66,11 +66,12 @@ die "--voices: no directory $o{voices}\n" if $o{voices} && !-d $o{voices};
 die "--sd: no file $o{sd}\n" if $o{sd} && !-f $o{sd};
 my (%AUX, %AUX_FLAG);  # kind (whisper, tts, sd) -> its record; the kinds given by flags
 my %QI21;  # the image of qwen-image-2.1 being made (see qi21_request)
+my %OCR;   # the transcription being made (see ocr_request)
 # The kinds of the models in GET /v1/models and the endpoints each one is served at (the client routes by these)
 my %ENDPOINTS = (chat => ["/v1/chat/completions", "/v1/completions"], embedding => ["/v1/embeddings"],
                  transcription => ["/v1/audio/transcriptions"], speech => ["/v1/audio/speech", "/v1/audio/voices"],
-                 image => ["/v1/images/generations"], audio => ["/v1/audio/generations"], '3d' => ["/v1/3d/generations"]);
-my %AUX_KIND = (whisper => "transcription", tts => "speech", sd => "image", trellis2 => "3d", qwenimage21 => "image");
+                 image => ["/v1/images/generations"], audio => ["/v1/audio/generations"], '3d' => ["/v1/3d/generations"], ocr => ["/v1/ocr"]);
+my %AUX_KIND = (whisper => "transcription", tts => "speech", sd => "image", trellis2 => "3d", qwenimage21 => "image", ocr => "ocr");
 my ($AUDIO_DIR_SIG);   # the last signature of --models-dir's GGUF files
 # a record: id (the name a request gives), path, codec (tts), info {bytes} (its files), m (the model when loaded), used
 # (for the least recently used), queue / running (no job on it: idle), and dir (it is a unit of the memory policy)
@@ -105,6 +106,7 @@ sub aux_load {
           : $kind eq 'tts'     ? speech_load($a->{path}, $a->{codec})
           : $kind eq 'trellis2' ? ROCm::Inference::Trellis2->new($a->{path}, comfyui => $o{zimage})
           : $kind eq 'qwenimage21' ? ROCm::Inference::QwenImage21->new($a->{path})
+          : $kind eq 'ocr' ? ROCm::Inference::OCR->new($a->{path})
           :                      sd_load($a->{path});
         };
         last if $m;
@@ -354,6 +356,15 @@ for my $dir (grep { defined } $o{'qwen-image'} // $o{zimage}) {
     die "--qwen-image $dir: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if !$f && $o{'qwen-image'};  # (--zimage alone: only when the files are there)
     $AUX{qwenimage21} = { id => 'qwen-image-2.1', aux => 'qwenimage21', path => $dir, info => { bytes => $f->{bytes} }, dir => 1, m => undef,
                           used => 0, queue => [], running => [] } if $f;
+}
+
+# Nanonets-OCR2-3B (--ocr DIR, ROCm::Inference::OCR): a picture to its transcription at POST /v1/ocr; a unit of the memory policy (about
+# 7 GB of files), loaded by its first request
+die "--ocr $o{ocr}: not a directory\n" if $o{ocr} && !-d $o{ocr};
+if (my $dir = $o{ocr}) {
+    my $f = eval { ROCm::Inference::OCR->files($dir) } or die "--ocr $dir: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n";
+    $AUX{ocr} = { id => 'nanonets-ocr2-3b', aux => 'ocr', path => $dir, info => { bytes => $f->{bytes} }, dir => 1, m => undef,
+                  used => 0, queue => [], running => [] };
 }
 
 my $kv_type = $o{'kv-type'} // 'auto';
@@ -1735,6 +1746,8 @@ sub job3d_busy {  # a running 3D job, or an image of qwen-image-2.1, holds the d
         if defined $JOB3D_RUN;
     qi21_reap();
     error(503, 'the device is busy with an image of qwen-image-2.1: try again when it is done', 'server_error') if $QI21{running};
+    ocr_reap();
+    error(503, 'the device is busy with a transcription: try again when it is done', 'server_error') if $OCR{running};
 }
 
 # ---- Qwen-Image 2.1: one image at a time on the pipeline's background thread; the request's answer is a pull response that waits for
@@ -1768,6 +1781,8 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
         if defined $JOB3D_RUN;
     qi21_reap();
     error(429, 'an image of qwen-image-2.1 is being made: try again when it is done', 'rate_limit_error') if $QI21{running};
+    ocr_reap();
+    error(503, 'the device is busy with a transcription: try again when it is done', 'server_error') if $OCR{running};
     my $a = $AUX{qwenimage21};
     my $Q = eval { aux_get('qwenimage21') } or error(500, 'qwen-image-2.1: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
     # an edit: the size is the pixel budget (its square root is the side the pipeline works at); the output keeps the picture's shape
@@ -1810,6 +1825,79 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
         $LOG->info('request', event => 'image', msg => 'qwen-image-2.1: the client left: cancelled');
     });
 }
+# ---- OCR: one transcription at a time on the model's background thread; the request's answer is a pull response that waits for it (the
+# loop keeps serving the others). %OCR: running, gone (its client left: the answer is dropped when it is done), t0.
+sub ocr_reap {  # a transcription whose client left: taken and dropped when it is done, so the next one can start
+    return unless $OCR{running} && $OCR{gone};
+    my $O = $AUX{ocr} && $AUX{ocr}{m} or return;
+    return if $O->poll == 0;
+    eval { $O->take };
+    %OCR = ();
+    $AUX{ocr}{busy} = 0;
+}
+
+# POST /v1/ocr: the transcription of a picture by nanonets-ocr2-3b (--ocr DIR): a JSON body with the picture in base64 (PNG or JPEG, or a
+# data URL), the optional prompt (the OCR prompt by default) and max_tokens (512 by default, 2048 at most). The answer is
+# {object: "ocr", model, text}. One at a time: 429 while one is made, 503 while an image or a 3D job holds the device.
+route::post '/v1/ocr' => sub {
+    my ($req) = @_;
+    my $p = $req->{json};
+    ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
+    error(503, 'no OCR model: start the server with --ocr DIR', 'server_error') unless $AUX{ocr};
+    my $model = $p->{model} // $AUX{ocr}{id};
+    error(400, "ocr: the model is $AUX{ocr}{id}, not '$model'") unless $model eq $AUX{ocr}{id};
+    my $b64 = $p->{image};
+    error(400, "'image' is required: the picture in base64 (PNG or JPEG) or a data URL") unless defined $b64 && !ref $b64 && length $b64;
+    $b64 =~ s/\Adata:[^,]*,//;
+    my $image = decode_base64($b64);
+    error(400, 'image: empty, or not base64') unless defined $image && length $image;
+    error(400, 'image: not a PNG or JPEG picture') unless $image =~ /\A(?:\x89PNG\r\n\x1a\n|\xff\xd8\xff)/;
+    my $prompt = $p->{prompt};
+    error(400, 'prompt: a string') if defined $prompt && ref $prompt;
+    error(400, 'prompt: at most 1000 characters') if defined $prompt && length $prompt > 1000;
+    my $max = $p->{max_tokens} // 512;
+    error(400, 'max_tokens: a whole number from 1 to 2048') unless $max =~ /\A\d+\z/ && $max >= 1 && $max <= 2048;
+    job3d_reap();
+    error(503, 'the device is busy with a 3D generation' . job3d_running_note($req) . ': try again when it completes', 'server_error')
+        if defined $JOB3D_RUN;
+    qi21_reap();
+    error(503, 'the device is busy with an image of qwen-image-2.1: try again when it is done', 'server_error') if $QI21{running};
+    ocr_reap();
+    error(429, 'a transcription is being made: try again when it is done', 'rate_limit_error') if $OCR{running};
+    my $O = eval { aux_get('ocr') } or error(500, 'nanonets-ocr2-3b: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
+    my $started = eval { $O->start($image, prompt => $prompt, max_tokens => $max) };
+    error(400, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) =~ s/\AROCm::Inference: ocr_start: //r) unless defined $started;
+    error(429, 'a transcription is being made: try again when it is done', 'rate_limit_error') unless $started;
+    %OCR = (running => 1, t0 => Time::HiRes::time());
+    $AUX{ocr}{busy} = 1;
+    $AUX{ocr}{used} = ++$stamp;
+    $LOG->info('request', event => 'ocr', msg => sprintf('nanonets-ocr2-3b: started, %d bytes of picture, %d tokens at most', length $image, $max));
+    my $done = 0;
+    return pull(200, ['Content-Type' => 'application/json'], sub {
+        return undef if $done;
+        return '' if $O->poll == 0;
+        $done = 1;
+        my $text = eval { $O->take };
+        my $why = $@;
+        my $secs = Time::HiRes::time() - $OCR{t0};
+        %OCR = ();
+        $AUX{ocr}{busy} = 0;
+        $AUX{ocr}{used} = ++$stamp;
+        if (!defined $text) {  # (the status was sent: the error comes as the body)
+            $why =~ s/ at \S+ line \d+\.?\n?\z//;
+            $LOG->error(event => 'ocr', msg => "nanonets-ocr2-3b: $why");
+            return \($J->encode({ error => { message => $why, type => 'server_error' } }));
+        }
+        $LOG->info('request', event => 'ocr', msg => sprintf('nanonets-ocr2-3b: %.1f s, %d characters', $secs, length $text));
+        return \($J->encode({ object => 'ocr', model => $AUX{ocr}{id}, created => time, text => $text }));
+    }, on_close => sub {  # the client left: nobody wants the transcription, so the job is cancelled
+        return unless $OCR{running};
+        $OCR{gone} = 1;
+        $O->cancel;
+        $LOG->info('request', event => 'ocr', msg => 'nanonets-ocr2-3b: the client left: cancelled');
+    });
+};
+
 sub job3d_entry {
     my ($j) = @_;
     return { id => $j->{id}, object => '3d.generation', model => 'trellis-2', created => $j->{created}, status => $j->{status},
@@ -2628,6 +2716,14 @@ With C<--zimage> (a ComfyUI models directory), its F<clip_vision> and F<backgrou
 need not be copied next to TRELLIS.2.
 The files are checked at the start; the model is loaded by its first request (about 16 GB, registered for the device) and is
 a unit of the memory policy, as a chat model is (never unloaded while a job runs).
+
+=item --ocr F<dir>
+
+Nanonets-OCR2-3B (Qwen2.5-VL, 3B), for C<POST /v1/ocr>: a picture (base64 in the JSON body: PNG or JPEG, or a data URL) to its
+transcription, with the checkpoint's chat template and the prompt (the OCR prompt by default; C<max_tokens>, 512 by default). F<dir>
+holds the checkpoint's two safetensors files and F<tokenizer.json>. The answer is C<{object: "ocr", model, text}>. Loaded by its first
+request (about 7 GB of files, a unit of the memory policy); one transcription at a time (429 while one runs; 503 while an image or a 3D job
+holds the device). Greedy decoding; a picture with more than 8192 patches of 14 x 14 (about 4000 merged tokens) is refused.
 
 =item --qwen-image F<dir>
 
