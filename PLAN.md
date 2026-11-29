@@ -244,8 +244,8 @@ run alone on the machine.
       transformers' answer but not identical (the cat's text, the temple's sunset). Every JPEG consumer now uses libjpeg (chat vision,
       the edit, 3D input): not re-checked there.
     - Open: only the default system turn is built, and a picture is capped at 8192 patches (about 2048 merged tokens; the cache holds
-      2560 rows, prompt and answer together). EXIF orientation is applied to every picture, as the engine has always done; the oracle
-      (PIL's convert('RGB')) does not apply it, so a rotated phone photo differs from transformers' input.
+      2560 rows, prompt and answer together). EXIF orientation is applied to every picture (decision 2026-11-29); the oracle
+      (PIL's convert('RGB')) does not apply it, so a rotated photo's check must hand the oracle the rotated picture.
 
 ## Audio, vision and image: what is open per feature
 
@@ -384,6 +384,8 @@ choice; FP8 sources stay FP8 in the engine's FP8 operand path.
 
 - 2026-11-29: the OCR's temporal positions follow transformers 5.5.1, the version of the oracle (an older version differs: item 20).
 - 2026-11-29: the OCR's decode is the user's to take further: a quantised weight path changes the numbers (item 20).
+- 2026-11-29: pictures are rotated by their EXIF orientation before the vision and OCR paths (a phone photo is shown the right way up). The
+  oracle does not rotate, so its checks on such photos use the rotated picture (item 20).
 - 2026-11-26: 3D printing: hollow prints are wanted (cheaper, and some objects only work hollow), with walls of at least
   2 mm; a solid request stays solid; a model's own hollows (a whistle's) are kept. The STL is a closed solid by default.
   Access to the 3D files by the harness's login waits for the projects to join (item 15 i).
