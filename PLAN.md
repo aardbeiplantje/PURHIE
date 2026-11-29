@@ -10,9 +10,9 @@ run alone on the machine.
 
 ## ▶ Next
 
-1. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL) on the engine** (item 20; the reference is done, 14 of 14 lines exact; the vision tower
-   matches it, 2026-11-29). Next: the language model's stage check (M-RoPE, the prompt's embeddings with the image, the greedy ids)
-   against `/data/ocr-ref/nanonets-doc`.
+1. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL) on the engine** (item 20). The vision tower and the language model match the oracle, and the
+   greedy transcription is the oracle's answer exactly (2026-11-29). Next: the decode step (877 ms a token: the BF16 product kernel
+   tiles 64 rows for a single row, so a row-vector product is the fix), then the server route.
 2. **Waiting on the user:** the deployed service check (item 1); the design and the row format of the GLM prefill
    snapshots (item 2).
 
@@ -284,9 +284,13 @@ run alone on the machine.
       merger has its own RMSNorm). The language model is Qwen2 (36 layers, hidden 2048, 16 / 2 heads, FFN 11008, rope theta
       1e6, tied head) with M-RoPE sections [16, 24, 24] in contiguous blocks (Qwen2-VL's layout, not Qwen3-VL's interleave).
     - The checkpoint is safetensors, loaded as the image models are (decision 2026-11-14): no GGUF conversion.
-    - Stages against the oracle, in order: the vision output (done), the prompt's embeddings with the image, the greedy ids,
-      then the transcription (14 of 14 lines). Code to share: the device Qwen3-VL tower in `src/qwenimage21_vision.cpp`, and the
-      device text encoder's M-RoPE positions (`qwenimage21_text.cpp`) for the language model's rotary pieces.
+    - Stage 2, the language model (2026-11-29): `src/qwen25vl_lm.{h,cpp}` (Qwen2 with M-RoPE; the K and V cache expanded to the 16
+      query heads) and `tests/ocr_lm_verify.cpp`. The M-RoPE positions equal get_rope_index's (0 of 2283 differ); the input
+      embeddings are exact; the prefill's last-row logits 2.2e-6 relative, the same top five; the greedy transcription, through the
+      cache, is the oracle's answer exactly (294 tokens, 815 characters). The positions follow transformers 5.5.1: an image's temporal
+      position is its start times `tokens_per_second` (2). Older transformers keep the start unscaled, a different model input: the
+      oracle is 5.5.1's, so the engine follows it. Decoding takes 877 ms a token (the BF16 product for one row, a 64-row tile: the next
+      fix). The Qwen3-VL tower in `src/qwenimage21_vision.cpp` is the sibling of the vision tower here, not used by this path.
 
 ## Audio, vision and image: what is open per feature
 
