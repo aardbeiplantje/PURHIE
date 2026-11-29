@@ -1,6 +1,6 @@
 # Project Plan: rocm-hip (Strix Halo, gfx1151)
 
-State as of 2026-11-27. This file holds open work only: the next steps, the open items with what is known about them, the
+State as of 2026-11-29. This file holds open work only: the next steps, the open items with what is known about them, the
 leads, the decisions that still matter, and the measured dead ends. Finished work is in git (the commit messages carry the
 numbers and the checks; this file before the 2026-11-26 pruning is PLAN.md at `7b85ea5`). Design: ARCHITECTURE.md.
 
@@ -10,12 +10,12 @@ run alone on the machine.
 
 ## ▶ Next
 
-1. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL) on the engine** (item 20). Done (2026-11-29): the picture to its transcription (the image
-   processor, the vision tower, the language model), the C API (`ocr_*`, with a background job), and `POST /v1/ocr` (`--ocr DIR`). A
-   294-token page: 23 s of decode at 77 ms a token. The decode's remaining cost is in item 20; the 40 ms target needs fused launches and a
-   faster attention kernel (and, for the weight bytes, a quantised path: a numerics decision).
-2. **Waiting on the user:** the deployed service check (item 1); the design and the row format of the GLM prefill
-   snapshots (item 2).
+1. **OCR decode speed (item 20): 77 ms a token against the 40 ms target.** In this order: fuse the residual and bias launches into the
+   products (about 3 to 5 ms), a faster one-row attention (about 7 of the 77 ms), and fewer syncs per step. Halving the weight bytes
+   (a quantised path) changes the numbers: the user's decision.
+2. **OCR coverage (item 20).** One page is verified end to end. Unchecked: other pictures (sizes, the resize beyond 1000 to 1008),
+   other prompts (only the default system turn is built), and a long answer through the server.
+3. **Waiting on the user:** the deployed service check (item 1); the design and the row format of the GLM prefill snapshots (item 2).
 
 ## Status in brief
 
@@ -25,15 +25,16 @@ run alone on the machine.
   item 17); Qwen-Image 2.1 (RGBA, 1024 x 1024 at 40 steps in about 127 s; item 16); MiniMax-H3-Image; AudioLDM 2; Qwen3-TTS (speech) and Whisper tiny (transcription); vision towers for chat
   models; TRELLIS.2 image to 3D (textured GLB, the mesh alone, STL for printing, solid or hollow) with BiRefNet for
   background removal. On the engine but not served: Qwen-Image 1 (item 16).
+- **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B): a picture to its transcription at `POST /v1/ocr` (`--ocr DIR`); 77 ms a
+  token (item 20).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates),
   `rocm-inference-server` (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs, `--models-dir`,
   `--parallel`), and `bin/rocm-convert`. The AI harness (`./aicli.git`, its own repository) has tools for each generator.
 - **Deployment:** the image is built from this repository (`docker-bake.hcl`) from GitHub `main`; the user's watcher
   restarts the container from each new image; a build starts when `.build-trigger` is touched. Last completed build:
   2026-11-29 (exit 0) from `1d7d0ff` (the OCR server route, `POST /v1/ocr`, item 20; the version stamp in `build-watch.log`, 21:17).
-  The build before it, 2026-11-29 21:05, failed on the Perl XS's OCR header (fixed in `1d7d0ff`'s Makefile).
 - **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since); `make regress-full` has not
-  been run. The 3D server test `t/72-trellis2.t`: 53 of 53 (2026-11-26).
+  been run. The 3D server test `t/72-trellis2.t`: 53 of 53 (2026-11-26). The OCR server test `t/76-ocr.t` (`ROCM_INFERENCE_TEST_OCR`): 20 of 20 (2026-11-29).
 
 ## Open items
 
@@ -164,66 +165,13 @@ run alone on the machine.
       and `tools/dinov3_oracle.py`) and `comfy/zimage_mve_0000*_.png` (the ComfyUI reference images); the user may have
       them in ComfyUI's input and output folders. The oracle dumps in `/data` are intact.
 
-16. **Qwen-Image (1 and 2.1) and the 2.1 image edit.** All stages of both run on the device and pass their oracles (see
-    "ComfyUI"); neither is served. Qwen-Image 1: the server path and the CFG (true CFG 4 needs a negative prompt; the
-    default pipeline run has none). Qwen-Image 2.1, the pipeline (2026-11-26, `src/qwenimage21_pipe.{h,cpp}`, the C API
-    `qi21_*`): the t2i template with its system turn (14 tokens dropped), the Qwen tokenizer (identical to Qwen3's), the
-    schedule of the model's scheduler_config.json (Qwen/Qwen-Image-2.1 on Hugging Face: the same as Qwen-Image 1's; no
-    author sigmas, so linspace; the pipeline's 40 steps, no guidance), torch's noise for the seed, the DiT and the VAE at any
-    size (multiples of 32 from 256 to 2048), RGBA out. `tests/qwenimage21_pipe_verify.cpp` against
-    `tools/qwenimage21_oracle.py` (diffusers 0.43.0 in FP32 on the dequantised ComfyUI files; outputs in
-    `/data/zimage-ref/qwenimage2/pipe`: 512 x 512, 8 steps, seed 0, "a red cube on a wooden table, soft studio light"): the
-    ids exact, the embeddings 3e-5, the sigmas 6e-8, the noise 5e-7, the first velocity 7.5e-4, the final latent 1.6%, the
-    decoder 2.3e-3 (its BF16 route, below; 6e-7 in FP32); the image against diffusers' PSNR 47.3 dB (mean 0.40 levels). The BF16 file (the same names) runs a BF16
-    chain as Z-Image's DiT: hipBLASLt with BF16 outputs (`sddev::linear_bf16_via16`: the FP32-output plan's first candidate is
-    a slow algorithm, about 5.5 TFLOPS, and the tuner keeps the first candidate's numerics; the BF16 output's is fast, 22-26
-    TFLOPS with the conversions) and the BF16 flash attention; against its own FP32 reference (`pipe_bf16`) 40.1 dB. The int8
-    file keeps the FP32 attention (47.6 dB; BF16 attention gave 33.7). The BF16 chain between the ops (2026-11-26, as Z-Image's:
-    the residual FP32; `qi21_ln_mod_bf16` writes the normed, modulated input once in BF16 for q, k, v and for the MLP's two
-    products; the products BF16 in and out, `linear_bf16_xb16`; `head_norm_rope_bf16`, `swiglu_bf16_in`, `qi21_gated_add_bf16`;
-    the products' rows rounded up to 64, so prompt lengths within 64 tokens share hipBLASLt's plans: a new token count tunes
-    about 100 candidates, about 2.5 s at 1024; 256 cost more in rows than it saved): against its FP32 reference 46.8 dB.
-    Speed: 1024 x 1024, 40 steps, 130 s (was 287 with FP32 outputs and attention, 156 with BF16 outputs alone; another
-    process held the GPU at about 16% in that run): about 3.0 s a step, the linears about 2.0 s at hipBLASLt's best (25 to
-    30 TFLOPS: every BF16-output candidate has the same numerics, so the tuner picks the fastest), the attention 0.6; the
-    text encoder 1.2 s once; 512 x 512, 8 steps, 6.3 s. The decoder's BF16 route (2026-11-26): the residual stream FP32, the
-    convolutions' inputs BF16 (`qv_rms16`: the RMS norm and SiLU rounded once, bit-identical to the FP32 ops then the rounding),
-    the 3 x 3 patches built in BF16 through shared memory (`qv_patch16`, the upsampler's nearest 2x read through, never written),
-    hipBLASLt's BF16 products with BF16 outputs for any shape it takes (`sddev::linear_blt16`: the 144- and 288-channel layers
-    too), widened with the bias and the residual (`qv_from16_bias`); the rows per product fixed by the patch width (64 M values,
-    the last product overlapping its neighbour), so the larger layers keep one tuned shape at every image size. 1024 x 1024:
-    1.36 s (was 7.1 s; the first decode tunes about 3 s more); 40 steps end to end 127 s. Against the reference 46.6 dB (BF16
-    file) and 47.3 dB (int8). Served (2026-11-26):
-    `qwen-image-2.1` on `/v1/images/generations` (`--qwen-image DIR`, else the `--zimage` directory when it has the files;
-    a unit of the memory policy, about 24 GB, loaded by its first request), the image made on a background thread (`qi21_start`,
-    `qi21_poll`, `qi21_take`) while the answer waits in a pull response; 429 for a second image, 503 for the other device
-    generators meanwhile; `t/73-qwenimage21.t` (17 checks). The harness's `generate_image` takes the model (aicli `f5a6efa`).
-    Edit speed (2026-11-27; 1024 x 1024, BF16 file; the stages timed by `qi21_stages`, a step split by an instrumented copy of the
-    DiT): the vision tower 2.0 s, the text encoder over the 1024 image pads 8.7 s (was 11.7), the VAE encoder 0.5 s, the DiT prefix
-    (the condition's keys and values, once) 3.7 s, a step 3.55 s (the linears 2.15 s at hipBLASLt's about 27 TFLOPS; the attention
-    1.3 s: the condition doubles the keys to 8292, at about 12 TFLOPS; the copies 0.02 s), the decode 1.5 s. About 158 s for 40
-    steps (from the stage times; not run end to end), against 127 s for text to image. Done: `qi_linear_i8` on a 128 x 128 tile
-    with 32-wide k-chunks (bit-identical to the 64 x 64 kernel; 1.4 to 2.1 times faster on the text encoder's and the int8 DiT's
-    shapes), and the flash attention loads the next K and V tile before the products (bit-identical; 8 to 20% on its calls at
-    these shapes, but the 128-row tail call is slower: about 0.1 s a step in the pipeline). Open: `sd_flash_attn` keeps Q in 64
-    registers and spills 46 of 256 VGPRs (`-Rpass-analysis=kernel-resource-usage`); a kernel under the limit is the lever, worth
-    at most about 0.5 s a step. The text encoder runs at about 2 TFLOPS end to end (its int8 linears about 4). The ComfyUI workflow
-    runs 25 steps with `simple` and CFG 1 (its own sigmas: not checked).
-    The image edit (2026-11-27): the condition image goes through the Qwen3-VL vision tower (`src/qwenimage21_vision.cpp`, all
-    in FP32 with the BF16 weights read in place: a BF16 chain compounded to 10% over the 27 blocks), the text encoder with the
-    image pads (`dev_text21_encode_vl`: the M-RoPE positions, the deepstack features after layers 0 to 2), the VAE encoder
-    (`dev_vae21_encode`: conv_in on BF16 weights in place, the residual down blocks with the average-down shortcut), and the DiT
-    with the condition's tokens (`Dit21`: the prefix of text and condition keys and values once, each step the target's rows).
-    Image pixels: `condition_pixels` (composited over white), the resize of `resize_condition` in Pillow's fixed point
-    (`trellis::resize_pillow8`: exact against Pillow 13). `qi21_edit`, `qi21_start_edit`, `qi21_edit_size`. The check
-    `tests/qwenimage21_edit_verify.cpp` (512 x 512 from the red cube, 8 steps): the vision tower 2.5e-5, the text embeddings
-    2.5e-5, the condition's latent 6.5e-3 (BF16 weights; cosine 0.9988), the first velocity 3e-4, the final latent 4e-4, the
-    decoder 2.3e-3, the whole edit 54.8 dB against the diffusers' image (every pixel within 3 levels). The text-to-image check
-    still passes (47.3 dB). The sizes from `calculate_dimensions` and the resize match Pillow exactly.
-   On the BF16 file (what the server loads when it is present; oracle in `/data/zimage-ref/qwenimage2/edit_bf16`, the check
-   `qwenimage21_edit_verify DIR IMAGE DIT`): every stage passes too: the first velocity 2.4e-3, the final latent 3.0e-3, the
-   whole edit 54.6 dB; the sampler takes 7.3 s at 512 x 512 (the int8 file: 68 s).
-
+16. **Qwen-Image 2.1 (served) and its image edit; Qwen-Image 1 (not served).** Both sets of stages run on the device and pass their
+    oracles. 2.1 is served: `qwen-image-2.1` on `/v1/images/generations` and `/v1/images/edits` (`--qwen-image DIR`), about 127 s for
+    40 steps at 1024 x 1024 on the BF16 file (the int8 file is about eight times slower). The checks: `tests/qwenimage21_pipe_verify`
+    (47.28 dB), `tests/qwenimage21_edit_verify` (BF16 54.55 dB, int8 54.75 dB), `t/73-qwenimage21.t` and `t/75-qwenimage21-cancel.t`.
+    Open: the decoder's convolutions (1.36 s at 1024: the BF16 patches 0.38 s, the products 0.6 s; an implicit-GEMM convolution would
+    save most of the patches); the flash attention's registers (open leads); the ComfyUI workflow's 25 steps with `simple` and CFG 1
+    (its own sigmas: not checked). Qwen-Image 1: its server path, and true CFG 4 (it needs a negative prompt).
 17. **Z-Image-Turbo: what is open.** Served (`--zimage DIR`, `z-image-turbo` on `/v1/images/generations`, steps 9 by
     default, sizes in multiples of 16 from 64 to 1024, 1024 x 1024 by default). Nine steps at 1024: 24.25 s of DiT and VAE
     (the DiT's linears on hipBLASLt with BF16 outputs, the VAE's convolutions as BF16 hipBLASLt products, the algorithms of
@@ -272,34 +220,25 @@ run alone on the machine.
       the local chat models write the code (no new model on the engine). (b) cadrille on the engine (Qwen2-VL-2B and a point
       encoder): an image, or TRELLIS's mesh as points, to editable CadQuery. (c) CAD-Recode (non-commercial licence).
 
-20. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL, 3B) on the engine.** The reference is done (2026-11-27):
-    `tools/ocr_qwen25vl_oracle.py` (transformers 5.5.1, FP32 on the GPU) on a one-page document transcribes 14 of 14 lines
-    exactly. Its outputs are in `/data/ocr-ref/nanonets-doc`: the picture and the truth, the processor's patch rows, the
-    720 merged vision tokens of a 40 x 72 patch grid (`vis_merged.f32`), the prompt ids, the transcription. Pitfall: the
-    checkpoint sets `tie_word_embeddings` only in `text_config`; transformers then leaves `lm_head` random and the answer is
-    noise. The script forces the tie and asserts it.
-    - Stage 1, the vision tower (2026-11-29): `src/qwen25vl_vision.{h,cpp}` and `tests/ocr_vision_verify.cpp` (the oracle's own pixel
-      rows, 40 x 72 patches): the merged tokens 4.9e-6 relative to the oracle's, largest difference 2.8e-4, min row cosine 1.000000;
-      2.3 s (the FP32 product kernel: `linear_bf16_f32`, now accepting any input width, the patch embedding's 1176). The tower
-      (`vision_config`: 32 blocks, hidden 1280, 16 heads, SwiGLU 3420,
-      RMSNorm, windowed attention of 112 patches except blocks 7, 15, 23, 31; patch 14, temporal 2, merge 2 to 2048; the
-      merger has its own RMSNorm). The language model is Qwen2 (36 layers, hidden 2048, 16 / 2 heads, FFN 11008, rope theta
-      1e6, tied head) with M-RoPE sections [16, 24, 24] in contiguous blocks (Qwen2-VL's layout, not Qwen3-VL's interleave).
-    - The checkpoint is safetensors, loaded as the image models are (decision 2026-11-14): no GGUF conversion.
-    - Stage 2, the language model (2026-11-29): `src/qwen25vl_lm.{h,cpp}` (Qwen2 with M-RoPE; the K and V cache expanded to the 16
-      query heads) and `tests/ocr_lm_verify.cpp`. The M-RoPE positions equal get_rope_index's (0 of 2283 differ); the input
-      embeddings are exact; the prefill's last-row logits 2.2e-6 relative, the same top five; the greedy transcription, through the
-      cache, is the oracle's answer exactly (294 tokens, 815 characters). The positions follow transformers 5.5.1: an image's temporal
-      position is its start times `tokens_per_second` (2). Older transformers keep the start unscaled, a different model input: the
-      oracle is 5.5.1's, so the engine follows it. Decoding: 877 ms a token with the 64-row product, 78 ms after the one-row products
-      (`linear_bf16_rows`: the input staged in shared memory, 16-byte weight loads, a split-K path for the down projection, the
-      partial sums in device memory) and the one-row attention (`attn21_row`: a block per head, 0.25 ms a layer against 4.4). Now
-      about 77 ms a token; the parts (2026-11-29, measured through the wrapper): the gate and up products 0.31 ms each (about 170 GB/s),
-      the down projection 0.20 ms (225 GB/s), the LM head 3.3 ms, the attention 0.25 ms a layer; about 20 launches a layer, each with
-      its sync (about 11 us a pair): the rest. Reaching 40 ms: fuse the residual and bias launches into the products, a faster row
-      attention, fewer syncs per step; halving the weight bytes needs a quantised weight path (numerics: a decision). The Qwen3-VL tower
-      in `src/qwenimage21_vision.cpp` is the sibling of the vision tower here, not used by this path. Qwen-Image is unchanged (its
-      products keep `linear_bf16_f32`).
+20. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL, 3B) on the engine.** Served at `POST /v1/ocr` (`--ocr DIR`; the image build with it is
+    `1d7d0ff`). The engine runs the whole path: the image processor (`src/qwen25vl_preprocess.cpp`), the vision tower
+    (`src/qwen25vl_vision.cpp`: 32 windowed blocks, four full-attention ones), the language model (`src/qwen25vl_lm.cpp`: Qwen2 with
+    M-RoPE, the K and V cache expanded to the 16 query heads), the C API (`src/qwen25vl_ocr.cpp`: `ocr_*`, with a background job), and
+    the Perl binding and server route. The checks against transformers 5.5.1 (`tools/ocr_qwen25vl_oracle.py`; the outputs in
+    `/data/ocr-ref/nanonets-doc-lm`): the vision tower 4.9e-6 relative; the M-RoPE positions and the input embeddings exact; the
+    prefill's last-row logits 2.0e-6 relative with the same top five; the transcription of the test page (14 lines, 294 tokens, 815
+    characters) equal to the oracle's, from the picture (`tests/ocr_picture_verify.cpp`), through the C API (`tests/ocr_api_verify.cpp`)
+    and through the server (`t/76-ocr.t`). The processed pixels are within one 8-bit level of the oracle's everywhere: torch's uint8
+    bicubic is not PIL's arithmetic, and the engine's resize is PIL's (1578 of 3.4 million values differ, by one level).
+    - Decisions: the checkpoint loads as safetensors (2026-11-14); the temporal positions follow transformers 5.5.1 (2026-11-29). An
+      older transformers keeps an image's start unscaled: a different model input, not the oracle's.
+    - Decode: 77 ms a token; a 294-token page is about 23 s of decode. The parts, measured through the wrapper: the gate and up products
+      0.31 ms each (about 170 GB/s), the down projection 0.20 ms (225 GB/s), the LM head 3.3 ms, the attention 0.25 ms a layer; about
+      20 launches a layer, each followed by a sync (about 11 us a pair). To reach 40 ms: fuse the residual and bias launches into the
+      products, a faster one-row attention (`attn21_row`), fewer syncs per step. Halving the weight bytes needs a quantised weight
+      path: a numerics decision.
+    - Open: only the default system turn is built, and a picture is capped at 8192 patches (about 2048 merged tokens; the cache holds
+      2560 rows, prompt and answer together).
 
 ## Audio, vision and image: what is open per feature
 
@@ -312,6 +251,7 @@ run alone on the machine.
 | **sd-turbo** | One image at a time; the seeded noise is not torch's; only the one-step sampler |
 | **MiniMax-H3-Image** | Item 7 |
 | **Z-Image-Turbo, Qwen-Image, TRELLIS.2** | Items 17, 16, 15 |
+| **OCR** (`POST /v1/ocr`, Nanonets-OCR2-3B) | One page verified end to end; decode 77 ms a token (item 20); the pixels within one 8-bit level of torch's |
 
 Not on this host, or not checked: the 4B vision tower; the Whisper GPU path (only whisper-tiny is here); ffmpeg's encoders
 on any host other than the image.
@@ -342,6 +282,7 @@ Not re-tested for this summary. A blank means no open item is recorded.
 - **Qwen2.5-0.5B:** no quantized KV cache (2 x 64 cannot satisfy `n_kv * D % 256 == 0`).
 - **DeepSeek-V4 (deepseek4):** not implemented: the engine has no KV compressors, hash routing or grouped output projection.
   Like GLM it does not fit 128 GB resident and would use the expert pager. Its MTP layer is a separate draft file (later).
+- **Nanonets-OCR2-3B (ocr):** item 20.
 
 ## Open leads (speed and quality; not scheduled)
 
@@ -370,6 +311,9 @@ Speed:
 - Z-Image's MLP-down shape: its weights have a 20 KB row stride (read in place, fixed); the activation copy is ours to lay
   out. The engine's own `sd_gemm_wmma256b` reached 19-20 TFLOPS on QKV and MLP-up and 9-13 on MLP-down (58-63% of the wave
   cycles waiting on vector memory, L2 hit rate 3%); hipBLASLt runs these now.
+- Qwen-Image 2.1's flash attention (`sd_flash_attn`, head width 128, BF16): Q lives in 64 registers and 46 of 256 VGPRs spill
+  (`-Rpass-analysis=kernel-resource-usage`); about 12 TFLOPS. A kernel under the limit is the lever, worth about 0.5 s a step at
+  1024. The next-tile prefetch is in (bit-identical).
 
 Speech:
 - Matvec kernels at 175 to 206 GB/s (the predictor stack: about 905 us against a floor of about 760 at 256 GB/s; fewer
@@ -431,6 +375,8 @@ choice; FP8 sources stay FP8 in the engine's FP8 operand path.
 
 ## Decisions by the user
 
+- 2026-11-29: the OCR's temporal positions follow transformers 5.5.1, the version of the oracle (an older version differs: item 20).
+- 2026-11-29: the OCR's decode is the user's to take further: a quantised weight path changes the numbers (item 20).
 - 2026-11-26: 3D printing: hollow prints are wanted (cheaper, and some objects only work hollow), with walls of at least
   2 mm; a solid request stays solid; a model's own hollows (a whistle's) are kept. The STL is a closed solid by default.
   Access to the 3D files by the harness's login waits for the projects to join (item 15 i).
@@ -485,3 +431,11 @@ choice; FP8 sources stay FP8 in the engine's FP8 operand path.
   the tuner now takes only candidates bit-identical to the first, or the calibrated table.
 - The solid rebuild on a 1024 grid (2026-11-26): the vase leaked to a thin shell (close is in cells) and the 26M-face
   simplification took over 10 minutes.
+- One-row products for the OCR decode (2026-11-29): a block per output row for the down projection (55 to 76 GB/s: too little work per
+  block); the input staged in shared memory with eight rows a block (131 GB/s on the gate shape, against 160 for a wave per row
+  reading the input from global memory: no net gain); the split-K workspace in pinned host memory (0.32 ms against 0.20 ms in device
+  memory: device-only now).
+- Qwen-Image's T = 1 modulation products through the one-row kernel (2026-11-29): the BF16 edit fell from 54.55 to 54.25 dB. The
+  one-row path is separate (`linear_bf16_rows`); `linear_bf16_f32` keeps the other models' numbers.
+- Torch's uint8 bicubic reproduced in float (2026-11-29): one 8-bit level off in 1746 values (float) and 789 (double); the Pillow-exact
+  resize is 1578 values off after normalisation. Not chased further.
