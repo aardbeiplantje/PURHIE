@@ -23,7 +23,7 @@ HOST_SIMD := -mavx2 -mfma -mf16c -mavx512f -mavx512vl -mavx512bw -mavx512dq
 # Device/HIP kernel flags (with offloading)
 HIPFLAGS  := -Xarch_device -mno-wavefrontsize64 -isystem $(ROCM_PATH)/include --rocm-path=$(ROCM_PATH) -O3 --offload-arch=$(ARCH) --genco -D__HIP_PLATFORM_AMD__ -D__HIP_ENABLE_AMD_HSA__
 
-LDFLAGS   := -L$(ROCM_PATH)/lib -lamdhip64 -lhsa-runtime64 -lhipblaslt -lpthread -lz -Wl,-rpath,$(ROCM_PATH)/lib
+LDFLAGS   := -L$(ROCM_PATH)/lib -lamdhip64 -lhsa-runtime64 -lhipblaslt -lpthread -lz -ljpeg -Wl,-rpath,$(ROCM_PATH)/lib
 
 # `all` is the default goal; its rule is at the end of the file, after every variable it names is defined
 .DEFAULT_GOAL := all

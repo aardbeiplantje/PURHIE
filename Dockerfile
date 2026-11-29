@@ -38,6 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libperl-dev \
     rustc \
     cargo \
+    libjpeg62-turbo-dev \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /opt/rocm \
@@ -95,6 +96,7 @@ RUN echo "apt: $APT_CACHEBUST" && apt-get update && apt-get install -y --no-inst
     libssl3 \
     libgomp1 \
     libatomic1 \
+    libjpeg62-turbo \
     perl \
     curl \
     nginx \

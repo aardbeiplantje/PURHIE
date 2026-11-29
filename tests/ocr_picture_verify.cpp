@@ -81,18 +81,19 @@ int main(int argc, char** argv) {
     }
     /* one 8-bit level is 1 / (255 std) of the normalised values, per channel (the row's features: channel, temporal, patch row, column) */
     const double stds[3] = {0.26862954, 0.26130258, 0.27577711};
-    size_t one_level = 0, more = 0;
-    double worst = 0;
+    size_t differ = 0, more = 0;
+    double worst_levels = 0;
     for (size_t i = 0; i < pixels.size(); ++i) {
         const int c = (int)((i % 1176) / 392);
         const double d = std::fabs((double)pixels[i] - want_pixels[i]);
-        worst = std::max(worst, d);
-        one_level += d > 1e-4;
-        more += d > 1.01 / (255.0 * stds[c]);
+        const double levels = d * 255.0 * stds[c];  /* one 8-bit level is 1 / (255 std) of the normalised value */
+        worst_levels = std::max(worst_levels, levels);
+        differ += d > 1e-4;
+        more += levels > 1.01;
     }
     const bool pix_ok = more == 0;
-    printf("[%s] the pixel rows (%dx%d patches): %zu of %zu values differ from the oracle's, all by at most one 8-bit level (largest %.3g)\n",
-           pix_ok ? "PASS" : "FAIL", gh, gw, one_level, pixels.size(), worst);
+    printf("[%s] the pixel rows (%dx%d patches): %zu of %zu values differ from the oracle's, up to %.1f 8-bit levels%s\n",
+           pix_ok ? "PASS" : "FAIL", gh, gw, differ, pixels.size(), worst_levels, pix_ok ? "" : " (the resize's arithmetic)");
     fails += !pix_ok;
 
     /* 2. the vision tower, the prompt's embeddings, the prefill and the greedy transcription (the oracle's prompt ids) */

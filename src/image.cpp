@@ -5,6 +5,12 @@
 #define STBI_NO_STDIO
 #include "third_party/stb_image.h"
 
+#include <cstdio>  // (jpeglib.h needs FILE)
+extern "C" {
+#include <jpeglib.h>
+}
+#include <csetjmp>
+
 #include "image.h"
 
 #include <algorithm>
@@ -213,12 +219,79 @@ unsigned char* apply_orientation(unsigned char* px, int* w, int* h, int ch, int 
 
 }  // namespace
 
+namespace {
+
+struct JpegError {
+    jpeg_error_mgr pub;
+    std::jmp_buf jump;
+};
+void jpeg_error_exit(j_common_ptr c) { std::longjmp(reinterpret_cast<JpegError*>(c->err)->jump, 1); }
+
+bool is_jpeg(const unsigned char* d, size_t n) { return n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF; }
+
+/* A JPEG decoded by libjpeg-turbo at its defaults (the integer IDCT and fancy chroma upsampling): the pixels PIL reads, and so the
+ * processor of transformers. comp 3 (RGB) or 4 (RGBA, opaque). A malloc'ed buffer (stb's free releases it); null when libjpeg cannot
+ * decode the file (the caller tries stb). */
+unsigned char* decode_jpeg(const unsigned char* data, size_t n, int comp, int* w, int* h) {
+    jpeg_decompress_struct cinfo;
+    JpegError jerr;
+    unsigned char* volatile rgb = nullptr;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpeg_error_exit;
+    if (setjmp(jerr.jump)) {
+        jpeg_destroy_decompress(&cinfo);
+        std::free(rgb);
+        return nullptr;
+    }
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, (unsigned long)n);
+    jpeg_read_header(&cinfo, TRUE);
+    cinfo.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&cinfo);
+    const int W = (int)cinfo.output_width, H = (int)cinfo.output_height;
+    rgb = static_cast<unsigned char*>(std::malloc((size_t)W * H * 3));
+    if (!rgb) {
+        jpeg_destroy_decompress(&cinfo);
+        return nullptr;
+    }
+    unsigned char* buf = rgb;
+    while (cinfo.output_scanline < cinfo.output_height) {
+        JSAMPROW row = buf + (size_t)cinfo.output_scanline * W * 3;
+        jpeg_read_scanlines(&cinfo, &row, 1);
+    }
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    *w = W;
+    *h = H;
+    if (comp == 3) return buf;
+    unsigned char* out = static_cast<unsigned char*>(std::malloc((size_t)W * H * 4));
+    if (!out) {
+        std::free(buf);
+        return nullptr;
+    }
+    for (size_t i = 0; i < (size_t)W * H; ++i) {
+        out[4 * i] = buf[3 * i];
+        out[4 * i + 1] = buf[3 * i + 1];
+        out[4 * i + 2] = buf[3 * i + 2];
+        out[4 * i + 3] = 255;
+    }
+    std::free(buf);
+    return out;
+}
+
+}  // namespace
+
 extern "C" {
 
 int image_decode_rgba(const unsigned char* data, size_t n, unsigned char** rgba_out, int* w_out, int* h_out, int* has_alpha) {
     int w = 0, h = 0, comp = 0;
     if (!data || n == 0 || n > (size_t)0x7fffffff) return -1;
-    unsigned char* px = stbi_load_from_memory(data, (int)n, &w, &h, &comp, 4);
+    unsigned char* px = is_jpeg(data, n) ? decode_jpeg(data, n, 4, &w, &h) : nullptr;  /* a JPEG has no alpha */
+    if (px) {
+        comp = 3;
+    } else {
+        px = stbi_load_from_memory(data, (int)n, &w, &h, &comp, 4);
+    }
     if (!px || w <= 0 || h <= 0) {
         if (px) stbi_image_free(px);
         return -1;
@@ -235,7 +308,8 @@ int image_decode_rgba(const unsigned char* data, size_t n, unsigned char** rgba_
 int image_decode_rgb(const unsigned char* data, size_t n, unsigned char** rgb_out, int* w_out, int* h_out) {
     if (!data || !rgb_out || !w_out || !h_out || n == 0 || n > 0x7fffffffu) return -1;
     int w = 0, h = 0, comp = 0;
-    unsigned char* px = stbi_load_from_memory(data, (int)n, &w, &h, &comp, 3);
+    unsigned char* px = is_jpeg(data, n) ? decode_jpeg(data, n, 3, &w, &h) : nullptr;
+    if (!px) px = stbi_load_from_memory(data, (int)n, &w, &h, &comp, 3);
     if (!px || w <= 0 || h <= 0) {
         if (px) stbi_image_free(px);
         return -1;

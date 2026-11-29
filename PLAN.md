@@ -237,8 +237,14 @@ run alone on the machine.
       20 launches a layer, each followed by a sync (about 11 us a pair). To reach 40 ms: fuse the residual and bias launches into the
       products, a faster one-row attention (`attn21_row`), fewer syncs per step. Halving the weight bytes needs a quantised weight
       path: a numerics decision.
+    - JPEG input decodes with libjpeg-turbo (2026-11-29; `src/image.cpp`, the library in the image's apt lists), at its defaults as PIL
+      uses them: the JPEG pixel rows now differ from the oracle's in 0.24% of values (up to 2 levels, the resize's arithmetic); with
+      stb_image it was 7%. A describe prompt ("Describe this image in one or two sentences.") on two showcase photos is close to
+      transformers' answer but not identical (the cat's text, the temple's sunset). Every JPEG consumer now uses libjpeg (chat vision,
+      the edit, 3D input): not re-checked there.
     - Open: only the default system turn is built, and a picture is capped at 8192 patches (about 2048 merged tokens; the cache holds
-      2560 rows, prompt and answer together).
+      2560 rows, prompt and answer together). EXIF orientation is applied to every picture, as the engine has always done; the oracle
+      (PIL's convert('RGB')) does not apply it, so a rotated phone photo differs from transformers' input.
 
 ## Audio, vision and image: what is open per feature
 
