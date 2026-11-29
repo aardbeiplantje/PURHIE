@@ -10,10 +10,10 @@ run alone on the machine.
 
 ## ▶ Next
 
-1. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL) on the engine** (item 20). The vision tower and the language model match the oracle, and the
-   greedy transcription is the oracle's answer exactly (2026-11-29), at 78 ms a token (a 294-token page: about 23 s). Next: the
-   decode's remaining cost (the weights at about 140 GB/s, about 40 ms of the token; the launches and syncs of a step), then the
-   server route.
+1. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL) on the engine** (item 20). Done (2026-11-29): the picture to its transcription (the image
+   processor, the vision tower, the language model), the C API (`ocr_*`, with a background job), and `POST /v1/ocr` (`--ocr DIR`). A
+   294-token page: 23 s of decode at 77 ms a token. The decode's remaining cost is in item 20; the 40 ms target needs fused launches and a
+   faster attention kernel (and, for the weight bytes, a quantised path: a numerics decision).
 2. **Waiting on the user:** the deployed service check (item 1); the design and the row format of the GLM prefill
    snapshots (item 2).
 
@@ -291,9 +291,14 @@ run alone on the machine.
       cache, is the oracle's answer exactly (294 tokens, 815 characters). The positions follow transformers 5.5.1: an image's temporal
       position is its start times `tokens_per_second` (2). Older transformers keep the start unscaled, a different model input: the
       oracle is 5.5.1's, so the engine follows it. Decoding: 877 ms a token with the 64-row product, 78 ms after the one-row products
-      (`linear_bf16_rows`: a wave per output row, 16-byte weight loads, 140 GB/s) and the one-row attention (`attn21_row`: a block per
-      head, 0.3 ms a layer against 4.4): the weights are most of the 78. The Qwen3-VL tower in `src/qwenimage21_vision.cpp` is the
-      sibling of the vision tower here, not used by this path. Qwen-Image is unchanged (its products keep `linear_bf16_f32`).
+      (`linear_bf16_rows`: the input staged in shared memory, 16-byte weight loads, a split-K path for the down projection, the
+      partial sums in device memory) and the one-row attention (`attn21_row`: a block per head, 0.25 ms a layer against 4.4). Now
+      about 77 ms a token; the parts (2026-11-29, measured through the wrapper): the gate and up products 0.31 ms each (about 170 GB/s),
+      the down projection 0.20 ms (225 GB/s), the LM head 3.3 ms, the attention 0.25 ms a layer; about 20 launches a layer, each with
+      its sync (about 11 us a pair): the rest. Reaching 40 ms: fuse the residual and bias launches into the products, a faster row
+      attention, fewer syncs per step; halving the weight bytes needs a quantised weight path (numerics: a decision). The Qwen3-VL tower
+      in `src/qwenimage21_vision.cpp` is the sibling of the vision tower here, not used by this path. Qwen-Image is unchanged (its
+      products keep `linear_bf16_f32`).
 
 ## Audio, vision and image: what is open per feature
 

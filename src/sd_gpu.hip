@@ -1831,36 +1831,93 @@ qi21_linear_bf16(const float* __restrict__ x, int T, const uint16_t* __restrict_
     }
 }
 
-// The same product with the weight rows read eight BF16 at a time (16-byte loads: the row base aligned, in % 8 == 0; the host checks),
-// one wave of 32 lanes per output row (eight rows a block): the lanes' partial sums reduced by shuffles, no barrier.
+// The one-row product (the decode's), aligned: the input row staged once per block in dynamic shared memory (in floats), and eight
+// output rows per block, a wave each. The weight rows read 16 bytes a lane, four in flight per lane. Launch: out / 8 blocks of 256
+// threads, in * 4 bytes of shared memory; in % 8 == 0, the weight rows 16-byte aligned, in <= 16384 (the host checks).
 extern "C" __global__ void __launch_bounds__(256)
-qi21_gemv_bf16v(const float* __restrict__ x, int T, const uint16_t* __restrict__ W, int in, int out, float* __restrict__ y) {
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+qi21_gemv1_bf16v(const float* __restrict__ x, const uint16_t* __restrict__ W, int in, int out, float* __restrict__ y) {
+    extern __shared__ float xs[];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    /* the input staged with 16-byte loads (in % 8 == 0: the four floats of each load are aligned) */
+    for (int i = tid * 4; i < in; i += 256 * 4) *reinterpret_cast<float4*>(xs + i) = *reinterpret_cast<const float4*>(x + i);
+    __syncthreads();
     const int o = blockIdx.x * 8 + wave;
     if (o >= out) return;
     const uint16_t* w = W + (size_t)o * in;
-    float acc[8];
-    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
-    for (int i0 = lane * 8; i0 < in; i0 += 256) {
-        const uint4 pk = *reinterpret_cast<const uint4*>(w + i0);
-        const uint32_t words[4] = {pk.x, pk.y, pk.z, pk.w};
-        float wv[8];
-        for (int e = 0; e < 4; ++e) {
-            wv[2 * e] = __uint_as_float(words[e] << 16);
-            wv[2 * e + 1] = __uint_as_float(words[e] & 0xffff0000u);
+    float acc = 0.0f;
+    for (int i0 = lane * 8; i0 < in; i0 += 256 * 4) {
+        uint4 pk[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int j = i0 + 256 * u;
+            pk[u] = *reinterpret_cast<const uint4*>(w + (j < in ? j : 0));
         }
-        for (int t = 0; t < T; ++t) {
-            const float* xr = x + (size_t)t * in + i0;
-            float a = 0.0f;
-            for (int e = 0; e < 8; ++e) a += xr[e] * wv[e];
-            acc[t] += a;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int j = i0 + 256 * u;
+            const bool inside = j < in;
+            const int jc = inside ? j : 0;
+            const float keep = inside ? 1.0f : 0.0f;
+            const uint32_t words[4] = {pk[u].x, pk[u].y, pk[u].z, pk[u].w};
+            for (int e = 0; e < 4; ++e) {
+                const float w0 = keep * __uint_as_float(words[e] << 16);
+                const float w1 = keep * __uint_as_float(words[e] & 0xffff0000u);
+                acc += xs[jc + 2 * e] * w0;
+                acc += xs[jc + 2 * e + 1] * w1;
+            }
         }
     }
-    for (int t = 0; t < T; ++t) {
-        float v = acc[t];
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
-        if (lane == 0) y[(size_t)t * out + o] = v;
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (lane == 0) y[o] = acc;
+}
+
+// The one-row product split over slices of the input (the down projection: few output rows, each one long): block (row group, slice)
+// stages its slice of the input in shared memory (slice_len = in / slices floats; in % (8 * slices) == 0) and writes its rows' partial
+// sums to part[slice][o]; qi21_sum_slices adds the slices. Launch: (out / 8, slices) blocks of 256 threads, slice_len * 4 bytes of
+// shared memory.
+extern "C" __global__ void __launch_bounds__(256)
+qi21_gemv1_bf16s(const float* __restrict__ x, const uint16_t* __restrict__ W, int in, int out, int slices, float* __restrict__ part) {
+    extern __shared__ float xs[];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int slice_len = in / slices, k0 = blockIdx.y * slice_len;
+    for (int i = tid * 4; i < slice_len; i += 256 * 4) *reinterpret_cast<float4*>(xs + i) = *reinterpret_cast<const float4*>(x + k0 + i);
+    __syncthreads();
+    const int o = blockIdx.x * 8 + wave;
+    if (o >= out) return;
+    const uint16_t* w = W + (size_t)o * in + k0;
+    float acc = 0.0f;
+    for (int i0 = lane * 8; i0 < slice_len; i0 += 256 * 4) {
+        uint4 pk[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int j = i0 + 256 * u;
+            pk[u] = *reinterpret_cast<const uint4*>(w + (j < slice_len ? j : 0));
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int j = i0 + 256 * u;
+            const bool inside = j < slice_len;
+            const int jc = inside ? j : 0;
+            const float keep = inside ? 1.0f : 0.0f;
+            const uint32_t words[4] = {pk[u].x, pk[u].y, pk[u].z, pk[u].w};
+            for (int e = 0; e < 4; ++e) {
+                acc += xs[jc + 2 * e] * (keep * __uint_as_float(words[e] << 16));
+                acc += xs[jc + 2 * e + 1] * (keep * __uint_as_float(words[e] & 0xffff0000u));
+            }
+        }
     }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (lane == 0) part[(size_t)blockIdx.y * out + o] = acc;
+}
+
+// y[o] = sum over the slices of part[slice][o] (one thread per output)
+extern "C" __global__ void __launch_bounds__(256)
+qi21_sum_slices(const float* __restrict__ part, int slices, int out, float* __restrict__ y) {
+    const int o = blockIdx.x * 256 + threadIdx.x;
+    if (o >= out) return;
+    float s = 0.0f;
+    for (int k = 0; k < slices; ++k) s += part[(size_t)k * out + o];
+    y[o] = s;
 }
 
 // The causal attention of one query row (the decode's last row: keys 0..kmax-1, the row itself last): q, out [heads][128] (the row),
