@@ -254,6 +254,8 @@ bool Lm::prefill(const float* h0, int T, const std::vector<int>& pos, float* log
 
 bool Lm::step(const float* h0, const int pos3[3], float* logits) { return run(*p_, h0, 1, pos3, logits); }
 
+void Lm::reset() { p_->len = 0; }
+
 bool mrope_positions(const std::vector<int>& ids, int gh, int gw, std::vector<int>& pos) {
     if (gh < 2 || gw < 2 || gh % 2 || gw % 2) return false;
     const int T = (int)ids.size(), mh = gh / 2, mw = gw / 2, M = mh * mw;

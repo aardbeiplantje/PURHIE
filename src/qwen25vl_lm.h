@@ -42,6 +42,8 @@ public:
     bool prefill(const float* h0, int T, const std::vector<int>& pos, float* logits);
     /* one row after the cache: h0 [2048] at the positions pos3 [3]; logits as prefill's */
     bool step(const float* h0, const int pos3[3], float* logits);
+    /* empties the cache (the next prefill starts at row 0) */
+    void reset();
 
 private:
     std::unique_ptr<Impl> p_;
