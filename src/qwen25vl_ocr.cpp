@@ -12,16 +12,19 @@
 #include "zimage_dit.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
 
-std::string g_error;
+std::string g_error;  /* the last error of the calls that return one (ocr_last_error) */
 
 /* the special tokens of the chat template (the tokenizer's added tokens: their ids are given, not encoded) */
 const int IM_START = 151644, IM_END = 151645, VISION_START = 151652, VISION_END = 151653;
@@ -39,8 +42,16 @@ struct Ocr {
     std::unique_ptr<Lm> lm;
     tokenizer_t* tok = nullptr;
     int rows = 0;  /* the cache's rows: the prompt and the answer */
+    /* the background job (ocr_start): one at a time */
+    std::mutex mu;
+    std::thread th;
+    int status = 2;  /* 0 running, 1 done, -1 failed, 2 none */
+    std::string text, error;
+    std::atomic<bool> cancel{false};
     Ocr(const std::string& a, const std::string& b) : first(a), second(b) {}
     ~Ocr() {
+        cancel = true;
+        if (th.joinable()) th.join();
         if (tok) tokenizer_free(tok);
     }
 };
@@ -75,6 +86,72 @@ bool build_ids(tokenizer_t* tok, int M, const std::string& prompt, std::vector<i
     ids.push_back(IM_START);
     if (!enc("assistant\n")) return false;
     return true;
+}
+
+/* the transcription itself (throws std::runtime_error on a failure; the cancel flag is checked after each token) */
+std::string transcribe(qwen25vl::Ocr* o, const unsigned char* picture, size_t n, const std::string& prompt, int max_new,
+                       const std::atomic<bool>& cancel) {
+    /* the picture: its RGBA (the alpha dropped by the processor), the pixel rows */
+    unsigned char* rgba = nullptr;
+    int w = 0, h = 0, alpha = 0;
+    if (image_decode_rgba(picture, n, &rgba, &w, &h, &alpha) != 0) throw std::runtime_error("the picture does not decode");
+    std::vector<float> pixels;
+    int gh = 0, gw = 0;
+    const bool processed = qwen25vl::preprocess_image(rgba, w, h, pixels, gh, gw);
+    image_free(rgba);
+    if (!processed) throw std::runtime_error("the picture's size or aspect ratio is outside the processor's limits");
+    if (gh * gw > MAX_PATCHES) throw std::runtime_error("the picture is too large for the vision tower's grid");
+    const int M = (gh / 2) * (gw / 2), D = qwen25vl::LM_HIDDEN;
+    /* the prompt's ids and their M-RoPE positions */
+    std::vector<int> ids, pos;
+    if (!build_ids(o->tok, M, prompt.empty() ? OCR_PROMPT : prompt, ids)) throw std::runtime_error("the prompt does not encode");
+    if (!qwen25vl::mrope_positions(ids, gh, gw, pos)) throw std::runtime_error("the prompt's image pads do not match the picture");
+    const int T = (int)ids.size();
+    if (T + max_new > o->rows) throw std::runtime_error("the prompt and the answer do not fit the cache (rows)");
+    /* the vision tower, the embeddings, the prefill */
+    std::vector<float> merged((size_t)M * D);
+    if (!qwen25vl::dev_vision_encode(o->first, pixels.data(), gh, gw, merged.data())) throw std::runtime_error("the vision tower failed");
+    std::vector<float> emb((size_t)T * D), logits(qwen25vl::LM_VOCAB), row((size_t)D);
+    o->lm->reset();
+    if (!o->lm->embed(ids, merged.data(), M, emb.data())) throw std::runtime_error("the embeddings failed");
+    if (!o->lm->prefill(emb.data(), T, pos, logits.data())) throw std::runtime_error("the prompt does not fit the cache");
+    /* the greedy answer, until the end token or max_new tokens */
+    std::vector<int> out_ids;
+    int next = (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    int p = *std::max_element(pos.begin(), pos.end()) + 1;
+    for (int k = 0; k < max_new && next != qwen25vl::EOS; ++k) {
+        if (cancel) throw std::runtime_error("cancelled");
+        out_ids.push_back(next);
+        if (!o->lm->embed({next}, nullptr, 0, row.data())) throw std::runtime_error("the embedding failed");
+        const int p3[3] = {p, p, p};
+        ++p;
+        if (!o->lm->step(row.data(), p3, logits.data())) throw std::runtime_error("the cache is full");
+        next = (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    }
+    std::vector<char> buf(out_ids.size() * 16 + 64);
+    int len = tokenizer_decode(o->tok, out_ids.data(), (int)out_ids.size(), buf.data(), (int)buf.size());
+    if (len < 0) throw std::runtime_error("the answer does not decode");
+    if (len >= (int)buf.size()) {
+        buf.resize((size_t)len + 1);
+        len = tokenizer_decode(o->tok, out_ids.data(), (int)out_ids.size(), buf.data(), (int)buf.size());
+    }
+    return std::string(buf.data(), (size_t)len);
+}
+
+/* the job's thread: the transcription into the job's text or error, then its status */
+void run_job(qwen25vl::Ocr* o, std::vector<unsigned char> picture, std::string prompt, int max_new) {
+    std::string text, error;
+    int status = 1;
+    try {
+        text = transcribe(o, picture.data(), picture.size(), prompt, max_new, o->cancel);
+    } catch (const std::exception& e) {
+        error = e.what();
+        status = -1;
+    }
+    std::lock_guard<std::mutex> lock(o->mu);
+    o->text = std::move(text);
+    o->error = std::move(error);
+    o->status = status;
 }
 
 }  // namespace
@@ -118,58 +195,73 @@ int ocr_transcribe(ocr_model_t* m, const unsigned char* picture, size_t n, const
     *text = nullptr;
     auto* o = reinterpret_cast<qwen25vl::Ocr*>(m);
     try {
-        /* the picture: its RGBA (the alpha dropped by the processor), the pixel rows */
-        unsigned char* rgba = nullptr;
-        int w = 0, h = 0, alpha = 0;
-        if (image_decode_rgba(picture, n, &rgba, &w, &h, &alpha) != 0) throw std::runtime_error("the picture does not decode");
-        std::vector<float> pixels;
-        int gh = 0, gw = 0;
-        const bool processed = qwen25vl::preprocess_image(rgba, w, h, pixels, gh, gw);
-        image_free(rgba);
-        if (!processed) throw std::runtime_error("the picture's size or aspect ratio is outside the processor's limits");
-        if (gh * gw > MAX_PATCHES) throw std::runtime_error("the picture is too large for the vision tower's grid");
-        const int M = (gh / 2) * (gw / 2), D = qwen25vl::LM_HIDDEN;
-        /* the prompt's ids and their M-RoPE positions */
-        std::vector<int> ids, pos;
-        if (!build_ids(o->tok, M, prompt && *prompt ? prompt : OCR_PROMPT, ids)) throw std::runtime_error("the prompt does not encode");
-        if (!qwen25vl::mrope_positions(ids, gh, gw, pos)) throw std::runtime_error("the prompt's image pads do not match the picture");
-        const int T = (int)ids.size();
-        if (T + max_new > o->rows) throw std::runtime_error("the prompt and the answer do not fit the cache (rows)");
-        /* the vision tower, the embeddings, the prefill */
-        std::vector<float> merged((size_t)M * D);
-        if (!qwen25vl::dev_vision_encode(o->first, pixels.data(), gh, gw, merged.data())) throw std::runtime_error("the vision tower failed");
-        std::vector<float> emb((size_t)T * D), logits(qwen25vl::LM_VOCAB), row((size_t)D);
-        o->lm->reset();
-        if (!o->lm->embed(ids, merged.data(), M, emb.data())) throw std::runtime_error("the embeddings failed");
-        if (!o->lm->prefill(emb.data(), T, pos, logits.data())) throw std::runtime_error("the prompt does not fit the cache");
-        /* the greedy answer, until the end token or max_new tokens */
-        std::vector<int> out_ids;
-        int next = (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
-        int p = *std::max_element(pos.begin(), pos.end()) + 1;
-        for (int k = 0; k < max_new && next != qwen25vl::EOS; ++k) {
-            out_ids.push_back(next);
-            if (!o->lm->embed({next}, nullptr, 0, row.data())) throw std::runtime_error("the embedding failed");
-            const int p3[3] = {p, p, p};
-            ++p;
-            if (!o->lm->step(row.data(), p3, logits.data())) throw std::runtime_error("the cache is full");
-            next = (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
-        }
-        std::vector<char> buf(out_ids.size() * 16 + 64);
-        int len = tokenizer_decode(o->tok, out_ids.data(), (int)out_ids.size(), buf.data(), (int)buf.size());
-        if (len < 0) throw std::runtime_error("the answer does not decode");
-        if (len >= (int)buf.size()) {
-            buf.resize((size_t)len + 1);
-            len = tokenizer_decode(o->tok, out_ids.data(), (int)out_ids.size(), buf.data(), (int)buf.size());
-        }
-        *text = static_cast<char*>(std::malloc((size_t)len + 1));
+        const std::atomic<bool> never{false};
+        const std::string out = transcribe(o, picture, n, prompt ? prompt : "", max_new, never);
+        *text = static_cast<char*>(std::malloc(out.size() + 1));
         if (!*text) throw std::runtime_error("out of memory");
-        std::memcpy(*text, buf.data(), (size_t)len);
-        (*text)[len] = '\0';
+        std::memcpy(*text, out.data(), out.size());
+        (*text)[out.size()] = '\0';
         return 0;
     } catch (const std::exception& e) {
         g_error = std::string("ocr: ") + e.what();
         return -1;
     }
+}
+
+int ocr_start(ocr_model_t* m, const unsigned char* picture, size_t n, const char* prompt, int max_new) {
+    if (!m || !picture || n == 0 || max_new < 1) {
+        g_error = "ocr: a model, a picture and max_new (at least 1) are needed";
+        return -1;
+    }
+    auto* o = reinterpret_cast<qwen25vl::Ocr*>(m);
+    std::lock_guard<std::mutex> lock(o->mu);
+    if (o->status == 0) return 1;  /* a job is running */
+    if (o->th.joinable()) o->th.join();  /* the previous job's thread (its result was taken, or it is done) */
+    o->status = 0;
+    o->text.clear();
+    o->error.clear();
+    o->cancel = false;
+    std::vector<unsigned char> bytes(picture, picture + n);
+    o->th = std::thread(run_job, o, std::move(bytes), std::string(prompt ? prompt : ""), max_new);
+    return 0;
+}
+
+int ocr_poll(ocr_model_t* m) {
+    if (!m) return 2;
+    auto* o = reinterpret_cast<qwen25vl::Ocr*>(m);
+    std::lock_guard<std::mutex> lock(o->mu);
+    return o->status;
+}
+
+int ocr_take(ocr_model_t* m, char** text) {
+    if (!text) return -1;
+    *text = nullptr;
+    if (!m) return -1;
+    auto* o = reinterpret_cast<qwen25vl::Ocr*>(m);
+    std::lock_guard<std::mutex> lock(o->mu);
+    if (o->status == 1) {
+        *text = static_cast<char*>(std::malloc(o->text.size() + 1));
+        if (!*text) {
+            g_error = "ocr: out of memory";
+            return -1;
+        }
+        std::memcpy(*text, o->text.data(), o->text.size());
+        (*text)[o->text.size()] = '\0';
+        o->status = 2;
+        return 0;
+    }
+    if (o->status == -1) {
+        g_error = "ocr: " + o->error;
+        o->status = 2;
+        return -1;
+    }
+    g_error = "ocr: no finished job";
+    return -1;
+}
+
+void ocr_cancel(ocr_model_t* m) {
+    if (!m) return;
+    reinterpret_cast<qwen25vl::Ocr*>(m)->cancel = true;
 }
 
 const char* ocr_last_error(void) { return g_error.c_str(); }

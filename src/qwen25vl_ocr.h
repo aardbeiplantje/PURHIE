@@ -18,6 +18,13 @@ void ocr_close(ocr_model_t* m);
 /* the transcription of an encoded picture (PNG, JPEG: as image_decode_rgba reads them) with the prompt (NULL: the OCR prompt of the
  * oracle), at most max_new tokens. *text is malloc'ed (ocr_free). Returns 0, or -1 (ocr_last_error). */
 int ocr_transcribe(ocr_model_t* m, const unsigned char* picture, size_t n, const char* prompt, int max_new, char** text);
+/* The background job (the server's): ocr_start the same (0 started, 1 a job is running, -1 an error); ocr_poll: 0 running, 1 done, -1
+ * failed, 2 none; ocr_take: the finished job's text (*text malloc'ed: ocr_free), 0, or -1 (ocr_last_error: its error; the job is cleared;
+ * also when no job is finished); ocr_cancel: the running job stops after its current token (failed, "cancelled"). */
+int ocr_start(ocr_model_t* m, const unsigned char* picture, size_t n, const char* prompt, int max_new);
+int ocr_poll(ocr_model_t* m);
+int ocr_take(ocr_model_t* m, char** text);
+void ocr_cancel(ocr_model_t* m);
 const char* ocr_last_error(void);
 void ocr_free(void* p);
 

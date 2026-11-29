@@ -3,6 +3,7 @@
 #include "qwen25vl_ocr.h"
 
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -56,6 +57,19 @@ int main(int argc, char** argv) {
     printf("[%s] the same picture again: %s\n", same2 ? "PASS" : "FAIL", same2 ? "the same answer" : "a different answer");
     ocr_free(text);
     ocr_free(again);
+    /* the background job: start, poll until it is done (the loop of the server keeps serving meanwhile), take */
+    const int started = ocr_start(m, bytes.data(), bytes.size(), nullptr, 512);
+    int polls = 0, st = 0;
+    while (started == 0 && (st = ocr_poll(m)) == 0) {
+        ++polls;
+        usleep(200000);
+    }
+    char* job = nullptr;
+    const bool took = started == 0 && st == 1 && ocr_take(m, &job) == 0;
+    const bool same3 = took && trimmed(job) == trimmed(want);
+    printf("[%s] the background job: %s after %d polls, %s the oracle's answer\n", same3 ? "PASS" : "FAIL", took ? "done" : "not done",
+           polls, same3 ? "the same as" : "differs from");
+    if (took) ocr_free(job);
     ocr_close(m);
-    return same && same2 ? 0 : 1;
+    return same && same2 && same3 ? 0 : 1;
 }
