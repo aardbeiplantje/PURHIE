@@ -1831,6 +1831,110 @@ qi21_linear_bf16(const float* __restrict__ x, int T, const uint16_t* __restrict_
     }
 }
 
+// The same product with the weight rows read eight BF16 at a time (16-byte loads: the row base aligned, in % 8 == 0; the host checks),
+// one wave of 32 lanes per output row (eight rows a block): the lanes' partial sums reduced by shuffles, no barrier.
+extern "C" __global__ void __launch_bounds__(256)
+qi21_gemv_bf16v(const float* __restrict__ x, int T, const uint16_t* __restrict__ W, int in, int out, float* __restrict__ y) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int o = blockIdx.x * 8 + wave;
+    if (o >= out) return;
+    const uint16_t* w = W + (size_t)o * in;
+    float acc[8];
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int i0 = lane * 8; i0 < in; i0 += 256) {
+        const uint4 pk = *reinterpret_cast<const uint4*>(w + i0);
+        const uint32_t words[4] = {pk.x, pk.y, pk.z, pk.w};
+        float wv[8];
+        for (int e = 0; e < 4; ++e) {
+            wv[2 * e] = __uint_as_float(words[e] << 16);
+            wv[2 * e + 1] = __uint_as_float(words[e] & 0xffff0000u);
+        }
+        for (int t = 0; t < T; ++t) {
+            const float* xr = x + (size_t)t * in + i0;
+            float a = 0.0f;
+            for (int e = 0; e < 8; ++e) a += xr[e] * wv[e];
+            acc[t] += a;
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        float v = acc[t];
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (lane == 0) y[(size_t)t * out + o] = v;
+    }
+}
+
+// The causal attention of one query row (the decode's last row: keys 0..kmax-1, the row itself last): q, out [heads][128] (the row),
+// k, v [kmax][heads][128]. One block of 256 threads per head; the scores live in dynamic shared memory (kmax floats). The scores, the
+// softmax and the weighted sum are each spread over the block's threads.
+extern "C" __global__ void __launch_bounds__(256)
+qi21_attn_row(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v, int kmax, int heads,
+              float* __restrict__ out) {
+    extern __shared__ float sp[];
+    __shared__ float red[256];
+    const int h = blockIdx.x, tid = threadIdx.x, D = 128;
+    const float scale = rsqrtf((float)D);
+    const float* qh = q + (size_t)h * D;
+    float m = -3.0e38f;
+    for (int j = tid; j < kmax; j += 256) {
+        const float* kj = k + ((size_t)j * heads + h) * D;
+        float s = 0.0f;
+        for (int d = 0; d < D; ++d) s += qh[d] * kj[d];
+        s *= scale;
+        sp[j] = s;
+        m = fmaxf(m, s);
+    }
+    red[tid] = m;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) red[tid] = fmaxf(red[tid], red[tid + st]);
+        __syncthreads();
+    }
+    const float mx = red[0];
+    float sum = 0.0f;
+    for (int j = tid; j < kmax; j += 256) {
+        const float e = expf(sp[j] - mx);
+        sp[j] = e;
+        sum += e;
+    }
+    red[tid] = sum;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) red[tid] += red[tid + st];
+        __syncthreads();
+    }
+    const float denom = red[0];
+    if (tid < D) {
+        float acc = 0.0f;
+        for (int j = 0; j < kmax; ++j) acc += sp[j] * v[((size_t)j * heads + h) * D + tid];
+        out[(size_t)h * D + tid] = acc / denom;
+    }
+}
+
+// The BF16 product for a few rows (T <= 8: the decode's one row): one block of 256 threads per output row o, its weight row read once
+// (each thread takes every 256th input), the partial sums of the T rows reduced in shared memory. y[t][o] = sum_i x[t][i] W[o][i].
+extern "C" __global__ void __launch_bounds__(256)
+qi21_gemv_bf16(const float* __restrict__ x, int T, const uint16_t* __restrict__ W, int in, int out, float* __restrict__ y) {
+    __shared__ float red[8][256];
+    const int o = blockIdx.x, tid = threadIdx.x;
+    if (o >= out) return;
+    const uint16_t* w = W + (size_t)o * in;
+    float acc[8];
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int i = tid; i < in; i += 256) {
+        const float wi = __uint_as_float((uint32_t)w[i] << 16);
+        for (int t = 0; t < T; ++t) acc[t] += x[(size_t)t * in + i] * wi;
+    }
+    for (int t = 0; t < T; ++t) red[t][tid] = acc[t];
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s)
+            for (int t = 0; t < T; ++t) red[t][tid] += red[t][tid + s];
+        __syncthreads();
+    }
+    if (tid == 0)
+        for (int t = 0; t < T; ++t) y[(size_t)t * out + o] = red[t][0];
+}
+
 // Qwen-Image 2.1's residual up block shortcut (DupUp3D, one frame, the first_chunk slice): y[oy][ox][o] = x[h][w][c] with h = oy / 2,
 // w = ox / 2, the channel c = (o * factor + ft * 4 + (oy & 1) * 2 + (ox & 1)) / repeats, factor = factor_t * 4, repeats = out * factor /
 // in, ft = factor_t - 1 (the time slot kept). Token-major [H][W][in] -> [2H][2W][out].

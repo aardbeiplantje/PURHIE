@@ -139,10 +139,14 @@ void gather_mod(const float* mod, const float* sel, int J, int C, float* out);
 void mul_1p(float* x, const float* s, size_t n);
 void gated_add(float* h, const float* g, const float* y, size_t n);
 void linear_bf16_f32(const float* x, int T, const uint16_t* W, int in, int out, float* y);
+// the same for a few rows (T <= 8): a row-vector kernel (the decode); its sums run in another order than linear_bf16_f32
+void linear_bf16_rows(const float* x, int T, const uint16_t* W, int in, int out, float* y);
 void dupup(const float* x, int H, int W, int in, int out, int factor_t, float* y);
 void attn21_text(const float* q, const float* k, const float* v, int J, int L, int heads, float* out);
 // the same causal rule for the rows [r0, r0 + n): row i sees the keys 0..i (FP32 [rows][heads][128])
 void attn21_causal(const float* q, const float* k, const float* v, int r0, int n, int heads, float* out);
+// the causal attention of the single last row kmax - 1 (decode): q, out [heads][128] (the row); k, v [kmax][heads][128]
+void attn21_row(const float* q, const float* k, const float* v, int kmax, int heads, float* out);
 // The same with bfloat16 weights (the checkpoint's BF16, raw bits): y[t][o] = b[o] + sum_i x[t][i] W[o][i]
 void linear_bf16(const float* x, int T, const uint16_t* W, int in, int out, const float* b, float* y);
 // the same with the input already BF16 (xb: T x in, row-major; device-only memory from dalloc or alloc): no conversion

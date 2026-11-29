@@ -11,8 +11,9 @@ run alone on the machine.
 ## ▶ Next
 
 1. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL) on the engine** (item 20). The vision tower and the language model match the oracle, and the
-   greedy transcription is the oracle's answer exactly (2026-11-29). Next: the decode step (877 ms a token: the BF16 product kernel
-   tiles 64 rows for a single row, so a row-vector product is the fix), then the server route.
+   greedy transcription is the oracle's answer exactly (2026-11-29), at 78 ms a token (a 294-token page: about 23 s). Next: the
+   decode's remaining cost (the weights at about 140 GB/s, about 40 ms of the token; the launches and syncs of a step), then the
+   server route.
 2. **Waiting on the user:** the deployed service check (item 1); the design and the row format of the GLM prefill
    snapshots (item 2).
 
@@ -289,8 +290,10 @@ run alone on the machine.
       embeddings are exact; the prefill's last-row logits 2.2e-6 relative, the same top five; the greedy transcription, through the
       cache, is the oracle's answer exactly (294 tokens, 815 characters). The positions follow transformers 5.5.1: an image's temporal
       position is its start times `tokens_per_second` (2). Older transformers keep the start unscaled, a different model input: the
-      oracle is 5.5.1's, so the engine follows it. Decoding takes 877 ms a token (the BF16 product for one row, a 64-row tile: the next
-      fix). The Qwen3-VL tower in `src/qwenimage21_vision.cpp` is the sibling of the vision tower here, not used by this path.
+      oracle is 5.5.1's, so the engine follows it. Decoding: 877 ms a token with the 64-row product, 78 ms after the one-row products
+      (`linear_bf16_rows`: a wave per output row, 16-byte weight loads, 140 GB/s) and the one-row attention (`attn21_row`: a block per
+      head, 0.3 ms a layer against 4.4): the weights are most of the 78. The Qwen3-VL tower in `src/qwenimage21_vision.cpp` is the
+      sibling of the vision tower here, not used by this path. Qwen-Image is unchanged (its products keep `linear_bf16_f32`).
 
 ## Audio, vision and image: what is open per feature
 

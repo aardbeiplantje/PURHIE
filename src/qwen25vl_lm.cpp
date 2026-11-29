@@ -89,13 +89,17 @@ bool load_lin(const Shards& s, const std::string& base, int in, int out, bool bi
 /* y [T][out] = x [T][in] W^T (+ b) (+ res, which may be y): FP32 activations, FP32 accumulation */
 void lin(const Lin& L, const float* x, int T, const float* res, float* y) {
     const size_t n = (size_t)T * L.out;
+    const auto product = [](const float* a, int rows, const uint16_t* w, int in_, int out_, float* o) {
+        if (rows <= 8) sddev::linear_bf16_rows(a, rows, w, in_, out_, o);
+        else sddev::linear_bf16_f32(a, rows, w, in_, out_, o);
+    };
     if (!res) {
-        sddev::linear_bf16_f32(x, T, L.W, L.in, L.out, y);
+        product(x, T, L.W, L.in, L.out, y);
         if (L.b) sddev::bias_tok(y, T, L.out, L.b);
         return;
     }
     DevBuf t(n);
-    sddev::linear_bf16_f32(x, T, L.W, L.in, L.out, t.get());
+    product(x, T, L.W, L.in, L.out, t.get());
     if (L.b) sddev::bias_tok(t.get(), T, L.out, L.b);
     if (res != y) sddev::audio_copy(y, res, n);
     sddev::add(y, t.get(), n);
@@ -222,7 +226,8 @@ bool run(Lm::Impl& p, const float* h0, int T, const int* pos, float* logits) {
                 std::memcpy(Kc + dst, k.get() + src, sizeof(float) * HD);
                 std::memcpy(Vc + dst, v.get() + src, sizeof(float) * HD);
             }
-        sddev::attn21_causal(q.get(), Kc, Vc, base, T, NH, att.get());
+        if (T == 1) sddev::attn21_row(q.get() + (size_t)base * D, Kc, Vc, base + 1, NH, att.get() + (size_t)base * D);
+        else sddev::attn21_causal(q.get(), Kc, Vc, base, T, NH, att.get());
         lin(L.o, att.get() + (size_t)base * D, T, h.get(), h.get());
         sddev::rms_norm(h.get(), T, D, L.n2, EPS, x.get());
         lin(L.gate, x.get(), T, nullptr, g.get());
@@ -231,7 +236,7 @@ bool run(Lm::Impl& p, const float* h0, int T, const int* pos, float* logits) {
         lin(L.down, g.get(), T, h.get(), h.get());
     }
     sddev::rms_norm(h.get(), T, D, p.norm, EPS, x.get());
-    sddev::linear_bf16_f32(x.get() + (size_t)(T - 1) * D, 1, p.embed, D, VOCAB, lg.get());
+    sddev::linear_bf16_rows(x.get() + (size_t)(T - 1) * D, 1, p.embed, D, VOCAB, lg.get());
     std::memcpy(logits, lg.get(), sizeof(float) * VOCAB);
     p.len = rows;
     return true;
