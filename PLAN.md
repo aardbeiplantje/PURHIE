@@ -16,8 +16,9 @@ run alone on the machine.
    own memory check for a 171 GB model is not yet checked); the GPU-pass divergence fix is not verified on the GPU.
 3. **FLUX.2 klein 4B (text to image; Apache-2.0; 4 steps, no guidance), in progress.** Weights at `/data/flux2-klein-4b`
    (transformer, verified by SHA-256; tokenizer). Stage 1, the text conditioning (Qwen3-4B, layers 9/18/27 stacked): done (`783a8a9`,
-   `tests/flux2_text_verify`, the reference `tools/flux2_klein_text_oracle.py --bf16-linear-inputs`). Next: the VAE decoder (the
-   32-channel FLUX.2 VAE: batch-norm and 2x2 unpatchify on top of `zimage_vae`'s decoder), then the DiT (5 double and 20 single
+   `tests/flux2_text_verify`, the reference `tools/flux2_klein_text_oracle.py --bf16-linear-inputs`). Stage 2, the VAE decoder
+   (`dev_vae2_decode`, the batch-norm and the unpatchify, FP32 convolutions): done (`tests/flux2_vae_verify`, relative 6e-6 against
+   `tools/flux2_vae_oracle.py`). Next: the DiT (5 double and 20 single
    blocks, width 3072, shared modulation, 4-axis RoPE: new code), then the sampler. FLUX.2 dev (item 18) is the same family.
 4. **Open, not scheduled:** `convert_verify` (item 4: `/data` had 18 GB free after the cleanup of 2026-11-30); `regress-full`
    (item 5); OCR decode speed left at 77 ms a token (the user's decision, 2026-11-30).

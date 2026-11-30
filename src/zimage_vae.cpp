@@ -48,7 +48,7 @@ bool weight(const SafeTensors& st, const std::string& name, const float*& p, std
 }
 
 /* y = conv(x) with the named weight [cout][cin][k][k] and bias, stride 1, pad k / 2; x [cin][H][W] */
-bool conv_named(const SafeTensors& st, const std::string& name, const float* x, int cin, int H, int W, DevBuf& y) {
+bool conv_named(const SafeTensors& st, const std::string& name, const float* x, int cin, int H, int W, DevBuf& y, bool exact = false) {
     const float *w = nullptr, *b = nullptr;
     std::vector<size_t> sw, sb;
     if (!weight(st, name + ".weight", w, sw) || !weight(st, name + ".bias", b, sb)) return false;
@@ -58,7 +58,10 @@ bool conv_named(const SafeTensors& st, const std::string& name, const float* x, 
     }
     const int cout = (int)sw[0], k = (int)sw[2], pad = k / 2;
     y = DevBuf((size_t)cout * H * W);
-    sddev::conv2d_f32(x, cin, H, W, w, cout, b, k, pad, 1, y.get(), H, W);
+    if (exact)
+        sddev::conv2d_f32_exact(x, cin, H, W, w, cout, b, k, pad, 1, y.get(), H, W);
+    else
+        sddev::conv2d_f32(x, cin, H, W, w, cout, b, k, pad, 1, y.get(), H, W);
     return true;
 }
 
@@ -77,7 +80,7 @@ bool norm_named(const SafeTensors& st, const std::string& name, const float* x, 
 }
 
 /* the ResNet block: h = conv1(silu(norm1(x))); h = conv2(silu(norm2(h))); x' = (nin_shortcut(x) if the channels change) + h */
-bool resnet(const SafeTensors& st, const std::string& pre, DevBuf& x, int& C, int H, int W) {
+bool resnet(const SafeTensors& st, const std::string& pre, DevBuf& x, int& C, int H, int W, const char* shortcut = "nin_shortcut", bool exact = false) {
     const int HW = H * W;
     std::vector<size_t> s1;
     const float* g1 = nullptr;
@@ -88,7 +91,7 @@ bool resnet(const SafeTensors& st, const std::string& pre, DevBuf& x, int& C, in
     if (!norm_named(st, pre + ".norm1", x.get(), cin, HW, h1)) return false;
     sddev::silu(h1.get(), (size_t)cin * HW);
     DevBuf c1((size_t)0);
-    if (!conv_named(st, pre + ".conv1", h1.get(), cin, H, W, c1)) return false;
+    if (!conv_named(st, pre + ".conv1", h1.get(), cin, H, W, c1, exact)) return false;
     const float* g2 = nullptr;
     std::vector<size_t> s2;
     if (!st.f32_in_place(pre + ".norm2.weight", g2, s2)) return false;
@@ -97,10 +100,10 @@ bool resnet(const SafeTensors& st, const std::string& pre, DevBuf& x, int& C, in
     if (!norm_named(st, pre + ".norm2", c1.get(), cout, HW, h2)) return false;
     sddev::silu(h2.get(), (size_t)cout * HW);
     DevBuf c2((size_t)0);
-    if (!conv_named(st, pre + ".conv2", h2.get(), cout, H, W, c2)) return false;
+    if (!conv_named(st, pre + ".conv2", h2.get(), cout, H, W, c2, exact)) return false;
     if (cin != cout) {
         DevBuf sc((size_t)0);
-        if (!conv_named(st, pre + ".nin_shortcut", x.get(), cin, H, W, sc)) return false;
+        if (!conv_named(st, pre + "." + shortcut, x.get(), cin, H, W, sc, exact)) return false;
         sddev::add(c2.get(), sc.get(), (size_t)cout * HW);
     } else {
         sddev::add(c2.get(), x.get(), (size_t)cout * HW);
@@ -128,6 +131,42 @@ bool mid_attn(const SafeTensors& st, DevBuf& x, int C, int H, int W) {
     DevBuf p((size_t)0);
     if (!conv_named(st, "decoder.mid.attn_1.proj_out", o.get(), C, H, W, p)) return false;
     sddev::add(x.get(), p.get(), (size_t)C * HW);
+    return true;
+}
+
+/* y = x W^T + b over T token rows: x [T][cin], the named weight [cout][cin] and bias [cout] */
+bool linear_named(const SafeTensors& st, const std::string& name, const float* x, int T, int cin, int cout, DevBuf& y) {
+    const float *w = nullptr, *b = nullptr;
+    std::vector<size_t> sw, sb;
+    if (!weight(st, name + ".weight", w, sw) || !weight(st, name + ".bias", b, sb)) return false;
+    if (sw.size() != 2 || (int)sw[0] != cout || (int)sw[1] != cin) {
+        fprintf(stderr, "zimage vae: %s has the wrong shape\n", name.c_str());
+        return false;
+    }
+    y = DevBuf((size_t)T * cout);
+    sddev::linear_f32(x, T, w, cin, cout, b, y.get());
+    return true;
+}
+
+/* the diffusers mid attention (one head over the HW tokens, linear q, k, v and output layers): x += to_out(attention(q, k, v)) of
+ * group_norm(x) */
+bool mid_attn_linear(const SafeTensors& st, const std::string& pre, DevBuf& x, int C, int H, int W) {
+    const int HW = H * W;
+    DevBuf g((size_t)0);
+    if (!norm_named(st, pre + ".group_norm", x.get(), C, HW, g)) return false;
+    DevBuf gt((size_t)C * HW);
+    sddev::to_tokens(g.get(), C, HW, gt.get());
+    DevBuf q((size_t)0), k((size_t)0), v((size_t)0);
+    if (!linear_named(st, pre + ".to_q", gt.get(), HW, C, C, q) || !linear_named(st, pre + ".to_k", gt.get(), HW, C, C, k) ||
+        !linear_named(st, pre + ".to_v", gt.get(), HW, C, C, v))
+        return false;
+    DevBuf ot((size_t)C * HW);
+    sddev::attention(q.get(), HW, k.get(), v.get(), HW, C, 1, ot.get());
+    DevBuf p((size_t)0);
+    if (!linear_named(st, pre + ".to_out.0", ot.get(), HW, C, C, p)) return false;
+    DevBuf pc((size_t)C * HW);
+    sddev::to_chw(p.get(), C, HW, pc.get());
+    sddev::add(x.get(), pc.get(), (size_t)C * HW);
     return true;
 }
 
@@ -163,6 +202,63 @@ bool dev_vae_decode(const SafeTensors& st, const float* latent, float* out, int 
     sddev::silu(g.get(), (size_t)C * H * W);
     DevBuf o((size_t)0);
     if (!conv_named(st, "decoder.conv_out", g.get(), C, H, W, o)) return false;
+    std::memcpy(out, o.get(), sizeof(float) * (size_t)3 * H * W);
+    return true;
+}
+
+bool dev_vae2_decode(const SafeTensors& st, const float* packed, int h, int w, float* out) {
+    if (!sddev::enabled()) { fprintf(stderr, "flux2 vae: no device\n"); return false; }
+    if (!packed || !out || h < 1 || w < 1) return false;
+    const float *mean = nullptr, *var = nullptr;
+    std::vector<size_t> sm, sv;
+    if (!weight(st, "bn.running_mean", mean, sm) || !weight(st, "bn.running_var", var, sv)) return false;
+    if (sm.size() != 1 || sm[0] != 128 || sv.size() != 1 || sv[0] != 128) {  /* the shapes [128] */
+        fprintf(stderr, "flux2 vae: the batch-norm statistics are not [128]\n");
+        return false;
+    }
+    const float bn_eps = 1e-4f;  /* the config's batch_norm_eps */
+    /* the batch-norm's denormalisation and the 2 x 2 unpatchify, on the host: packed channel c * 4 + a * 2 + b of latent channel c
+     * is the pixel (2i + a, 2j + b) of [2h][2w] */
+    int H = 2 * h, W = 2 * w;
+    DevBuf x((size_t)32 * H * W);
+    for (int c = 0; c < 32; ++c)
+        for (int a = 0; a < 2; ++a)
+            for (int b = 0; b < 2; ++b) {
+                const int k = c * 4 + a * 2 + b;
+                const float s = std::sqrt(var[k] + bn_eps), m = mean[k];
+                for (int i = 0; i < h; ++i)
+                    for (int j = 0; j < w; ++j)
+                        x.get()[((size_t)c * H + (2 * i + a)) * W + (2 * j + b)] = packed[((size_t)k * h + i) * w + j] * s + m;
+            }
+    DevBuf pq((size_t)0);
+    if (!conv_named(st, "post_quant_conv", x.get(), 32, H, W, pq, true)) return false;
+    DevBuf c_in((size_t)0);
+    if (!conv_named(st, "decoder.conv_in", pq.get(), 32, H, W, c_in, true)) return false;
+    x = std::move(c_in);
+    int C = 512;
+    if (!resnet(st, "decoder.mid_block.resnets.0", x, C, H, W, "conv_shortcut", true) ||
+        !mid_attn_linear(st, "decoder.mid_block.attentions.0", x, C, H, W) ||
+        !resnet(st, "decoder.mid_block.resnets.1", x, C, H, W, "conv_shortcut", true))
+        return false;
+    for (int up = 0; up < 4; ++up) {  /* diffusers' up_blocks in order: the lowest resolution first */
+        const std::string pre = "decoder.up_blocks." + std::to_string(up);
+        for (int b = 0; b < 3; ++b)
+            if (!resnet(st, pre + ".resnets." + std::to_string(b), x, C, H, W, "conv_shortcut", true)) return false;
+        if (up != 3) {
+            DevBuf u((size_t)C * 4 * H * W);
+            sddev::upsample2(x.get(), C, H, W, u.get());
+            H *= 2;
+            W *= 2;
+            DevBuf c_up((size_t)0);
+            if (!conv_named(st, pre + ".upsamplers.0.conv", u.get(), C, H, W, c_up, true)) return false;
+            x = std::move(c_up);
+        }
+    }
+    DevBuf g((size_t)0);
+    if (!norm_named(st, "decoder.conv_norm_out", x.get(), C, H * W, g)) return false;
+    sddev::silu(g.get(), (size_t)C * H * W);
+    DevBuf o((size_t)0);
+    if (!conv_named(st, "decoder.conv_out", g.get(), C, H, W, o, true)) return false;
     std::memcpy(out, o.get(), sizeof(float) * (size_t)3 * H * W);
     return true;
 }

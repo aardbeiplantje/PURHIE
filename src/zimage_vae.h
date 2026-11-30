@@ -13,6 +13,12 @@ namespace zimage {
  * (0.3611) and shift (0.1159) are applied first, as the pipeline does before the decode. Returns false on an error. */
 bool dev_vae_decode(const SafeTensors& st, const float* latent, float* out, int H0 = 32, int W0 = 32);
 
+/* FLUX.2's VAE decoder (AutoencoderKLFlux2, the diffusers names of flux2-vae.safetensors): the packed latents [128][h][w] as the
+ * klein pipeline has them after its unpack (the batch-norm's running statistics denormalise each channel, then the 2 x 2 unpatchify
+ * to 32 channels at [2h][2w]), then post_quant_conv, the decoder (the same blocks as dev_vae_decode, one head of 512 mid attention
+ * on linear layers) -> out [3][16h][16w] (host memory): the raw decoder output, as vae.decode returns it. */
+bool dev_vae2_decode(const SafeTensors& st, const float* packed, int h, int w, float* out);
+
 }  // namespace zimage
 
 #endif /* ZIMAGE_VAE_H */

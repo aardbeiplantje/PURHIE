@@ -565,6 +565,11 @@ $(QWENIMAGE21_PIPE_VERIFY): $(TESTSDIR)/qwenimage21_pipe_verify.cpp $(SRCDIR)/qw
 $(OCR_API_VERIFY): $(TESTSDIR)/ocr_api_verify.cpp $(SRCDIR)/qwen25vl_ocr.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/ocr_api_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
+# FLUX.2's VAE decoder (AutoencoderKLFlux2) against diffusers (tools/flux2_vae_oracle.py; run from build/co)
+FLUX2_VAE_VERIFY = $(BINDIR)/flux2_vae_verify
+$(FLUX2_VAE_VERIFY): $(TESTSDIR)/flux2_vae_verify.cpp $(SRCDIR)/zimage_vae.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/flux2_vae_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
+
 # FLUX.2 klein's text conditioning (the Qwen3-4B stack, layers 9/18/27) against diffusers (tools/flux2_klein_text_oracle.py; run from build/co)
 FLUX2_TEXT_VERIFY = $(BINDIR)/flux2_text_verify
 $(FLUX2_TEXT_VERIFY): $(TESTSDIR)/flux2_text_verify.cpp $(SRCDIR)/zimage_text.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
