@@ -53,7 +53,13 @@ void lin(const float* x, int T, const uint16_t* W, int in, int out, const float*
 
 }  // namespace
 
-bool dev_text_encode(const SafeTensors& st, const int* ids, int T, float* out) {
+/* The forward pass over the first n_layers layers. out (may be null): the stream after the last one, [T][2560]. stack (with nt
+ * taps, may be null): stack[t][j] is the stream after the layer count taps[j] (1 to n_layers) */
+static bool encode_layers(const SafeTensors& st, const int* ids, int T, int n_layers, const int* taps, int nt, float* out,
+                          float* stack) {
+    if (n_layers < 1 || n_layers > LAYERS || (nt > 0 && !taps)) return false;
+    for (int j = 0; j < nt; ++j)
+        if (taps[j] < 1 || taps[j] > n_layers) return false;
     if (!sddev::enabled()) { fprintf(stderr, "zimage text: no device\n"); return false; }
     if (T < 1 || T > 1024) { fprintf(stderr, "zimage text: %d tokens (1 to 1024)\n", T); return false; }
     const uint16_t* emb = nullptr;
@@ -79,7 +85,7 @@ bool dev_text_encode(const SafeTensors& st, const int* ids, int T, float* out) {
             sn.get()[t * 64 + i] = (float)std::sin(t * f);
         }
     DevBuf zeros((size_t)MLP, true);
-    for (int l = 0; l < LAYERS; ++l) {
+    for (int l = 0; l < n_layers; ++l) {
         const std::string p = "model.layers." + std::to_string(l) + ".";
         const uint16_t *wln = nullptr, *wq = nullptr, *wk = nullptr, *wv = nullptr, *wqn = nullptr, *wkn = nullptr, *wo = nullptr,
                        *wpln = nullptr, *wg = nullptr, *wu = nullptr, *wd = nullptr;
@@ -119,9 +125,24 @@ bool dev_text_encode(const SafeTensors& st, const int* ids, int T, float* out) {
         DevBuf dn((size_t)T * D_MODEL);
         lin(g.get(), T, wd, MLP, D_MODEL, zeros.get(), dn.get());
         sddev::add(X.get(), dn.get(), (size_t)T * D_MODEL);
+        for (int j = 0; j < nt && stack; ++j)  // the taps: the stream after this many layers
+            if (taps[j] == l + 1)
+                for (int t = 0; t < T; ++t)
+                    std::memcpy(stack + ((size_t)t * nt + j) * D_MODEL, X.get() + (size_t)t * D_MODEL, sizeof(float) * D_MODEL);
     }
-    std::memcpy(out, X.get(), sizeof(float) * (size_t)T * D_MODEL);
+    if (out) std::memcpy(out, X.get(), sizeof(float) * (size_t)T * D_MODEL);
     return true;
+}
+
+bool dev_text_encode(const SafeTensors& st, const int* ids, int T, float* out) {
+    return encode_layers(st, ids, T, LAYERS, nullptr, 0, out, nullptr);
+}
+
+bool dev_text_encode_stack(const SafeTensors& st, const int* ids, int T, const int* layers, int nl, float* out) {
+    if (!layers || nl < 1 || !out) return false;
+    int top = 0;
+    for (int j = 0; j < nl; ++j) top = layers[j] > top ? layers[j] : top;
+    return encode_layers(st, ids, T, top, layers, nl, nullptr, out);
 }
 
 }  // namespace zimage
