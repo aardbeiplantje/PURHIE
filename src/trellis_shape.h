@@ -31,6 +31,16 @@ struct FlowSampler {
     std::function<void(int step, const float* x, size_t count)> on_step;
 };
 
+// The stage outputs of a run (optional: ShapeConfig::cache). A stage the cache has is loaded instead of sampled, and a stage
+// sampled is saved to it. The noise of a loaded stage is drawn all the same: the run's noise stream goes on as if it had been
+// sampled, so the rest of the run is the same. Stages: "ss" (ints: the occupied voxels at 32^3; floats: the sparse-structure
+// sample), "slat" (floats: the shape latent, de-normalised; run), "slat_lr" (floats: the same, the cascade's 512 pass), "hr"
+// (ints: the 1024 voxels; floats: the 1024 shape latent, de-normalised). A load returns false when it has no such stage.
+struct ShapeStageCache {
+    std::function<bool(const char* stage, std::vector<int32_t>& ints, std::vector<float>& floats)> load;
+    std::function<void(const char* stage, const std::vector<int32_t>& ints, const std::vector<float>& floats)> save;
+};
+
 struct ShapeConfig {
     FlowSampler ss;                          // sparse_structure_sampler: 12 steps, 7.5, rescale 0.7, rescale_t 5.0
     FlowSampler slat;                        // shape_slat_sampler: 12 steps, 7.5, rescale 0.5, rescale_t 3.0
@@ -41,6 +51,7 @@ struct ShapeConfig {
     float margin = 0.5f;                     // the dual vertex margin
     float hole_perimeter = 3e-2f;            // fill_holes: the boundary loops below this perimeter are closed (0 disables)
     bool progress = false;                   // stderr: each sampler step, flow block and decoder level as it finishes
+    const ShapeStageCache* cache = nullptr;  // the stage outputs (above); none: every stage is sampled
 };
 
 struct ShapeResult {

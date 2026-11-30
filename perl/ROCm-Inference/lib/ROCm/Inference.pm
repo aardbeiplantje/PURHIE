@@ -1187,6 +1187,10 @@ sub start {
     return $r == 0 ? 1 : 0;
 }
 
+# the directory of the stage outputs (the sparse structure, the shape latents: a job resumes from them, and another job on the same
+# image and seed reuses them); undef or '': none. The jobs started after this use it.
+sub cache_dir { my ($t, $dir) = @_; ROCm::Inference::_t2_set_cache_dir($t->{h}, $dir); return $t }
+
 # the job: { status => running | done | failed | none, stage, step, steps, seconds }
 sub poll {
     my ($t) = @_;

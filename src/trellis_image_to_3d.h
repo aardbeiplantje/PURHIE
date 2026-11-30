@@ -33,6 +33,10 @@ struct ImageTo3DOptions {
     bool solid = true;           // without texture (the mesh alone, the STL): rebuilt as a closed solid for 3D printing (trellis_solid.h)
     double hollow_mm = 0;        // the STL: hollow, with walls this thick in millimetres, at least 2 (0: solid; cheaper to print)
     double drain_mm = 3;         // with hollow_mm: each hollow's drain hole, this wide, from its lowest point down (0: none)
+    // the stage outputs (the sparse structure, the shape latents): kept here, each under a key of the image, the seed and the
+    // stage's options, so that a job resumes from them after an interruption and another job on the same image and seed reuses
+    // the sparse structure (its output does not depend on the resolution). Empty: none.
+    std::string cache_dir;
 };
 
 // the progress: the stage and its step (step, steps; 0, 0 for a stage without steps)

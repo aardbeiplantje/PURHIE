@@ -251,6 +251,19 @@ bool ShapePipeline::decode_mesh(const std::vector<int32_t>& coords, const std::v
     return true;
 }
 
+// The stage cache (ShapeStageCache): a load is false when there is no such stage, a save stores one
+static bool cache_load(const ShapeConfig& cfg, const char* stage, std::vector<int32_t>& ints, std::vector<float>& floats) {
+    return cfg.cache && cfg.cache->load && cfg.cache->load(stage, ints, floats);
+}
+static void cache_save(const ShapeConfig& cfg, const char* stage, const std::vector<int32_t>& ints, const std::vector<float>& floats) {
+    if (cfg.cache && cfg.cache->save) cfg.cache->save(stage, ints, floats);
+}
+// The noise a stage the cache supplied would have drawn: the run's noise stream goes on as if it had been sampled
+static void replay_noise(const NoiseFn& noise, size_t count) {
+    std::vector<float> tmp(count);
+    noise(tmp.data(), count);
+}
+
 bool ShapePipeline::run(const float* cond, int Lc, const NoiseFn& noise, const ShapeConfig& cfg, ShapeResult& out) {
     error_.clear();
     if (!ok_) {
@@ -266,32 +279,48 @@ bool ShapePipeline::run(const float* cond, int Lc, const NoiseFn& noise, const S
     if (m.shape_dec) m.shape_dec->set_progress(cfg.progress);
     const std::vector<float> zeros((size_t)Lc * kCond, 0.0f);  // the negative condition (get_cond: zeros_like)
 
-    // 1. the sparse-structure flow, sampled from its noise; 2. its decoder and the occupied voxels at 32^3
+    // 1. the sparse-structure flow, sampled from its noise; 2. its decoder and the occupied voxels at 32^3 (or the cache's)
     auto t0 = std::chrono::steady_clock::now();
-    if (!sample_sparse_structure(cond, Lc, noise, cfg.ss, out.ss_latent)) return false;
-    out.seconds_ss = seconds_since(t0);
-    t0 = std::chrono::steady_clock::now();
-    if (!occupancy_32(out.ss_latent.data(), out.coords)) return false;
-    out.seconds_ss_dec = seconds_since(t0);
+    std::vector<int32_t> ints;
+    std::vector<float> floats;
+    const size_t ss_count = (size_t)kSsC * kSsRes * kSsRes * kSsRes;
+    if (cache_load(cfg, "ss", ints, floats)) {
+        out.coords = std::move(ints);
+        out.ss_latent = std::move(floats);
+        replay_noise(noise, ss_count);
+    } else {
+        if (!sample_sparse_structure(cond, Lc, noise, cfg.ss, out.ss_latent)) return false;
+        out.seconds_ss = seconds_since(t0);
+        t0 = std::chrono::steady_clock::now();
+        if (!occupancy_32(out.ss_latent.data(), out.coords)) return false;
+        out.seconds_ss_dec = seconds_since(t0);
+        cache_save(cfg, "ss", out.coords, out.ss_latent);
+    }
     const int N = (int)(out.coords.size() / 4);
 
-    // 3. the shape-SLAT flow on those voxels, sampled from its noise, then de-normalised
+    // 3. the shape-SLAT flow on those voxels, sampled from its noise, then de-normalised (or the cache's)
     t0 = std::chrono::steady_clock::now();
     const size_t slat_count = (size_t)N * kLatent;
-    std::vector<float> s(slat_count);
-    noise(s.data(), slat_count);
-    auto slat_vel = [&](const float* x, float t, bool neg, float* v) {
-        const bool ok = m.slat->forward(out.coords.data(), N, x, t, neg ? zeros.data() : cond, Lc, v);
-        if (!ok) error_ = "shape-SLAT flow: " + m.slat->error();
-        return ok;
-    };
-    if (!flow_sample(cfg.slat, slat_count, slat_vel, s.data())) {
-        if (error_.empty()) error_ = "shape-SLAT sampler failed";
-        return false;
+    if (cache_load(cfg, "slat", ints, floats) && floats.size() == slat_count) {
+        out.slat = std::move(floats);
+        replay_noise(noise, slat_count);
+    } else {
+        std::vector<float> s(slat_count);
+        noise(s.data(), slat_count);
+        auto slat_vel = [&](const float* x, float t, bool neg, float* v) {
+            const bool ok = m.slat->forward(out.coords.data(), N, x, t, neg ? zeros.data() : cond, Lc, v);
+            if (!ok) error_ = "shape-SLAT flow: " + m.slat->error();
+            return ok;
+        };
+        if (!flow_sample(cfg.slat, slat_count, slat_vel, s.data())) {
+            if (error_.empty()) error_ = "shape-SLAT sampler failed";
+            return false;
+        }
+        out.slat.resize(slat_count);
+        for (int i = 0; i < N; ++i)
+            for (int c = 0; c < kLatent; ++c) out.slat[(size_t)i * kLatent + c] = s[(size_t)i * kLatent + c] * cfg.slat_std[c] + cfg.slat_mean[c];
+        cache_save(cfg, "slat", {}, out.slat);
     }
-    out.slat.resize(slat_count);
-    for (int i = 0; i < N; ++i)
-        for (int c = 0; c < kLatent; ++c) out.slat[(size_t)i * kLatent + c] = s[(size_t)i * kLatent + c] * cfg.slat_std[c] + cfg.slat_mean[c];
     out.seconds_slat = seconds_since(t0);
 
     // 4. the shape decoder and the mesh at the decoder's grid
@@ -335,34 +364,50 @@ bool ShapePipeline::run_cascade(const float* cond_lr, int Lc_lr, const float* co
     if (m.shape_dec) m.shape_dec->set_progress(cfg.progress);
     const std::vector<float> zeros_lr((size_t)Lc_lr * kCond, 0.0f), zeros_hr((size_t)Lc_hr * kCond, 0.0f);
 
-    // 1. the sparse-structure flow and its occupied voxels at 32^3 (as run)
+    // 1. the sparse-structure flow and its occupied voxels at 32^3 (as run, or the cache's)
     auto t0 = std::chrono::steady_clock::now();
-    if (!sample_sparse_structure(cond_lr, Lc_lr, noise, cfg.ss, out.ss_latent)) return false;
-    out.seconds_ss = seconds_since(t0);
-    t0 = std::chrono::steady_clock::now();
-    if (!occupancy_32(out.ss_latent.data(), out.coords)) return false;
-    out.seconds_ss_dec = seconds_since(t0);
+    std::vector<int32_t> ints;
+    std::vector<float> floats;
+    const size_t ss_count = (size_t)kSsC * kSsRes * kSsRes * kSsRes;
+    if (cache_load(cfg, "ss", ints, floats)) {
+        out.coords = std::move(ints);
+        out.ss_latent = std::move(floats);
+        replay_noise(noise, ss_count);
+    } else {
+        if (!sample_sparse_structure(cond_lr, Lc_lr, noise, cfg.ss, out.ss_latent)) return false;
+        out.seconds_ss = seconds_since(t0);
+        t0 = std::chrono::steady_clock::now();
+        if (!occupancy_32(out.ss_latent.data(), out.coords)) return false;
+        out.seconds_ss_dec = seconds_since(t0);
+        cache_save(cfg, "ss", out.coords, out.ss_latent);
+    }
     const int N = (int)(out.coords.size() / 4);
 
-    // 2. the 512 shape-SLAT flow on the 32^3 voxels, de-normalised (the cascade's low-resolution pass)
+    // 2. the 512 shape-SLAT flow on the 32^3 voxels, de-normalised (the cascade's low-resolution pass; or the cache's)
     t0 = std::chrono::steady_clock::now();
     const size_t lr_count = (size_t)N * kLatent;
-    std::vector<float> s(lr_count);
-    noise(s.data(), lr_count);
-    auto lr_vel = [&](const float* x, float t, bool neg, float* v) {
-        const bool ok = m.slat->forward(out.coords.data(), N, x, t, neg ? zeros_lr.data() : cond_lr, Lc_lr, v);
-        if (!ok) error_ = "shape-SLAT flow (512): " + m.slat->error();
-        return ok;
-    };
-    FlowSampler lr_sampler = cfg.slat;
-    if (cfg.slat_lr_steps > 0) lr_sampler.steps = cfg.slat_lr_steps;
-    if (!flow_sample(lr_sampler, lr_count, lr_vel, s.data())) {
-        if (error_.empty()) error_ = "shape-SLAT sampler failed";
-        return false;
+    if (cache_load(cfg, "slat_lr", ints, floats) && floats.size() == lr_count) {
+        out.slat = std::move(floats);
+        replay_noise(noise, lr_count);
+    } else {
+        std::vector<float> s(lr_count);
+        noise(s.data(), lr_count);
+        auto lr_vel = [&](const float* x, float t, bool neg, float* v) {
+            const bool ok = m.slat->forward(out.coords.data(), N, x, t, neg ? zeros_lr.data() : cond_lr, Lc_lr, v);
+            if (!ok) error_ = "shape-SLAT flow (512): " + m.slat->error();
+            return ok;
+        };
+        FlowSampler lr_sampler = cfg.slat;
+        if (cfg.slat_lr_steps > 0) lr_sampler.steps = cfg.slat_lr_steps;
+        if (!flow_sample(lr_sampler, lr_count, lr_vel, s.data())) {
+            if (error_.empty()) error_ = "shape-SLAT sampler failed";
+            return false;
+        }
+        out.slat.resize(lr_count);
+        for (int i = 0; i < N; ++i)
+            for (int c = 0; c < kLatent; ++c) out.slat[(size_t)i * kLatent + c] = s[(size_t)i * kLatent + c] * cfg.slat_std[c] + cfg.slat_mean[c];
+        cache_save(cfg, "slat_lr", {}, out.slat);
     }
-    out.slat.resize(lr_count);
-    for (int i = 0; i < N; ++i)
-        for (int c = 0; c < kLatent; ++c) out.slat[(size_t)i * kLatent + c] = s[(size_t)i * kLatent + c] * cfg.slat_std[c] + cfg.slat_mean[c];
     out.seconds_slat = seconds_since(t0);
 
     // 3. the upsampled coordinates: the decoder's first four levels (the 512 grid), quantised to the 64^3 grid as python does
@@ -376,23 +421,29 @@ bool ShapePipeline::run_cascade(const float* cond_lr, int Lc_lr, const float* co
     cascade_voxels(up, out.hr_coords);
     const int M64 = (int)(out.hr_coords.size() / 4);
 
-    // 4. the 1024 shape-SLAT flow on the 64^3 voxels, de-normalised
+    // 4. the 1024 shape-SLAT flow on the 64^3 voxels, de-normalised (or the cache's, for the same voxels)
     t0 = std::chrono::steady_clock::now();
     const size_t hr_count = (size_t)M64 * kLatent;
-    std::vector<float> h(hr_count);
-    noise(h.data(), hr_count);
-    auto hr_vel = [&](const float* x, float t, bool neg, float* v) {
-        const bool ok = m.slat_hr->forward(out.hr_coords.data(), M64, x, t, neg ? zeros_hr.data() : cond_hr, Lc_hr, v);
-        if (!ok) error_ = "shape-SLAT flow (1024): " + m.slat_hr->error();
-        return ok;
-    };
-    if (!flow_sample(cfg.slat, hr_count, hr_vel, h.data())) {
-        if (error_.empty()) error_ = "shape-SLAT sampler (1024) failed";
-        return false;
+    if (cache_load(cfg, "hr", ints, floats) && ints == out.hr_coords && floats.size() == hr_count) {
+        out.hr_slat = std::move(floats);
+        replay_noise(noise, hr_count);
+    } else {
+        std::vector<float> h(hr_count);
+        noise(h.data(), hr_count);
+        auto hr_vel = [&](const float* x, float t, bool neg, float* v) {
+            const bool ok = m.slat_hr->forward(out.hr_coords.data(), M64, x, t, neg ? zeros_hr.data() : cond_hr, Lc_hr, v);
+            if (!ok) error_ = "shape-SLAT flow (1024): " + m.slat_hr->error();
+            return ok;
+        };
+        if (!flow_sample(cfg.slat, hr_count, hr_vel, h.data())) {
+            if (error_.empty()) error_ = "shape-SLAT sampler (1024) failed";
+            return false;
+        }
+        out.hr_slat.resize(hr_count);
+        for (int i = 0; i < M64; ++i)
+            for (int c = 0; c < kLatent; ++c) out.hr_slat[(size_t)i * kLatent + c] = h[(size_t)i * kLatent + c] * cfg.slat_std[c] + cfg.slat_mean[c];
+        cache_save(cfg, "hr", out.hr_coords, out.hr_slat);
     }
-    out.hr_slat.resize(hr_count);
-    for (int i = 0; i < M64; ++i)
-        for (int c = 0; c < kLatent; ++c) out.hr_slat[(size_t)i * kLatent + c] = h[(size_t)i * kLatent + c] * cfg.slat_std[c] + cfg.slat_mean[c];
     out.seconds_hr = seconds_since(t0);
 
     // 5. the shape decoder on the 64^3 voxels and the mesh at the 1024 grid

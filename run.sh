@@ -45,6 +45,11 @@ fi
 if [ -n "${TRELLIS2_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --trellis2 "* ]]; then
     ROCM_ARGS="${ROCM_ARGS:-} --trellis2 /trellis2"
 fi
+# ROCM_JOBS_DIR set: the 3D jobs' state (records, input images, models, stage outputs) is kept there, mounted at /jobs, so that
+# a job survives a restart of the container (the server gets --jobs /jobs unless ROCM_ARGS has one)
+if [ -n "${ROCM_JOBS_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --jobs "* ]]; then
+    ROCM_ARGS="${ROCM_ARGS:-} --jobs /jobs"
+fi
 exec docker run \
     --restart=always \
     --name $D \
@@ -71,6 +76,7 @@ exec docker run \
     $([ -n "$ZIMAGE_DIR" ] && echo "-v $ZIMAGE_DIR:/zimage:ro") \
     $([ -n "$AUDIOLDM2_DIR" ] && echo "-v $AUDIOLDM2_DIR:/audioldm2:ro") \
     $([ -n "$TRELLIS2_DIR" ] && echo "-v $TRELLIS2_DIR:/trellis2:ro") \
+    $([ -n "$ROCM_JOBS_DIR" ] && echo "-v $ROCM_JOBS_DIR:/jobs:rw") \
     -e TZ=$HOST_TZ \
     -e XDG_CACHE_HOME=${XDG_CACHE_HOME:-/dev/shm} \
     -e HF_HOME=${HF_HOME:-/hf} \

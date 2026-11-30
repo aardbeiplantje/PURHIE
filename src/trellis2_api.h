@@ -19,6 +19,9 @@ void t2_close(t2_pipe_t* p);
 const char* t2_last_error(void);
 /* 1 when the pipeline removes backgrounds (BiRefNet), else 0 */
 int t2_has_background_removal(t2_pipe_t* p);
+/* The directory of the stage outputs (the sparse structure, the shape latents: a job resumes from them, and another job on the same
+ * image and seed reuses them). The jobs started after this use it; NULL or "": none. */
+void t2_set_cache_dir(t2_pipe_t* p, const char* dir);
 
 /* Starts a job: an encoded image (PNG, JPEG, BMP, GIF or TGA: stb_image), the resolution (512, or 1024: the cascade), the seed, the
  * faces after the simplification, the texture size (texels per side; 0: no texture, the mesh alone, which is faster), remove_background

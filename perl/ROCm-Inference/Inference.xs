@@ -2081,6 +2081,14 @@ _t2_has_background_removal(h)
   OUTPUT:
     RETVAL
 
+void
+_t2_set_cache_dir(h, dir)
+    IV h
+    SV* dir
+  CODE:
+    /* the stage outputs' directory for the jobs started after this; undef or '': none */
+    t2_set_cache_dir(INT2PTR(t2_pipe_t*, h), SvOK(dir) ? SvPV_nolen(dir) : NULL);
+
 int
 _t2_start(h, image, resolution, seed, faces, texture_size, remove_background, format, stl_size_mm, hollow_mm, drain_mm)
     IV h

@@ -14,11 +14,15 @@
 #include "trellis_simplify.h"
 #include "trellis_solid.h"
 #include "trellis_tex.h"
+#include "sha256.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <map>
+#include <string>
+#include <sys/stat.h>
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
@@ -178,6 +182,104 @@ const std::vector<uint8_t>& ImageTo3D::last_input() const { return p_->last_inpu
 const std::vector<std::pair<std::string, double>>& ImageTo3D::last_timings() const { return p_->timings; }
 void ImageTo3D::set_cancel(bool on) { p_->cancel = on; }
 
+// The stage cache (ImageTo3DOptions::cache_dir). A stage's file is <dir>/<key>.stg, the key a hash of the input (the image's RGBA,
+// its size, the alpha flag, the background choice and the seed: the sparse structure's inputs), the stage's name and its own
+// parameters. A file is written whole and renamed into place, so a file present is a whole stage.
+namespace {
+
+const char* const kStageVersion = "trellis-stages 1";  // bumped when a stage's arithmetic or its outputs change
+const uint32_t kStageMagic = 0x47545354;               // "TSTG"
+
+std::string hex_of(const uint8_t* d, size_t n) {
+    static const char* hx = "0123456789abcdef";
+    std::string s(n * 2, '0');
+    for (size_t i = 0; i < n; ++i) {
+        s[2 * i] = hx[d[i] >> 4];
+        s[2 * i + 1] = hx[d[i] & 15];
+    }
+    return s;
+}
+
+std::string input_key(const uint8_t* rgba, int w, int h, bool has_alpha, int remove_background, uint64_t seed) {
+    sha256_ctx c;
+    sha256_init(&c);
+    const std::string head = std::string(kStageVersion) + "|" + std::to_string(w) + "x" + std::to_string(h) + "|" +
+                             (has_alpha ? "a" : "-") + "|" + std::to_string(remove_background) + "|" + std::to_string(seed) + "|";
+    sha256_update(&c, head.data(), head.size());
+    sha256_update(&c, rgba, (size_t)w * h * 4);
+    uint8_t d[32];
+    sha256_final(&c, d);
+    return hex_of(d, 32);
+}
+
+std::string stage_path(const std::string& dir, const std::string& input, const char* stage, const std::string& params) {
+    const std::string text = input + "|" + stage + "|" + params;
+    sha256_ctx c;
+    sha256_init(&c);
+    sha256_update(&c, text.data(), text.size());
+    uint8_t d[32];
+    sha256_final(&c, d);
+    return dir + "/" + hex_of(d, 32) + ".stg";
+}
+
+bool stage_write(const std::string& path, const char* stage, const std::vector<int32_t>& ints, const std::vector<float>& floats) {
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const uint32_t magic = kStageMagic, nl = (uint32_t)std::strlen(stage);
+    const uint64_t ni = ints.size(), nf = floats.size();
+    bool ok = std::fwrite(&magic, 4, 1, f) == 1 && std::fwrite(&nl, 4, 1, f) == 1 && std::fwrite(stage, 1, nl, f) == nl &&
+              std::fwrite(&ni, 8, 1, f) == 1 && (ni == 0 || std::fwrite(ints.data(), 4, ni, f) == ni) &&
+              std::fwrite(&nf, 8, 1, f) == 1 && (nf == 0 || std::fwrite(floats.data(), 4, nf, f) == nf);
+    ok = (std::fclose(f) == 0) && ok;
+    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool stage_read(const std::string& path, const char* stage, std::vector<int32_t>& ints, std::vector<float>& floats) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint32_t magic = 0, nl = 0;
+    uint64_t ni = 0, nf = 0;
+    bool ok = std::fread(&magic, 4, 1, f) == 1 && magic == kStageMagic && std::fread(&nl, 4, 1, f) == 1 && nl < 64;
+    std::string name(ok ? nl : 0, '\0');
+    ok = ok && (nl == 0 || std::fread(&name[0], 1, nl, f) == nl) && name == stage;
+    ok = ok && std::fread(&ni, 8, 1, f) == 1 && ni < (1ull << 31);
+    ints.assign(ok ? ni : 0, 0);
+    ok = ok && (ni == 0 || std::fread(ints.data(), 4, ni, f) == ni);
+    ok = ok && std::fread(&nf, 8, 1, f) == 1 && nf < (1ull << 31);
+    floats.assign(ok ? nf : 0, 0.0f);
+    ok = ok && (nf == 0 || std::fread(floats.data(), 4, nf, f) == nf);
+    std::fclose(f);
+    if (!ok) {
+        ints.clear();
+        floats.clear();
+    }
+    return ok;
+}
+
+// The shape's stage cache for one job: each stage's file, by the input and that stage's parameters (params: the stage's name to
+// its parameters' text)
+trellis::ShapeStageCache make_stage_cache(const std::string& dir, const std::string& input,
+                                          const std::map<std::string, std::string>& params) {
+    trellis::ShapeStageCache c;
+    c.load = [dir, input, params](const char* stage, std::vector<int32_t>& ints, std::vector<float>& floats) {
+        const auto it = params.find(stage);
+        if (it == params.end()) return false;
+        return stage_read(stage_path(dir, input, stage, it->second), stage, ints, floats);
+    };
+    c.save = [dir, input, params](const char* stage, const std::vector<int32_t>& ints, const std::vector<float>& floats) {
+        const auto it = params.find(stage);
+        if (it != params.end()) stage_write(stage_path(dir, input, stage, it->second), stage, ints, floats);
+    };
+    return c;
+}
+
+}  // namespace
+
 bool ImageTo3D::generate(const uint8_t* rgba, int w, int h, bool has_alpha, const ImageTo3DOptions& opt, std::vector<uint8_t>& glb,
                          const ImageTo3DProgress& progress) {
     Impl& m = *p_;
@@ -282,6 +384,20 @@ bool ImageTo3D::generate(const uint8_t* rgba, int w, int h, bool has_alpha, cons
         scfg.slat_std[c] = m.sstd[c];
     }
     scfg.mesh_grid = opt.resolution;
+    // the stage cache: the sparse structure is the same for both resolutions; the shape latents are not (the cascade's 512 pass
+    // takes the workflow's steps, the 1024 pass depends on the 512 one)
+    trellis::ShapeStageCache stage_cache;
+    if (!opt.cache_dir.empty()) {
+        ::mkdir(opt.cache_dir.c_str(), 0755);  // (an existing directory is fine: the cache is best effort)
+        const std::map<std::string, std::string> params = {
+            {"ss", ""},
+            {"slat", "steps=" + std::to_string(scfg.slat.steps)},
+            {"slat_lr", "steps=" + std::to_string(opt.slat_lr_steps)},
+            {"hr", "res=" + std::to_string(opt.resolution) + ",lr=" + std::to_string(opt.slat_lr_steps)},
+        };
+        stage_cache = make_stage_cache(opt.cache_dir, input_key(rgba, w, h, has_alpha, opt.remove_background, opt.seed), params);
+        scfg.cache = &stage_cache;
+    }
     TexConfig tcfg;
     tcfg.sampler.steps = 12;
     tcfg.sampler.guidance = 1.0f;
@@ -452,6 +568,7 @@ struct t2_pipe {
     int step = 0, steps = 0;
     std::chrono::steady_clock::time_point t0, t1;
     std::vector<uint8_t> glb;
+    std::string cache_dir;  // the stage outputs' directory (t2_set_cache_dir): none when empty
 };
 
 namespace {
@@ -493,6 +610,10 @@ void t2_close(t2_pipe_t* p) {
 const char* t2_last_error(void) { return g_t2_error.c_str(); }
 
 int t2_has_background_removal(t2_pipe_t* p) { return p && p->model->has_background_removal() ? 1 : 0; }
+
+void t2_set_cache_dir(t2_pipe_t* p, const char* dir) {
+    if (p) p->cache_dir = dir ? dir : "";
+}
 
 int t2_start(t2_pipe_t* p, const unsigned char* image, size_t n, int resolution, unsigned long long seed, int faces, int texture_size,
              int remove_background, int format, double stl_size_mm, double hollow_mm, double drain_mm) {
@@ -572,6 +693,7 @@ int t2_start(t2_pipe_t* p, const unsigned char* image, size_t n, int resolution,
     o.stl_size_mm = stl_size_mm;
     o.hollow_mm = hollow_mm;
     o.drain_mm = drain_mm;
+    o.cache_dir = p->cache_dir;
     {
         std::lock_guard<std::mutex> lk(p->mu);
         p->status = 0;

@@ -29,7 +29,7 @@ GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'k
            'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'kv-type=s',
            'parallel=i', 'prefill-chunk=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
            'thinking-low=i', 'thinking-medium=i', 'thinking-high=i',
-           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'help')
+           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'help')
     or pod2usage(2);
 # The log: --nolog is level none; --log-level, --log-format, --log-color are checked by the formatter
 our $LOG = eval { ROCm::Inference::Log->new(level => ($o{log} // 1) ? ($o{'log-level'} // 'info') : 'none',
@@ -1698,6 +1698,99 @@ route::post '/v1/images/generations' => sub {
 # the busy answers), and its id is random (128 bits), so it cannot be guessed.
 my (%JOB3D, @JOB3D_ORDER, $JOB3D_RUN);
 my $JOB3D_KEEP = 4;
+# --jobs DIR: the 3D jobs on disk: a record per job (its user, options, start options, status, output), its input image, its
+# output (a model) and the stage outputs of the trellis pipeline (DIR/3d/cache). A job the server stopped while it ran is
+# interrupted: POST .../resume continues it, and the stages it finished are not run again
+my $JOBS3D;                      # DIR/3d (undef: the jobs live in memory only)
+my $JOBS3D_CACHE_MAX = 4 << 30;  # the stage files kept (the least recently written go first)
+sub write_whole {  # bytes into a file, written whole (a temporary name, then renamed into place): 1, or 0 when it fails
+    my ($path, $bytes) = @_;
+    my $part = "$path.part";
+    my $fh;
+    my $ok = open($fh, '>:raw', $part) && print({$fh} $bytes) && close($fh) && rename($part, $path);
+    unlink $part unless $ok;
+    return $ok ? 1 : 0;
+}
+sub job3d_save {  # the job's record (nothing without --jobs)
+    my ($j) = @_;
+    return unless $JOBS3D;
+    my %rec = map { $_ => $j->{$_} } qw(id user created status options start bytes error file seconds);
+    write_whole("$JOBS3D/$j->{id}.json", $J->encode(\%rec))
+        or $LOG->warn_(event => '3d', msg => "$j->{id}: cannot write its record in $JOBS3D");
+}
+sub job3d_write_image {
+    my ($id, $bytes) = @_;
+    return unless $JOBS3D;
+    write_whole("$JOBS3D/$id.image", $bytes) or $LOG->warn_(event => '3d', msg => "$id: cannot write its input image");
+}
+sub job3d_read_image {
+    my ($id) = @_;
+    return undef unless $JOBS3D;
+    open my $fh, '<:raw', "$JOBS3D/$id.image" or return undef;
+    local $/;
+    return scalar <$fh>;
+}
+sub job3d_forget {  # a job dropped from the list: its record, its input and its output go
+    my ($old) = @_;
+    return unless $old;
+    file_drop($old->{file});
+    unlink "$JOBS3D/$old->{id}.json", "$JOBS3D/$old->{id}.image" if $JOBS3D;
+}
+sub job3d_start {  # the job's start on the trellis model; with --jobs its stage outputs go to DIR/3d/cache
+    my ($T, $image, %opts) = @_;
+    if ($JOBS3D) {
+        mkdir $JOBS3D unless -d $JOBS3D;
+        mkdir "$JOBS3D/cache" unless -d "$JOBS3D/cache";
+        $T->cache_dir("$JOBS3D/cache");
+    }
+    return $T->start($image, %opts);
+}
+sub cache_prune {  # the stage files of a cache directory past $max bytes: the least recently written go first
+    my ($dir, $max) = @_;
+    opendir(my $dh, $dir) or return;
+    my @f;
+    for my $name (readdir $dh) {
+        next unless $name =~ /\.stg\z/;
+        my @s = stat "$dir/$name";
+        push @f, [ "$dir/$name", $s[9] // 0, $s[7] // 0 ] if @s;
+    }
+    closedir $dh;
+    my $total = 0;
+    $total += $_->[2] for @f;
+    for my $e (sort { $a->[1] <=> $b->[1] } @f) {
+        last if $total <= $max;
+        $total -= $e->[2] if unlink $e->[0];
+    }
+}
+sub job3d_load {  # --jobs: the records become the jobs again; one the server stopped while it ran is interrupted
+    return unless $JOBS3D && -d $JOBS3D;
+    opendir(my $dh, $JOBS3D) or return;
+    my @recs;
+    for my $f (readdir $dh) {
+        my ($id) = $f =~ /\A(3d_[0-9a-f]{32})\.json\z/ or next;
+        open my $fh, '<:raw', "$JOBS3D/$f" or next;
+        local $/;
+        my $text = <$fh>;
+        close $fh;
+        my $j = eval { $J->decode($text) };
+        next unless ref $j eq 'HASH' && ($j->{id} // '') eq $id;
+        if ($j->{status} eq 'in_progress') {
+            $j->{status} = 'interrupted';
+            $j->{error} = 'the server stopped while it ran: POST /v1/3d/generations/ID/resume continues it';
+            job3d_save($j);
+        }
+        push @recs, $j;
+    }
+    closedir $dh;
+    for my $j (sort { $a->{created} <=> $b->{created} } @recs) {
+        $JOB3D{ $j->{id} } = $j;
+        push @JOB3D_ORDER, $j->{id};
+    }
+    while (@JOB3D_ORDER > $JOB3D_KEEP) { job3d_forget(delete $JOB3D{ shift @JOB3D_ORDER }) }
+    my $interrupted = grep { $JOB3D{$_}{status} eq 'interrupted' } @JOB3D_ORDER;
+    $LOG->info('request', event => '3d', msg => sprintf('%d 3D jobs kept in %s, %d interrupted (resume: POST /v1/3d/generations/ID/resume)',
+        scalar @JOB3D_ORDER, $JOBS3D, $interrupted));
+}
 sub job3d_new_id {
     my $bytes = '';
     if (open my $r, '<:raw', '/dev/urandom') { read $r, $bytes, 16 }
@@ -1752,7 +1845,14 @@ sub job3d_reap {  # the running job's state; a finished job's model (or error) i
     my $glb = eval { $a->{m}->take };
     if (defined $glb) {
         @$j{qw(status bytes)} = ('completed', length $glb);
-        my $path = file_put("$j->{id}." . ($j->{options}{format} // 'glb'), $glb);  # (kept in memory only when the file cannot be written)
+        my $name = "$j->{id}." . ($j->{options}{format} // 'glb');
+        my $path;  # (kept in memory only when the file cannot be written)
+        if ($JOBS3D) {
+            $path = "$JOBS3D/$name" if write_whole("$JOBS3D/$name", $glb);
+            cache_prune("$JOBS3D/cache", $JOBS3D_CACHE_MAX);
+        } else {
+            $path = file_put($name, $glb);
+        }
         if (defined $path) { $j->{file} = $path } else { $j->{glb} = $glb }
     } else {
         $j->{status} = 'failed';
@@ -1760,13 +1860,11 @@ sub job3d_reap {  # the running job's state; a finished job's model (or error) i
     }
     $LOG->info('request', event => '3d', msg => sprintf('%s: %s, %.1f s%s', $j->{id}, $j->{status}, $j->{seconds} // 0,
         $j->{status} eq 'completed' ? ", $j->{bytes} bytes of " . uc($j->{options}{format} // 'glb') : ": $j->{error}"));
+    job3d_save($j);
     undef $JOB3D_RUN;
     $a->{busy} = 0;
     $a->{used} = ++$stamp;
-    while (@JOB3D_ORDER > $JOB3D_KEEP) {
-        my $old = delete $JOB3D{ shift @JOB3D_ORDER };
-        file_drop($old->{file}) if $old;
-    }
+    while (@JOB3D_ORDER > $JOB3D_KEEP) { job3d_forget(delete $JOB3D{ shift @JOB3D_ORDER }) }
 }
 sub job3d_busy {  # a running 3D job, or an image of qwen-image-2.1, holds the device layer: the image and audio generators answer 503 meanwhile
     my ($req) = @_;
@@ -1933,7 +2031,7 @@ sub job3d_entry {
              options => $j->{options}, seconds => 0 + sprintf('%.1f', $j->{seconds} // 0),
              ($j->{status} eq 'in_progress' ? (progress => { stage => $j->{stage}, step => $j->{step}, steps => $j->{steps} }) : ()),
              ($j->{status} eq 'completed' ? (bytes => $j->{bytes}, content => "/v1/3d/generations/$j->{id}/content") : ()),
-             ($j->{status} eq 'failed' ? (error => $j->{error}) : ()) };
+             ($j->{status} =~ /\A(?:failed|interrupted)\z/ ? (error => $j->{error}) : ()) };
 }
 sub image_to_png {  # an image ffmpeg reads (WebP, ...) as PNG bytes with its alpha, or undef
     my ($bytes) = @_;
@@ -2007,19 +2105,25 @@ route::post '/v1/3d/generations' => sub {
                 texture => $texture, format => $fmt, ($fmt eq 'stl' ? (size_mm => 0 + $size) : ()),
                 ($hollow > 0 ? (hollow_mm => 0 + $hollow, drain_mm => 0 + $drain) : ()));
     my $T = eval { aux_get('trellis2') } or error(500, '3D model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
-    my $started = eval { $T->start($image, %opts) };
+    my $started = eval { job3d_start($T, $image, %opts) };
+    my $input = $image;  # (the bytes the job read: kept with its record)
     if (!defined $started && $@ =~ /cannot be decoded/) {  # WebP and the other formats stb_image does not read: through ffmpeg, as PNG
         my $png = image_to_png($image);
-        $started = eval { $T->start($png, %opts) } if defined $png;
+        if (defined $png) {
+            $input = $png;
+            $started = eval { job3d_start($T, $png, %opts) };
+        }
     }
     error(400, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) =~ s/\AROCm::Inference: t2_start: //r) unless defined $started;
     error(429, 'a 3D generation is running: try again when it completes', 'rate_limit_error') unless $started;
     my $id = job3d_new_id();
     $JOB3D{$id} = { id => $id, user => job3d_user($req), created => time, status => 'in_progress',
                     options => { %opts, remove_background => $rb, texture => $opts{texture} ? JSON::PP::true : JSON::PP::false },
-                    stage => 'starting', step => 0, steps => 0, seconds => 0 };
+                    start => { %opts }, stage => 'starting', step => 0, steps => 0, seconds => 0 };
     push @JOB3D_ORDER, $id;
     $JOB3D_RUN = $id;
+    job3d_write_image($id, $input);
+    job3d_save($JOB3D{$id});
     $a->{busy} = 1;
     $a->{used} = ++$stamp;
     $LOG->info('request', event => '3d', msg => sprintf('%s: started, %d bytes of image, resolution %d, seed %d, %d faces, %s, background %s',
@@ -2027,6 +2131,34 @@ route::post '/v1/3d/generations' => sub {
                                                     $fmt eq 'stl' ? "STL of ${size} mm" . ($hollow > 0 ? ", hollow ($hollow mm walls, $drain mm drains)" : '')
                                                                   : $texture ? "GLB with a $tex texture" : 'GLB of the mesh', $rb));
     return job3d_entry($JOB3D{$id});
+};
+
+# POST /v1/3d/generations/ID/resume: an interrupted job goes on from its stage outputs (--jobs): its input and the options it was
+# started with are read back, and the stages it finished are not run again
+route::post '/v1/3d/generations/:id/resume' => sub {
+    my ($req) = @_;
+    my $a = $AUX{trellis2} or error(503, 'no 3D model: start the server with --trellis2 DIR', 'server_error');
+    job3d_reap();
+    my $j = job3d_of($req);
+    error(409, "the 3D generation is $j->{status}: only an interrupted one resumes") unless $j->{status} eq 'interrupted';
+    error(429, 'a 3D generation is running' . job3d_running_note($req) . ': try again when it completes', 'rate_limit_error')
+        if defined $JOB3D_RUN;
+    error(503, 'the device is busy with an image of qwen-image-2.1: try again when it is done', 'server_error') if $QI21{running};
+    error(409, 'it cannot be resumed: its start options or its files are not kept (--jobs)') unless $JOBS3D && ref $j->{start} eq 'HASH';
+    my $image = job3d_read_image($j->{id});
+    error(409, 'its input image is gone: submit the job again') unless defined $image && length $image;
+    my $T = eval { aux_get('trellis2') } or error(500, '3D model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
+    my $started = eval { job3d_start($T, $image, %{ $j->{start} }) };
+    error(500, ($@ || 'the job did not start') =~ s/ at \S+ line \d+\.?\n?\z//r) unless defined $started;
+    error(429, 'a 3D generation is running: try again when it completes', 'rate_limit_error') unless $started;
+    @$j{qw(status error stage step steps seconds)} = ('in_progress', undef, 'starting', 0, 0, 0);
+    delete @$j{qw(key key_at logged_at stage_seen stage_at)};
+    job3d_save($j);
+    $JOB3D_RUN = $j->{id};
+    $a->{busy} = 1;
+    $a->{used} = ++$stamp;
+    $LOG->info('request', event => '3d', msg => "$j->{id}: resumed (its finished stages are not run again)");
+    return job3d_entry($j);
 };
 
 route::get '/v1/3d/generations' => sub {
@@ -2679,6 +2811,15 @@ if ($o{'models-dir'}) {
     $LOG->info('model', event => 'serve', msg => "serving on $o{listen}: no chat model" .
         ($AUX{whisper} ? ", speech model $AUX{whisper}{id}" : '') . ($AUX{tts} ? ", speech synthesis $AUX{tts}{id}" : '') . ($AUX{sd} ? ", images $AUX{sd}{id}" : ''));
 }
+$JOBS3D = $o{jobs} ? "$o{jobs}/3d" : undef;  # the 3D jobs kept on disk (--jobs): the last run's records come back as jobs
+if ($JOBS3D) {
+    # the directories: --jobs itself must exist (a mount, say); the rest is made here
+    for my $d ($o{jobs}, $JOBS3D, "$JOBS3D/cache") {
+        next if -d $d;
+        mkdir $d or die "--jobs $o{jobs}: cannot make $d: $!\n";
+    }
+}
+job3d_load() if $JOBS3D && $AUX{trellis2};
 run(listen => $o{listen}, log => $LOG->enabled('info') ? \&access_line : 0, defined $o{mode} ? (mode => oct $o{mode}) : (),
     (tick => \&tick));  # (a tick is a no-op for a model with no queued job)
 
@@ -2893,6 +3034,15 @@ is the body: C<libmp3lame> at 64 kbit/s (C<audio/mpeg>), C<libopus> at 32 kbit/s
 in ADTS (C<audio/aac>). The program is the path given, else the C<ROCM_FFMPEG> environment variable, else C<ffmpeg> on the
 PATH, found once at the start (the log says which, or that none was found). Without one, those formats are refused (400),
 and a failing encoder is a 500 with its standard error in the log. The speech's C<stream> with them is refused (400).
+
+=item --jobs F<dir>
+
+The 3D jobs' state on disk (F<dir>/3d): each job's record and input image, its model (C<3d_ID.glb> or C<.stl>), and the stage
+outputs of the pipeline (F<dir>/3d/cache: the sparse structure and the shape latents, each under a key of the image, the seed
+and the stage). A job survives a restart of the server: one that was running is C<interrupted>, and
+C<POST /v1/3d/generations/ID/resume> continues it from its finished stages. Another job on the same image and seed reuses
+its sparse structure (the resolution does not change it). The stage files are kept up to 4 GB (the least recently written
+go first). Without it, the jobs live in memory only, and a restart loses them.
 
 =item --files F<dir>
 
