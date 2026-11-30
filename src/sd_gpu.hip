@@ -477,6 +477,15 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS) zimage_modulate(float* 
     const long i = (long)blockIdx.x * SD_THREADS + threadIdx.x;
     if (i < n) x[i] *= s[i % C];
 }
+// dst[t][0 .. Ca + Cb) = [a[t][0 .. Ca), b[t][0 .. Cb)] for T rows (the FLUX.2 single block's [attention | SwiGLU] projection input)
+extern "C" __global__ void __launch_bounds__(SD_THREADS) flux2_concat2(float* dst, const float* a, int Ca, const float* b, int Cb, int T) {
+    const long i = (long)blockIdx.x * SD_THREADS + threadIdx.x;
+    const long C = (long)Ca + Cb;
+    if (i >= (long)T * C) return;
+    const long t = i / C;
+    const long c = i % C;
+    dst[i] = c < Ca ? a[t * Ca + c] : b[t * Cb + (c - Ca)];
+}
 // out[i] += g[i % C] * y[i]: the gated residual
 extern "C" __global__ void __launch_bounds__(SD_THREADS) zimage_gate_add(float* out, const float* g, const float* y, int C, long n) {
     const long i = (long)blockIdx.x * SD_THREADS + threadIdx.x;

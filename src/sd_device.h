@@ -237,6 +237,8 @@ void to_tokens(const float* x, int C, int HW, float* y);
 void to_chw(const float* x, int C, int HW, float* y);
 void group_norm_f32(const float* x, int C, int HW, int groups, const float* gamma, const float* beta, float eps, float* y);
 void gate_add(float* out, int T, int C, const float* g, const float* y);
+// dst [T][Ca + Cb] = [a | b] row by row (a [T][Ca], b [T][Cb]): the FLUX.2 single block's projection input
+void concat2_rows(float* dst, const float* a, int Ca, const float* b, int Cb, int T);
 void swiglu(const float* a, const float* b, float* g, size_t n);
 void rope(float* q, int T, int heads, const float* fr);  // y = x rsqrt(mean(x^2) + eps) w
 void geglu(const float* pj, long rows, int ff, float* g);

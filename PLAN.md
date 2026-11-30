@@ -16,10 +16,14 @@ run alone on the machine.
    own memory check for a 171 GB model is not yet checked); the GPU-pass divergence fix is not verified on the GPU.
 3. **FLUX.2 klein 4B (text to image; Apache-2.0; 4 steps, no guidance), in progress.** Weights at `/data/flux2-klein-4b`
    (transformer, verified by SHA-256; tokenizer). Stage 1, the text conditioning (Qwen3-4B, layers 9/18/27 stacked): done (`783a8a9`,
-   `tests/flux2_text_verify`, the reference `tools/flux2_klein_text_oracle.py --bf16-linear-inputs`). Stage 2, the VAE decoder
-   (`dev_vae2_decode`, the batch-norm and the unpatchify, FP32 convolutions): done (`tests/flux2_vae_verify`, relative 6e-6 against
-   `tools/flux2_vae_oracle.py`). Next: the DiT (5 double and 20 single
-   blocks, width 3072, shared modulation, 4-axis RoPE: new code), then the sampler. FLUX.2 dev (item 18) is the same family.
+   `tests/flux2_text_verify`, `tools/flux2_klein_text_oracle.py --bf16-linear-inputs`). Stage 2, the VAE decoder (`dev_vae2_decode`,
+   FP32 convolutions): done (`901fe9e`, `tests/flux2_vae_verify`, relative 6e-6). Stage 3, the DiT (`src/flux2_dit.cpp`, the
+   double and single blocks, the RoPE, the output): done, checked at an 8 x 8 latent against `tools/flux2_transformer_oracle.py`
+   (`tests/flux2_dit_verify`, all taps pass). The residual at the output is the bf16 noise floor: the oracle in float64 with the
+   same rounding differs from the float32 oracle by RMS 5.3e-3 at the output (the engine: 5.7e-3). Not checked: larger latents (the
+   1024 x 1024 image is a 32 x 32 token grid: attention over 1024 + 26 tokens), the sampler, the end-to-end image, the server route.
+   Next: the sampler (4 flow-match steps, the dynamic shift from the image length) and an end-to-end image. FLUX.2 dev (item 18)
+   is the same family.
 4. **Open, not scheduled:** `convert_verify` (item 4: `/data` had 18 GB free after the cleanup of 2026-11-30); `regress-full`
    (item 5); OCR decode speed left at 77 ms a token (the user's decision, 2026-11-30).
 
