@@ -10,12 +10,9 @@ run alone on the machine.
 
 ## ▶ Next
 
-1. **OCR decode speed (item 20): 77 ms a token against the 40 ms target.** In this order: fuse the residual and bias launches into the
-   products (about 3 to 5 ms), a faster one-row attention (about 7 of the 77 ms), and fewer syncs per step. Halving the weight bytes
-   (a quantised path) changes the numbers: the user's decision.
-2. **OCR coverage (item 20).** One page is verified end to end. Unchecked: other pictures (sizes, the resize beyond 1000 to 1008),
-   other prompts (only the default system turn is built), and a long answer through the server.
-3. **Waiting on the user:** the deployed service check (item 1); the design and the row format of the GLM prefill snapshots (item 2).
+1. **Waiting on the user:** the deployed service check (item 1); the design and the row format of the GLM prefill snapshots (item 2).
+2. **OCR decode speed (item 20): left at 77 ms a token** (the user's decision, 2026-11-30). Reaching 40 ms needs half the weight bytes:
+   a quantised path, if it is ever wanted.
 
 ## Status in brief
 
@@ -245,8 +242,12 @@ run alone on the machine.
       stb_image it was 7%. A describe prompt ("Describe this image in one or two sentences.") on two showcase photos is close to
       transformers' answer but not identical (the cat's text, the temple's sunset). Every JPEG consumer now uses libjpeg (chat vision,
       the edit, 3D input): not re-checked there.
-    - Open: only the default system turn is built, and a picture is capped at 8192 patches (about 2048 merged tokens; the cache holds
-      2560 rows, prompt and answer together). EXIF orientation is applied to every picture (decision 2026-11-29); the oracle
+    - Coverage (2026-11-30; the pictures and oracle outputs in `/data/ocr-ref/coverage`): a portrait page of 78 x 58 patches (382 tokens),
+      a wide banner (26 x 92 patches), and a small card (22 x 30) all transcribe equal to the oracle's answers, the pixel rows within one
+      8-bit level. A question prompt on the card ("Who is this card for, and what is the phone number?") gives the oracle's answer through
+      the C API. The long answer (382 tokens, `max_tokens` 1024) through the server is the oracle's (`t/76-ocr.t`, 22 checks). The
+      oracle stops early on the banner's second line: the engine matches that, not the text.
+    - Open: a picture is capped at 8192 patches (about 2048 merged tokens; the cache holds 2560 rows, prompt and answer together). EXIF orientation is applied to every picture (decision 2026-11-29); the oracle
       (PIL's convert('RGB')) does not apply it, so a rotated photo's check must hand the oracle the rotated picture.
 
 ## Audio, vision and image: what is open per feature

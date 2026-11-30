@@ -93,6 +93,19 @@ is($st3, 200, 'a short transcription') or diag $body3;
 my $ans3 = eval { $J->decode($body3) } || {};
 ok(length($ans3->{text} // '') > 0 && length($ans3->{text}) < length($want), 'the answer stops at max_tokens');
 
+# a long answer (382 tokens) of a taller picture, with max_tokens 1024: the whole answer, equal to the oracle's
+{
+    open my $fh, '<:raw', "$res/portrait_page.png" or die "$res/portrait_page.png: $!";
+    local $/; my $page = <$fh>; close $fh;
+    open my $ah, '<:raw', "$res/portrait_answer.txt" or die "$res/portrait_answer.txt: $!";
+    local $/ = undef; my $want_long = <$ah>; close $ah;
+    $want_long =~ s/\s+\z//;
+    my ($stl, $bodyl) = http(POST => '/v1/ocr', { model => 'nanonets-ocr2-3b', image => encode_base64($page, ''), max_tokens => 1024 });
+    is($stl, 200, 'a long answer: 200') or diag substr($bodyl, 0, 200);
+    my $ansl = eval { $J->decode($bodyl) } || {};
+    is($ansl->{text}, $want_long, 'the long answer (382 tokens) is the oracle\'s') or diag substr($ansl->{text} // '', 0, 200);
+}
+
 kill 'TERM', $pid;
 close $srv;
 done_testing;

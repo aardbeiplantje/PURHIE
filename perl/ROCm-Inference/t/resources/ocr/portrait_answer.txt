@@ -1,0 +1,18 @@
+Meeting notes, 14 November 2026, room B-12.
+1. Throughput rose to 41.7 tok/s on the test box.
+2. Memory: 96 GB resident, 3.2 GB free after the KV store.
+3. Invoice INV-20817 was paid on 2026-10-14 (EUR 1,204.50).
+4. The image edit takes about 158 s at 1024 x 1024, 40 steps.
+5. Contact ops@example.org, extension 4421, room B-12.
+6. Open items: OCR decode speed; more pictures; the server route.
+7. Build 61cd0fe was verified on the image watcher (exit 0).
+8. Results are indicative only; repeat runs vary by about 3%.
+9. The next review is on Tuesday, 1 December 2026, at 09:30.
+10. Reference: RFC 9110, section 9.3.1 (GET semantics).
+11. Dimensions: 1024 x 768 px, 300 dpi, sRGB colour space.
+12. Approved by: M. Jansen (pending countersignature).
+13. Appendix A lists every command run and its exit status.
+14. Budget: 12 000 EUR; spent 8 730 EUR; remaining 3 270 EUR.
+15. Owner of the decode work: the engine team (item 20).
+16. Please send corrections before Friday 18:00 CET.
+17. Thank you all for the careful reviews this month.
