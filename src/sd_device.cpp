@@ -1754,10 +1754,17 @@ void attention_f32_strided(const float* q, long ldq, int Tq, const float* k, lon
     auto a16 = [](const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; };
     if (flash && (D == 64 || D == 128) && a16(q) && a16(k) && a16(v) && a16(out) && ldq % 4 == 0 && ldk % 4 == 0 && ldv % 4 == 0 &&
         C % 4 == 0) {
-        void* a[] = {(void*)&q, (void*)&ldq, (void*)&Tq, (void*)&k, (void*)&ldk, (void*)&v, (void*)&ldv, (void*)&Tk, (void*)&C, (void*)&heads,
-                     (void*)&out, (void*)&scale};
-        launch(D == 64 ? f_attn_flash64 : f_attn_flash128, dim3((unsigned)((Tq + 63) / 64), (unsigned)heads, 1), a);
-        sync();
+        /* the query rows in launches of 1024 (a launch under about 50 ms on the GPU the desktop shares: AGENTS.md); each row is its own,
+         * so the chunks give the same bits as one launch */
+        for (int r0 = 0; r0 < Tq; r0 += 1024) {
+            const int Rc = std::min(1024, Tq - r0);
+            const float* qc = q + (size_t)r0 * ldq;
+            float* oc = out + (size_t)r0 * C;
+            void* a[] = {(void*)&qc, (void*)&ldq, (void*)&Rc, (void*)&k, (void*)&ldk, (void*)&v, (void*)&ldv, (void*)&Tk, (void*)&C,
+                         (void*)&heads, (void*)&oc, (void*)&scale};
+            launch(D == 64 ? f_attn_flash64 : f_attn_flash128, dim3((unsigned)((Rc + 63) / 64), (unsigned)heads, 1), a);
+            sync();
+        }
         return;
     }
     const int R = std::max(1, std::min(Tq, (int)(kScoreFloats / (size_t)Tk)));

@@ -14,18 +14,17 @@ run alone on the machine.
    store (item 2) is done: a resume from the store is measured on the CPU pass; the deployment has not run it.
 2. **Mine, when the machine is free:** a server test with a GLM store (`rocm-inference-server --store` on the CPU pass: the server's
    own memory check for a 171 GB model is not yet checked); the GPU-pass divergence fix is not verified on the GPU.
-3. **FLUX.2 klein 4B (text to image; Apache-2.0; 4 steps, no guidance), in progress.** Weights at `/data/flux2-klein-4b`
-   (transformer, verified by SHA-256; tokenizer; the scheduler config). Stage 1, the text conditioning (Qwen3-4B, layers 9/18/27
-   stacked): done (`783a8a9`, `tests/flux2_text_verify`). Stage 2, the VAE decoder (`dev_vae2_decode`, FP32 convolutions): done
-   (`901fe9e`, relative 6e-6). Stage 3, the transformer (`src/flux2_dit.cpp`): done (`007ab8e`), checked at 8 x 8 and 16 x 16 latents;
-   the output's RMS gap (5.7e-3 at 8 x 8, 9.1e-3 at 16 x 16) is the bf16 noise floor (the oracle in float64: 5.3e-3). Stage 4, the
-   sampler (`src/flux2_pipe.cpp`: the schedule, the four Euler steps, the decode): the schedule matches diffusers' scheduler to 1e-8;
-   one step matches to RMS 7.6e-3; four steps differ by RMS 5.9e-2 in the latents, the same size as the sampler's sensitivity to a
-   1e-6 change of the start noise (8.9e-2: bf16 rounding makes the four-step result quantisation-sensitive); the image is the same
-   picture (a red minifigure with a HELLO sign; the oracle's and the engine's, viewed side by side). Not checked: 1024 x 1024 (a 32 x 32
-   token grid), a float path for the bit-level comparison (costly), the server route (a new model kind; the engine's tokenizer for the
-   chat template), speed (the transformer: 0.7 s at 64 tokens, 2.2 s for the four steps at 256 tokens, with the decode).
-   Next: the 1024 x 1024 run and the server route. FLUX.2 dev (item 18) is the same family.
+3. **FLUX.2 klein 4B (text to image; Apache-2.0; 4 steps, no guidance): working on the engine and on the server.** Weights at
+   `/data/flux2-klein-4b` (transformer, verified by SHA-256; tokenizer.json, vocab.txt, merges.txt; scheduler config; the VAE and the
+   text encoder as links to the ComfyUI files). Stages: the text conditioning (`783a8a9`), the VAE decoder (`901fe9e`, relative 6e-6),
+   the transformer (`007ab8e`, the output at the bf16 noise floor), the sampler (`85930e1`: the schedule to 1e-8; one step to RMS 7.6e-3;
+   four steps to RMS 5.9e-2, the sampler's sensitivity to a 1e-6 change of the start noise is 8.9e-2). The 1024 x 1024 run (4096 image
+   tokens): latents RMS 1.6e-2, image RMS 5.6e-3 (in [-1, 1] units), 37 s for the four steps and the decode; the image is a red LEGO
+   minifigure with a HELLO sign. Launches: the attention's query rows in launches of 1024 (the 50 ms rule); the exact convolutions
+   already split. The server: `--flux2 DIR` (`91279ab`: the C API `src/flux2_api.cpp` with `tests/flux2_api_verify`, the Perl module
+   `ROCm::Inference::Flux2`, `t/78-flux2.t` 8 checks, the route `/v1/images/generations` with `flux2-klein-4b`, four steps and 1024 by
+   default). Not done: a live server run at 1024 (the test runs 256); the aicli `generate_image` tool (aicli.git: asks first);
+   a float path for bit-level parity (costly, not measured).
 4. **Open, not scheduled:** `convert_verify` (item 4: `/data` had 18 GB free after the cleanup of 2026-11-30); `regress-full`
    (item 5); OCR decode speed left at 77 ms a token (the user's decision, 2026-11-30).
 
