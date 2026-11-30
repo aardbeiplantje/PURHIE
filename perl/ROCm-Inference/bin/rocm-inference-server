@@ -1730,6 +1730,15 @@ sub job3d_reap {  # the running job's state; a finished job's model (or error) i
     my $key = join ' ', map { $p->{$_} // '' } qw(stage step steps);
     $j->{key_at} = $now if !defined $j->{key} || $key ne $j->{key};
     $j->{key} = $key;
+    # a stage's change is logged when it comes: the stage before it and how long it took
+    my $stage = $p->{stage} // '';
+    if (!defined $j->{stage_seen} || $stage ne $j->{stage_seen}) {
+        if (defined $j->{stage_seen} && $p->{status} eq 'running') {
+            $LOG->info('request', event => '3d', msg => sprintf('%s: %s done in %.1f s, now %s', $j->{id},
+                $j->{stage_seen} eq '' ? 'starting' : $j->{stage_seen}, $now - $j->{stage_at}, $stage eq '' ? 'starting' : $stage));
+        }
+        @$j{qw(stage_seen stage_at)} = ($stage, $now);
+    }
     if ($p->{status} eq 'running' && $now - ($j->{logged_at} // 0) >= 30) {
         $j->{logged_at} = $now;
         $LOG->info('request', event => '3d', msg => sprintf('%s: %s%s, %.0f s so far, this step for %.0f s', $j->{id},
@@ -2598,8 +2607,10 @@ sub job_error {
     release($job);
 }
 
-# One round: for every loaded model, start what waits (free sequences), then one token for each of its running jobs
+# One round: a 3D job's progress and end (its log lines do not wait for a request), then for every loaded model, start what
+# waits (free sequences), then one token for each of its running jobs
 sub tick {
+    job3d_reap() if defined $JOB3D_RUN;
     my $n = 0;
     for my $r (grep { $_->{m} } values %M) {
         my $m = $r->{m};

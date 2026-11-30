@@ -84,7 +84,7 @@ sub stream {
 # pull($status, [headers], sub { ... }, on_close => sub { ... }): a body the server pulls without waiting for it,
 # serving other connections meanwhile (run's loop): the sub returns the next piece, '' when there is nothing yet,
 # undef at the end. on_close (optional) is called once when the client goes away before the end. With run's
-# tick => sub { ... } called once per round while any pull is open, many responses make progress together.
+# tick => sub { ... } called once per round, many responses make progress together.
 sub pull {
     my ($status, $headers, $code, %o) = @_;
     croak "Web::Route::pull: needs a code reference" unless ref $code eq 'CODE';
@@ -287,10 +287,11 @@ sub _listen {
 
 # run(listen => $socket, %options): serves the routes until SIGINT / SIGTERM. A request is read and dispatched as it
 # comes; a pull response stays open and is served by the loop together with the others (non-blocking writes), with
-# tick => sub { ... } called once per round while any is open (true: it did work, so do not wait for the sockets).
+# tick => sub { ... } called once per round (true: it did work, so do not wait for the sockets); with no pull open, a round
+# waits for a request at most tick_every seconds (1), so the tick runs on its own while the server is idle.
 sub run {
     my %o = (backlog => 128, timeout => 30, max_header => 65536, max_body => 16 << 20, log => 0,
-                max_pending => 1 << 20, stall => 30, @_);
+                max_pending => 1 << 20, stall => 30, tick_every => 1, @_);
     my $srv = _listen(\%o);
     my $stop = 0;
     local $SIG{PIPE} = 'IGNORE';
@@ -312,10 +313,13 @@ sub run {
         $log->($l->{req}, $l->{status}, $l->{t0});
     };
     while (!$stop) {
-        # new connections: block for one while nothing is open, else only take what is waiting
-        my $busy = @live && $o{tick} ? eval { $o{tick}->() } // do { warn "Web::Route: tick: $@" if $@; 0 } : 0;
+        # the tick: once per round, whether or not a pull is open
+        my $busy = $o{tick} ? eval { $o{tick}->() } // do { warn "Web::Route: tick: $@" if $@; 0 } : 0;
+        # new connections: wait for one while nothing is open (at most tick_every seconds when there is a tick), else
+        # only take what is waiting
         my $sel = IO::Select->new($srv, map { $_->{c} } @live);
-        my @ready = @live ? $sel->can_read($busy ? 0 : 0.005) : ($srv);
+        my @ready = @live ? $sel->can_read($busy ? 0 : 0.005)
+                  : $o{tick} ? $sel->can_read($busy ? 0 : $o{tick_every}) : ($srv);
         last if $stop;
         for my $r (@ready) {
             if ($r == $srv) {
@@ -523,8 +527,9 @@ Serve until SIGINT or SIGTERM (after the current request). C<$where> is a socket
 replaced, and removed at the end) or C<host:port>. Options: C<mode> (the socket file's permissions, e.g.
 C<0660> for a group nginx is in), C<backlog> (128), C<timeout> (seconds to wait for a request's bytes, 30),
 C<max_header> (64 KB), C<max_body> (16 MB; 413 above), C<max_pending> (1 MB) and C<stall> (30 s): a pull response whose client takes no bytes (more than max_pending unsent, or none taken for stall seconds while output is pending) is closed off as if the client had left, so on_close runs. C<log> (a line per request on STDERR), C<on_start>
-(called with the listening socket), C<tick> (called once per round while any C<pull> response is open; returning
-true means it did work, so the loop does not wait on the sockets). Requests are read and dispatched one at a time
+(called with the listening socket), C<tick> (called once per round, with or without an open C<pull> response; returning
+true means it did work, so the loop does not wait on the sockets; with none open, a round waits at most C<tick_every>
+seconds (1) for a request). Requests are read and dispatched one at a time
 as they come; only C<pull> bodies are served concurrently. Request bodies come with a C<Content-Length>: nginx sends them so with
 C<proxy_request_buffering on> (the default); a chunked request body gets 501.
 
