@@ -1303,6 +1303,9 @@ sub debug_stream {
 sub access_line {
     my ($req, $status, $ms) = @_;
     $req //= {};
+    # a 3D job's status poll that succeeded is not logged: a client polls every few seconds, and the job's progress is
+    # logged by the job itself (a failed poll, and the content, are logged)
+    return if ($req->{method} // '') eq 'GET' && $status == 200 && ($req->{path} // '') =~ m{\A/v1/3d/generations/[^/]+\z};
     my %h = %{ $req->{headers} // {} };
     $LOG->info('request', user => $h{'x-remote-user'}, ip => $req->{remote}, event => 'access',
                msg => sprintf('%s %s %d %.0f ms', $req->{method} // '-', $req->{path} // '-', $status, $ms));
