@@ -2836,12 +2836,47 @@ int inference_set_event_cb(inference_model_t* model, inference_event_cb cb, void
     return 0;
 }
 
+// The log-probability of token from the raw logits (their softmax over the whole vocabulary: no temperature, no
+// penalties) and the k most probable tokens with theirs, highest first (the record type is in inference.h)
+static void fill_logprobs(const float* lg, int n_vocab, int32_t token, int k, inference_logprobs_t* out) {
+    *out = inference_logprobs_t{};
+    if (!lg || n_vocab <= 0 || token < 0 || token >= n_vocab) return;
+    k = std::min(std::max(k, 0), INFERENCE_MAX_LOGPROB_TOP);
+    float mx = lg[0];
+    for (int i = 1; i < n_vocab; ++i) mx = std::max(mx, lg[i]);
+    double sum = 0.0;
+    for (int i = 0; i < n_vocab; ++i) sum += std::exp((double)lg[i] - mx);
+    const double lse = (double)mx + std::log(sum);
+    out->token = token;
+    out->logprob = (float)((double)lg[token] - lse);
+    // the top k by logit, which is the order by logprob: kept sorted in top_logprobs as the raw logits (converted below)
+    for (int i = 0; i < n_vocab && k > 0; ++i) {
+        const float v = lg[i];
+        if (out->n_top == k && v <= out->top_logprobs[k - 1]) continue;
+        int j = out->n_top < k ? out->n_top++ : k - 1;
+        for (; j > 0 && out->top_logprobs[j - 1] < v; --j) {
+            out->top_logprobs[j] = out->top_logprobs[j - 1];
+            out->top_ids[j] = out->top_ids[j - 1];
+        }
+        out->top_logprobs[j] = v;
+        out->top_ids[j] = i;
+    }
+    for (int j = 0; j < out->n_top; ++j) out->top_logprobs[j] = (float)((double)out->top_logprobs[j] - lse);
+}
+
+int inference_last_logprobs(const inference_model_t* m, inference_logprobs_t* out) {
+    if (!m || !out || !m->lp_valid) return -1;
+    *out = m->lp;
+    return 0;
+}
+
 int inference_generate_stream(inference_model_t* m, const int32_t* prompt_ids, int n_prompt,
                               const inference_gen_options* options, int32_t* out_ids, int max_out, int* n_out,
                               inference_stop_reason* reason) {
     clear_error();
     if (n_out) *n_out = 0;
     if (reason) *reason = INFERENCE_STOP_NONE;
+    if (m) m->lp_valid = false;
     if (!m || !m->qwen || !m->tokenizer || n_prompt < 0 || (n_prompt > 0 && !prompt_ids) || max_out < 0 ||
         (max_out > 0 && !out_ids)) {
         set_error("Invalid state or arguments");
@@ -2895,6 +2930,10 @@ int inference_generate_stream(inference_model_t* m, const int32_t* prompt_ids, i
         const float* lg = sp.k > 0 ? qwen_model_verify_logits(m->qwen, sp.i) : qwen_model_logits(m->qwen);
         const int next = sampler_sample(smp, lg, m->vocab_size);
         const bool eog = !o.ignore_eog && tokenizer_is_eog(m->tokenizer, next);
+        if (o.logprobs && !eog) {
+            fill_logprobs(lg, m->vocab_size, next, o.logprob_top, &m->lp);
+            m->lp_valid = true;
+        }
         bool decoded = false;
         if (sp.k > 0) {
             if (sp.i < sp.k && next == sp.d[sp.i] && !eog) {
@@ -2971,6 +3010,8 @@ struct inference_stream {
     int emitted = 0;
     inference_stop_reason stop = INFERENCE_STOP_NONE;
     bool done = false;
+    inference_logprobs_t lp{};  // logprobs: the record of the last token the stream emitted (lp_valid: it has one)
+    bool lp_valid = false;
     // prefill_chunk: the prompt's tokens still to prefill (pp[pp_at ..]), a step's chunk at a time; the recurrent
     // checkpoint goes at pp_ck (as prefill_with_checkpoint), the store snapshot at block snap_at
     std::vector<int32_t> pp;
@@ -3074,18 +3115,25 @@ inference_stream_t* inference_stream_begin(inference_model_t* m, const int32_t* 
 static int stream_pick(inference_stream_t* st) {
     inference_model_t* m = st->m;
     st->out.clear();
+    st->lp_valid = false;
     if (st->done) return -1;
     int next = -1;
+    const float* lg = nullptr;
     if (st->emitted >= st->o.max_new_tokens) {
         st->stop = INFERENCE_STOP_MAX_TOKENS;
     } else {
-        next = sampler_sample(st->smp, qwen_model_logits(m->qwen), m->vocab_size);
+        lg = qwen_model_logits(m->qwen);
+        next = sampler_sample(st->smp, lg, m->vocab_size);
         if (!st->o.ignore_eog && tokenizer_is_eog(m->tokenizer, next)) {
             st->stop = INFERENCE_STOP_EOG;
             next = -1;
         }
     }
     if (next < 0) return -1;
+    if (st->o.logprobs) {
+        fill_logprobs(lg, m->vocab_size, next, st->o.logprob_top, &st->lp);
+        st->lp_valid = true;
+    }
     sampler_accept(st->smp, next);
     ++st->emitted;
     int len = tokenizer_detokenize(m->tokenizer, &next, 1, st->buf.data(), (int)st->buf.size());
@@ -3252,6 +3300,12 @@ int inference_embed(inference_model_t* m, const int32_t* tokens, int n, float* o
 
 int inference_stream_tokens(const inference_stream_t* st) { return st ? st->emitted : 0; }
 int inference_stream_seq(const inference_stream_t* st) { return st ? st->seq : -1; }
+
+int inference_stream_last_logprobs(const inference_stream_t* st, inference_logprobs_t* out) {
+    if (!st || !out || !st->lp_valid) return -1;
+    *out = st->lp;
+    return 0;
+}
 
 void inference_stream_free(inference_stream_t* st) {
     if (!st) return;

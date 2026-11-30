@@ -341,8 +341,12 @@ Quality and correctness:
 - One forward_verify run on the 35B hit a GPU memory fault in `matvec_q8_id_q5_K`, never reproduced; likely the test buffer
   overrun fixed on 2026-11-04. Close after a few clean runs.
 - The XS module lacks `inference_prefill_logits`, `model_name` and `set_seed` (add when a Perl user needs them).
-- Raw completions: `prompt` as an array and `logprobs` are not implemented (400, and always null). Do them when a client
-  asks. `logprobs` needs the logits out per step (`get_logits` exists).
+- Raw completions (done 2026-11-30): `prompt` as an array (texts, one choice each; token ids; arrays of token ids; at most
+  20) and `logprobs` (0 to 5: each token's log-probability and its most probable alternatives, OpenAI's legacy shape), in
+  the serial and the `--parallel` paths. The engine keeps the record per token (`inference_last_logprobs`,
+  `inference_stream_last_logprobs`; `logprobs` and `logprob_top` options), checked by `tests/logprobs_verify` against the
+  logits of each position. Open: several prompts with `--parallel 2` are refused (one raw job is one prompt); chat's
+  `logprobs` are not implemented.
 - GLM's chat template key order: Perl's hash order differs from Python's (`tool.items()` and `|tojson` sort keys), so GLM's
   tool definitions may render differently. Not measured. Fix: keep each object's key order from the JSON parser.
 

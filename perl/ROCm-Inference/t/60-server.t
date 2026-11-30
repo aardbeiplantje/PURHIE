@@ -17,8 +17,10 @@ require ROCm::Inference;
 plan skip_all => "Minijinja $ROCm::Inference::MINIJINJA_VERSION is not installed"
     unless ROCm::Inference::_require_minijinja();
 
+# the model in this process: the chat format's reasoning check, and the tokens the raw completions are sent as
+my $lm = ROCm::Inference::load_model($path);
 # does the chat format have reasoning (Llama 3's has none)?
-my $thinks = do { my $t = ROCm::Inference::chat_template(ROCm::Inference::load_model($path)) // '';
+my $thinks = do { my $t = ROCm::Inference::chat_template($lm) // '';
                   index($t, '<|start_header_id|>') < 0 };
 my $dir = tempdir(CLEANUP => 1);
 my $sock = "$dir/llm.sock";
@@ -81,8 +83,71 @@ ok($r->{usage}{prompt_tokens} > 0 && $r->{usage}{completion_tokens} > 0, 'usage'
     like($c->{choices}[0]{text}, qr/Paris/, 'the text continues the prompt');
     is($c->{usage}{completion_tokens}, 8, 'its usage');
     is($c->{choices}[0]{finish_reason}, 'length', 'its finish_reason');
-    ($st, $body) = http(POST => '/v1/completions', { max_tokens => 8, prompt => [ 'a' ] });
-    is($st, 400, 'a prompt that is not a string is refused');
+    # the prompt as an array: a choice per text (each as it is alone), the usage of all; token ids as one prompt, and arrays
+    # of them. With --parallel 2 a request is one prompt. Other arrays are refused.
+    my @texts = ('The capital of France is', 'One, two,');
+    if ($parallel == 1) {
+        my @alone = map { $J->decode((http(POST => '/v1/completions', { temperature => 0, max_tokens => 8, prompt => $_ }))[1]) } @texts;
+        ($st, $body) = http(POST => '/v1/completions', { temperature => 0, max_tokens => 8, prompt => \@texts });
+        my $c = $J->decode($body);
+        is($st, 200, 'an array of prompts');
+        is_deeply([ map { $_->{index} } @{ $c->{choices} } ], [ 0, 1 ], 'one choice per prompt');
+        is_deeply([ map { $_->{text} } @{ $c->{choices} } ], [ map { $_->{choices}[0]{text} } @alone ], 'each as it is alone');
+        my ($pt, $ct) = (0, 0);
+        for my $a (@alone) { $pt += $a->{usage}{prompt_tokens}; $ct += $a->{usage}{completion_tokens} }
+        is_deeply($c->{usage}, { prompt_tokens => $pt, completion_tokens => $ct, total_tokens => $pt + $ct }, 'the usage of all');
+        my @ids = map { ROCm::Inference::tokenize($lm, $_) } @texts;
+        ($st, $body) = http(POST => '/v1/completions', { temperature => 0, max_tokens => 8, prompt => $ids[0] });
+        is($st, 200, 'token ids as one prompt');
+        is($J->decode($body)->{choices}[0]{text}, $alone[0]{choices}[0]{text}, 'the text of the same tokens');
+        ($st, $body) = http(POST => '/v1/completions', { temperature => 0, max_tokens => 8, prompt => \@ids });
+        is_deeply([ map { $_->{text} } @{ $J->decode($body)->{choices} } ], [ map { $_->{choices}[0]{text} } @alone ],
+                  'arrays of token ids: a choice each');
+        for my $bad ([ 'a', 1 ], [ {} ], [ [] ], [ -1 ], [ 1.5 ], [ 'a', undef ], [ [ 1 ], 2 ], [ map { 'x' } 1 .. 21 ]) {
+            ($st) = http(POST => '/v1/completions', { max_tokens => 1, prompt => $bad });
+            is($st, 400, 'a prompt that is neither texts nor token ids is refused');
+        }
+    } else {
+        ($st) = http(POST => '/v1/completions', { max_tokens => 4, prompt => \@texts });
+        is($st, 400, 'several prompts are refused with --parallel 2');
+    }
+
+    # logprobs (0 to 5): each token's log-probability and its most probable alternatives, in OpenAI's legacy shape. Greedy:
+    # the chosen token is the most probable one. The text is the same as without them.
+    ($st, $body) = http(POST => '/v1/completions', { temperature => 0, max_tokens => 4, logprobs => 2,
+                                                     prompt => 'The capital of France is' });
+    my $lc = $J->decode($body);
+    is($st, 200, 'logprobs');
+    my $lp = $lc->{choices}[0]{logprobs};
+    is_deeply([ sort keys %$lp ], [ qw(text_offset token_logprobs tokens top_logprobs) ], 'the legacy shape');
+    is(scalar @{ $lp->{tokens} }, 4, 'an entry a token');
+    is(join('', @{ $lp->{tokens} }), $lc->{choices}[0]{text}, 'the tokens are the text');
+    my ($off, @want_off) = (0);
+    for my $t (@{ $lp->{tokens} }) { push @want_off, $off; $off += length $t }
+    is_deeply($lp->{text_offset}, \@want_off, 'the character offsets of the tokens');
+    ok(!grep({ $_ > 0 } @{ $lp->{token_logprobs} }) && @{ $lp->{token_logprobs} } == 4, 'log-probabilities');
+    my $greedy = 1;
+    for my $i (0 .. 3) {
+        my $top = $lp->{top_logprobs}[$i];
+        my ($best) = sort { $b <=> $a } values %$top;
+        $greedy = 0 unless @{ [ keys %$top ] } == 2 && abs($best - $lp->{token_logprobs}[$i]) < 1e-3
+                        && exists $top->{ $lp->{tokens}[$i] };
+    }
+    ok($greedy, 'greedy: each token is the most probable alternative, and two are kept');
+    ($st, $body) = http(POST => '/v1/completions', { temperature => 0, max_tokens => 2, logprobs => 0, prompt => 'One, two,' });
+    my $l0 = $J->decode($body)->{choices}[0]{logprobs};
+    is(scalar keys %{ $l0->{top_logprobs}[0] }, 0, 'logprobs 0: no alternatives');
+    ok(defined $l0->{token_logprobs}[0], 'but the token log-probability');
+    ($st, $body) = http(POST => '/v1/completions', { temperature => 0, max_tokens => 4, logprobs => 2, stream => JSON::PP::true,
+                                                     prompt => 'The capital of France is' });
+    my @events = map { /^data: (.*)/ ? $1 : () } split /\n\n/, $body;
+    my @chunks = map { $J->decode($_) } grep { $_ ne '[DONE]' } @events;
+    is_deeply([ map { @{ $_->{choices}[0]{logprobs}{tokens} } } grep { $_->{choices}[0]{logprobs} } @chunks ], $lp->{tokens},
+              'a stream: each chunk carries its token');
+    is_deeply([ map { $_->{choices}[0]{text} } grep { $_->{choices}[0]{logprobs} } @chunks ], $lp->{tokens},
+              'a stream: its text is the tokens');
+    ($st, $body) = http(POST => '/v1/completions', { max_tokens => 1, logprobs => 6, prompt => 'a' });
+    is($st, 400, 'logprobs above 5 are refused');
     my $rhead;
     ($st, $body, $rhead) = http(POST => '/v1/completions', { temperature => 0, max_tokens => 4, stream => JSON::PP::true,
         prompt => 'One, two,', stream_options => { include_usage => JSON::PP::true } });

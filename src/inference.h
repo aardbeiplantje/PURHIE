@@ -257,6 +257,9 @@ typedef struct inference_gen_options {
     int prefill_chunk;                // inference_stream_begin only: prefill the prompt in steps of at most this
                                       // many tokens (0: all at begin), so that other sequences' steps go on
                                       // between them; a step that prefills emits no token (-1, no text)
+    int logprobs;                     // 1: keep the log-probability of each emitted token (inference_last_logprobs,
+                                      // inference_stream_last_logprobs); 0 (the default, and a zeroed struct): none
+    int logprob_top;                  // with logprobs: the most probable alternatives kept as well (0 to 20)
 } inference_gen_options;
 
 // Defaults: sampler_default_params(), max_new_tokens 256, no stop strings, stop at EOG, no callback, prompt
@@ -315,6 +318,22 @@ typedef struct {
     int rc;
 } inference_step_result;
 int inference_stream_step_batch(inference_stream_t* const* streams, int n, inference_step_result* results);
+
+// Log-probabilities (inference_gen_options.logprobs = 1). For each token a generation emits, the log of the model's
+// probability of it: the softmax of the raw logits (no temperature, no penalties: as OpenAI's logprobs), with the
+// logprob_top most probable tokens and their log-probabilities, highest first. inference_last_logprobs reads the
+// last token inference_generate_stream emitted (call it in on_token); inference_stream_last_logprobs the last token
+// of a stream after its step. 0, or < 0 when the last token has none (logprobs off, or no token emitted).
+#define INFERENCE_MAX_LOGPROB_TOP 20
+typedef struct inference_logprobs {
+    int32_t token;                                  // the token
+    float logprob;                                  // its log-probability
+    int n_top;                                      // the alternatives kept (logprob_top, at most 20)
+    int32_t top_ids[INFERENCE_MAX_LOGPROB_TOP];
+    float top_logprobs[INFERENCE_MAX_LOGPROB_TOP];  // highest first
+} inference_logprobs_t;
+int inference_last_logprobs(const inference_model_t* model, inference_logprobs_t* out);
+int inference_stream_last_logprobs(const inference_stream_t* stream, inference_logprobs_t* out);
 
 // Embedding models (EmbeddingGemma, GGUF architecture gemma-embedding). inference_embedding_dim: the embedding's
 // length (0: not an embedding model). inference_embed: the embedding of one input, n tokens as inference_tokenize

@@ -360,6 +360,9 @@ struct inference_model {
     bool ix_select_tail = true;
     float ln_eps = 1e-6f;                               // attention.layer_norm_epsilon: the indexer key's LayerNorm
     int n_mla_layers = 0;                               // MLA layers: latent cache layers (kv_slot)
+    // logprobs (inference_gen_options): the record of the last token inference_generate_stream emitted
+    inference_logprobs_t lp{};
+    bool lp_valid = false;
 };
 
 // A sequence's context while another is current (inference_seq_select swaps it with the model's fields)

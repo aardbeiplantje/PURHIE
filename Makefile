@@ -308,7 +308,7 @@ $(WHISPER_FALLBACK_VERIFY): $(TESTSDIR)/whisper_fallback_verify.cpp $(SRCDIR)/wh
 	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. $(TESTSDIR)/whisper_fallback_verify.cpp $(SRCDIR)/whisper.cpp $(SRCDIR)/audio.cpp $(SRCDIR)/mel.cpp $(SRCDIR)/tokenizer.cpp $(SRCDIR)/quant_types.cpp $(SRCDIR)/gguf_mmap.cpp -lz -o $@
 
 $(IMAGE_VERIFY): $(TESTSDIR)/image_verify.cpp $(SRCDIR)/image.cpp $(SRCDIR)/image.h $(SRCDIR)/vision.cpp $(SRCDIR)/vision.h $(SRCDIR)/quant_types.cpp $(SRCDIR)/gguf_mmap.cpp $(SRCDIR)/third_party/stb_image.h
-	$(CLANG) $(CXXFLAGS) -fopenmp -I. $(TESTSDIR)/image_verify.cpp $(SRCDIR)/image.cpp $(SRCDIR)/vision.cpp $(SRCDIR)/quant_types.cpp $(SRCDIR)/gguf_mmap.cpp -o $@
+	$(CLANG) $(CXXFLAGS) -fopenmp -I. $(TESTSDIR)/image_verify.cpp $(SRCDIR)/image.cpp $(SRCDIR)/vision.cpp $(SRCDIR)/quant_types.cpp $(SRCDIR)/gguf_mmap.cpp -ljpeg -o $@
 
 $(MM_VERIFY): $(TESTSDIR)/mm_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -fopenmp -I. $(TESTSDIR)/mm_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -fopenmp -o $@
@@ -364,6 +364,11 @@ $(INFERENCE_SO_1): $(INFERENCE_LIB) $(QWEN_MODEL_LIB) $(SRCDIR)/libinference.map
 $(INFERENCE_SO): $(INFERENCE_SO_1)
 	ln -sf libinference.so.1.0 $@
 	ln -sf libinference.so.1 $(BUILDDIR)/libinference.so
+
+# log-probabilities of the emitted tokens, against the reference of each position (run logprobs_verify <model>)
+LOGPROBS_VERIFY = $(BINDIR)/logprobs_verify
+$(LOGPROBS_VERIFY): $(TESTSDIR)/logprobs_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
+	$(CLANG) $(CXXFLAGS) -I. $< -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
 # KV block store across processes (run tests/store_verify.sh <model>)
 STORE_VERIFY = $(BINDIR)/store_verify

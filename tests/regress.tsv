@@ -10,6 +10,7 @@ quick	test	capi_smoke	/models/Qwen3-0.6B-Q8_0.gguf	capi_smoke	-	-
 quick	test	kv_cache	-	kv_verify	-	-
 quick	test	generate_qwen3_06b	/models/Qwen3-0.6B-Q8_0.gguf	generate_verify	-	-
 quick	test	events_qwen3_06b	/models/Qwen3-0.6B-Q8_0.gguf	events_test	-	-
+quick	test	logprobs_qwen3_06b	/models/Qwen3-0.6B-Q8_0.gguf	logprobs_verify	-	-
 quick	test	seq_qwen3_06b	/models/Qwen3-0.6B-Q8_0.gguf	seq_verify	-	-
 quick	test	seq_qwen35_4b	/models/Qwen3.5-4B-ROCMFP4.gguf	seq_verify	-	-
 quick	sh	store_qwen3_06b	/models/Qwen3-0.6B-Q8_0.gguf	store_verify.sh	-	-

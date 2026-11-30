@@ -645,6 +645,9 @@ sub step {
 sub tokens { ROCm::Inference::_stream_tokens($_[0]{p}) }
 sub seq    { ROCm::Inference::_stream_seq($_[0]{p}) }
 
+# the last token's log-probabilities after a step (with the logprobs option): { token, logprob, top => [[id, logprob]...] }
+sub last_logprobs { ROCm::Inference::_stream_last_logprobs($_[0]{p}) }
+
 sub free {
     my ($s) = @_;
     ROCm::Inference::_stream_free($s->{p}) if $s->{p};
@@ -1365,7 +1368,10 @@ Continues the current sequence with the prompt tokens and generates. Returns C<(
 Options: C<max_new_tokens> (256), C<temperature> (0.8; 0 = greedy), C<top_k>, C<top_p>, C<min_p>,
 C<repeat_penalty>, C<presence_penalty> (subtracted from the logits of the last C<repeat_last_n> tokens), C<repeat_last_n>, C<seed>, C<stop> (array ref of strings), C<ignore_eog>,
 C<reuse_prefix> (the prompt is the whole sequence; the shared prefix is reused), C<checkpoint_tail>, and
-C<on_token> (called with the token id and the text that is ready; return true to stop).
+C<on_token> (called with the token id and the text that is ready; return true to stop), and C<logprobs> (true: each
+emitted token's log-probability is kept; read it in C<on_token> with C<last_logprobs($m)>: the log of the raw
+softmax, as OpenAI's logprobs) with C<logprob_top> (0 to 20: the most probable alternatives kept as well, highest
+first; C<last_logprobs> gives C<{ token, logprob, top =E<gt> [[id, logprob], ...] }>, or undef).
 
 =item store_open($m, $dir [, $snapshot_every = 4]) / store_close($m)
 

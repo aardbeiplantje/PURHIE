@@ -137,6 +137,13 @@ static const char** gen_options(pTHX_ HV* o, inference_gen_options* g, const cha
     if ((v = opt(aTHX_ o, "reuse_prefix"))) g->reuse_prefix = SvTRUE(v) ? 1 : 0;
     if ((v = opt(aTHX_ o, "checkpoint_tail"))) g->checkpoint_tail = (int)SvIV(v);
     if ((v = opt(aTHX_ o, "prefill_chunk"))) g->prefill_chunk = (int)SvIV(v);
+    if ((v = opt(aTHX_ o, "logprobs"))) g->logprobs = SvTRUE(v) ? 1 : 0;
+    if ((v = opt(aTHX_ o, "logprob_top"))) {
+        const IV k = SvIV(v);
+        if (k < 0 || k > INFERENCE_MAX_LOGPROB_TOP)
+            croak("ROCm::Inference::%s: logprob_top: 0 to %d, not %ld", who, INFERENCE_MAX_LOGPROB_TOP, (long)k);
+        g->logprob_top = (int)k;
+    }
     const char** stops = NULL;
     if ((v = opt(aTHX_ o, "stop"))) {
         if (!SvROK(v) || SvTYPE(SvRV(v)) != SVt_PVAV) croak("ROCm::Inference::%s: stop must be an array reference", who);
@@ -151,6 +158,22 @@ static const char** gen_options(pTHX_ HV* o, inference_gen_options* g, const cha
         g->n_stop_strings = (int)ns;
     }
     return stops;
+}
+
+/* A token's log-probabilities for Perl: { token => id, logprob => x, top => [[id, logprob], ...] } */
+static SV* logprobs_sv(pTHX_ const inference_logprobs_t* lp) {
+    HV* hv = newHV();
+    (void)hv_stores(hv, "token", newSViv(lp->token));
+    (void)hv_stores(hv, "logprob", newSVnv(lp->logprob));
+    AV* top = newAV();
+    for (int i = 0; i < lp->n_top; ++i) {
+        AV* pair = newAV();
+        av_push(pair, newSViv(lp->top_ids[i]));
+        av_push(pair, newSVnv(lp->top_logprobs[i]));
+        av_push(top, newRV_noinc((SV*)pair));
+    }
+    (void)hv_stores(hv, "top", newRV_noinc((SV*)top));
+    return newRV_noinc((SV*)hv);
 }
 
 /* Engine events (inference_set_event_cb): the sub gets (event name, { seq, n0, n1, ms }). On prefill_progress a true
@@ -1083,6 +1106,26 @@ _stream_free(p)
     UV p
   CODE:
     inference_stream_free(INT2PTR(inference_stream_t*, p));
+
+SV*
+last_logprobs(h)
+    SV* h
+  CODE:
+    /* the record of the last token generate emitted (with logprobs on; call it in on_token), or undef */
+    inference_logprobs_t lp;
+    RETVAL = inference_last_logprobs(handle_ptr(aTHX_ h, 0), &lp) == 0 ? logprobs_sv(aTHX_ &lp) : newSV(0);
+  OUTPUT:
+    RETVAL
+
+SV*
+_stream_last_logprobs(p)
+    UV p
+  CODE:
+    /* the record of the stream's last token after its step (with logprobs on), or undef */
+    inference_logprobs_t lp;
+    RETVAL = inference_stream_last_logprobs(INT2PTR(inference_stream_t*, p), &lp) == 0 ? logprobs_sv(aTHX_ &lp) : newSV(0);
+  OUTPUT:
+    RETVAL
 
 void
 last_prompt_stats(h)
