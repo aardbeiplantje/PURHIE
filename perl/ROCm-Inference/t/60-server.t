@@ -74,6 +74,12 @@ is($ver->{object}, 'version', 'the version object');
 is($ver->{api}, 1, 'the API version');
 is(ref $ver->{build}, 'HASH', 'the build');
 ok((grep { $_ eq 'chat' } @{ $ver->{kinds} }), 'the kinds of model: chat');
+my ($mst, $mtxt) = http(GET => '/metrics');
+is($mst, 200, 'GET /metrics');
+like($mtxt, qr/^# TYPE inference_requests_total counter$/m, 'the counters in Prometheus text');
+my ($sst, $sbody) = http(GET => '/v1/status');
+is($sst, 200, 'GET /v1/status');
+is($J->decode($sbody)->{object}, 'status', 'the status object');
 ok($ver->{features}{logprobs} && $ver->{features}{raw_completions}, 'the features of this build');
 
 my %q = (temperature => 0, chat_template_kwargs => { enable_thinking => JSON::PP::false });
@@ -92,6 +98,8 @@ ok($r->{usage}{prompt_tokens} > 0 && $r->{usage}{completion_tokens} > 0, 'usage'
     is($c->{object}, 'text_completion', 'a text completion');
     like($c->{choices}[0]{text}, qr/Paris/, 'the text continues the prompt');
     is($c->{usage}{completion_tokens}, 8, 'its usage');
+    ok($c->{timings} && $c->{timings}{predicted_n} == 8 && $c->{timings}{prompt_n} == $c->{usage}{prompt_tokens}
+       && $c->{timings}{ttft_ms} > 0, 'its timings: the prompt, the reply, the first token');
     is($c->{choices}[0]{finish_reason}, 'length', 'its finish_reason');
     # the prompt as an array: a choice per text (each as it is alone), the usage of all; token ids as one prompt, and arrays
     # of them. With --parallel 2 a request is one prompt. Other arrays are refused.

@@ -386,6 +386,15 @@ date, the submodules), `kinds` (the kinds served), `features` (raw completions, 
 (the jobs' cache size). Both are under `/rocm/`, so they have the same gate. The limits are the constants at the top of
 `bin/rocm-inference-server` that the requests are checked against. `t/60-server.t` checks both.
 
+**Live numbers.** A completion's `timings` (in ms: `prompt_n`, `prompt_reused`, `prompt_prefilled`, `prompt_ms`,
+`prompt_per_second`, `predicted_n`, `predicted_ms`, `predicted_per_second`, `ttft_ms`, `total_ms`) comes with the reply, and
+in the usage chunk of a stream. `return_progress: true` in a stream asks for `prompt_progress` chunks (`processed`, `total`,
+`time_ms`) while the prompt is prefilled; without it the stream gets the SSE comment `: prefill N%`, which clients ignore.
+`GET /metrics` is Prometheus text: the completed requests, the requests running, the models loaded, the GPU's GTT and VRAM
+and busy percent (sysfs, amdgpu), the process's resident memory. `GET /v1/status` is what runs now: each model, its request's
+phase and prefill progress, the GPU and the process. On the serial path (`--parallel 1`) a generation blocks the server, so
+these are answered after it; with `--parallel 2` or more they are answered during it.
+
 ## 12. Image to 3D (TRELLIS.2)
 
 `src/trellis_image_to_3d.{h,cpp}` runs the whole pipeline on the device; `src/trellis2_api.h` is its C interface (one job at

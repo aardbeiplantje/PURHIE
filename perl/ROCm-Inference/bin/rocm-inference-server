@@ -941,6 +941,8 @@ sub build_info {
 # GET /v1/version: what this server is and what it can do, for a client to check before it relies on something. The build,
 # the API version, the kinds of model it serves (each one's limits are in GET /v1/models), the features of this build, and
 # the server's own settings that change what it does. It is under the same prefix as GET /v1/models, so the same gate applies.
+route::get '/metrics' => sub { [ 200, [ 'Content-Type' => 'text/plain; version=0.0.4; charset=utf-8' ], metrics_text() ] };
+route::get '/v1/status' => sub { status_view() };
 route::get '/v1/version' => sub {
     my %kinds = map { $_->{kind} => 1 } _listed_models();
     {
@@ -1212,10 +1214,142 @@ sub start_line {
 
 # a line when a chat request is done: its prompt (reused from the cache / prefilled now), pp/s (the prefill's rate),
 # tg/s over the whole reply and, when the reply has a thinking section, for the thinking and for the answer
+# ---- Timings and the server's numbers: a reply's "timings" (in milliseconds and tokens, as the log's done line has them),
+# GET /metrics (Prometheus text: the counters of the completed requests, the gauges now) and GET /v1/status (what runs now).
+my %STAT;  # requests, prompt, completion, prefilled and reused tokens; ttft_sum (seconds) and ttft_count
+sub timing_ms { my ($x) = @_; return defined $x ? 0 + sprintf('%.2f', $x) : undef }
+sub timings_of {
+    my ($q, $usage, $prefill) = @_;
+    my $now = Time::HiRes::time();
+    my ($reused, $prefilled) = $prefill ? map { m/\A\d+\z/ ? $_ : 0 } @$prefill : (0, 0);
+    my $out = $usage->{completion_tokens} // 0;
+    my $pms = $q->{prefill_ms};
+    my $decode = $q->{first_at} ? 1000 * ($now - $q->{first_at}) : undef;
+    my %t = (
+        prompt_n             => $usage->{prompt_tokens} // 0,
+        prompt_reused        => $reused,
+        prompt_prefilled     => $prefilled,
+        prompt_ms            => timing_ms($pms),
+        prompt_per_second    => ($pms && $pms > 0 && $q->{prefill_n}) ? timing_ms(1000 * $q->{prefill_n} / $pms) : undef,
+        predicted_n          => $out,
+        predicted_ms         => timing_ms($decode),
+        predicted_per_second => ($decode && $decode > 0 && $out > 1) ? timing_ms(1000 * $out / $decode) : undef,
+        ttft_ms              => timing_ms($q->{ttft}),
+        total_ms             => timing_ms(1000 * ($now - ($q->{t0} // $now))),
+    );
+    $t{queued_ms} = timing_ms($q->{queued_ms}) if defined $q->{queued_ms};
+    return \%t;
+}
+# a request that completed: the counters add it up (done_line calls it)
+sub stats_done {
+    my ($q, $usage, $prefill) = @_;
+    $STAT{requests}++;
+    $STAT{prompt} += $usage->{prompt_tokens} // 0;
+    $STAT{completion} += $usage->{completion_tokens} // 0;
+    my ($reused, $prefilled) = $prefill ? @$prefill : (0, 0);
+    $STAT{reused} += $reused if $reused =~ m/\A\d+\z/;
+    $STAT{prefilled} += $prefilled if $prefilled =~ m/\A\d+\z/;
+    if (defined $q->{ttft}) { $STAT{ttft_sum} += $q->{ttft} / 1000; $STAT{ttft_count}++ }
+    return;
+}
+# return_progress: the prefill's progress as a JSON chunk of the stream, each time the engine has prefilled a step. The chunk
+# has no choices (as the usage chunk has none). Off by default: a client that parses every chunk would see it, so it is asked
+# for; without it the stream gets the SSE comment ": prefill N%" that clients ignore
+sub progress_frame {
+    my ($p, $id, $name, $object) = @_;
+    return undef unless $p->{return_progress};
+    return sub {
+        my ($done, $total, $ms) = @_;
+        return sse({ id => $id, object => $object, created => time, model => $name, choices => [],
+                     prompt_progress => { total => $total, processed => $done, time_ms => timing_ms($ms) // 0 } });
+    };
+}
+sub read_file { my ($f) = @_; open(my $fh, '<', $f) or return undef; my $v = <$fh>; close $fh; return undef unless defined $v; $v =~ s/\s+\z//; return $v }
+# the GPU's memory and busy figures, from the amdgpu driver's files (the first card that has them; on this UMA machine the
+# GTT is the memory the GPU works in). Empty where there is no such card.
+sub gpu_stats {
+    for my $dev (sort glob('/sys/class/drm/card*/device')) {
+        my %g;
+        for my $pair ([mem_info_gtt_used => 'gtt_used_bytes'], [mem_info_gtt_total => 'gtt_total_bytes'],
+                      [mem_info_vram_used => 'vram_used_bytes'], [mem_info_vram_total => 'vram_total_bytes'],
+                      [gpu_busy_percent => 'busy_percent']) {
+            my $v = read_file("$dev/$pair->[0]");
+            $g{$pair->[1]} = 0 + $v if defined $v && $v =~ m/\A\d+\z/;
+        }
+        return \%g if %g;
+    }
+    return {};
+}
+# the server process's resident memory, in bytes
+sub process_rss {
+    open(my $fh, '<', '/proc/self/status') or return undef;
+    my ($kb) = map { m/^VmRSS:\s+(\d+)/ ? $1 : () } <$fh>;
+    close $fh;
+    return defined $kb ? 1024 * $kb : undef;
+}
+# GET /metrics: the counters and gauges in Prometheus' text format (a scrape every few seconds costs little)
+sub metrics_text {
+    my $out = '';
+    my $metric = sub {
+        my ($name, $type, $help, @samples) = @_;
+        $out .= "# HELP $name $help\n# TYPE $name $type\n";
+        $out .= "$name$_->[0] $_->[1]\n" for @samples;
+    };
+    my @recs = (values %M, values %AUX);
+    my $g = gpu_stats();
+    $metric->('inference_requests_total', 'counter', 'requests that completed', ['', $STAT{requests} // 0]);
+    $metric->('inference_prompt_tokens_total', 'counter', 'prompt tokens of the completed requests', ['', $STAT{prompt} // 0]);
+    $metric->('inference_completion_tokens_total', 'counter', 'tokens generated by the completed requests', ['', $STAT{completion} // 0]);
+    $metric->('inference_prefill_tokens_total', 'counter', 'prompt tokens prefilled (not reused from the cache)', ['', $STAT{prefilled} // 0]);
+    $metric->('inference_reused_tokens_total', 'counter', 'prompt tokens reused from the cache', ['', $STAT{reused} // 0]);
+    $metric->('inference_ttft_seconds', 'summary', 'time to the first token', ['_sum', $STAT{ttft_sum} // 0], ['_count', $STAT{ttft_count} // 0]);
+    $metric->('inference_models_loaded', 'gauge', 'models loaded now', ['', scalar(grep { $_->{m} } @recs)]);
+    $metric->('inference_requests_running', 'gauge', 'requests running now', ['', scalar(grep { running_q($_) } @recs)]);
+    my @gpu = ([gtt_used_bytes => 'inference_gpu_gtt_used_bytes', 'GPU GTT memory in use'],
+               [gtt_total_bytes => 'inference_gpu_gtt_total_bytes', 'GPU GTT memory available'],
+               [vram_used_bytes => 'inference_gpu_vram_used_bytes', 'GPU VRAM in use'],
+               [vram_total_bytes => 'inference_gpu_vram_total_bytes', 'GPU VRAM size'],
+               [busy_percent => 'inference_gpu_busy_percent', 'GPU busy, percent']);
+    for my $x (@gpu) {
+        $metric->($x->[1], 'gauge', $x->[2], ['', $g->{$x->[0]}]) if defined $g->{$x->[0]};
+    }
+    my $rss = process_rss();
+    $metric->('inference_process_resident_bytes', 'gauge', 'resident memory of the server process', ['', $rss]) if defined $rss;
+    return $out;
+}
+# GET /v1/status: what the server does now: each model, whether it is loaded and busy, and the request it runs (its phase:
+# the prompt's prefill with its progress, then the reply, from its first token); the GPU; the process's memory
+sub request_view {
+    my ($q) = @_;
+    my $now = Time::HiRes::time();
+    my %v = (id => $q->{req}, elapsed_ms => timing_ms(1000 * ($now - ($q->{t0} // $now))));
+    if ($q->{first_at}) { $v{phase} = 'decode'; $v{ttft_ms} = timing_ms($q->{ttft}) }
+    else { $v{phase} = 'prefill'; $v{prefill} = { processed => $q->{prefill_at} // 0, total => $q->{prefill_total} // 0 } }
+    return \%v;
+}
+# the request a model runs now: the serial path's (its turn, while it runs) or a --parallel job's of the model
+sub running_q {
+    my ($r) = @_;
+    return $r->{cur} if $r->{busy} && $r->{cur};
+    my ($slot) = grep { $_->{job} && $_->{job}{q} } @{ $r->{pool} // [] };
+    return $slot ? $slot->{job}{q} : undef;
+}
+sub status_view {
+    my @models;
+    for my $r (sort { $a->{id} cmp $b->{id} } (values %M, values %AUX)) {
+        my $q = running_q($r);
+        push @models, { id => $r->{id}, loaded => $r->{m} ? JSON::PP::true : JSON::PP::false,
+                        busy => $q ? JSON::PP::true : JSON::PP::false,
+                        ($q ? (request => request_view($q)) : ()) };
+    }
+    return { object => 'status', models => \@models, device => gpu_stats(), process => { resident_bytes => process_rss() } };
+}
+
 sub done_line {
     my ($q, $usage, $prefill, $finish) = @_;
     my $now = Time::HiRes::time();
     my $secs = $now - $q->{t0};
+    stats_done($q, $usage, $prefill);
     my ($reused, $prefilled) = $prefill ? @$prefill : ('-', '-');
     my $out = $usage->{completion_tokens};
     my $rate = sub { my ($n, $t) = @_; $n > 1 && $t > 0 ? sprintf('%.1f', $n / $t) : '-' };
@@ -1280,14 +1414,18 @@ sub on_event {
     # prefill, its progress over the whole prompt)
     if ($ev eq 'prefill_progress') {
         $q->{prefill_at} = $n0;  # (where a cancel finds it)
+        $q->{prefill_total} = $n1;
         $LOG->progress($q->{req} // $r->{id}, $n0, $n1, %f);
         # the client is asked whether it is still there: an SSE comment (clients ignore it) also keeps a proxy from timing
         # out. A failed write means it has gone: the prefill is cancelled (a true return from here). A plain JSON reply
         # has nothing to write: the socket tells (client_gone; nginx closes its upstream when its client leaves)
         # (a --parallel job: Web::Route's on_close cancels it, between its chunks)
         my $w = $q->{write};
-        my $gone = $w ? !$w->(sprintf(": prefill %d%%\n\n", $n1 ? 100 * $n0 / $n1 : 100))
-                      : !$q->{chunked} && $q->{client_gone} && $q->{client_gone}->();
+        my $frame = $q->{progress_frame};
+        my $text = $frame ? $frame->($n0, $n1, $ms) : sprintf(": prefill %d%%\n\n", $n1 ? 100 * $n0 / $n1 : 100);
+        my $gone = $w ? !$w->($text)
+                 : $frame && $q->{progress_out} ? !$q->{progress_out}->($text)
+                 : !$q->{chunked} && $q->{client_gone} && $q->{client_gone}->();
         if ($gone) {
             $LOG->warn_(%f, msg => sprintf('client gone during the prefill, after %d of %d tok: cancelled', $n0, $n1));
             $LOG->progress_end($q->{req}) if $q->{req};
@@ -2358,7 +2496,7 @@ route::post '/v1/chat/completions' => sub {
         $out{tool_calls} = tool_calls($msg) if $msg->{tool_calls};
         return { id => $id, object => 'chat.completion', created => time, model => $name,
                  choices => [ { index => 0, message => \%out, finish_reason => finish_reason($why, $msg) } ],
-                 usage => $usage->() };
+                 usage => $usage->(), timings => timings_of($q, $usage->(), $prefill) };
     }
 
     my $include_usage = ref $p->{stream_options} eq 'HASH' && $p->{stream_options}{include_usage};
@@ -2367,6 +2505,7 @@ route::post '/v1/chat/completions' => sub {
         local $r->{busy} = 1;
         local $r->{cur} = $q;
         $q->{write} = $write;  # the event handler's liveness check (a keep-alive write)
+        $q->{progress_frame} = progress_frame($p, $id, $name, 'chat.completion.chunk');
         my $chunk = sub {
             my ($delta, $finish) = @_;
             $q->{last_write} = Time::HiRes::time();
@@ -2408,7 +2547,7 @@ route::post '/v1/chat/completions' => sub {
         }
         $chunk->({}, finish_reason($why, $msg)) or return;
         $write->(sse({ id => $id, object => 'chat.completion.chunk', created => time, model => $name, choices => [],
-                       usage => $usage->() })) or return if $include_usage;
+                       usage => $usage->(), timings => timings_of($q, $usage->(), $prefill) })) or return if $include_usage;
         $write->(sse('[DONE]'));
     });
 };
@@ -2577,9 +2716,9 @@ route::post '/v1/completions' => sub {
             push @choices, { index => $i, text => $text, logprobs => $acc ? $acc->{obj} : undef,
                              finish_reason => finish_reason($why, {}) };
         }
-        done_line($q, $usage->(), undef, finish_reason($why, {}));
+        done_line($q, $usage->(), [ last_prompt_stats($m) ], finish_reason($why, {}));
         return { id => $id, object => 'text_completion', created => time, model => $name, choices => \@choices,
-                 usage => $usage->() };
+                 usage => $usage->(), timings => timings_of($q, $usage->(), [ last_prompt_stats($m) ]) };
     }
 
     return stream(200, [ 'Content-Type' => 'text/event-stream' ], sub {
@@ -2587,6 +2726,7 @@ route::post '/v1/completions' => sub {
         local $r->{busy} = 1;
         local $r->{cur} = $q;
         $q->{write} = $write;
+        $q->{progress_frame} = progress_frame($p, $id, $name, 'text_completion');
         my $why;
         for my $i (0 .. $#$prompts) {
             ($why) = $generate_one->($i, $prompts->[$i], $write);
@@ -2600,9 +2740,9 @@ route::post '/v1/completions' => sub {
                            choices => [ { index => $i, text => '', logprobs => undef, finish_reason => finish_reason($why, {}) } ] }))
                 or return;
         }
-        done_line($q, $usage->(), undef, finish_reason($why, {}));
+        done_line($q, $usage->(), [ last_prompt_stats($m) ], finish_reason($why, {}));
         $write->(sse({ id => $id, object => 'text_completion', created => time, model => $name, choices => [],
-                       usage => $usage->() })) or return if $include_usage;
+                       usage => $usage->(), timings => timings_of($q, $usage->(), [ last_prompt_stats($m) ]) })) or return if $include_usage;
         $write->(sse('[DONE]'));
     });
 };
@@ -2629,6 +2769,10 @@ sub start_job {
     } else {
         @$job{qw(raw prompt)} = (1, $what{prompt});
         $job->{lp} = lp_new() if defined $what{logprobs};
+    }
+    if (my $frame = progress_frame($p, $id, $r->{id}, $what{messages} ? 'chat.completion.chunk' : 'text_completion')) {
+        $q->{progress_frame} = $frame;
+        $q->{progress_out} = sub { push @{ $job->{out} }, $_[0]; 1 } if $job->{stream};
     }
     push @{ $r->{queue} }, $job;
     if ($job->{stream} && !$job->{raw}) {
@@ -2764,12 +2908,12 @@ sub job_output {
         }
         push @{ $job->{out} }, chunk($job, {}, finish_reason($why, $msg));
         push @{ $job->{out} }, sse({ id => $job->{id}, object => $job->{raw} ? 'text_completion' : 'chat.completion.chunk',
-                                     created => time, model => $job->{r}{id}, choices => [], usage => \%usage })
+                                     created => time, model => $job->{r}{id}, choices => [], usage => \%usage, timings => timings_of($job->{q} // {}, \%usage, $job->{prefill}) })
             if $job->{usage_chunk};
         push @{ $job->{out} }, sse('[DONE]');
     } elsif ($job->{raw}) {
         push @{ $job->{out} }, $J->encode({ id => $job->{id}, object => 'text_completion', created => time,
-            model => $job->{r}{id}, usage => \%usage,
+            model => $job->{r}{id}, usage => \%usage, timings => timings_of($job->{q} // {}, \%usage, $job->{prefill}),
             choices => [ { index => 0, text => $content, logprobs => $job->{lp} ? $job->{lp}{obj} : undef,
                            finish_reason => finish_reason($why, $msg) } ] });
     } else {
@@ -2778,7 +2922,7 @@ sub job_output {
         $out{tool_calls} = tool_calls($msg) if $msg->{tool_calls};
         push @{ $job->{out} }, $J->encode({ id => $job->{id}, object => 'chat.completion', created => time,
             model => $job->{r}{id}, choices => [ { index => 0, message => \%out, finish_reason => finish_reason($why, $msg) } ],
-            usage => \%usage });
+            usage => \%usage, timings => timings_of($job->{q} // {}, \%usage, $job->{prefill}) });
     }
     $job->{done} = 1;
 }
