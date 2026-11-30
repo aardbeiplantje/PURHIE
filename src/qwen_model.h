@@ -114,6 +114,22 @@ void* qwen_model_state_slot_memory(qwen_model_t* model, int slot, size_t* bytes)
 // Wait for the model's queued GPU work. Returns 0, -1 on error.
 int qwen_model_sync(qwen_model_t* model);
 
+// GLM-5.3 (glm5-next). Its state is not the recurrent state above: on the CPU pass (INFERENCE_CPU_ONLY, glm5_ref.h)
+// the CPU keeps it. The block store saves it as the KDA state (qwen_model_glm_kda_bytes: each KDA layer's conv
+// windows, then its matrices, floats) and, per block of n positions, the MLA rows of those positions
+// (qwen_model_glm_rows_bytes(n); n a multiple of the indexer's pool size). A restore: begin, the rows of each block
+// from position 0 (add_rows, in order), then the KDA state at the end with the tokens that lead to it
+// (restore_kda). Each returns 0, or -1 (a size, a position or a state that does not match).
+int qwen_model_glm5(const qwen_model_t* model);      // 1: the GLM-5.3 model (either pass)
+int qwen_model_glm5_cpu(const qwen_model_t* model);  // 1: the GLM-5.3 CPU pass
+size_t qwen_model_glm_kda_bytes(const qwen_model_t* model);
+size_t qwen_model_glm_rows_bytes(const qwen_model_t* model, int n);
+int qwen_model_glm_pack_kda(qwen_model_t* model, void* buf, size_t bytes);
+int qwen_model_glm_pack_rows(qwen_model_t* model, int p0, int n, void* buf, size_t bytes);
+int qwen_model_glm_begin(qwen_model_t* model);
+int qwen_model_glm_add_rows(qwen_model_t* model, int p0, int n, const void* buf, size_t bytes);
+int qwen_model_glm_restore_kda(qwen_model_t* model, const int* tokens, int n, const void* buf, size_t bytes);
+
 // Opt-in int8 (Q8_0) copy of a float LM head (F32 / F16 / BF16; the 35B's 1 GB BF16 one): built on the GPU on
 // first use, about half the bytes per token; logits differ slightly from the float head's. enable = 0
 // returns to the original head. Returns 0, 1 if the head is already quantized (nothing to do), -1 on error.

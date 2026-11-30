@@ -2788,7 +2788,10 @@ loses a held one: a resume then starts from the deepest spaced snapshot.
 
 The spacing of the other snapshots, in blocks (default 4; 0: prompt ends only): every N-th block over the first 16 x N,
 then half as dense with each doubling of the depth. A prompt that leaves a stored conversation resumes from the
-deepest one before that point.
+deepest one before that point. GLM-5.3 on the CPU (INFERENCE_CPU_ONLY=1) snapshots its KDA state (about 130 MB each)
+and writes each block's MLA rows; there N must be at least 1, its snapshots are written at each prompt's end (not
+held: C<--store-snapshots> does not apply to it), and 2 gives a snapshot every 512 tokens. A GLM-5.3 on the GPU keeps no
+snapshots, so opening a store for it fails.
 
 =item --max_tokens N
 

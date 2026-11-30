@@ -2843,6 +2843,167 @@ void* qwen_model_state_slot_memory(qwen_model_t* model, int slot, size_t* bytes)
 
 int qwen_model_sync(qwen_model_t* model) { return model && model->sync() ? 0 : -1; }
 
+// ---- GLM-5.3 on the CPU pass: its state for the block store (qwen_model.h)
+static bool glm_on_cpu(const qwen_model_t* model) { return model && model->eng->glm5 && model->eng->cpu_only; }
+
+// The CPU pass's reference state (created on first use, as forward_glm5_cpu creates it)
+static Glm5Ref* glm_pass_ref(qwen_model_t* model) {
+    if (!model->cpu_ref) {
+        model->cpu_ref = new Glm5Ref(model->eng);
+        model->cpu_ref->fast = true;
+    }
+    return model->cpu_ref;
+}
+
+// Floats of the KDA state: per KDA layer the three conv windows [(d_conv - 1) x d_inner] and S [H][hd][hd]
+static size_t glm_kda_floats(const inference_model* e) {
+    const size_t DI = (size_t)e->n_head * e->kda_head_dim, HD = e->kda_head_dim, H = e->n_head, NC = e->ssm_d_conv - 1;
+    size_t layers = 0;
+    for (int l = 0; l < e->n_layer; ++l) layers += e->layers[l].kind == LAYER_KDA;
+    return layers * (3 * NC * DI + H * HD * HD);
+}
+
+// Floats of the rows of n positions: per MLA layer its latents, and for an indexer layer its keys and gates and its pools
+static size_t glm_rows_floats(const inference_model* e, size_t n) {
+    const size_t KL = e->kv_lora, ID = e->ix_dim, KP = e->ix_kpool;
+    size_t f = 0;
+    for (int l = 0; l < e->n_layer; ++l)
+        if (e->layers[l].kind == LAYER_MLA_DSA) f += n * KL + (e->layers[l].ix_full ? 2 * n * ID + n / KP * ID : 0);
+    return f;
+}
+
+// A range of positions that starts and ends on a pool boundary (the pools are whole in it)
+static bool glm_rows_ok(const inference_model* e, int p0, int n) {
+    return n > 0 && p0 >= 0 && n % e->ix_kpool == 0 && p0 % e->ix_kpool == 0;
+}
+
+// count floats of v from a (copied to out, which advances; left: the bytes the caller still has)
+static bool glm_take(const std::vector<float>& v, size_t a, size_t count, float*& out, size_t& left) {
+    if (a + count > v.size() || count * sizeof(float) > left) return false;
+    memcpy(out, v.data() + a, count * sizeof(float));
+    out += count;
+    left -= count * sizeof(float);
+    return true;
+}
+
+// count floats from in (which advances) appended to v, which must hold exactly a floats before them
+static bool glm_put(std::vector<float>& v, size_t a, size_t count, const float*& in, size_t& left) {
+    if (v.size() != a || count * sizeof(float) > left) return false;
+    v.insert(v.end(), in, in + count);
+    in += count;
+    left -= count * sizeof(float);
+    return true;
+}
+
+// The whole of v from in (which advances): the size is v's, so a state of another model is refused
+static bool glm_load(std::vector<float>& v, const float*& in, size_t& left) {
+    if (v.size() * sizeof(float) > left) return false;
+    memcpy(v.data(), in, v.size() * sizeof(float));
+    in += v.size();
+    left -= v.size() * sizeof(float);
+    return true;
+}
+
+int qwen_model_glm5(const qwen_model_t* model) { return model && model->eng->glm5 ? 1 : 0; }
+
+int qwen_model_glm5_cpu(const qwen_model_t* model) { return glm_on_cpu(model) ? 1 : 0; }
+
+size_t qwen_model_glm_kda_bytes(const qwen_model_t* model) {
+    return glm_on_cpu(model) ? sizeof(float) * glm_kda_floats(model->eng) : 0;
+}
+
+size_t qwen_model_glm_rows_bytes(const qwen_model_t* model, int n) {
+    if (!glm_on_cpu(model) || !glm_rows_ok(model->eng, 0, n)) return 0;
+    return sizeof(float) * glm_rows_floats(model->eng, (size_t)n);
+}
+
+int qwen_model_glm_begin(qwen_model_t* model) {
+    if (!glm_on_cpu(model)) return -1;
+    glm_pass_ref(model)->reset();
+    model->cpu_hist.clear();
+    return 0;
+}
+
+int qwen_model_glm_pack_kda(qwen_model_t* model, void* buf, size_t bytes) {
+    if (!glm_on_cpu(model) || !buf || bytes != qwen_model_glm_kda_bytes(model)) return -1;
+    const inference_model* e = model->eng;
+    Glm5Ref* r = glm_pass_ref(model);
+    float* out = (float*)buf;
+    size_t left = bytes;
+    for (int l = 0; l < e->n_layer; ++l) {
+        if (e->layers[l].kind != LAYER_KDA) continue;
+        const Glm5Ref::LayerState& s = r->st[(size_t)l];
+        if (!glm_take(s.conv[0], 0, s.conv[0].size(), out, left) || !glm_take(s.conv[1], 0, s.conv[1].size(), out, left) ||
+            !glm_take(s.conv[2], 0, s.conv[2].size(), out, left) || !glm_take(s.S, 0, s.S.size(), out, left))
+            return -1;
+    }
+    return left == 0 ? 0 : -1;
+}
+
+int qwen_model_glm_pack_rows(qwen_model_t* model, int p0, int n, void* buf, size_t bytes) {
+    if (!glm_on_cpu(model) || !buf || !glm_rows_ok(model->eng, p0, n) || bytes != qwen_model_glm_rows_bytes(model, n) ||
+        (size_t)(p0 + n) > model->cpu_hist.size())  // (the positions are computed: the CPU pass has run them)
+        return -1;
+    const inference_model* e = model->eng;
+    const size_t KL = e->kv_lora, ID = e->ix_dim, KP = e->ix_kpool, a = (size_t)p0, c = (size_t)n;
+    Glm5Ref* r = glm_pass_ref(model);
+    float* out = (float*)buf;
+    size_t left = bytes;
+    for (int l = 0; l < e->n_layer; ++l) {
+        if (e->layers[l].kind != LAYER_MLA_DSA) continue;
+        const Glm5Ref::LayerState& s = r->st[(size_t)l];
+        if (!glm_take(s.latent, a * KL, c * KL, out, left)) return -1;
+        if (e->layers[l].ix_full && (!glm_take(s.ik, a * ID, c * ID, out, left) || !glm_take(s.ig, a * ID, c * ID, out, left) ||
+                                     !glm_take(s.pooled, a / KP * ID, c / KP * ID, out, left)))
+            return -1;
+    }
+    return left == 0 ? 0 : -1;
+}
+
+int qwen_model_glm_add_rows(qwen_model_t* model, int p0, int n, const void* buf, size_t bytes) {
+    if (!glm_on_cpu(model) || !buf || !glm_rows_ok(model->eng, p0, n) || bytes != qwen_model_glm_rows_bytes(model, n))
+        return -1;
+    const inference_model* e = model->eng;
+    const size_t KL = e->kv_lora, ID = e->ix_dim, KP = e->ix_kpool, a = (size_t)p0, c = (size_t)n;
+    Glm5Ref* r = glm_pass_ref(model);
+    const float* in = (const float*)buf;
+    size_t left = bytes;
+    for (int l = 0; l < e->n_layer; ++l) {  // in order: each layer's rows are the positions before p0 plus these
+        if (e->layers[l].kind != LAYER_MLA_DSA) continue;
+        Glm5Ref::LayerState& s = r->st[(size_t)l];
+        if (!glm_put(s.latent, a * KL, c * KL, in, left)) return -1;
+        if (e->layers[l].ix_full && (!glm_put(s.ik, a * ID, c * ID, in, left) || !glm_put(s.ig, a * ID, c * ID, in, left) ||
+                                     !glm_put(s.pooled, a / KP * ID, c / KP * ID, in, left)))
+            return -1;
+    }
+    return left == 0 ? 0 : -1;
+}
+
+int qwen_model_glm_restore_kda(qwen_model_t* model, const int* tokens, int n, const void* buf, size_t bytes) {
+    if (!glm_on_cpu(model) || !buf || !tokens || n <= 0 || bytes != qwen_model_glm_kda_bytes(model)) return -1;
+    const inference_model* e = model->eng;
+    const size_t KL = e->kv_lora, ID = e->ix_dim, KP = e->ix_kpool, c = (size_t)n;
+    Glm5Ref* r = glm_pass_ref(model);
+    for (int l = 0; l < e->n_layer; ++l) {  // the rows of the positions before n are all there (add_rows)
+        if (e->layers[l].kind != LAYER_MLA_DSA) continue;
+        const Glm5Ref::LayerState& s = r->st[(size_t)l];
+        if (s.latent.size() != c * KL) return -1;
+        if (e->layers[l].ix_full && (s.ik.size() != c * ID || s.ig.size() != c * ID || s.pooled.size() != c / KP * ID)) return -1;
+    }
+    const float* in = (const float*)buf;
+    size_t left = bytes;
+    for (int l = 0; l < e->n_layer; ++l) {
+        if (e->layers[l].kind != LAYER_KDA) continue;
+        Glm5Ref::LayerState& s = r->st[(size_t)l];
+        if (!glm_load(s.conv[0], in, left) || !glm_load(s.conv[1], in, left) || !glm_load(s.conv[2], in, left) ||
+            !glm_load(s.S, in, left))
+            return -1;
+    }
+    if (left != 0) return -1;
+    model->cpu_hist.assign(tokens, tokens + n);  // the state is at n: the tokens that lead to it
+    return 0;
+}
+
 int qwen_model_state_save(qwen_model_t* model, int slot) {
     return model && model->check(model->rs.save(slot), "recurrent state checkpoint") ? 0 : -1;
 }

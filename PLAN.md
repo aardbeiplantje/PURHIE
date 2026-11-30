@@ -40,23 +40,25 @@ run alone on the machine.
    `conv_id` and `id_slot` added), one short speech request. The 3D route works through nginx and the harness (the user,
    2026-11-26). This session cannot reach the service.
 
-2. **KV snapshots during prompt processing, for the large CPU-only models (GLM first, then DeepSeek).** Decided 2026-11-30: go ahead,
-   F32 rows. The store's blocks are 256 tokens (`KV_CACHE_DEFAULT_BLOCK`, a power of two), so the snapshot cut is every two blocks
-   (512 tokens): the nearest aligned spacing to the 500 asked for. Opt-in (`--store-state-every`), default off.
-   - **The gap:** GLM has no recurrent snapshot at all (`qwen_model_state_memory` covers the qwen family's `rs` only): a store entry
-     holds the one-layer stand-in KV and nothing else, so a resume cannot restore the MLA rows, the indexer rows or the KDA state.
-     Possible wrong output (not confirmed): with no recurrent state, `store_lookup` accepts any stored block, so a resume could reuse
-     blocks without their state. Needs a test through the sequence path.
-   - **Per-block files (planned):** `.kvb` (as now), `.rst` (the KDA state at the block's end: conv windows and delta-rule matrices per
-     KDA layer, F32) and a new rows file (the latents, indexer keys, gates and pooled keys of the block's positions, F32). Resume
-     restores the deepest block's `.rst` and every block's rows before it.
-   - **Sizes (GLM-5.3, from the GGUF):** 46 blocks, `kv_lora` 512, indexer 32 heads x 128. Per token and MLA layer: 512 + 128 + 128 +
-     32 F32 values (3.2 KB). The KDA state is the large part: each KDA layer's matrices are 64 heads x 128 x 128 F32 (4 MB), so one
-     snapshot is about 124 MB. A 10k-token prompt with a snapshot every 512 tokens: about 20 snapshots, about 2.5 GB, plus the rows.
-     `/data` had 5.4 GB free (2026-11-30): the store needs room, or `--store-max` set first.
-   - **Test:** GLM-5.3 is at `/models/GLM-5.3-Flash-FAST.gguf` (CPU-only: slow, the expert pager). A process that prefills N tokens,
-     exits, and a second process that resumes from the store must produce the same logits and greedy tokens as an uninterrupted run.
-     Not started: the code is the next step.
+2. **KV snapshots during prompt processing, for the large CPU-only models (GLM first, then DeepSeek).** Done 2026-11-30 for GLM-5.3
+   on the CPU pass (`INFERENCE_CPU_ONLY=1`); DeepSeek not started. The store's blocks are 256 tokens, so `--store-snapshot-every 2`
+   gives a snapshot every 512 tokens (the server default 4: every 1024; 0 refuses the store for GLM).
+   - **What was wrong:** GLM's state was not in the store at all (`qwen_model_state_memory` covers the qwen recurrent state only):
+     a resume reused the KV blocks and restored nothing else. Read from the code (not run): the GPU pass would continue with zero
+     KDA state and empty rows (silently wrong), and the CPU pass would fail on `pos0 > cpu_hist`. Also read from the code: the GPU
+     pass did not rewind its KDA state when a prompt diverged in the same process, so it started from the wrong state.
+   - **What it does now:** the KDA state (`.rst`, 152.6 MB per snapshot, eager, written at each grid point and the prompt's end) and
+     each block's MLA rows (`.glr`, 9.0 MB per 256-token block, written before the block's `.kvb`). A resume restores every block's
+     rows from position 0 and the deepest snapshot's KDA state. The GPU pass refuses a store (`inference_store_open`); a divergent
+     prompt on the GPU pass restarts from position 0 (not run on the GPU: no GPU test here).
+   - **Measured** (`tests/store_verify`, `GLM-5.3-Flash-FAST.gguf`, 1306-token prompt, CPU pass): the reply matches the uninterrupted
+     run in all phases. Phase 2: a new process resumes from 1280 tokens (1 snapshot restored) and gives an identical reply; a prompt
+     sharing 3 blocks resumes at 512; writes inside shared blocks leave the files unchanged. Phase 3: with block 1 deleted, 0 tokens
+     are reused and the reply is identical. Store: 481 MB (5 `.kvb`, 5 `.glr`, 3 `.rst`). Each run took 6 to 12 minutes, most of it
+     the expert pager (171 GB model, 124 GB RAM). Phase 4 (sequences) does not apply: the CPU pass is one sequence.
+   - **Disk:** `/data` had 5.4 GB free (2026-11-30). A 10k-token prompt at every 512 tokens: about 20 snapshots (about 2.9 GB) plus
+     about 0.35 GB of rows; at the default 4 about 1.5 GB. Set `--store-max` or move the store to a larger disk before a long run.
+   - **Not done:** the Perl server with a GLM store (no server test; `t/` has no GLM store test); the GPU pass store.
 3. **GLM-5.3 on the CPU in the deployment (user).** Measure tokens per second and `VmLck`, `RssAnon`, `RssFile`, `RssShmem`
    during a real conversation. Last measured: 2.9 tok/s CPU-only. Wait for item 2: a container restart resets the prefill.
 

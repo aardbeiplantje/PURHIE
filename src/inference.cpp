@@ -1872,9 +1872,16 @@ static void store_touch(const inference_model_t* m, const std::string& name) {
     (void)utimensat(m->store_dirfd, name.c_str(), nullptr, 0);
 }
 
+// GLM-5.3 on the CPU pass keeps its state in the pass itself (qwen_model.h): a snapshot is the KDA state (state_bytes,
+// <hash>.rst) and each block's MLA rows (glm_rows, <hash>.glr). The GPU pass keeps no snapshot: inference_store_open
+// refuses it.
+static bool glm_cpu(const inference_model_t* m) { return m->qwen && qwen_model_glm5_cpu(m->qwen) != 0; }
+static size_t glm_rows(const inference_model_t* m) { return qwen_model_glm_rows_bytes(m->qwen, kv_B(m)); }
+
 static size_t state_bytes(const inference_model_t* m) {
     size_t b = 0;
     (void)qwen_model_state_memory(m->qwen, &b);
+    if (b == 0 && m->store_snapshot_every > 0 && glm_cpu(m)) b = qwen_model_glm_kda_bytes(m->qwen);
     return b;
 }
 
@@ -1910,17 +1917,16 @@ static int ensure_writable(inference_model_t* m, int p, int n) {
     return 0;
 }
 
-// A recurrent state (mem, bytes: the live one or a held slot, after qwen_model_sync) as <hash>.rst: written to an
-// anonymous file, linked under its name once complete
-static int store_write_state(inference_model_t* m, const inference_model::Hash& h, const void* mem, size_t bytes) {
-    const std::string name = store_name(h, "rst");
+// The bytes of a store file <name>: written to an anonymous file, linked under its name once complete. 1: linked now,
+// 0: the name existed already, -1: an error
+static int store_write_file(inference_model_t* m, const std::string& name, const void* mem, size_t bytes) {
     const int fd = openat(m->store_dirfd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0644);
-    if (fd < 0) { set_error("store: cannot create a state file: %s", strerror(errno)); return -1; }
+    if (fd < 0) { set_error("store: cannot create %s: %s", name.c_str(), strerror(errno)); return -1; }
     for (size_t done = 0; done < bytes;) {
         const ssize_t w = write(fd, (const char*)mem + done, bytes - done);
         if (w <= 0) {
             close(fd);
-            set_error("store: writing a state snapshot failed: %s", strerror(errno));
+            set_error("store: writing %s failed: %s", name.c_str(), strerror(errno));
             return -1;
         }
         done += (size_t)w;
@@ -1931,22 +1937,50 @@ static int store_write_state(inference_model_t* m, const inference_model::Hash& 
     const int err = errno;
     close(fd);
     if (rc != 0 && err != EEXIST) { set_error("store: linking %s failed: %s", name.c_str(), strerror(err)); return -1; }
-    if (rc == 0) ++m->st_snap_saved;
-    return 0;
+    return rc == 0 ? 1 : 0;
 }
 
-// The live recurrent state as <hash>.rst (an existing one is touched)
+// A recurrent state (mem, bytes: the live one or a held slot, after qwen_model_sync) as <hash>.rst
+static int store_write_state(inference_model_t* m, const inference_model::Hash& h, const void* mem, size_t bytes) {
+    const int rc = store_write_file(m, store_name(h, "rst"), mem, bytes);
+    if (rc == 1) ++m->st_snap_saved;
+    return rc < 0 ? -1 : 0;
+}
+
+// The whole of a store file, which must be bytes long, into mem. False if it is missing or of another size
+static bool store_read(const inference_model_t* m, const std::string& name, void* mem, size_t bytes) {
+    const int fd = openat(m->store_dirfd, name.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    size_t done = 0;
+    if (fstat(fd, &st) == 0 && (size_t)st.st_size == bytes)
+        while (done < bytes) {
+            const ssize_t r = pread(fd, (char*)mem + done, bytes - done, (off_t)done);
+            if (r <= 0) break;
+            done += (size_t)r;
+        }
+    close(fd);
+    return done == bytes;
+}
+
+// The live recurrent state as <hash>.rst (an existing one is touched). GLM-5.3's CPU pass: its KDA state, packed
 static int store_save_state(inference_model_t* m, const inference_model::Hash& h) {
     size_t bytes = 0;
     void* mem = qwen_model_state_memory(m->qwen, &bytes);
-    if (!mem || bytes == 0) return 0;  // no recurrent layers
+    if (!mem || bytes == 0) {  // no recurrent layers of the qwen model: GLM-5.3's CPU pass, when it snapshots
+        bytes = state_bytes(m);
+        if (!glm_cpu(m) || bytes == 0) return 0;
+    }
     const std::string name = store_name(h, "rst");
     if (store_has(m, name)) {
         store_touch(m, name);
         return 0;
     }
     if (qwen_model_sync(m->qwen) != 0) { set_error("sync failed: %s", qwen_model_last_error()); return -1; }
-    return store_write_state(m, h, mem, bytes);
+    if (!glm_cpu(m)) return store_write_state(m, h, mem, bytes);
+    std::vector<char> kda(bytes);
+    if (qwen_model_glm_pack_kda(m->qwen, kda.data(), bytes) != 0) { set_error("store: packing the GLM-5.3 state failed"); return -1; }
+    return store_write_state(m, h, kda.data(), bytes);
 }
 
 // The state slot that holds a lazy prompt-end snapshot (after the checkpoints' slots 0 .. kInferenceCheckpoints - 1)
@@ -2000,6 +2034,20 @@ static int store_after_forward(inference_model_t* m) {
     const long long reused0 = m->st_attached;  // blocks attached since the last store event (n0 of the store event)
     for (; m->published < m->chain.size(); ++m->published) {
         const int i = (int)m->published;
+        if (glm_cpu(m)) {  // the rows of block i (before its KV block: a block that is found has its rows)
+            const std::string name = store_name(m->chain[i], "glr");
+            const size_t rb = glm_rows(m);
+            if (store_has(m, name, rb)) {
+                store_touch(m, name);
+            } else {
+                std::vector<float> rows(rb / sizeof(float));
+                if (qwen_model_glm_pack_rows(m->qwen, i * kv_B(m), kv_B(m), rows.data(), rb) != 0) {
+                    set_error("store: the rows of block %d: %s", i, qwen_model_last_error());
+                    return -1;
+                }
+                if (store_write_file(m, name, rows.data(), rb) < 0) return -1;
+            }
+        }
         if (kv_cache_slot_shared(m->kvc, i)) continue;  // already a store block
         const std::string path = m->store_dir + "/" + store_name(m->chain[i], "kvb");
         const int rc = kv_cache_slot_publish(m->kvc, i, path.c_str());
@@ -2008,7 +2056,7 @@ static int store_after_forward(inference_model_t* m) {
     }
     const int B = kv_B(m), k = m->n_past / B;
     if (m->n_past % B == 0 && snapshot_boundary(m, k) && state_bytes(m) > 0) {
-        if (m->store_lazy && k == m->store_snapshot_at && !snapshot_on_grid(m, k)) {
+        if (m->store_lazy && !glm_cpu(m) && k == m->store_snapshot_at && !snapshot_on_grid(m, k)) {  // (GLM: eager)
             // lazy: the prompt's end in a state slot, not written. A next prompt end on the chain replaces it for
             // free; it is written when the sequence leaves the chain (store_flush_held)
             const std::string name = store_name(m->chain[(size_t)k - 1], "rst");
@@ -2445,11 +2493,13 @@ static int store_lookup(inference_model_t* m, const int32_t* p, int n, std::vect
     if (m->store_dirfd < 0) return 0;
     const int B = kv_B(m), K = (n - 1) / B;
     const bool recurrent = state_bytes(m) > 0;
+    const bool rows = glm_cpu(m);  // GLM-5.3's CPU pass: a resume restores every block's rows (from position 0)
     int best = 0;
     for (int j = 1; j <= K; ++j) {
         const inference_model::Hash h = block_hash(j > 1 ? (*hs)[j - 2] : m->store_root, p + (size_t)(j - 1) * B, B);
         if (!store_has(m, store_name(h, "kvb"), kv_cache_block_bytes(m->kvc))) break;
         hs->push_back(h);
+        if (rows && !store_has(m, store_name(h, "glr"), glm_rows(m))) break;
         if (!recurrent || store_has(m, store_name(h, "rst"), state_bytes(m))) best = j;
     }
     // This prompt uses these files, whether the sequence holds them already or they are mapped in: they are used
@@ -2458,9 +2508,38 @@ static int store_lookup(inference_model_t* m, const int32_t* p, int n, std::vect
     // resume finds the oldest files, its own first blocks, evicted. Of the snapshots only the deepest: the one a
     // resume restores (the others would keep a snapshot for almost every block of a long conversation)
     for (const inference_model::Hash& h : *hs) store_touch(m, store_name(h, "kvb"));
+    if (rows)
+        for (const inference_model::Hash& h : *hs) store_touch(m, store_name(h, "glr"));
     if (recurrent && best > 0) store_touch(m, store_name((*hs)[(size_t)best - 1], "rst"));
     hs->resize((size_t)best);
     return best * B;
+}
+
+// GLM-5.3's CPU pass for prompt p's first j blocks (store_attach): the rows of each block from position 0, then the KDA
+// state of the deepest snapshot, hs[j - 1], with the tokens that lead to it
+static int store_attach_glm(inference_model_t* m, const int32_t* p, int j, const std::vector<inference_model::Hash>& hs) {
+    const int B = kv_B(m);
+    const size_t rb = glm_rows(m), kb = state_bytes(m);
+    std::vector<char> buf(std::max(rb, kb));
+    if (qwen_model_glm_begin(m->qwen) != 0) { set_error("store: the GLM-5.3 state: %s", qwen_model_last_error()); return -1; }
+    for (int i = 0; i < j; ++i) {
+        const std::string name = store_name(hs[i], "glr");
+        if (!store_read(m, name, buf.data(), rb) || qwen_model_glm_add_rows(m->qwen, i * B, B, buf.data(), rb) != 0) {
+            seq_reset(m);  // the state is now partly restored: nothing of the old sequence is valid
+            set_error("store: cannot restore the rows of block %d (%s)", i, name.c_str());
+            return -1;
+        }
+        store_touch(m, name);
+    }
+    const std::string name = store_name(hs[(size_t)j - 1], "rst");
+    if (!store_read(m, name, buf.data(), kb) || qwen_model_glm_restore_kda(m->qwen, p, j * B, buf.data(), kb) != 0) {
+        seq_reset(m);
+        set_error("store: cannot restore the state snapshot %s", name.c_str());
+        return -1;
+    }
+    store_touch(m, name);
+    ++m->st_snap_restored;
+    return 0;
 }
 
 // Make the sequence the store's first j = start / B blocks of prompt p: map the block files (blocks the sequence
@@ -2478,6 +2557,7 @@ static int store_attach(inference_model_t* m, const int32_t* p, int start, const
         if (rc != 0) { set_error("store: cannot map KV block %s", name.c_str()); return -1; }
         ++m->st_attached;
     }
+    if (glm_cpu(m) && store_attach_glm(m, p, j, hs) != 0) return -1;
     size_t bytes = 0;
     void* mem = qwen_model_state_memory(m->qwen, &bytes);
     if (bytes > 0) {
@@ -2524,6 +2604,8 @@ static int sync_prompt(inference_model_t* m, const int32_t* p, int n, int tail, 
             start = target;
             // the sliding-window ring must still hold the window before it; else from the start
             if (!qwen_model_ring_reuse_ok(m->qwen, start)) start = 0;
+            // GLM-5.3's GPU pass keeps a KDA state that is not rewound (no checkpoints): from the start
+            if (qwen_model_glm5(m->qwen) && !qwen_model_glm5_cpu(m->qwen)) start = 0;
         } else {
             for (size_t i = 0; i < m->ckpts.size(); ++i)
                 if (m->ckpts[i].pos <= target && (ck < 0 || m->ckpts[i].pos > m->ckpts[ck].pos)) ck = (int)i;
@@ -2586,6 +2668,15 @@ int inference_store_open(inference_model_t* m, const char* dir, int snapshot_eve
                   "inference_kv_cache_init keeps every layer's history, as a block store needs)");
         return INFERENCE_ERR_INVALID_ARG;
     }
+    if (m->qwen && qwen_model_glm5(m->qwen) && !qwen_model_glm5_cpu(m->qwen)) {
+        set_error("store: the GLM-5.3 GPU pass keeps no state snapshots: run it on the CPU (INFERENCE_CPU_ONLY=1) for a store");
+        return INFERENCE_ERR_INVALID_ARG;
+    }
+    if (glm_cpu(m) && snapshot_every == 0) {
+        set_error("store: GLM-5.3 on the CPU keeps its state in snapshots: snapshot_every must be at least 1");
+        return INFERENCE_ERR_INVALID_ARG;
+    }
+    m->store_snapshot_every = snapshot_every;  // (before the root: state_bytes depends on it)
     inference_store_close(m);
     const int dfd = open(dir, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     if (dfd < 0) { set_error("store: cannot open directory %s: %s", dir, strerror(errno)); return INFERENCE_ERR_INVALID_ARG; }
@@ -2635,7 +2726,6 @@ int inference_store_open(inference_model_t* m, const char* dir, int snapshot_eve
     sha256_final(&c, m->store_root.b);
     m->store_dir = dir;
     m->store_dirfd = dfd;
-    m->store_snapshot_every = snapshot_every;
     m->chain.clear();
     m->published = 0;  // each sequence's full blocks are published by its next forward pass
     for (inference_model::SeqCtx* q : m->seqs)

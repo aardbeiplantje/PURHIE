@@ -105,6 +105,9 @@ int main(int argc, char** argv) {
     inference_store_get_stats(m, &st);
     const int B = st.block_tokens;
     const bool recurrent = qwen_model_is_recurrent(inference_get_qwen_model(m)) != 0;
+    // a state snapshot: the recurrent state, or GLM-5.3's KDA state on the CPU pass (with each block's MLA rows, .glr)
+    const bool glm = qwen_model_glm5_cpu(inference_get_qwen_model(m)) != 0;
+    const bool state = recurrent || glm;
     printf("store_verify phase %d: %s, blocks of %d tokens (%lld bytes), snapshots %lld bytes\n", phase, dir.c_str(), B,
            st.block_bytes, st.snapshot_bytes);
 
@@ -166,10 +169,11 @@ int main(int argc, char** argv) {
                  st.blocks_published, blocks, st.snapshots_saved);
         // snapshots hold the recurrent state: none for an attention-only model (Qwen3)
         check(reused == 0 && (int)out.size() == 24 && st.blocks_published == blocks &&
-                  (recurrent ? st.snapshots_saved >= 2 : st.snapshots_saved == 0),
+                  (state ? st.snapshots_saved >= 2 : st.snapshots_saved == 0),
               what);
-        check((long long)files(dir, ".kvb").size() == blocks && (long long)files(dir, ".rst").size() == st.snapshots_saved,
-              "the store directory holds exactly those .kvb and .rst files (no temporary files)");
+        check((long long)files(dir, ".kvb").size() == blocks && (long long)files(dir, ".rst").size() == st.snapshots_saved &&
+                  (!glm || (long long)files(dir, ".glr").size() == blocks),
+              "the store directory holds exactly those .kvb, .rst and (GLM) .glr files (no temporary files)");
         FILE* f = fopen(expected_path.c_str(), "w");
         for (int32_t t : out) fprintf(f, "%d\n", t);
         fclose(f);
@@ -187,7 +191,7 @@ int main(int argc, char** argv) {
             snprintf(what, sizeof(what), "new process, same prompt: %d of %zu tokens from the store (%lld blocks mapped, "
                      "%lld snapshot restored), reply %s", reused, prompt.size(), st.blocks_attached,
                      st.snapshots_restored, same ? "identical" : "DIFFERS");
-            const long long restored = recurrent ? 1 : 0;
+            const long long restored = state ? 1 : 0;
             check(reused == deepest && st.tokens_from_store == deepest && st.snapshots_restored == restored && same,
                   what);
 
@@ -199,8 +203,8 @@ int main(int argc, char** argv) {
             inference_reset(m);
             run(m, p2, 8, &reused, &prefilled);
             snprintf(what, sizeof(what), "a prompt sharing 3 blocks resumes at the %s (%d tokens reused)",
-                     recurrent ? "2-block snapshot" : "3rd block", reused);
-            check(reused == (recurrent ? 2 : 3) * B, what);
+                     state ? "2-block snapshot" : "3rd block", reused);
+            check(reused == (state ? 2 : 3) * B, what);
 
             // Diverging inside block 0, which is now a shared store block: its file must not change
             const std::vector<std::string> kvb = files(dir, ".kvb");
@@ -219,7 +223,7 @@ int main(int argc, char** argv) {
             const std::vector<int32_t> out = run(m, prompt, 24, &reused, &prefilled);
             snprintf(what, sizeof(what), "after deleting block 1: %d tokens reused, %d prefilled, reply %s", reused,
                      prefilled, out == expected ? "identical" : "DIFFERS");
-            const int resume = recurrent ? 0 : B;
+            const int resume = state ? 0 : B;
             check(reused == resume && prefilled == (int)prompt.size() - resume && out == expected, what);
             inference_store_get_stats(m, &st);
             check(st.blocks_published >= 1, "the missing block is published again");
