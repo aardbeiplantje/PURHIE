@@ -57,7 +57,22 @@
     "deny": [
       "Bash(git push --force*)",
       "Bash(git reset --hard*)",
-      "Bash(rm -rf /*)"
+      "Bash(rm -rf /)",
+      "Bash(rm -rf /bin*)",
+      "Bash(rm -rf /boot*)",
+      "Bash(rm -rf /dev)",
+      "Bash(rm -rf /etc*)",
+      "Bash(rm -rf /home*)",
+      "Bash(rm -rf /lib*)",
+      "Bash(rm -rf /mnt*)",
+      "Bash(rm -rf /opt*)",
+      "Bash(rm -rf /proc*)",
+      "Bash(rm -rf /root*)",
+      "Bash(rm -rf /sbin*)",
+      "Bash(rm -rf /sys*)",
+      "Bash(rm -rf /usr*)",
+      "Bash(rm -rf /var*)",
+      "Bash(rm -rf /work*)"
     ]
   }
 }
