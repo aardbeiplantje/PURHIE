@@ -28,9 +28,10 @@ run alone on the machine.
    `ROCm::Inference::Flux2`, `t/78-flux2.t` 8 checks, the route `/v1/images/generations` with `flux2-klein-4b`, four steps and 1024 by
    default). Live run through the server at 1024 x 1024 (`--flux2 /data/flux2-klein-4b`, 37.4 s, the same picture as the engine's); the aicli `generate_image` tool (`aicli.git` `8eed588`: the model is listed by hand, the default stays z-image-turbo);
    The float path for bit-level parity is tabled (see Tabled).
-4. **GLM-5.3 on the GPU pass: not verified.** The divergence fix (a prompt that diverges in the same process restarts from position 0 on
-   the GPU pass, whose KDA state is not rewound) has no GPU test here; a divergent prompt through the server (a shared prefix of
-   two blocks) is being checked on the CPU pass.
+4. **GLM-5.3 divergence: the CPU pass is done (2026-11-30); the GPU pass is not verified.** On the CPU pass a divergent prompt through
+   the server (its first 512 tokens shared with a stored chat) reuses 512 tokens, prefills 809 (11 min 45 s), and gives the same reply
+   (reasoning and content) as a full run with no store (15 min 42 s). The GPU pass's divergence fix (a prompt that diverges in the same
+   process restarts from position 0, since its KDA state is not rewound) has no GPU test here.
 5. **Open, not scheduled:** `convert_verify` (item 4: `/data` had 18 GB free after the cleanup of 2026-11-30); `regress-full`
    (item 5); OCR decode speed left at 77 ms a token (the user's decision, 2026-11-30).
 
