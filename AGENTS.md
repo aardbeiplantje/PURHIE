@@ -53,8 +53,9 @@ Other GPU jobs may run alongside a test.
 
 ## Where Files Go (read this first)
 
-The agent runs in a Docker container. `/home/agent` is inside the container: the user cannot reach it from the host,
-and it is not safe to keep anything there. Put every deliverable, script, and note the user should use in the
+The agent is dockerized: it runs in the Docker container `claude-agent-rocm-hip` (the container's hostname). `/home/agent`
+and `/dev/shm` are inside the container: the user cannot reach them from the host, and it is not safe to keep anything there.
+`/data` is the host's `/mnt/data3/rocm-work`, mounted into the container. Put every deliverable, script, and note the user should use in the
 repository (`/work/rocm-hip`, the mounted checkout), e.g. `tools/` for host helpers. Scratch files go in `/tmp`, as below.
 
 ## Workspace Cleanup
@@ -66,8 +67,9 @@ has the files open. Delete named paths (`rm -rf /data/<dir>`), never patterns, a
 
 Ask before deleting anything large or referenced: the model files (`/data/q4_0`, `/data/hf`), the reference dumps the tests
 read (`/data/conv`, `/data/trellis2`, `/data/zimage-ref`, `/data/vision-ref`, `/data/birefnet-ref`, `/data/ocr-ref`,
-`/data/audio-ref`, `/data/audioldm2`, `/data/image-ref`), and anything the user made. The sandbox may deny `rm -rf`
-(it has, in this session): then report the denied command and let the user run it, rather than working around the denial.
+`/data/audio-ref`, `/data/audioldm2`, `/data/image-ref`), and anything the user made. The agent's Bash tool may deny `rm -rf`
+under its own permission rules (it has, in this session; the container does not block it, as the user's shell showed): then
+report the denied command and let the user run it, rather than working around the denial.
 
 ## Temp Snippets and Debugging
 
