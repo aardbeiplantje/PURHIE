@@ -23,7 +23,7 @@ run alone on the machine.
    minifigure with a HELLO sign. Launches: the attention's query rows in launches of 1024 (the 50 ms rule); the exact convolutions
    already split. The server: `--flux2 DIR` (`91279ab`: the C API `src/flux2_api.cpp` with `tests/flux2_api_verify`, the Perl module
    `ROCm::Inference::Flux2`, `t/78-flux2.t` 8 checks, the route `/v1/images/generations` with `flux2-klein-4b`, four steps and 1024 by
-   default). Not done: a live server run at 1024 (the test runs 256); the aicli `generate_image` tool (aicli.git: asks first);
+   default). Live run through the server at 1024 x 1024 (`--flux2 /data/flux2-klein-4b`, 37.4 s, the same picture as the engine's); the aicli `generate_image` tool (`aicli.git` `8eed588`: the model is listed by hand, the default stays z-image-turbo);
    a float path for bit-level parity (costly, not measured).
 4. **Open, not scheduled:** `convert_verify` (item 4: `/data` had 18 GB free after the cleanup of 2026-11-30); `regress-full`
    (item 5); OCR decode speed left at 77 ms a token (the user's decision, 2026-11-30).
