@@ -57,6 +57,18 @@ The agent runs in a Docker container. `/home/agent` is inside the container: the
 and it is not safe to keep anything there. Put every deliverable, script, and note the user should use in the
 repository (`/work/rocm-hip`, the mounted checkout), e.g. `tools/` for host helpers. Scratch files go in `/tmp`, as below.
 
+## Workspace Cleanup
+
+`/data` (the host's `/mnt/data3/rocm-work`) and `/dev/shm` are the agent's own workspace, not the user's data. The user
+has given permission to delete the agent's scratch and experiment outputs there without asking, once the agent has
+checked that nothing refers to them: grep the repository, `PLAN.md` and this file for the name, and confirm no process
+has the files open. Delete named paths (`rm -rf /data/<dir>`), never patterns, and look at a directory before removing it.
+
+Ask before deleting anything large or referenced: the model files (`/data/q4_0`, `/data/hf`), the reference dumps the tests
+read (`/data/conv`, `/data/trellis2`, `/data/zimage-ref`, `/data/vision-ref`, `/data/birefnet-ref`, `/data/ocr-ref`,
+`/data/audio-ref`, `/data/audioldm2`, `/data/image-ref`), and anything the user made. The sandbox may deny `rm -rf`
+(it has, in this session): then report the denied command and let the user run it, rather than working around the denial.
+
 ## Temp Snippets and Debugging
 
 For temporary code snippets, test scripts, and debugging runs, use files in `/tmp/`. On error or syntax issues, update the temp file using the **Edit tool** rather than rewriting it via `cat`, `echo`, or `bash` heredocs. File edit tools are preferred over inline command-line scripts because:
