@@ -12,12 +12,11 @@ run alone on the machine.
 
 1. **Waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3). The GLM
    store (item 2) is done: a resume from the store is measured on the CPU pass; the deployment has not run it.
-2. **GLM-5.3 on the CPU through the server with a store: done (2026-11-30); the GPU-pass divergence fix is not verified on the GPU.**
-   `INFERENCE_CPU_ONLY=1 rocm-inference-server --model GLM-5.3-Flash-FAST.gguf --ctx 8192 --store DIR --store-max 4 --store-snapshot-every 2`:
-   a cold chat of a 1321-token prompt (24 tokens, greedy): 15 min 11 s, the prefill at 1.5 tok/s. Restarted on the same store and
-   sent again: 1280 tokens reused (5 blocks), 41 prefilled, 50 s in all, the same reply (reasoning and content). Finding: the memory
-   check counts the 171 GB file as held ("159.6 GB") and the KV for the context (21 GB at the 1M default, so `--ctx` matters): a
-   warning only, the model loads and serves. The CPU pass pages the file (page cache), so the count is wrong for this mode: open.
+2. **GLM-5.3 on the CPU through the server with a store: done (2026-11-30).** A cold chat of a 1321-token prompt (24 tokens, greedy):
+   15 min 11 s, the prefill at 1.5 tok/s, the decode at 1.0 tok/s. Restarted on the same store and sent again: 1280 tokens reused (5
+   blocks), 41 prefilled, 50 s in all, the same reply (reasoning and content). Finding: the memory check counts the 171 GB file as held
+   and the KV for the context (21 GB at the 1M default, so `--ctx` matters): a warning only; the CPU pass pages the file, so the count
+   is wrong for this mode: open.
 3. **FLUX.2 klein 4B (text to image; Apache-2.0; 4 steps, no guidance): working on the engine and on the server.** Weights at
    `/data/flux2-klein-4b` (transformer, verified by SHA-256; tokenizer.json, vocab.txt, merges.txt; scheduler config; the VAE and the
    text encoder as links to the ComfyUI files). Stages: the text conditioning (`783a8a9`), the VAE decoder (`901fe9e`, relative 6e-6),
@@ -29,7 +28,10 @@ run alone on the machine.
    `ROCm::Inference::Flux2`, `t/78-flux2.t` 8 checks, the route `/v1/images/generations` with `flux2-klein-4b`, four steps and 1024 by
    default). Live run through the server at 1024 x 1024 (`--flux2 /data/flux2-klein-4b`, 37.4 s, the same picture as the engine's); the aicli `generate_image` tool (`aicli.git` `8eed588`: the model is listed by hand, the default stays z-image-turbo);
    The float path for bit-level parity is tabled (see Tabled).
-4. **Open, not scheduled:** `convert_verify` (item 4: `/data` had 18 GB free after the cleanup of 2026-11-30); `regress-full`
+4. **GLM-5.3 on the GPU pass: not verified.** The divergence fix (a prompt that diverges in the same process restarts from position 0 on
+   the GPU pass, whose KDA state is not rewound) has no GPU test here; a divergent prompt through the server (a shared prefix of
+   two blocks) is being checked on the CPU pass.
+5. **Open, not scheduled:** `convert_verify` (item 4: `/data` had 18 GB free after the cleanup of 2026-11-30); `regress-full`
    (item 5); OCR decode speed left at 77 ms a token (the user's decision, 2026-11-30).
 
 ## Status in brief
