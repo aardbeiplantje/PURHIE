@@ -428,6 +428,9 @@ choice; FP8 sources stay FP8 in the engine's FP8 operand path.
 - The ROCmFP4_FAST WMMA kernel work ("move on, table this for now", 2026-11-04).
 - A CPAN release of ROCm::Inference, Minijinja and Web::Route (the Docker image builds them from source).
 - A disk tier for the KV store.
+- The FLUX.2 klein float path for bit-level parity with diffusers (2026-11-30, "table the float patch for now"): the transformer's
+  linear layers in FP32 instead of the bf16 input rounding. The noise floor measured is the current state (RMS 5.7e-3 at 8 x 8,
+  9.1e-3 at 16 x 16, the 1024 image 5.6e-3); the cost (speed, memory) is not measured.
 
 ## Tried and rejected (measured; do not repeat without a new idea)
 
