@@ -12,8 +12,12 @@ run alone on the machine.
 
 1. **Waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3). The GLM
    store (item 2) is done: a resume from the store is measured on the CPU pass; the deployment has not run it.
-2. **Mine, when the machine is free:** a server test with a GLM store (`rocm-inference-server --store` on the CPU pass: the server's
-   own memory check for a 171 GB model is not yet checked); the GPU-pass divergence fix is not verified on the GPU.
+2. **GLM-5.3 on the CPU through the server with a store: done (2026-11-30); the GPU-pass divergence fix is not verified on the GPU.**
+   `INFERENCE_CPU_ONLY=1 rocm-inference-server --model GLM-5.3-Flash-FAST.gguf --ctx 8192 --store DIR --store-max 4 --store-snapshot-every 2`:
+   a cold chat of a 1321-token prompt (24 tokens, greedy): 15 min 11 s, the prefill at 1.5 tok/s. Restarted on the same store and
+   sent again: 1280 tokens reused (5 blocks), 41 prefilled, 50 s in all, the same reply (reasoning and content). Finding: the memory
+   check counts the 171 GB file as held ("159.6 GB") and the KV for the context (21 GB at the 1M default, so `--ctx` matters): a
+   warning only, the model loads and serves. The CPU pass pages the file (page cache), so the count is wrong for this mode: open.
 3. **FLUX.2 klein 4B (text to image; Apache-2.0; 4 steps, no guidance): working on the engine and on the server.** Weights at
    `/data/flux2-klein-4b` (transformer, verified by SHA-256; tokenizer.json, vocab.txt, merges.txt; scheduler config; the VAE and the
    text encoder as links to the ComfyUI files). Stages: the text conditioning (`783a8a9`), the VAE decoder (`901fe9e`, relative 6e-6),
