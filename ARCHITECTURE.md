@@ -379,6 +379,13 @@ load; an unknown key or a bad value fails the load and names the file), the host
 because a second 122B-sized load under `--parallel 2` fails its `hipHostRegister`), then the global flags. `GET /v1/models`
 shows each chat model's `parallel`. A new rule or key is a line in `@HOST_RULES` or `%MODEL_KEY_OK`. `t/71-model-config.t`.
 
+**Metadata.** `GET /v1/models` lists each model with its `kind`, `capabilities`, `endpoints`, `context_length`, `parallel` and
+`limits`: a chat model's `logprobs_max` (5) and `prompts_max` (20), a speech model's `input_chars_max`. `GET /v1/version` says
+what the server is: `api` (the API's version, 1), `build` (the image's `/version`: the project's commit, the rocm-hip commit and
+date, the submodules), `kinds` (the kinds served), `features` (raw completions, logprobs, `jobs` with `--jobs DIR`) and `limits`
+(the jobs' cache size). Both are under `/rocm/`, so they have the same gate. The limits are the constants at the top of
+`bin/rocm-inference-server` that the requests are checked against. `t/60-server.t` checks both.
+
 ## 12. Image to 3D (TRELLIS.2)
 
 `src/trellis_image_to_3d.{h,cpp}` runs the whole pipeline on the device; `src/trellis2_api.h` is its C interface (one job at

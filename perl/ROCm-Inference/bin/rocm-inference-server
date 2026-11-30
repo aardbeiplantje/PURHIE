@@ -73,6 +73,13 @@ my %ENDPOINTS = (chat => ["/v1/chat/completions", "/v1/completions"], embedding 
                  transcription => ["/v1/audio/transcriptions"], speech => ["/v1/audio/speech", "/v1/audio/voices"],
                  image => ["/v1/images/generations"], audio => ["/v1/audio/generations"], '3d' => ["/v1/3d/generations"], ocr => ["/v1/ocr"]);
 my %AUX_KIND = (whisper => "transcription", tts => "speech", sd => "image", trellis2 => "3d", qwenimage21 => "image", ocr => "ocr");
+# the limits the requests are checked against: GET /v1/models lists each model's (model_limits), GET /v1/version the server's
+my $API_VERSION     = 1;      # the API's version: a client checks it before it relies on a field of a newer one
+my $LOGPROBS_MAX    = 5;      # a raw completion's logprobs: the most probable alternatives per token, 0 to 5
+my $RAW_PROMPTS_MAX = 20;     # a raw completion's prompt array: its entries (texts, token ids, arrays of ids)
+my $SPEECH_MAX_TEXT = 20000;  # characters of the text a speech request sends
+my $JOBS3D;                      # DIR/3d (undef: the jobs live in memory only)
+my $JOBS3D_CACHE_MAX = 4 << 30;  # the stage files kept (the least recently written go first)
 my ($AUDIO_DIR_SIG);   # the last signature of --models-dir's GGUF files
 # a record: id (the name a request gives), path, codec (tts), info {bytes} (its files), m (the model when loaded), used
 # (for the least recently used), queue / running (no job on it: idle), and dir (it is a unit of the memory policy)
@@ -779,7 +786,7 @@ sub model_entry {
     my ($ctx) = $r->{m} ? $r->{ctx} : settings($r);
     return { id => $r->{id}, object => 'model', created => $created, owned_by => 'rocm-inference',
              status => { value => $r->{m} ? 'loaded' : 'unloaded' }, kind => $r->{info}{kind}, arch => $r->{info}{arch},
-             endpoints => $ENDPOINTS{ $r->{info}{kind} }, capabilities => capabilities($r), parallel => cfg_of($r)->{parallel}, context_length => $ctx, n_ctx_train => $r->{info}{n_ctx_train},
+             endpoints => $ENDPOINTS{ $r->{info}{kind} }, capabilities => capabilities($r), limits => model_limits($r->{info}{kind}), parallel => cfg_of($r)->{parallel}, context_length => $ctx, n_ctx_train => $r->{info}{n_ctx_train},
              bytes => $r->{info}{bytes} };
 }
 # What a model can do, as GET /v1/models lists it (the client picks a model by these): a chat model has completion and
@@ -795,7 +802,7 @@ sub aux_entry {
     my ($a) = @_;
     my $kind = $AUX_KIND{ $a->{aux} };
     return { id => $a->{id}, object => 'model', created => $created, owned_by => 'rocm-inference',
-             status => { value => $a->{m} ? 'loaded' : 'unloaded' }, kind => $kind, arch => undef, endpoints => $ENDPOINTS{$kind}, capabilities => [$kind],
+             status => { value => $a->{m} ? 'loaded' : 'unloaded' }, kind => $kind, arch => undef, endpoints => $ENDPOINTS{$kind}, capabilities => [$kind], limits => model_limits($kind),
              context_length => undef, n_ctx_train => undef, bytes => $a->{info}{bytes} };
 }
 # What each image model is for and how to call it (GET /v1/models lists these with the model; GET /v1/models?kind=image
@@ -905,6 +912,52 @@ sub _listed_models {  # every model the server serves: the chat and embedding on
                             context_length => undef, n_ctx_train => undef, bytes => undef } : ()));
 }
 
+# What a model's requests are limited to, as GET /v1/models lists it with the model (the server checks the same values).
+# An image model's sizes and steps are in its parameter table; an embedding model has none here.
+sub model_limits {
+    my ($kind) = @_;
+    return { logprobs_max => $LOGPROBS_MAX, prompts_max => $RAW_PROMPTS_MAX } if $kind eq 'chat';
+    return { input_chars_max => $SPEECH_MAX_TEXT } if $kind eq 'speech';
+    return undef;
+}
+
+# The build of this server: the image's /version (the project's commit, the rocm-hip commit, its date and subject, and the
+# submodules' commits), read at each request. Without a /version (a checkout, not the image) the project is unknown.
+sub build_info {
+    open(my $fh, '<', '/version') or return { project => 'unknown' };
+    my $text = do { local $/; <$fh> } // '';
+    close $fh;
+    my (%b, @submodules);
+    $b{project} = 'unknown';
+    for my $line (split /\n/, $text) {
+        if ($line =~ m/\Aproject (\S+)/) { $b{project} = $1 }
+        elsif ($line =~ m/\Arocm-hip (\S+) (\S+) (.*)\z/) { $b{rocm_hip} = { commit => $1, date => $2, subject => $3 } }
+        elsif ($line =~ m/\A\s*submodule ([0-9a-f]+) (\S+)/) { push @submodules, { commit => $1, path => $2 } }
+    }
+    $b{submodules} = \@submodules if @submodules;
+    return \%b;
+}
+
+# GET /v1/version: what this server is and what it can do, for a client to check before it relies on something. The build,
+# the API version, the kinds of model it serves (each one's limits are in GET /v1/models), the features of this build, and
+# the server's own settings that change what it does. It is under the same prefix as GET /v1/models, so the same gate applies.
+route::get '/v1/version' => sub {
+    my %kinds = map { $_->{kind} => 1 } _listed_models();
+    {
+        object   => 'version',
+        api      => $API_VERSION,
+        build    => build_info(),
+        kinds    => [ sort keys %kinds ],
+        features => {
+            raw_completions => JSON::PP::true,
+            logprobs        => JSON::PP::true,
+            jobs            => defined $JOBS3D ? JSON::PP::true : JSON::PP::false, # --jobs DIR: the 3D jobs are kept across restarts
+        },
+        limits   => {
+            (defined $JOBS3D ? (jobs_cache_max_bytes => $JOBS3D_CACHE_MAX) : ()),
+        },
+    };
+};
 route::get '/health' => sub { { status => 'ok' } };
 
 route::get '/v1/models' => sub {  # ?kind=image (or chat, embedding, speech, audio) lists the models of that kind
@@ -1350,7 +1403,6 @@ route::post '/v1/audio/transcriptions' => sub {
 # so its request holds the server until the talker has said every piece.
 my $SPEECH_CHUNK = 220;     # characters per piece
 my $SPEECH_PAUSE = 0.2;     # seconds of silence between pieces
-my $SPEECH_MAX_TEXT = 20000;
 my %SPEECH_FORMAT = (wav => 'audio/wav', pcm => 'audio/L16; rate=24000', flac => 'audio/flac');
 # the formats through ffmpeg: the encoder, its bitrate, the container (-f) and the Content-Type
 my %SPEECH_FFMPEG = (mp3 => ['libmp3lame', '64k', 'mp3', 'audio/mpeg'], opus => ['libopus', '32k', 'ogg', 'audio/ogg'],
@@ -1701,8 +1753,6 @@ my $JOB3D_KEEP = 4;
 # --jobs DIR: the 3D jobs on disk: a record per job (its user, options, start options, status, output), its input image, its
 # output (a model) and the stage outputs of the trellis pipeline (DIR/3d/cache). A job the server stopped while it ran is
 # interrupted: POST .../resume continues it, and the stages it finished are not run again
-my $JOBS3D;                      # DIR/3d (undef: the jobs live in memory only)
-my $JOBS3D_CACHE_MAX = 4 << 30;  # the stage files kept (the least recently written go first)
 sub write_whole {  # bytes into a file, written whole (a temporary name, then renamed into place): 1, or 0 when it fails
     my ($path, $bytes) = @_;
     my $part = "$path.part";
@@ -2387,7 +2437,7 @@ sub raw_prompts {
         return [ $ids ];
     }
     error(400, 'prompt: a text, texts, or token ids') if ref $prompt ne 'ARRAY' || !@$prompt;
-    error(400, 'prompt: at most 20 prompts') if @$prompt > 20;
+    error(400, "prompt: at most $RAW_PROMPTS_MAX prompts") if @$prompt > $RAW_PROMPTS_MAX;
     error(400, 'prompt: null entries') if grep { !defined } @$prompt;
     my $vocab = ROCm::Inference::vocab_size($m);
     my $ids_of = sub {
@@ -2409,7 +2459,7 @@ sub raw_logprobs {
     my ($p) = @_;
     return undef unless defined $p->{logprobs};
     my $n = $p->{logprobs};
-    error(400, 'logprobs: an integer from 0 to 5') if ref $n || $n !~ /\A\d+\z/ || $n > 5;
+    error(400, "logprobs: an integer from 0 to $LOGPROBS_MAX") if ref $n || $n !~ /\A\d+\z/ || $n > $LOGPROBS_MAX;
     return 0 + $n;
 }
 

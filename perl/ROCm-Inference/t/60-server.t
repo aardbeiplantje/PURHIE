@@ -65,6 +65,16 @@ my ($parallel) = @_;
 my ($st, $body) = http(GET => '/v1/models');
 is($st, 200, 'GET /v1/models');
 is($J->decode($body)->{data}[0]{id}, 'test-model', 'the model id');
+# the limits a chat model's requests are checked against, and the server's version: what a client checks before it relies on
+is_deeply($J->decode($body)->{data}[0]{limits}, {logprobs_max => 5, prompts_max => 20}, 'a chat model lists its limits');
+my ($vst, $vbody) = http(GET => '/v1/version');
+is($vst, 200, 'GET /v1/version');
+my $ver = $J->decode($vbody);
+is($ver->{object}, 'version', 'the version object');
+is($ver->{api}, 1, 'the API version');
+is(ref $ver->{build}, 'HASH', 'the build');
+ok((grep { $_ eq 'chat' } @{ $ver->{kinds} }), 'the kinds of model: chat');
+ok($ver->{features}{logprobs} && $ver->{features}{raw_completions}, 'the features of this build');
 
 my %q = (temperature => 0, chat_template_kwargs => { enable_thinking => JSON::PP::false });
 ($st, $body) = http(POST => '/v1/chat/completions', { %q, max_tokens => 48,
