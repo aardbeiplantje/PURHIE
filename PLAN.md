@@ -1,59 +1,47 @@
 # Project Plan: rocm-hip (Strix Halo, gfx1151)
 
-State as of 2026-11-29. This file holds open work only: the next steps, the open items with what is known about them, the
-leads, the decisions that still matter, and the measured dead ends. Finished work is in git (the commit messages carry the
-numbers and the checks; this file before the 2026-11-26 pruning is PLAN.md at `7b85ea5`). Design: ARCHITECTURE.md.
+State as of 2026-11-30. This file holds open work only: the next steps, the open items with what is known about them, the leads, the
+decisions that still matter, and the measured dead ends. Finished work is in git: the PLAN before this pruning is at `bf8f737`, and the
+commits name what was checked. Design: ARCHITECTURE.md.
 
-How the work runs: each open item is a package with its check. The main session briefs it, reviews the commit, reruns the
-check on `main`, commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a build. Timing packages
-run alone on the machine.
+How the work runs: each open item is a package with its check. The main session briefs it, reviews the commit, reruns the check on `main`,
+commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a build. Timing packages run alone on the machine.
 
 ## ▶ Next
 
-1. **Waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3). The GLM
-   store (item 2) is done: a resume from the store is measured on the CPU pass; the deployment has not run it.
-2. **GLM-5.3 on the CPU through the server with a store: done (2026-11-30).** A cold chat of a 1321-token prompt (24 tokens, greedy):
-   15 min 11 s, the prefill at 1.5 tok/s, the decode at 1.0 tok/s. Restarted on the same store and sent again: 1280 tokens reused (5
-   blocks), 41 prefilled, 50 s in all, the same reply (reasoning and content). Finding: the memory check counts the 171 GB file as held
-   and the KV for the context (21 GB at the 1M default, so `--ctx` matters): a warning only; the CPU pass pages the file, so the count
-   is wrong for this mode: open.
-3. **FLUX.2 klein 4B (text to image; Apache-2.0; 4 steps, no guidance): working on the engine and on the server.** Weights at
-   `/data/flux2-klein-4b` (transformer, verified by SHA-256; tokenizer.json, vocab.txt, merges.txt; scheduler config; the VAE and the
-   text encoder as links to the ComfyUI files). Stages: the text conditioning (`783a8a9`), the VAE decoder (`901fe9e`, relative 6e-6),
-   the transformer (`007ab8e`, the output at the bf16 noise floor), the sampler (`85930e1`: the schedule to 1e-8; one step to RMS 7.6e-3;
-   four steps to RMS 5.9e-2, the sampler's sensitivity to a 1e-6 change of the start noise is 8.9e-2). The 1024 x 1024 run (4096 image
-   tokens): latents RMS 1.6e-2, image RMS 5.6e-3 (in [-1, 1] units), 37 s for the four steps and the decode; the image is a red LEGO
-   minifigure with a HELLO sign. Launches: the attention's query rows in launches of 1024 (the 50 ms rule); the exact convolutions
-   already split. The server: `--flux2 DIR` (`91279ab`: the C API `src/flux2_api.cpp` with `tests/flux2_api_verify`, the Perl module
-   `ROCm::Inference::Flux2`, `t/78-flux2.t` 8 checks, the route `/v1/images/generations` with `flux2-klein-4b`, four steps and 1024 by
-   default). Live run through the server at 1024 x 1024 (`--flux2 /data/flux2-klein-4b`, 37.4 s, the same picture as the engine's); the aicli `generate_image` tool (`aicli.git` `8eed588`: the model is listed by hand, the default stays z-image-turbo);
-   The float path for bit-level parity is tabled (see Tabled).
-4. **GLM-5.3 divergence: the CPU pass is done (2026-11-30); the GPU pass is not verified.** On the CPU pass a divergent prompt through
-   the server (its first 512 tokens shared with a stored chat) reuses 512 tokens, prefills 809 (11 min 45 s), and gives the same reply
-   (reasoning and content) as a full run with no store (15 min 42 s). The GPU pass's divergence fix (a prompt that diverges in the same
-   process restarts from position 0, since its KDA state is not rewound) has no GPU test here.
-5. **Open, not scheduled:** `convert_verify` (item 4: `/data` had 18 GB free after the cleanup of 2026-11-30); `regress-full`
-   (item 5); OCR decode speed left at 77 ms a token (the user's decision, 2026-11-30).
+1. **Waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3). The store resume
+   works on the CPU pass (item 2), so the deployment can measure a resumed conversation too.
+2. **The image build of `7240ba4`** finished with exit 0 (`build-watch.log`, 2026-11-30 16:31), so the image carries the FLUX.2 route.
+   The build at 16:21 had failed on the missing `flux2_api.h` in the installed headers; `7240ba4` added it to the install lists. The
+   container's serve check is item 1 (the user's host).
+3. **FLUX.2 klein 4B** (item 18): on the engine, the server and the aicli listing. Open: the aicli tool's own tests with the Debian packages
+   (`aicli.git/t/142_generate_image.t` ran here with stub modules for `JSON::XS` and `Net::Curl`, which this host lacks; not committed),
+   and a live run through the aicli tool.
+4. **GLM-5.3 on the GPU pass:** the divergence fix is not verified (no GPU test here; item 2).
+5. **Open, not scheduled:** `convert_verify` (item 4); `regress-full` (item 5); OCR decode speed left at 77 ms a token (item 20: the
+   user's decision, 2026-11-30).
 
 ## Status in brief
 
-- **Engine:** runs qwen2, qwen3, qwen3moe, qwen35 / qwen35moe, qwen4exp (Qwen3.8-Flash-Next), gemma4, gemma-embedding,
-  nemotron_h_moe, llama and glm5-next (GLM-5.3-Flash, experts paged from disk) from zero-copy GGUF mappings on the UMA.
-- **Images, audio, 3D on the engine:** sd-turbo; Z-Image-Turbo (1024 x 1024, nine steps in about 24 s of DiT and VAE;
-  item 17); Qwen-Image 2.1 (RGBA, 1024 x 1024 at 40 steps in about 127 s; item 16); MiniMax-H3-Image; AudioLDM 2; Qwen3-TTS (speech) and Whisper tiny (transcription); vision towers for chat
-  models; TRELLIS.2 image to 3D (textured GLB, the mesh alone, STL for printing, solid or hollow) with BiRefNet for
-  background removal. On the engine but not served: Qwen-Image 1 (item 16).
-- **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B): a picture to its transcription at `POST /v1/ocr` (`--ocr DIR`); 77 ms a
-  token (item 20).
-- **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates),
-  `rocm-inference-server` (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs, `--models-dir`,
-  `--parallel`), and `bin/rocm-convert`. The AI harness (`./aicli.git`, its own repository) has tools for each generator.
-- **Deployment:** the image is built from this repository (`docker-bake.hcl`) from GitHub `main`; the user's watcher
-  restarts the container from each new image; a build starts when `.build-trigger` is touched. Last completed build:
-  2026-11-29 (exit 0) from `61cd0fe` (JPEG decoding with libjpeg-turbo, item 20; the version stamp in `build-watch.log`, 23:26).
-  Before it: `1d7d0ff` (the OCR server route, `POST /v1/ocr`), 21:17.
-- **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since); `make regress-full` has not
-  been run. The 3D server test `t/72-trellis2.t`: 53 of 53 (2026-11-26). The OCR server test `t/76-ocr.t` (`ROCM_INFERENCE_TEST_OCR`): 20 of 20 (2026-11-29).
+- **Engine:** runs qwen2, qwen3, qwen3moe, qwen35 / qwen35moe, qwen4exp (Qwen3.8-Flash-Next), gemma4, gemma-embedding, nemotron_h_moe,
+  llama and glm5-next (GLM-5.3-Flash, experts paged from disk; on the CPU pass with a block store) from zero-copy GGUF mappings on the UMA.
+- **Images, audio, 3D on the engine:** sd-turbo; Z-Image-Turbo (1024 x 1024, nine steps in about 24 s of DiT and VAE; item 17);
+  Qwen-Image 2.1 (RGBA, 1024 x 1024 at 40 steps in about 127 s; item 16); FLUX.2 klein 4B (1024 x 1024, four steps, about 37 s; item 18);
+  MiniMax-H3-Image; AudioLDM 2; Qwen3-TTS (speech) and Whisper tiny (transcription); vision towers for chat models; TRELLIS.2 image to 3D
+  (item 15) with BiRefNet for background removal. On the engine but not served: Qwen-Image 1 (item 16).
+- **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
+- **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
+  (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs, `--models-dir`, `--parallel`, `--flux2`), and
+  `bin/rocm-convert`. The AI harness (`./aicli.git`, its own repository) has tools for each generator: `generate_image` takes a `model`
+  argument, and klein is listed in its description by hand.
+  `run.sh` passes the host's time zone to the container (`TZ`).
+- **Deployment:** the image is built from this repository (`docker-bake.hcl`) from GitHub `main`; the user's watcher restarts the container
+  from each new image; a build starts when `.build-trigger` is touched. Last completed build: 2026-11-30 16:31 (exit 0) from `7240ba4` (the FLUX.2
+  route; the header fix). Before it: 2026-11-29 23:26 (exit 0) from `61cd0fe` (JPEG decoding with libjpeg-turbo, item 20), and
+  `1d7d0ff` (the OCR route, `POST /v1/ocr`, 21:17).
+- **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since); `make regress-full` has not been run. The 3D server
+  test `t/72-trellis2.t`: 53 of 53 (2026-11-26). The OCR server test `t/76-ocr.t` (`ROCM_INFERENCE_TEST_OCR`): 20 of 20 (2026-11-29). The FLUX.2 server test
+  `t/78-flux2.t`: 8 checks (2026-11-30). GLM's store on the CPU pass: `tests/store_verify` phases 1 to 3 (2026-11-30) and the server.
 
 ## Open items
 
@@ -61,29 +49,26 @@ run alone on the machine.
    `conv_id` and `id_slot` added), one short speech request. The 3D route works through nginx and the harness (the user,
    2026-11-26). This session cannot reach the service.
 
-2. **KV snapshots during prompt processing, for the large CPU-only models (GLM first, then DeepSeek).** Done 2026-11-30 for GLM-5.3
-   on the CPU pass (`INFERENCE_CPU_ONLY=1`); DeepSeek not started. The store's blocks are 256 tokens, so `--store-snapshot-every 2`
-   gives a snapshot every 512 tokens (the server default 4: every 1024; 0 refuses the store for GLM).
-   - **What was wrong:** GLM's state was not in the store at all (`qwen_model_state_memory` covers the qwen recurrent state only):
-     a resume reused the KV blocks and restored nothing else. Read from the code (not run): the GPU pass would continue with zero
-     KDA state and empty rows (silently wrong), and the CPU pass would fail on `pos0 > cpu_hist`. Also read from the code: the GPU
-     pass did not rewind its KDA state when a prompt diverged in the same process, so it started from the wrong state.
-   - **What it does now:** the KDA state (`.rst`, 152.6 MB per snapshot, eager, written at each grid point and the prompt's end) and
-     each block's MLA rows (`.glr`, 9.0 MB per 256-token block, written before the block's `.kvb`). A resume restores every block's
-     rows from position 0 and the deepest snapshot's KDA state. The GPU pass refuses a store (`inference_store_open`); a divergent
-     prompt on the GPU pass restarts from position 0 (not run on the GPU: no GPU test here).
-   - **Measured** (`tests/store_verify`, `GLM-5.3-Flash-FAST.gguf`, 1306-token prompt, CPU pass): the reply matches the uninterrupted
-     run in all phases. Phase 2: a new process resumes from 1280 tokens (1 snapshot restored) and gives an identical reply; a prompt
-     sharing 3 blocks resumes at 512; writes inside shared blocks leave the files unchanged. Phase 3: with block 1 deleted, 0 tokens
-     are reused and the reply is identical. Store: 481 MB (5 `.kvb`, 5 `.glr`, 3 `.rst`). Each run took 6 to 12 minutes, most of it
-     the expert pager (171 GB model, 124 GB RAM). Phase 4 (sequences) does not apply: the CPU pass is one sequence.
-   - **Disk:** `/data` had 5.4 GB free (2026-11-30). A 10k-token prompt at every 512 tokens: about 20 snapshots (about 2.9 GB) plus
-     about 0.35 GB of rows; at the default 4 about 1.5 GB. Set `--store-max` or move the store to a larger disk before a long run.
-   - **Not done:** the Perl server with a GLM store (no server test; `t/` has no GLM store test); the GPU pass store.
-3. **GLM-5.3 on the CPU in the deployment (user).** Measure tokens per second and `VmLck`, `RssAnon`, `RssFile`, `RssShmem`
-   during a real conversation. Last measured: 2.9 tok/s CPU-only. Wait for item 2: a container restart resets the prefill.
+2. **KV snapshots during prompt processing, for the large CPU-only models (GLM first, then DeepSeek).** Done 2026-11-30 for GLM-5.3 on
+   the CPU pass (`INFERENCE_CPU_ONLY=1`; `5071860`, `e227e8a`, `bf8f737`); DeepSeek not started. The store's blocks are 256 tokens, so
+   `--store-snapshot-every 2` gives a snapshot every 512 tokens (the server default 4: every 1024; 0 refuses the store for GLM). The
+   store keeps the KDA state (`.rst`, 152.6 MB per snapshot, written at each grid point and the prompt's end) and each block's MLA rows
+   (`.glr`, 9.0 MB per 256-token block). A resume restores every block's rows and the deepest snapshot's KDA state. The GPU pass refuses
+   a store (`inference_store_open`).
+   - Measured through the server (1321-token prompt, greedy): cold 15 min 11 s (prefill 1.5 tok/s, decode 1.0 tok/s). Restarted on the
+     store: 1280 tokens reused (5 blocks), 41 prefilled, 50 s, the same reply (reasoning and content). A divergent prompt sharing 512
+     tokens: 809 prefilled (11 min 45 s), the same reply as a full run with no store (15 min 42 s). At module level
+     (`tests/store_verify`, phases 1 to 3, 1306-token prompt): the same replies; with block 1 deleted, 0 tokens are reused.
+   - Open, memory: the memory check counts the 171 GB file as held and the KV for the context (21 GB at the 1M default, so `--ctx`
+     matters). A warning only (the model loads and serves), but the CPU pass pages the file, so the count is wrong for this mode.
+   - Open, GPU pass: a divergent prompt restarts from position 0 (its KDA state is not rewound); not run on the GPU (next steps, item 4).
+   - Open: DeepSeek (not started). Disk: a 10k-token prompt at every 512 tokens is about 2.9 GB of snapshots plus 0.35 GB of rows. Set
+     `--store-max` or move the store to a larger disk before a long run.
+3. **GLM-5.3 on the CPU in the deployment (user).** Measure tokens per second and `VmLck`, `RssAnon`, `RssFile`, `RssShmem` during a real
+   conversation (with the store, item 2, a container restart no longer resets the prefill). Measured here on 2026-11-30 at 1.3k tokens:
+   prefill 1.5 tok/s, decode 1.0 to 1.2 tok/s. Earlier, 2.9 tok/s CPU-only (not reconciled with this).
 
-4. **`tests/convert_verify.sh` in full.** Blocked on disk: `/data` has 20 GB free (2026-11-26); the run needs several GB.
+4. **`tests/convert_verify.sh` in full.** Not run yet: `/data` had 42 GB free (`df`, 2026-11-30); the run needs several GB.
 
 5. **The full regression tier (`make regress-full`).** It has perplexity rows for models not run here (Flash, the 122B and
    120B files) that need `tests/regress.sh --update` on those rows.
@@ -186,35 +171,41 @@ run alone on the machine.
       and `tools/dinov3_oracle.py`) and `comfy/zimage_mve_0000*_.png` (the ComfyUI reference images); the user may have
       them in ComfyUI's input and output folders. The oracle dumps in `/data` are intact.
 
-16. **Qwen-Image 2.1 (served) and its image edit; Qwen-Image 1 (not served).** Both sets of stages run on the device and pass their
-    oracles. 2.1 is served: `qwen-image-2.1` on `/v1/images/generations` and `/v1/images/edits` (`--qwen-image DIR`), about 127 s for
-    40 steps at 1024 x 1024 on the BF16 file (the int8 file is about eight times slower). The checks: `tests/qwenimage21_pipe_verify`
-    (47.28 dB), `tests/qwenimage21_edit_verify` (BF16 54.55 dB, int8 54.75 dB), `t/73-qwenimage21.t` and `t/75-qwenimage21-cancel.t`.
-    Open: the decoder's convolutions (1.36 s at 1024: the BF16 patches 0.38 s, the products 0.6 s; an implicit-GEMM convolution would
-    save most of the patches); the flash attention's registers (open leads); the ComfyUI workflow's 25 steps with `simple` and CFG 1
-    (its own sigmas: not checked). Qwen-Image 1: its server path, and true CFG 4 (it needs a negative prompt).
-17. **Z-Image-Turbo: what is open.** Served (`--zimage DIR`, `z-image-turbo` on `/v1/images/generations`, steps 9 by
-    default, sizes in multiples of 16 from 64 to 1024, 1024 x 1024 by default). Nine steps at 1024: 24.25 s of DiT and VAE
-    (the DiT's linears on hipBLASLt with BF16 outputs, the VAE's convolutions as BF16 hipBLASLt products, the algorithms of
-    the 1024 shapes from the calibrated table `src/blt_calib.h`); about 41 s end to end through the Perl module with the
-    model's load. Against ComfyUI's own output (seed 42, the noise is torch's CPU randn, `src/torch_randn.h`): PSNR 27.45
-    dB. The user's ComfyUI run takes 26 s.
-    - The chain's remaining cost: flash attention 0.43 s a step, the attention's FP32 output converted to BF16, the
-      modulation; the linear plans are not calibrated (the rule's first candidate is already the fastest class there); the
-      table covers 1024 x 1024 only (other sizes take the same-bits rule).
+16. **Qwen-Image 2.1 (served) and its image edit; Qwen-Image 1 (not served).** 2.1 is served: `qwen-image-2.1` on
+    `/v1/images/generations` and `/v1/images/edits` (`--qwen-image DIR`), about 127 s for 40 steps at 1024 x 1024 on the BF16 file (the int8
+    file is about eight times slower); its checks are `tests/qwenimage21_pipe_verify` (47.28 dB), `tests/qwenimage21_edit_verify` (BF16
+    54.55 dB, int8 54.75 dB) and `t/73-qwenimage21.t`, `t/75-qwenimage21-cancel.t`. Open: the decoder's convolutions (1.36 s at 1024: the BF16
+    patches 0.38 s, the products 0.6 s; an implicit-GEMM convolution would save most of the patches); the flash attention's registers (open
+    leads); the ComfyUI workflow's 25 steps with `simple` and CFG 1 (its own sigmas: not checked). Qwen-Image 1: its server path, and true
+    CFG 4 (it needs a negative prompt).
+17. **Z-Image-Turbo: what is open.** Served (`--zimage DIR`, `z-image-turbo` on `/v1/images/generations`, steps 9 by default, sizes in
+    multiples of 16 from 64 to 1024, 1024 x 1024 by default). The 1024 run: 24.25 s of DiT and VAE for nine steps, about 41 s end to end
+    through the Perl module with the load; PSNR 27.45 dB against ComfyUI's output (seed 42). The numbers are in git.
+    - The chain's remaining cost: flash attention 0.43 s a step, the attention's FP32 output converted to BF16, the modulation; the
+      linear plans are not calibrated (the rule's first candidate is already the fastest class there); the table covers 1024 x 1024
+      only (other sizes take the same-bits rule).
     - The warm end-to-end time in the server is not measured against the 30 s target (the model's load dominates the 41 s).
-    - Not checked: the 1024 output against diffusers at nine steps (the reference's VAE decode stalled the desktop's
-      graphics ring at 1024: run it only when the desktop is idle).
-    - Unexplained: the BF16 chain and the `SD_ROUND_OUT=1` experiment should match and differ by 1.1 dB (likely the
-      algorithm the tuner picked, not proved).
+    - Not checked: the 1024 output against diffusers at nine steps (the reference's VAE decode stalled the desktop's graphics ring at
+      1024: run it only when the desktop is idle).
+    - Unexplained: the BF16 chain and the `SD_ROUND_OUT=1` experiment should match and differ by 1.1 dB (likely the algorithm the tuner
+      picked, not proved).
     - `sd_gemm_wmma128` faults on the VAE's conv shape (K 1152, cs_m 1, cs_n = HW): not used, not investigated.
     - Not yet: the memory policy for the pipeline (it stays loaded for the server's life).
 
-18. **FLUX.2 dev (image generation), not started.** The weights are on disk (see "ComfyUI"). Needs: the DiT on the engine
-    (the FP8 layers stay FP8 in the FP8 operand path), the text encoder, the 32-channel VAE decoder, a stage check against a
-    python oracle, and a server route. The oracle needs a diffusers build with Flux.2 (0.35.2 has none) or ComfyUI on CPU.
-    Open: the sampler's steps and the LoRA's role.
-
+18. **FLUX.2 klein 4B (done; open below) and FLUX.2 dev (not started).** Klein: text to image, Apache-2.0, four steps, no guidance, 1024 x
+    1024 by default (`flux2-klein-4b`, `--flux2 DIR`). Its files are in `/data/flux2-klein-4b`: the transformer (verified by SHA-256), and
+    the VAE and the Qwen3-4B text encoder as links to `/comfyui/vae/flux2-vae.safetensors` and
+    `/comfyui/text_encoders/qwen_3_4b.safetensors`. The checks and their commits: the text conditioning (`783a8a9`), the VAE decoder
+    (`901fe9e`, relative 6e-6), the transformer (`007ab8e`: the output at the bf16 noise floor, RMS 5.7e-3 at 8 x 8), the sampler
+    (`85930e1`; the attention's query rows in launches of 1024 in `8ce6aaf`; the 1024 x 1024 run checked), the server and the C API
+    (`91279ab`: `tests/flux2_api_verify`, `t/78-flux2.t`; a live run at 1024 x 1024: 37.4 s, the same picture as the engine's), and the
+    aicli listing (`aicli.git` `8eed588`: the model is listed by hand; the default stays z-image-turbo). Open: the aicli tool's own tests
+    (they need the Debian packages `JSON::XS` and `Net::Curl`) and a live run through the tool. The float path for bit-level parity is
+    tabled (see Tabled).
+    Dev: not started. Its DiT is FP8 mixed (the FP8 layers stay FP8 in the FP8 operand path); its text encoder is
+    `text_encoders/mistral_3_small_flux2_bf16` (not on the engine); its VAE is ComfyUI's `vae/flux2-vae`, the file klein's VAE links to.
+    Needs: the DiT on the engine, the text encoder, a stage check against a python oracle, and a server route. Open: the sampler's steps
+    and the LoRA's role (`Flux_2-Turbo-LoRA`).
 19. **CAD and PCB design (investigated 2026-11-26, not started; the user's question after the whistle case).** A working
     object (a whistle: a windway, a chamber, an edge) is CAD, not a generated mesh. The field's 2026 answer: a model writes
     CAD code (CadQuery or build123d Python, OpenSCAD) that a CAD kernel (OpenCascade) runs into an exact, editable B-rep, then
@@ -241,37 +232,19 @@ run alone on the machine.
       the local chat models write the code (no new model on the engine). (b) cadrille on the engine (Qwen2-VL-2B and a point
       encoder): an image, or TRELLIS's mesh as points, to editable CadQuery. (c) CAD-Recode (non-commercial licence).
 
-20. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL, 3B) on the engine.** Served at `POST /v1/ocr` (`--ocr DIR`; the image build with it is
-    `1d7d0ff`). The engine runs the whole path: the image processor (`src/qwen25vl_preprocess.cpp`), the vision tower
-    (`src/qwen25vl_vision.cpp`: 32 windowed blocks, four full-attention ones), the language model (`src/qwen25vl_lm.cpp`: Qwen2 with
-    M-RoPE, the K and V cache expanded to the 16 query heads), the C API (`src/qwen25vl_ocr.cpp`: `ocr_*`, with a background job), and
-    the Perl binding and server route. The checks against transformers 5.5.1 (`tools/ocr_qwen25vl_oracle.py`; the outputs in
-    `/data/ocr-ref/nanonets-doc-lm`): the vision tower 4.9e-6 relative; the M-RoPE positions and the input embeddings exact; the
-    prefill's last-row logits 2.0e-6 relative with the same top five; the transcription of the test page (14 lines, 294 tokens, 815
-    characters) equal to the oracle's, from the picture (`tests/ocr_picture_verify.cpp`), through the C API (`tests/ocr_api_verify.cpp`)
-    and through the server (`t/76-ocr.t`). The processed pixels are within one 8-bit level of the oracle's everywhere: torch's uint8
-    bicubic is not PIL's arithmetic, and the engine's resize is PIL's (1578 of 3.4 million values differ, by one level).
-    - Decisions: the checkpoint loads as safetensors (2026-11-14); the temporal positions follow transformers 5.5.1 (2026-11-29). An
-      older transformers keeps an image's start unscaled: a different model input, not the oracle's.
-    - Decode: 77 ms a token; a 294-token page is about 23 s of decode. The parts, measured through the wrapper: the gate and up products
-      0.31 ms each (about 170 GB/s), the down projection 0.20 ms (225 GB/s), the LM head 3.3 ms, the attention 0.25 ms a layer; about
-      20 launches a layer, each followed by a sync (about 11 us a pair). To reach 40 ms: fuse the residual and bias launches into the
-      products, a faster one-row attention (`attn21_row`), fewer syncs per step. Halving the weight bytes needs a quantised weight
-      path: a numerics decision.
-      Measured since: the chunked attention (rejected, see the dead ends); the GEMVs' bandwidth is about 170 to 220 GB/s on these shapes, and
-      the 6.2 GB of BF16 weights a token need about 30 ms at best. So 40 ms needs the weight bytes halved.
-    - JPEG input decodes with libjpeg-turbo (2026-11-29; `src/image.cpp`, the library in the image's apt lists), at its defaults as PIL
-      uses them: the JPEG pixel rows now differ from the oracle's in 0.24% of values (up to 2 levels, the resize's arithmetic); with
-      stb_image it was 7%. A describe prompt ("Describe this image in one or two sentences.") on two showcase photos is close to
-      transformers' answer but not identical (the cat's text, the temple's sunset). Every JPEG consumer now uses libjpeg (chat vision,
-      the edit, 3D input): not re-checked there.
-    - Coverage (2026-11-30; the pictures and oracle outputs in `/data/ocr-ref/coverage`): a portrait page of 78 x 58 patches (382 tokens),
-      a wide banner (26 x 92 patches), and a small card (22 x 30) all transcribe equal to the oracle's answers, the pixel rows within one
-      8-bit level. A question prompt on the card ("Who is this card for, and what is the phone number?") gives the oracle's answer through
-      the C API. The long answer (382 tokens, `max_tokens` 1024) through the server is the oracle's (`t/76-ocr.t`, 22 checks). The
-      oracle stops early on the banner's second line: the engine matches that, not the text.
-    - Open: a picture is capped at 8192 patches (about 2048 merged tokens; the cache holds 2560 rows, prompt and answer together). EXIF orientation is applied to every picture (decision 2026-11-29); the oracle
-      (PIL's convert('RGB')) does not apply it, so a rotated photo's check must hand the oracle the rotated picture.
+20. **OCR: Nanonets-OCR2-3B (Qwen2.5-VL, 3B) on the engine: served at `POST /v1/ocr` (`--ocr DIR`); the checks are in git.** The whole
+    path is on the engine (the processor, the vision tower, the language model with M-RoPE, the C API with a background job, the Perl
+    binding and the route). Verified against transformers 5.5.1 (`tools/ocr_qwen25vl_oracle.py`): a test page, a portrait page, a banner,
+    a small card, a question prompt, and a 382-token answer through the server (`t/76-ocr.t`). Open:
+    - Decode: 77 ms a token (a 294-token page takes about 23 s). The user decided to leave it (2026-11-30). 40 ms needs the weight bytes
+      halved, which needs a quantised weight path (a numerics decision). The chunked one-row attention and the one-row products are dead
+      ends (see below).
+    - Pictures are capped at 8192 patches (about 2048 merged tokens; the cache holds 2560 rows, prompt and answer together).
+    - JPEG decodes with libjpeg-turbo (as PIL does). The describe answers on two showcase photos are close to transformers' but not
+      identical; the JPEG pixel rows differ from the oracle's in 0.24% of values (up to 2 levels, the resize's arithmetic). Every JPEG
+      consumer uses libjpeg now; not re-checked there.
+    - EXIF orientation is applied to every picture (decision 2026-11-29); the oracle (PIL's convert('RGB')) does not rotate, so a rotated
+      photo's check must hand the oracle the rotated picture.
 
 ## Audio, vision and image: what is open per feature
 
@@ -284,7 +257,8 @@ run alone on the machine.
 | **sd-turbo** | One image at a time; the seeded noise is not torch's; only the one-step sampler |
 | **MiniMax-H3-Image** | Item 7 |
 | **Z-Image-Turbo, Qwen-Image, TRELLIS.2** | Items 17, 16, 15 |
-| **OCR** (`POST /v1/ocr`, Nanonets-OCR2-3B) | One page verified end to end; decode 77 ms a token (item 20); the pixels within one 8-bit level of torch's |
+| **OCR** (`POST /v1/ocr`, Nanonets-OCR2-3B) | Decode 77 ms a token (item 20); the pixels within one 8-bit level of torch's; a cap of 8192 patches |
+| **FLUX.2 klein 4B** (`/v1/images/generations`, `flux2-klein-4b`) | The float path is tabled; the aicli tool's tests and a live run through it are open (item 18) |
 
 Not on this host, or not checked: the 4B vision tower; the Whisper GPU path (only whisper-tiny is here); ffmpeg's encoders
 on any host other than the image.
@@ -293,11 +267,12 @@ on any host other than the image.
 
 Not re-tested for this summary. A blank means no open item is recorded.
 
-- **GLM-5.3-Flash (glm5-next):** no store resume for GLM's state (item 2). CPU-only speed 2.9 tok/s (earlier); the
-  deployment is unmeasured (item 3); memory at a long conversation is unmeasured. The MTP block (blk.45) is not bound as a
-  draft head (the index is shared, so a verify's rollback must roll it back too). Sparse MLA prefill is about 40% of a long
-  prefill and is not on WMMA. Batched sequences are not supported. Its vision track (`glm5_next_vision`) is not started.
-  Speed work tabled (user: 4.3-7.6 tok/s is fine).
+- **GLM-5.3-Flash (glm5-next):** the CPU pass has a block store, measured through the server (item 2: cold 15 min, a resume of 50 s
+  with 1280 tokens reused, the same replies); the memory check's warning is open. Prefill 1.5 tok/s and decode 1.0 to 1.2 tok/s at 1.3k
+  tokens on 2026-11-30; the deployment is unmeasured (item 3). The GPU pass has no store, and its divergence fix is unverified (item 2).
+  The MTP block (blk.45) is not bound as a draft head (the index is shared, so a verify's rollback must roll it back too). Sparse MLA
+  prefill is about 40% of a long prefill and is not on WMMA. Batched sequences are not supported. Its vision track
+  (`glm5_next_vision`) is not started. Speed work tabled (user, 2026-11-12: 4.3-7.6 tok/s is fine; the 2026-11-30 measurement is item 3).
 - **Qwen3.8-Flash-Next (qwen4exp):** item 11. Its `--parallel` and store checks are on the deployment (item 9).
 - **Qwen3.5 (0.8B, 4B, 122B):** vision on the host only; the 4B vision not checked.
 - **Qwen3.6-35B:** the full regression's perplexity baselines are not recorded (item 5). The MoE decode streams its experts at
@@ -315,6 +290,7 @@ Not re-tested for this summary. A blank means no open item is recorded.
 - **Qwen2.5-0.5B:** no quantized KV cache (2 x 64 cannot satisfy `n_kv * D % 256 == 0`).
 - **DeepSeek-V4 (deepseek4):** not implemented: the engine has no KV compressors, hash routing or grouped output projection.
   Like GLM it does not fit 128 GB resident and would use the expert pager. Its MTP layer is a separate draft file (later).
+- **FLUX.2 klein 4B (`flux2-klein-4b`):** item 18.
 - **Nanonets-OCR2-3B (ocr):** item 20.
 
 ## Open leads (speed and quality; not scheduled)
@@ -390,9 +366,10 @@ Quality and correctness:
 - **Qwen-Image 2.1** (ComfyUI int8 ConvRot files): the DiT (32 blocks), the Qwen3-VL 8B text encoder and the residual VAE
   (64 latent channels) on the device match their FP32 oracles (`/data/zimage-ref/qwenimage2`, `/data/zimage-ref/qwen3vl`).
   Open: item 16.
-- **FLUX.2 dev** (`diffusion_models/flux2_dev_fp8mixed`: BF16 and FP8 layers with scales and a quantization table; double
-  and single blocks, dim 6144; text `text_encoders/mistral_3_small_flux2_bf16`; VAE `vae/flux2-vae`, 32 channels; LoRA
-  `Flux_2-Turbo-LoRA`): item 18.
+- **FLUX.2 dev** (`diffusion_models/flux2_dev_fp8mixed`: BF16 and FP8 layers with scales and a quantization table; double and single
+  blocks, dim 6144; text `text_encoders/mistral_3_small_flux2_bf16`; VAE `vae/flux2-vae`, 32 channels; LoRA `Flux_2-Turbo-LoRA`):
+  item 18. FLUX.2 klein 4B's files are in `/data/flux2-klein-4b` (item 18); its VAE and text encoder link to `vae/flux2-vae` and
+  `text_encoders/qwen_3_4b` here.
 - **SD1.5 family:** `checkpoints/DreamShaper_8_pruned` (LDM key names, 768-wide CLIP-L), `vae/vae-ft-mse-840000-ema-pruned`,
   `diffusion_models/lotus-depth-d-v1-1` (depth output), `loras/nlc_pink`. The engine's sd is SD2.x: a config-driven UNet and
   an LDM key converter are needed. Not planned.
@@ -408,6 +385,11 @@ choice; FP8 sources stay FP8 in the engine's FP8 operand path.
 
 ## Decisions by the user
 
+- 2026-11-30: the FLUX.2 klein float path is tabled ("table the float patch for now"); the bf16 noise floor is the current state.
+- 2026-11-30: the aicli `generate_image` default stays z-image-turbo; klein is listed by hand in the tool's description, not from the
+  service's model list (the user's choice, for reliability).
+- 2026-11-30: the OCR decode stays at 77 ms a token.
+- 2026-11-30: the container's time zone comes from the host through `run.sh` (`TZ`: the host's zone, by lookup).
 - 2026-11-29: the OCR's temporal positions follow transformers 5.5.1, the version of the oracle (an older version differs: item 20).
 - 2026-11-29: the OCR's decode is the user's to take further: a quantised weight path changes the numbers (item 20).
 - 2026-11-29: pictures are rotated by their EXIF orientation before the vision and OCR paths (a phone photo is shown the right way up). The
@@ -420,7 +402,8 @@ choice; FP8 sources stay FP8 in the engine's FP8 operand path.
 - 2026-11-16: the speech pieces keep their own prosody. ffmpeg is in the image. The Q8_0 predictor is an option (BF16 default).
 - 2026-11-16: Gemma-4's prefill keeps fp32 (the 3x prefill cost accepted).
 - 2026-11-16: request logs roll over each hour; the user deletes old files.
-- 2026-11-16: requested: KV snapshots during prefill, every 500 tokens, opt-in for the large CPU-only models (item 2).
+- 2026-11-16: requested: KV snapshots during prefill, every 500 tokens, opt-in for the large CPU-only models (item 2). Done for GLM
+  on the CPU pass (2026-11-30): the grid is per 256-token block, so `--store-snapshot-every 2` is 512 tokens (the default 4: 1024).
 - 2026-11-15: audio closed as functionally complete; the talker's and codec's device paths are the default.
 - 2026-11-14: the image models load from the original checkpoints, not GGUF conversions; LLM safetensors loading is left as is.
 - 2026-11-14: the DiT's BF16 stays the default; the mixed Q8_0 recipe stays supported as an option.
