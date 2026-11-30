@@ -16,6 +16,12 @@ case "${1:-}" in
         ;;
 esac
 
+# The host's time zone for the container's clock: TZ when it is set, else the host's zone (timedatectl, else the /etc/localtime
+# link); UTC when neither tells
+HOST_TZ=${TZ:-$(timedatectl show -p Timezone --value 2>/dev/null || true)}
+[ -n "$HOST_TZ" ] || HOST_TZ=$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p')
+HOST_TZ=${HOST_TZ:-UTC}
+
 # Clean up any existing container
 docker stop $D >/dev/null 2>&1 || true
 while [ "$(docker ps -a -q -f name=^$D$)" ]; do
@@ -65,6 +71,7 @@ exec docker run \
     $([ -n "$ZIMAGE_DIR" ] && echo "-v $ZIMAGE_DIR:/zimage:ro") \
     $([ -n "$AUDIOLDM2_DIR" ] && echo "-v $AUDIOLDM2_DIR:/audioldm2:ro") \
     $([ -n "$TRELLIS2_DIR" ] && echo "-v $TRELLIS2_DIR:/trellis2:ro") \
+    -e TZ=$HOST_TZ \
     -e XDG_CACHE_HOME=${XDG_CACHE_HOME:-/dev/shm} \
     -e HF_HOME=${HF_HOME:-/hf} \
     -e HF_TOKEN=${HF_TOKEN:-} \
