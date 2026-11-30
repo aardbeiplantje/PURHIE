@@ -10,9 +10,12 @@ run alone on the machine.
 
 ## ▶ Next
 
-1. **Waiting on the user:** the deployed service check (item 1); the design and the row format of the GLM prefill snapshots (item 2).
-2. **OCR decode speed (item 20): left at 77 ms a token** (the user's decision, 2026-11-30). Reaching 40 ms needs half the weight bytes:
-   a quantised path, if it is ever wanted.
+1. **Waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3). The GLM
+   store (item 2) is done: a resume from the store is measured on the CPU pass; the deployment has not run it.
+2. **Mine, when the machine is free:** a server test with a GLM store (`rocm-inference-server --store` on the CPU pass: the server's
+   own memory check for a 171 GB model is not yet checked); the GPU-pass divergence fix is not verified on the GPU.
+3. **Open, not scheduled:** `convert_verify` (item 4: `/data` had 18 GB free after the cleanup of 2026-11-30); `regress-full`
+   (item 5); OCR decode speed left at 77 ms a token (the user's decision, 2026-11-30).
 
 ## Status in brief
 
