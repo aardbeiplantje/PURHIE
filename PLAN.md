@@ -40,23 +40,23 @@ run alone on the machine.
    `conv_id` and `id_slot` added), one short speech request. The 3D route works through nginx and the harness (the user,
    2026-11-26). This session cannot reach the service.
 
-2. **KV snapshots during prompt processing, for the large CPU-only models (GLM first, then DeepSeek).** Wanted: snapshots
-   written during prefill, about every 500 tokens, so that a restart does not lose a 10k-token prompt (5 minutes or more on
-   GLM CPU-only). Opt-in per model, default off.
-   - **The gap:** the block store holds only a one-layer stand-in KV cache for GLM. The real per-position state (MLA
-     latents, indexer keys, gates, pooled rows, in `GlmState`'s `LazyRows`) and the KDA recurrent state are never written.
-     A GLM resume from the store cannot work at any snapshot frequency until they are saved.
-   - **Possible wrong output (not confirmed):** `store_lookup` treats a stored block as valid whenever the model has no
-     recurrent state in `rs.mem`, which holds for GLM. A GLM resume could then reuse stored blocks without their state.
-     Needs a test that goes through the sequence path (a repro through `inference_generate` never reached the lookup,
-     even on Qwen3-0.6B).
-   - **Proposed design:** `--store-state-every 500` for the opted-in models. During prefill the prompt is cut at each
-     500-token boundary (as the recurrent snapshots already are). At each boundary, write the new rows of the span (latent,
-     ik, ig, and the pooled rows) and the KDA state. Resume restores both. Per-token size: fp32 rows of `kv_lora` plus
-     two `ix_dim` values per MLA layer (the exact figure read from the GGUF before the format is fixed). Also possible:
-     F16 rows (half the bytes, a quality check needed).
-   - **Decision needed:** go ahead with the design, and the F32 or F16 row format.
-
+2. **KV snapshots during prompt processing, for the large CPU-only models (GLM first, then DeepSeek).** Decided 2026-11-30: go ahead,
+   F32 rows. The store's blocks are 256 tokens (`KV_CACHE_DEFAULT_BLOCK`, a power of two), so the snapshot cut is every two blocks
+   (512 tokens): the nearest aligned spacing to the 500 asked for. Opt-in (`--store-state-every`), default off.
+   - **The gap:** GLM has no recurrent snapshot at all (`qwen_model_state_memory` covers the qwen family's `rs` only): a store entry
+     holds the one-layer stand-in KV and nothing else, so a resume cannot restore the MLA rows, the indexer rows or the KDA state.
+     Possible wrong output (not confirmed): with no recurrent state, `store_lookup` accepts any stored block, so a resume could reuse
+     blocks without their state. Needs a test through the sequence path.
+   - **Per-block files (planned):** `.kvb` (as now), `.rst` (the KDA state at the block's end: conv windows and delta-rule matrices per
+     KDA layer, F32) and a new rows file (the latents, indexer keys, gates and pooled keys of the block's positions, F32). Resume
+     restores the deepest block's `.rst` and every block's rows before it.
+   - **Sizes (GLM-5.3, from the GGUF):** 46 blocks, `kv_lora` 512, indexer 32 heads x 128. Per token and MLA layer: 512 + 128 + 128 +
+     32 F32 values (3.2 KB). The KDA state is the large part: each KDA layer's matrices are 64 heads x 128 x 128 F32 (4 MB), so one
+     snapshot is about 124 MB. A 10k-token prompt with a snapshot every 512 tokens: about 20 snapshots, about 2.5 GB, plus the rows.
+     `/data` had 5.4 GB free (2026-11-30): the store needs room, or `--store-max` set first.
+   - **Test:** GLM-5.3 is at `/models/GLM-5.3-Flash-FAST.gguf` (CPU-only: slow, the expert pager). A process that prefills N tokens,
+     exits, and a second process that resumes from the store must produce the same logits and greedy tokens as an uninterrupted run.
+     Not started: the code is the next step.
 3. **GLM-5.3 on the CPU in the deployment (user).** Measure tokens per second and `VmLck`, `RssAnon`, `RssFile`, `RssShmem`
    during a real conversation. Last measured: 2.9 tok/s CPU-only. Wait for item 2: a container restart resets the prefill.
 
