@@ -28,14 +28,14 @@ GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'k
            'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'kv-type=s',
            'parallel=i', 'prefill-chunk=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
            'thinking-low=i', 'thinking-medium=i', 'thinking-high=i',
-           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'help')
+           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'help')
     or pod2usage(2);
 # The log: --nolog is level none; --log-level, --log-format, --log-color are checked by the formatter
 our $LOG = eval { ROCm::Inference::Log->new(level => ($o{log} // 1) ? ($o{'log-level'} // 'info') : 'none',
                                               format => $o{'log-format'} // 'text', color => $o{'log-color'} // 'auto') }
     or die "--log-level, --log-format, --log-color: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n";
 pod2usage(-verbose => 2, -exitval => 0) if $o{help};
-pod2usage("--model, --models-dir, --whisper, --tts, --sd, --minimax, --zimage, --qwen-image, --ocr, --audioldm2 or --trellis2 is required\n") unless $o{model} || $o{'models-dir'} || $o{whisper} || $o{tts} || $o{sd} || $o{minimax} || $o{zimage} || $o{'qwen-image'} || $o{ocr} || $o{audioldm2} || $o{trellis2};
+pod2usage("--model, --models-dir, --whisper, --tts, --sd, --minimax, --zimage, --qwen-image, --flux2, --ocr, --audioldm2 or --trellis2 is required\n") unless $o{model} || $o{'models-dir'} || $o{whisper} || $o{tts} || $o{sd} || $o{minimax} || $o{zimage} || $o{'qwen-image'} || $o{flux2} || $o{ocr} || $o{audioldm2} || $o{trellis2};
 ROCm::Inference::_require_minijinja()
     or die "rocm-inference-server needs the Minijinja module $ROCm::Inference::MINIJINJA_VERSION\n";
 my $no_draft = ($o{draft} // '') eq 'none';  # (no draft head, not even a model's own MTP block)
@@ -331,6 +331,10 @@ die "--minimax $o{minimax}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if 
 die "--zimage $o{zimage}: not a directory\n" if $o{zimage} && !-d $o{zimage};
 my $ZIMAGE = $o{zimage} ? eval { ROCm::Inference::ZImage->new($o{zimage}) } : undef;
 die "--zimage $o{zimage}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{zimage} && !$ZIMAGE;
+# FLUX.2 klein 4B (--flux2 DIR: the four files of ROCm::Inference::Flux2); its name is "flux2-klein-4b"
+die "--flux2 $o{flux2}: not a directory\n" if $o{flux2} && !-d $o{flux2};
+my $FLUX2 = $o{flux2} ? eval { ROCm::Inference::Flux2->new($o{flux2}) } : undef;
+die "--flux2 $o{flux2}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{flux2} && !$FLUX2;
 # the AudioLDM 2 pipeline (--audioldm2 DIR: the diffusers model directory of ROCm::Inference::AudioLDM2); its name is "audioldm2".
 die "--audioldm2 $o{audioldm2}: not a directory\n" if $o{audioldm2} && !-d $o{audioldm2};
 my $AUDIOLDM2 = $o{audioldm2} ? eval { ROCm::Inference::AudioLDM2->new($o{audioldm2}) } : undef;
@@ -726,7 +730,7 @@ sub pick {
         if (defined $want) {  # a speech or image model asked for in a chat: the endpoint it is served at
             my ($aux) = grep { $_->{id} eq $want } values %AUX;
             my $kind = $aux ? $AUX_KIND{ $aux->{aux} } : $want eq 'minimax-h3-image' && $MINIMAX ? 'image'
-                : $want eq 'z-image-turbo' && $ZIMAGE ? 'image' : $want eq 'audioldm2' && $AUDIOLDM2 ? 'audio' : undef;
+                : $want eq 'flux2-klein-4b' && $FLUX2 ? 'image' : $want eq 'z-image-turbo' && $ZIMAGE ? 'image' : $want eq 'audioldm2' && $AUDIOLDM2 ? 'audio' : undef;
             error(400, "'$want' is a $kind model: use $ENDPOINTS{$kind}[0]") if $kind;
         }
         error(404, "model '$want' not found (GET /v1/models lists them)", 'not_found_error')
@@ -828,6 +832,14 @@ my %IMAGE_INFO = (
             drain_mm => { type => 'number', default => 3, min => 0, max => 1000,
                           note => "with hollow_mm: each hollow's drain hole, this wide, from its lowest point down (0: none)" } },
     },
+    'flux2-klein-4b' => {
+        description => 'Text to image with FLUX.2 klein 4B (--flux2 DIR). Four steps, no guidance, the default size 1024 x 1024.',
+        usage => 'POST /v1/images/generations {"model":"flux2-klein-4b","prompt":"a red lego minifigure holding a sign that says HELLO","size":"1024x1024","steps":4,"seed":0}',
+        parameters => { %IMAGE_COMMON,
+            size => { type => 'string', default => '1024x1024', note => 'WIDTHxHEIGHT, multiples of 16 from 64 to 1024' },
+            steps => { type => 'integer', default => 4, min => 1, max => 50 },
+            seed => { type => 'integer', default => 0, min => 0, note => 'the same prompt, size, steps and seed give the same image' } },
+    },
     'z-image-turbo' => {
         description => 'Text to image with Z-Image-Turbo (--zimage: the ComfyUI files). Nine steps, the default size 1024 x 1024.',
         usage => 'POST /v1/images/generations {"model":"z-image-turbo","prompt":"a red square on a blue background","size":"1024x1024","steps":9,"seed":0}',
@@ -881,6 +893,9 @@ sub _listed_models {  # every model the server serves: the chat and embedding on
             ($MINIMAX ? { id => 'minimax-h3-image', object => 'model', created => $created, owned_by => 'rocm-inference',
                           status => { value => 'loaded' }, kind => 'image', arch => undef, endpoints => $ENDPOINTS{image}, capabilities => ['image'],
                           context_length => undef, n_ctx_train => undef, bytes => undef } : ()),
+            ($FLUX2 ? { id => 'flux2-klein-4b', object => 'model', created => $created, owned_by => 'rocm-inference',
+                        status => { value => 'loaded' }, kind => 'image', arch => undef, endpoints => $ENDPOINTS{image}, capabilities => ['image'],
+                        context_length => undef, n_ctx_train => undef, bytes => undef } : ()),
             ($ZIMAGE ? { id => 'z-image-turbo', object => 'model', created => $created, owned_by => 'rocm-inference',
                          status => { value => 'loaded' }, kind => 'image', arch => undef, endpoints => $ENDPOINTS{image}, capabilities => ['image'],
                          context_length => undef, n_ctx_train => undef, bytes => undef } : ()),
@@ -1633,17 +1648,18 @@ route::post '/v1/images/generations' => sub {
     my $backend;
     if ($MINIMAX && $model eq 'minimax-h3-image') { $backend = $MINIMAX; $model = 'minimax-h3-image' }
     elsif ($ZIMAGE && $model eq 'z-image-turbo') { $backend = $ZIMAGE }
+    elsif ($FLUX2 && $model eq 'flux2-klein-4b') { $backend = $FLUX2 }
     elsif ($AUX{sd} && $model eq $sd_name)     { $backend = eval { aux_get('sd') } or error(500, 'image model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) }
     else {
-        error(503, 'no image model: start the server with --sd FILE.gguf, --minimax DIR, --zimage DIR or --qwen-image DIR', 'server_error') unless $AUX{sd} || $MINIMAX || $ZIMAGE || $AUX{qwenimage21};
-        error(400, "model: '$model' is not served (this server has " . join(' and ', grep { defined } ($sd_name, $MINIMAX ? 'minimax-h3-image' : undef, $ZIMAGE ? 'z-image-turbo' : undef, $AUX{qwenimage21} ? 'qwen-image-2.1' : undef)) . ')');
+        error(503, 'no image model: start the server with --sd FILE.gguf, --minimax DIR, --zimage DIR, --qwen-image DIR or --flux2 DIR', 'server_error') unless $AUX{sd} || $MINIMAX || $ZIMAGE || $AUX{qwenimage21} || $FLUX2;
+        error(400, "model: '$model' is not served (this server has " . join(' and ', grep { defined } ($sd_name, $MINIMAX ? 'minimax-h3-image' : undef, $ZIMAGE ? 'z-image-turbo' : undef, $FLUX2 ? 'flux2-klein-4b' : undef, $AUX{qwenimage21} ? 'qwen-image-2.1' : undef)) . ')');
     }
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
     error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
     my $n = $p->{n} // 1;
     error(400, 'n: 1 (one image per request)') unless $n =~ /\A1\z/;
-    my $size = $p->{size} // ($model eq 'minimax-h3-image' ? '1024x1024' : $model eq 'z-image-turbo' ? '1024x1024' : '512x512');
+    my $size = $p->{size} // ($model eq 'minimax-h3-image' ? '1024x1024' : $model eq 'z-image-turbo' || $model eq 'flux2-klein-4b' ? '1024x1024' : '512x512');
     error(400, "size: WIDTHxHEIGHT, not '$size'") unless $size =~ /\A\d+x\d+\z/;
     my $fmt = $p->{response_format} // 'b64_json';
     error(400, "response_format: b64_json or png, not '$fmt'") unless $fmt =~ /\A(?:b64_json|png)\z/;
@@ -1654,7 +1670,7 @@ route::post '/v1/images/generations' => sub {
     # steps: Z-Image-Turbo's (9 by default, as the ComfyUI workflow; the sd-turbo file takes its own one step)
     my $steps = $p->{steps};
     error(400, 'steps: a whole number from 1 to 50') if defined $steps && !($steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50);
-    my $png = eval { (defined $ZIMAGE && $backend == $ZIMAGE) ? $backend->generate($prompt, size => $size, seed => $seed, steps => $steps)
+    my $png = eval { (defined $ZIMAGE && $backend == $ZIMAGE) || (defined $FLUX2 && $backend == $FLUX2) ? $backend->generate($prompt, size => $size, seed => $seed, steps => $steps)
                                          : $backend->generate($prompt, size => $size, seed => $seed) };
     error(400, $@ =~ s/ at \S+ line \d+\.?\n?\z//r) if $@;
     my $secs = Time::HiRes::time() - $t0;
@@ -2724,6 +2740,13 @@ transcription, with the checkpoint's chat template and the prompt (the OCR promp
 holds the checkpoint's two safetensors files and F<tokenizer.json>. The answer is C<{object: "ocr", model, text}>. Loaded by its first
 request (about 7 GB of files, a unit of the memory policy); one transcription at a time (429 while one runs; 503 while an image or a 3D job
 holds the device). Greedy decoding; a picture with more than 8192 patches of 14 x 14 (about 4000 merged tokens) is refused.
+
+=item --flux2 F<dir>
+
+FLUX.2 klein 4B, text to image (four steps, no guidance, 1024 x 1024 by default). The directory holds C<transformer.safetensors>
+(the klein repository's transformer), C<vae.safetensors> (flux2-vae.safetensors), C<text_encoder.safetensors> (Qwen3-4B: the
+ComfyUI file) and C<tokenizer/tokenizer.json> (the klein repository's). Its name is C<flux2-klein-4b>, served at
+C</v1/images/generations>. The weights are read in place: about 16 GB resident with the text encoder.
 
 =item --qwen-image F<dir>
 

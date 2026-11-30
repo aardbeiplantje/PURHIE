@@ -17,6 +17,7 @@ LIBINFERENCE_1 {
         mm_*;
         minimax_*;
         zi_*;
+        f2_*;
         aud_*;
         t2_*;
         qi21_*;

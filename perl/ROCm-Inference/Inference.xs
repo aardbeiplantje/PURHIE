@@ -26,6 +26,7 @@
 #include "sd.h"
 #include "minimax_pipe.h"
 #include "zimage_pipe.h"
+#include "flux2_api.h"
 #include "audioldm2_api.h"
 #include "trellis2_api.h"
 #include "qwenimage21_pipe.h"
@@ -2096,5 +2097,73 @@ _t2_take(h)
     if (t2_take(INT2PTR(t2_pipe_t*, h), &glb, &n) != 0) croak("ROCm::Inference: t2_take: %s", t2_last_error());
     RETVAL = newSVpvn((const char*)glb, (STRLEN)n);
     t2_free(glb);
+  OUTPUT:
+    RETVAL
+
+IV
+_f2_open(dit, vae, te, vocab, merges)
+    const char* dit
+    const char* vae
+    const char* te
+    SV* vocab
+    SV* merges
+  CODE:
+    /* the FLUX.2 klein pipeline (flux2_api.h): the vocabulary and the merges are arrays of strings (the Qwen3 tokenizer.json) */
+    AV* va;
+    AV* ma;
+    SSize_t nv, nm, i;
+    const char** vp;
+    const char** mp;
+    f2_pipe_t* p;
+    if (!SvROK(vocab) || SvTYPE(SvRV(vocab)) != SVt_PVAV || !SvROK(merges) || SvTYPE(SvRV(merges)) != SVt_PVAV)
+        croak("ROCm::Inference: _f2_open: the vocabulary and the merges are array references");
+    va = (AV*)SvRV(vocab);
+    ma = (AV*)SvRV(merges);
+    nv = av_len(va) + 1;
+    nm = av_len(ma) + 1;
+    vp = (const char**)malloc(sizeof(char*) * (size_t)(nv ? nv : 1));
+    mp = (const char**)malloc(sizeof(char*) * (size_t)(nm ? nm : 1));
+    if (!vp || !mp) croak("ROCm::Inference: out of memory");
+    for (i = 0; i < nv; ++i) vp[i] = SvPV_nolen(*av_fetch(va, i, 0));
+    for (i = 0; i < nm; ++i) mp[i] = SvPV_nolen(*av_fetch(ma, i, 0));
+    p = f2_open(dit, vae, te, vp, (size_t)nv, mp, (size_t)nm);
+    free(vp);
+    free(mp);
+    if (!p) croak("ROCm::Inference: f2_open: %s", f2_last_error());
+    RETVAL = PTR2IV(p);
+  OUTPUT:
+    RETVAL
+
+void
+_f2_close(h)
+    IV h
+  CODE:
+    f2_close(INT2PTR(f2_pipe_t*, h));
+
+SV*
+_f2_generate_png(h, prompt, seed, width, height, steps)
+    IV h
+    SV* prompt
+    UV seed
+    int width
+    int height
+    int steps
+  CODE:
+    /* one image of the FLUX.2 klein pipeline, as PNG bytes */
+    unsigned char* rgb = (unsigned char*)malloc((size_t)3 * width * height);
+    uint8_t* png = NULL;
+    size_t n = 0;
+    if (!rgb) croak("ROCm::Inference: out of memory");
+    if (f2_generate_steps(INT2PTR(f2_pipe_t*, h), SvPV_nolen(prompt), height, width, steps, (unsigned long long)seed, rgb) != 0) {
+        free(rgb);
+        croak("ROCm::Inference: f2_generate: %s", f2_last_error());
+    }
+    if (sd_encode_png(rgb, width, height, &png, &n) != 0) {
+        free(rgb);
+        croak("ROCm::Inference: sd_encode_png: %s", sd_last_error());
+    }
+    free(rgb);
+    RETVAL = newSVpvn((const char*)png, (STRLEN)n);
+    sd_free_png(png);
   OUTPUT:
     RETVAL

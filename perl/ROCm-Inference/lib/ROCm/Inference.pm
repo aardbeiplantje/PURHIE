@@ -950,6 +950,41 @@ sub DESTROY {
 # (vae/qwen_image_2.1_vae_bf16.safetensors) and the Qwen tokenizer.json beside the text encoders (text_encoders/tokenizer.json, the one
 # Z-Image reads). The pipeline is engine code (src/qwenimage21_pipe.h); an image is made on a background thread, one at a time, so the
 # caller polls it.
+# FLUX.2 klein 4B (text to image; four steps, no guidance; --flux2 DIR): the directory holds transformer.safetensors (the klein
+# repository's transformer), vae.safetensors (flux2-vae.safetensors), text_encoder.safetensors (Qwen3-4B: the ComfyUI file) and
+# tokenizer/tokenizer.json (the klein repository's). The files are read in place; the pipeline is engine code (src/flux2_api.h).
+package ROCm::Inference::Flux2;
+
+sub new {
+    my ($class, $dir) = @_;
+    my %f = (dit => "$dir/transformer.safetensors", vae => "$dir/vae.safetensors", te => "$dir/text_encoder.safetensors",
+             tokenizer => "$dir/tokenizer/tokenizer.json");
+    for my $file (values %f) { die "flux2: no file $file\n" unless -f $file }
+    my ($vocab, $merges) = ROCm::Inference::ZImage::_tokenizer($f{tokenizer});
+    my $h = ROCm::Inference::_f2_open(@f{qw(dit vae te)}, $vocab, $merges);
+    return bless { h => $h, dir => $dir }, $class;
+}
+
+# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N): PNG bytes (1024 x 1024 and four steps by default)
+sub generate {
+    my ($img, $prompt, %o) = @_;
+    my ($w, $h) = (1024, 1024);
+    if (defined $o{size}) {
+        ($w, $h) = $o{size} =~ /\A(\d+)x(\d+)\z/ or die "size: WIDTHxHEIGHT, not '$o{size}'\n";
+    }
+    die "size: multiples of 16 from 64 to 1024, not ${w}x$h\n"
+        unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % 16 == 0 && $h % 16 == 0;
+    my $steps = $o{steps} // 4;
+    die "steps: 1 to 50, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
+    return ROCm::Inference::_f2_generate_png($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps);
+}
+
+sub DESTROY {
+    my ($img) = @_;
+    ROCm::Inference::_f2_close($img->{h}) if $img->{h};
+    $img->{h} = 0;
+}
+
 package ROCm::Inference::QwenImage21;
 
 # the files of DIR: { dit, te, vae, tokenizer, bytes (the three models' sizes) }; dies when one is missing
