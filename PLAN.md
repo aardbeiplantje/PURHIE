@@ -20,6 +20,10 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
 4. **GLM-5.3 on the GPU pass:** the divergence fix is not verified (no GPU test here; item 2).
 5. **Open, not scheduled:** `convert_verify` (item 4); `regress-full` (item 5); OCR decode speed left at 77 ms a token (item 20: the
    user's decision, 2026-11-30).
+6. **Image jobs and the disconnect fix (item 16).** The asynchronous image API is in `4761095`, which the rebuilt service runs (checked
+   through `/rocm/v1/version`). The fix that lets a job start after a synchronous image's client left is `47da7bc`; its build was
+   triggered 2026-12-01 21:25 (check `build-watch.log`). Waiting on the user: a decision on serving a vision model (the aicli's picture
+   input needs one; the vision row in the table below).
 
 ## Status in brief
 
@@ -106,6 +110,9 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
      `--store-max` 32 or more (one 130k-token 27B conversation is about 14 GB).
    - The 10 identical resends in opencode's log (5 each before two compactions, at about 210k tokens) look like failed
      requests whose replies the log lacks.
+   - Shutdown crash (found 2026-12-01, not fixed): with the server under `timeout`, a SIGTERM during a `--parallel 2` stream
+     segfaults it in some runs (3 of 18 on `7100e4a`, before the image work; no crash in 6 runs without the wrapper). The cause is not
+     found; the path is the parallel job's cancel against the engine at exit.
    - Not done: a disk tier for the store; the store on by default in `run.sh`. Later: several models generating at once; loads off the request path (a request during a cold load waits minutes); fairness and
      queue limits per user; llama-server on the same GPU.
 
@@ -181,6 +188,16 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
     patches 0.38 s, the products 0.6 s; an implicit-GEMM convolution would save most of the patches); the flash attention's registers (open
     leads); the ComfyUI workflow's 25 steps with `simple` and CFG 1 (its own sigmas: not checked). Qwen-Image 1: its server path, and true
     CFG 4 (it needs a negative prompt).
+    2026-12-01: the synchronous answers (`/v1/images/generations`, `/edits`) go out in 256 KB slices, chunked (a pull with
+    `chunked => 1`: `Web::Route` closes a pull with more than 1 MB unsent, so a 2.5 MB PNG was cut at about 200 KB). The asynchronous
+    jobs answer at once: `POST /v1/images/jobs` (the same body; `image` makes an edit), `GET /v1/images/jobs` (the user's list), `GET`
+    and `DELETE /v1/images/jobs/ID` (state; cancel: a queued job at once, a running one at its next step), `GET .../ID/content`. A
+    completed answer is a file in `--files`, which nginx sends by `X-Accel-Redirect` (checked through a local nginx, JSON and PNG), or
+    the bytes with their length. A closed synchronous connection cancels its image at the next step; a job posted after that stayed
+    queued until a synchronous request cleared the state (fixed in `47da7bc`). A stop of the server cancels a running image (3.2 s, not
+    about two minutes). Measured: a chat completion during a 40-step image took 54 s (decode 0.3 tok/s, the GPU shared) against 0.1 s
+    without one: the image takes the device, not a queue. Open: a Perl test for the job endpoints (the live checks are in `/tmp`, not
+    the repo); the jobs are in memory (a restart drops them); a limit on the wait of a queued job.
 17. **Z-Image-Turbo: what is open.** Served (`--zimage DIR`, `z-image-turbo` on `/v1/images/generations`, steps 9 by default, sizes in
     multiples of 16 from 64 to 1024, 1024 x 1024 by default). The 1024 run: 24.25 s of DiT and VAE for nine steps, about 41 s end to end
     through the Perl module with the load; PSNR 27.45 dB against ComfyUI's output (seed 42). The numbers are in git.
@@ -256,7 +273,7 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
 | **Speech output** (`/v1/audio/speech`, Qwen3-TTS 0.6B) | Pieces do not share prosody (decided: kept); a streamed WAV's header is not a finished file; the sampled frames are not torch's (its generator); one request at a time per talker |
 | **Speech input** (`/v1/audio/transcriptions`, Whisper tiny) | The cut between windows is a pause, not a timestamp; languages other than English are checked only on the token table (plus one French clip); the GPU path (the host runs it: about 0.4 s for the encoder per window) |
 | **Text to audio, AudioLDM 2** | One clip at a time (about 48 s for 5 s at 100 steps); only that setting is checked against diffusers; the T5 tokenizer is the engine's own unigram Viterbi, not SentencePiece |
-| **Vision** (`image_url` in chat) | The tower runs on the host in float32 (a GPU path would save at most 0.5 s an image: not started); the 4B is not checked; the store does not share image sequences |
+| **Vision** (`image_url` in chat) | The tower runs on the host in float32 (a GPU path would save at most 0.5 s an image: not started); the 4B is not checked; the store does not share image sequences. On the deployed service (2026-12-01) no served model has a tower: no chat model lists `vision`, so the aicli's picture input has no model to go to. An image part to a text-only model gets HTTP 400 ("has no vision tower"); the data-URL form and a vision answer are not checked on the service |
 | **sd-turbo** | One image at a time; the seeded noise is not torch's; only the one-step sampler |
 | **MiniMax-H3-Image** | Item 7 |
 | **Z-Image-Turbo, Qwen-Image, TRELLIS.2** | Items 17, 16, 15 |
