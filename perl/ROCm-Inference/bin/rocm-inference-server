@@ -2252,6 +2252,7 @@ sub img_finish {
 # transcription)
 sub img_drive {
     my $a = $AUX{qwenimage21} or return;
+    qi21_reap();  # (a synchronous image whose client left: cancelled, and taken here when it has ended)
     if (defined $QI21{job}) {
         my $j = $IMG_JOB{ $QI21{job} };
         my $Q = $a->{m};
