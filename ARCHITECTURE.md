@@ -398,6 +398,15 @@ call `Web::Route::pump` (one pass over the sockets, at most every 20 ms), which 
 `route::get`: `/metrics`, `/v1/status`, `/health`) and holds any other request until the generation ends. A pass drives no
 pull and no tick, so the other models' work is not interleaved with the generation. `t/36-pump.t` (Web-Route) checks it.
 
+**Two ways to get an image (qwen-image-2.1).** The synchronous answers (`POST /v1/images/generations`, `/v1/images/edits`)
+hold the request until the image is made: a pull response, so its JSON or PNG goes out in 256 KB slices with
+`Transfer-Encoding: chunked` (`Web::Route` closes a pull with more than 1 MB unsent). The asynchronous jobs
+(`POST /v1/images/jobs`, then `GET /v1/images/jobs/ID`, `GET .../ID/content`, `DELETE .../ID`; `GET /v1/images/jobs` lists)
+answer at once and take the image's answer from a file in `--files` when it is done: through nginx, `GET .../content` is
+`X-Accel-Redirect` to `/rocm-files/` (the 3D files' route; nginx sends the file with its length), else the bytes with
+their length. The jobs run one at a time, driven by `tick` (`img_drive`), and wait for the device like the synchronous answers.
+They are in memory. `t/` has no test for them: the live check runs the model (see the commit).
+
 ## 12. Image to 3D (TRELLIS.2)
 
 `src/trellis_image_to_3d.{h,cpp}` runs the whole pipeline on the device; `src/trellis2_api.h` is its C interface (one job at

@@ -957,6 +957,7 @@ route::get '/v1/version' => sub {
             raw_completions => JSON::PP::true,
             logprobs        => JSON::PP::true,
             jobs            => defined $JOBS3D ? JSON::PP::true : JSON::PP::false, # --jobs DIR: the 3D jobs are kept across restarts
+            image_jobs      => $AUX{qwenimage21} ? JSON::PP::true : JSON::PP::false, # POST /v1/images/jobs (qwen-image-2.1)
         },
         limits   => {
             (defined $JOBS3D ? (jobs_cache_max_bytes => $JOBS3D_CACHE_MAX) : ()),
@@ -1819,14 +1820,7 @@ route::post '/v1/images/edits' => sub {
     my $model = $p->{model} // 'qwen-image-2.1';
     error(400, "edits: the model is qwen-image-2.1, not '$model'") unless $model eq 'qwen-image-2.1';
     error(503, 'no image model that edits: start the server with --qwen-image DIR', 'server_error') unless $AUX{qwenimage21};
-    my $b64 = $p->{image};
-    error(400, "'image' is required: the picture in base64 (PNG, JPEG, GIF or WebP) or a data URL") unless defined $b64 && !ref $b64 && length $b64;
-    $b64 =~ s/\Adata:[^,]*,//;
-    my $image = decode_base64($b64);
-    error(400, 'image: empty, or not base64') unless defined $image && length $image;
-    # the picture's type is checked here: the decoding runs on the image's thread, after the answer's status is sent
-    error(400, 'image: not a PNG, JPEG, GIF or WebP picture')
-        unless $image =~ /\A(?:\x89PNG\r\n\x1a\n|\xff\xd8\xff|GIF8[79]a|RIFF[\s\S]{4}WEBP)/;
+    my $image = qi21_picture($p);
     return qi21_request($req, $p, $image);
 };
 
@@ -2081,8 +2075,9 @@ sub qi21_reap {  # an image whose client left: taken and dropped when it is done
     %QI21 = ();
     $AUX{qwenimage21}{busy} = 0;
 }
-sub qi21_request {  # an image from the prompt, or with $image (the picture's bytes) an edit of it
-    my ($req, $p, $image) = @_;
+# The options of a qwen-image-2.1 request, checked as its answers check them: (prompt, size, steps, seed, response_format)
+sub qi21_options {
+    my ($p) = @_;
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
     error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
@@ -2096,6 +2091,24 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
     error(400, 'seed: a whole number') unless $seed =~ /\A\d+\z/;
     my $fmt = $p->{response_format} // 'b64_json';
     error(400, "response_format: b64_json or png, not '$fmt'") unless $fmt =~ /\A(?:b64_json|png)\z/;
+    return ($prompt, $size, $steps, $seed, $fmt);
+}
+# An edit's picture, from its base64 (or a data URL): its bytes, checked as the edits check them
+sub qi21_picture {
+    my ($p) = @_;
+    my $b64 = $p->{image};
+    error(400, "'image' is required: the picture in base64 (PNG, JPEG, GIF or WebP) or a data URL") unless defined $b64 && !ref $b64 && length $b64;
+    $b64 =~ s/\Adata:[^,]*,//;
+    my $image = decode_base64($b64);
+    error(400, 'image: empty, or not base64') unless defined $image && length $image;
+    # the picture's type is checked here: the decoding runs on the image's thread, after the answer's status is sent
+    error(400, 'image: not a PNG, JPEG, GIF or WebP picture')
+        unless $image =~ /\A(?:\x89PNG\r\n\x1a\n|\xff\xd8\xff|GIF8[79]a|RIFF[\s\S]{4}WEBP)/;
+    return $image;
+}
+sub qi21_request {  # an image from the prompt, or with $image (the picture's bytes) an edit of it
+    my ($req, $p, $image) = @_;
+    my ($prompt, $size, $steps, $seed, $fmt) = qi21_options($p);
     job3d_reap();
     error(503, 'the device is busy with a 3D generation' . job3d_running_note($req) . ': try again when it completes', 'server_error')
         if defined $JOB3D_RUN;
@@ -2150,6 +2163,195 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
         $LOG->info('request', event => 'image', msg => 'qwen-image-2.1: the client left: cancelled');
     });
 }
+# ---- The image jobs (qwen-image-2.1, asynchronous): POST /v1/images/jobs queues an image (a generation, or an edit when the
+# body has an "image") and answers at once with the job's state; the job runs when the device is free (one image at a time,
+# as the synchronous answers: a 3D generation or a transcription waits too). Its answer is a file in the files directory
+# (GET .../content then goes through nginx as the 3D files do: X-Accel-Redirect), else kept in memory. Jobs are in memory: a
+# restart drops them. The job is driven by tick (one poll a round) and when one is queued.
+my (%IMG_JOB, @IMG_ORDER, $IMG_SEQ);
+my $IMG_OPEN_MAX = 8;  # queued and running at once
+my $IMG_KEEP = 32;     # finished jobs kept (their answers with them)
+sub img_user { my ($req) = @_; return $req->{headers}{'x-remote-user'} // '' }
+sub img_of {  # the job of the request's id when it is the request's user's, else 404
+    my ($req) = @_;
+    my $j = $IMG_JOB{ $req->{params}{id} };
+    error(404, "no image job '$req->{params}{id}'", 'not_found_error') unless $j && $j->{user} eq img_user($req);
+    return $j;
+}
+sub img_entry {
+    my ($j) = @_;
+    my $secs = $j->{t0} ? ($j->{ended} // Time::HiRes::time()) - $j->{t0} : 0;
+    my @q = grep { $IMG_JOB{$_}{status} eq 'queued' } @IMG_ORDER;
+    my ($at) = grep { $q[$_] eq $j->{id} } 0 .. $#q;
+    return { id => $j->{id}, object => 'image.job', model => 'qwen-image-2.1', created => $j->{created}, status => $j->{status},
+             options => $j->{options}, seconds => 0 + sprintf('%.1f', $secs),
+             ($j->{status} eq 'queued' && defined $at ? (position => $at + 1) : ()),
+             ($j->{status} eq 'in_progress' ? (progress => { step => $j->{step}, steps => $j->{steps_total} }) : ()),
+             ($j->{status} eq 'completed' ? (bytes => $j->{bytes}, content => "/v1/images/jobs/$j->{id}/content") : ()),
+             ($j->{status} =~ /\A(?:failed|cancelled)\z/ ? (error => $j->{error}) : ()) };
+}
+sub img_fail {  # the job ends with $why (its picture goes)
+    my ($j, $why) = @_;
+    @$j{qw(status error ended)} = ('failed', $why, Time::HiRes::time());
+    delete $j->{image};
+    $LOG->error(event => 'image', msg => "$j->{id}: $why");
+    return 0;
+}
+# Starts the job on the model: 1 when it runs; 0 when it waits (the model cannot take it yet) or it failed (its status says)
+sub img_start {
+    my ($j) = @_;
+    my $Q = eval { aux_get('qwenimage21') };
+    return img_fail($j, 'qwen-image-2.1: ' . (($@ // 'not loaded') =~ s/ at \S+ line \d+\.?\n?\z//r)) unless $Q;
+    my ($w, $h) = ROCm::Inference::QwenImage21->size($j->{options}{size});
+    my $res = int(sqrt($w * $h) + 0.5);
+    my $o = $j->{options};
+    my $edit = $o->{edit} ? 1 : 0;
+    my $started = eval { $edit ? $Q->start_edit($j->{prompt}, $j->{image}, resolution => $res, steps => $o->{steps}, seed => $o->{seed})
+                               : $Q->start($j->{prompt}, size => $o->{size}, steps => $o->{steps}, seed => $o->{seed}) };
+    return img_fail($j, 'qwen-image-2.1: ' . (($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r)) unless defined $started;
+    return 0 unless $started;  # (an image is being made: the job waits)
+    @$j{qw(status t0 step steps_total)} = ('in_progress', Time::HiRes::time(), 0, $o->{steps});
+    delete $j->{image};
+    %QI21 = (running => 1, t0 => $j->{t0}, job => $j->{id});
+    $AUX{qwenimage21}{busy} = 1;
+    $AUX{qwenimage21}{used} = ++$stamp;
+    $LOG->info('request', event => 'image', msg => sprintf('%s: qwen-image-2.1 %s started, %s, %d steps', $j->{id},
+        $edit ? 'edit' : 'generation', $o->{size}, $o->{steps}));
+    return 1;
+}
+# The job's answer, taken from the model when it is over: its file (or its bytes), or its failure (cancelled when it was)
+sub img_finish {
+    my ($j, $Q) = @_;
+    my $png = eval { $Q->take };
+    my $why = (($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r);
+    @$j{qw(ended)} = (Time::HiRes::time());
+    delete $j->{image};
+    if (!defined $png) {
+        if ($j->{cancel}) {
+            @$j{qw(status error)} = ('cancelled', 'cancelled');
+            $LOG->info('request', event => 'image', msg => "$j->{id}: cancelled");
+        } else {
+            @$j{qw(status error)} = ('failed', $why);
+            $LOG->error(event => 'image', msg => "$j->{id}: $why");
+        }
+        return;
+    }
+    require MIME::Base64;
+    my $as_png = $j->{options}{response_format} eq 'png';
+    my $body = $as_png ? $png : $J->encode({ created => time, data => [{ b64_json => MIME::Base64::encode_base64($png, '') }] });
+    @$j{qw(ctype bytes)} = ($as_png ? 'image/png' : 'application/json', length $body);
+    $j->{file} = file_put($j->{id} . ($as_png ? '.png' : '.json'), $body);
+    $j->{body} = $body unless defined $j->{file};
+    $j->{status} = 'completed';
+    $LOG->info('request', event => 'image', msg => sprintf('%s: qwen-image-2.1 done, %.1f s, %d bytes%s', $j->{id},
+        $j->{ended} - $j->{t0}, $j->{bytes}, defined $j->{file} ? " in $j->{file}" : ' (in memory)'));
+    return;
+}
+# The model's image jobs, once per round (tick) and when a job is queued: the running one is polled and its answer kept
+# when it is over; then the next queued job starts, if the device is free (no synchronous image, no 3D generation, no
+# transcription)
+sub img_drive {
+    my $a = $AUX{qwenimage21} or return;
+    if (defined $QI21{job}) {
+        my $j = $IMG_JOB{ $QI21{job} };
+        my $Q = $a->{m};
+        my $p = $Q ? $Q->poll : { status => 'none' };
+        if ($p->{status} eq 'running') {
+            @$j{qw(step steps_total)} = @$p{qw(step steps)} if $j;
+            return;
+        }
+        img_finish($j, $Q) if $j && $Q;
+        %QI21 = ();
+        $a->{busy} = 0;
+        $a->{used} = ++$stamp;
+    }
+    while (1) {
+        return if $QI21{running} || defined $JOB3D_RUN || $OCR{running};
+        my ($next) = grep { $IMG_JOB{$_}{status} eq 'queued' } @IMG_ORDER;
+        return unless defined $next;
+        my $j = $IMG_JOB{$next};
+        return if img_start($j) || $j->{status} eq 'queued';  # running now, or waits for the model
+    }
+}
+# the finished jobs beyond $IMG_KEEP go, the oldest first (their files too)
+sub img_prune {
+    my @done = grep { $IMG_JOB{$_}{status} !~ /\A(?:queued|in_progress)\z/ } @IMG_ORDER;
+    while (@done > $IMG_KEEP) {
+        my $id = shift @done;
+        file_drop($IMG_JOB{$id}{file});
+        delete $IMG_JOB{$id};
+        @IMG_ORDER = grep { $_ ne $id } @IMG_ORDER;
+    }
+}
+
+# POST /v1/images/jobs: the body of /v1/images/generations (or /v1/images/edits with an "image"): 202 with the job's state at once;
+# its answer is GET /v1/images/jobs/ID/content when its state is completed
+route::post '/v1/images/jobs' => sub {
+    my ($req) = @_;
+    my $p = $req->{json};
+    ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
+    my $model = $p->{model} // 'qwen-image-2.1';
+    error(400, "jobs: the model is qwen-image-2.1, not '$model'") unless $model eq 'qwen-image-2.1';
+    error(503, 'no image model that makes jobs: start the server with --qwen-image DIR', 'server_error') unless $AUX{qwenimage21};
+    my ($prompt, $size, $steps, $seed, $fmt) = qi21_options($p);
+    my $image = defined $p->{image} ? qi21_picture($p) : undef;
+    img_drive();
+    my $open = grep { $IMG_JOB{$_}{status} =~ /\A(?:queued|in_progress)\z/ } @IMG_ORDER;
+    error(429, "$open image jobs are queued or running (at most $IMG_OPEN_MAX): try again when one is done", 'rate_limit_error')
+        if $open >= $IMG_OPEN_MAX;
+    my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
+    my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, prompt => $prompt, image => $image,
+                              options => { size => $size, steps => 0 + $steps, seed => 0 + $seed, response_format => $fmt,
+                                           edit => $image ? JSON::PP::true : JSON::PP::false } };
+    push @IMG_ORDER, $id;
+    img_drive();
+    img_prune();
+    $LOG->info('request', event => 'image', msg => "$id: queued ($size, $steps steps" . ($image ? ', an edit' : '') . ')');
+    return json(img_entry($j), 202);
+};
+
+route::get '/v1/images/jobs' => sub {  # the user's jobs, the newest first
+    my ($req) = @_;
+    my $u = img_user($req);
+    return { object => 'list', data => [ map { img_entry($IMG_JOB{$_}) } grep { $IMG_JOB{$_}{user} eq $u } reverse @IMG_ORDER ] };
+};
+
+route::get '/v1/images/jobs/:id' => sub {
+    my ($req) = @_;
+    return img_entry(img_of($req));
+};
+
+# DELETE /v1/images/jobs/ID: a queued job ends now; a running one ends at its next step (its state: cancelled). 409 otherwise.
+route::delete '/v1/images/jobs/:id' => sub {
+    my ($req) = @_;
+    my $j = img_of($req);
+    if ($j->{status} eq 'queued') {
+        @$j{qw(status error ended)} = ('cancelled', 'cancelled', Time::HiRes::time());
+        delete $j->{image};
+        $LOG->info('request', event => 'image', msg => "$j->{id}: cancelled (queued)");
+        return img_entry($j);
+    }
+    error(409, "image job '$j->{id}' is $j->{status}: only a queued or running one is cancelled", 'invalid_request_error')
+        unless $j->{status} eq 'in_progress';
+    $j->{cancel} = 1;
+    my $Q = $AUX{qwenimage21} && $AUX{qwenimage21}{m};
+    $Q->cancel if $Q && defined $QI21{job} && $QI21{job} eq $j->{id};
+    $LOG->info('request', event => 'image', msg => "$j->{id}: cancel requested");
+    return img_entry($j);
+};
+
+# GET /v1/images/jobs/ID/content: the answer of a completed job: nginx's file (X-Accel-Redirect) when it is the file, else
+# the bytes with their length
+route::get '/v1/images/jobs/:id/content' => sub {
+    my ($req) = @_;
+    my $j = img_of($req);
+    error(409, "image job '$j->{id}' is $j->{status}" . ($j->{error} ? ": $j->{error}" : ''), 'invalid_request_error')
+        unless $j->{status} eq 'completed';
+    my @h = ('Content-Type' => $j->{ctype});
+    return file_response($req, $j->{file}, @h) if defined $j->{file};
+    return [200, \@h, $j->{body}];
+};
+
 # ---- OCR: one transcription at a time on the model's background thread; the request's answer is a pull response that waits for it (the
 # loop keeps serving the others). %OCR: running, gone (its client left: the answer is dropped when it is done), t0.
 sub ocr_reap {  # a transcription whose client left: taken and dropped when it is done, so the next one can start
@@ -2952,6 +3154,7 @@ sub job_error {
 # waits (free sequences), then one token for each of its running jobs
 sub tick {
     job3d_reap() if defined $JOB3D_RUN;
+    img_drive();  # (the image jobs: a poll, and the next one when the device is free)
     my $n = 0;
     for my $r (grep { $_->{m} } values %M) {
         my $m = $r->{m};
@@ -3028,6 +3231,9 @@ if ($JOBS3D) {
 job3d_load() if $JOBS3D && $AUX{trellis2};
 run(listen => $o{listen}, log => $LOG->enabled('info') ? \&access_line : 0, defined $o{mode} ? (mode => oct $o{mode}) : (),
     (tick => \&tick));  # (a tick is a no-op for a model with no queued job)
+# the server stops: an image being made is cancelled (its model closes after its current step, not after the whole image; its
+# image job ends as cancelled, and a queued one stays queued, lost with the process)
+if ($QI21{running} && $AUX{qwenimage21} && $AUX{qwenimage21}{m}) { $AUX{qwenimage21}{m}->cancel }
 
 # SIGINT / SIGTERM: the stores closed before the exit, so that the snapshots held in memory (--store-snapshots lazy)
 # are written (the exit's own clean-up runs in no set order)
@@ -3232,6 +3438,17 @@ and C<seed> (torch's randn for it, as diffusers draws it). The image is made on 
 for it (a minute or more at 1024: about 156 s for 40 steps on this machine) while the server serves the other requests; a
 second image meanwhile is refused (429), and the device layer's other generators answer 503. A failure after the start
 comes as a JSON error body (the status line was sent).
+
+Asynchronous image jobs (qwen-image-2.1), for the answers that are big or wait long: C<POST /v1/images/jobs> takes the
+body of C</v1/images/generations> (or of C</v1/images/edits> with an C<image>) and answers 202 with the job's state at
+once (C<queued>, with its C<position>, or C<in_progress>, with its C<progress>). C<GET /v1/images/jobs> lists the user's
+jobs (the C<X-Remote-User> header, as the 3D jobs), C<GET /v1/images/jobs/ID> is a job's state, C<DELETE
+/v1/images/jobs/ID> cancels a queued job at once and a running one at its next step (state C<cancelled>), and C<GET
+/v1/images/jobs/ID/content> is the answer once the state is C<completed>: the JSON or the PNG, as C<response_format> says.
+The jobs run one at a time, when the device is free (a synchronous image, a 3D generation and a transcription wait for
+it), and at most 8 are open at once (429). A completed answer is a file in the files directory (C<--files>): through
+nginx it is sent by nginx (C<X-Accel-Redirect>, as the 3D files are), else it is read and sent with its length; without
+C<--files> it is kept in memory. The jobs are in memory: a restart drops them. 32 finished jobs are kept.
 
 =item --ffmpeg F<ffmpeg>
 
