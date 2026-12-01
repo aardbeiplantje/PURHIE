@@ -108,12 +108,14 @@ sub stream {
 # pull($status, [headers], sub { ... }, on_close => sub { ... }): a body the server pulls without waiting for it,
 # serving other connections meanwhile (run's loop): the sub returns the next piece, '' when there is nothing yet,
 # undef at the end. on_close (optional) is called once when the client goes away before the end. With run's
-# tick => sub { ... } called once per round, many responses make progress together.
+# tick => sub { ... } called once per round, many responses make progress together. chunked => 1: the body is sent
+# with Transfer-Encoding: chunked, each piece a chunk and the end the zero-length chunk, so a body cut short (the
+# handler dies, the server stops) is seen by the client as incomplete.
 sub pull {
     my ($status, $headers, $code, %o) = @_;
     croak "Web::Route::pull: needs a code reference" unless ref $code eq 'CODE';
     return [ $status // 200, $headers // [ 'Content-Type' => 'application/octet-stream' ],
-             bless({ code => $code, on_close => $o{on_close} }, 'Web::Route::Pull') ];
+             bless({ code => $code, on_close => $o{on_close}, chunked => $o{chunked} ? 1 : 0 }, 'Web::Route::Pull') ];
 }
 
 # sse($data, %fields): one server-sent event; $data a string or a structure (sent as JSON), fields event / id /
@@ -269,6 +271,7 @@ sub _respond {
         # no length: the end of the connection ends the body; nginx must not buffer an event stream
         push @h, 'X-Accel-Buffering' => 'no', 'Cache-Control' => 'no-cache'
             if !$has{'x-accel-buffering'} && grep { /^text\/event-stream/i } @h[ map { 2 * $_ + 1 } 0 .. $#h / 2 ];
+        push @h, 'Transfer-Encoding' => 'chunked' if $pulled && $body->{chunked};
     } else {
         $body = join '', @$body if ref $body eq 'ARRAY';
         $body //= '';
@@ -410,10 +413,15 @@ sub run {
                     $l->{done} = 1;
                 } elsif (!defined $piece) {
                     $l->{done} = 1;
+                    $l->{out} .= "0\r\n\r\n" if $l->{pull}{chunked};  # the end of a chunked body
                 } else {
                     # a reference to a string is the last piece: the body ends with it, in this round
                     if (ref $piece eq 'SCALAR') { $piece = $$piece; $l->{done} = 1 }
                     utf8::encode($piece) if utf8::is_utf8($piece);
+                    if ($l->{pull}{chunked}) {  # one chunk of the piece's bytes (none for an empty piece: that would end it)
+                        $piece = sprintf("%x\r\n", length $piece) . $piece . "\r\n" if length $piece;
+                        $piece .= "0\r\n\r\n" if $l->{done};
+                    }
                     $l->{out} .= $piece;
                 }
             }
@@ -561,7 +569,10 @@ round, serving other connections in between, until it returns C<undef>. It retur
 there is nothing yet; a reference to a string (C<\$last>) is the last piece, sent and ended in the same round (no
 extra round for the end). C<on_close> (optional) is called once if the client leaves first. Many such responses make
 progress together, typically fed by C<run>'s C<tick> (e.g. an inference server stepping one token of every open
-conversation per round). Writes are non-blocking; headers as for C<stream>.
+conversation per round). Writes are non-blocking; headers as for C<stream>. C<chunked => 1>: the body goes with
+C<Transfer-Encoding: chunked>, each piece a chunk, and the zero-length chunk ends it; a body that stops short (the
+handler dies, the server stops) has no end, so the client sees it as incomplete. A piece is sent whole, so a large one
+(over C<max_pending>) closes the response: send large bodies in slices.
 
 =item sse($data, %fields)
 

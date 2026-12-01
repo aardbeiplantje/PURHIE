@@ -1585,7 +1585,7 @@ sub speech_stream_header {
 sub speech_step {
     my ($job) = @_;
     return undef if $job->{gone};
-    return speech_send($job) if $job->{body};
+    return body_send($job) if $job->{body};
     return undef if $job->{finished};
     my $progressive = $job->{stream} || $job->{fmt} eq 'pcm';
     my $out = '';
@@ -1629,11 +1629,12 @@ sub speech_step {
     # the file goes out in slices (one per round): Web::Route closes a response with more than its max_pending unsent
     $job->{body} = $job->{fmt} eq 'wav' ? speech_wav16_file($job->{all}) : ROCm::Inference::speech_flac16($job->{all}, 24000);
     $job->{off} = 0;
-    return speech_send($job);
+    return body_send($job);
 }
 
-# One slice of a finished body (256 KB); the last one is a reference, which ends the body
-sub speech_send {
+# One slice of a finished body (256 KB; the job's body and off): the next piece of a pull. The last one is a reference,
+# which ends the body. Web::Route closes a response with more than 1 MB unsent, so a body goes out in these.
+sub body_send {
     my ($job) = @_;
     my $slice = substr($job->{body}, $job->{off}, 262144);
     $job->{off} += length $slice;
@@ -2116,8 +2117,11 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
     $a->{used} = ++$stamp;
     $LOG->info('request', event => 'image', msg => sprintf('qwen-image-2.1: %s, %s, %d steps, seed %d', $image ? 'edit started' : 'started',
         $size, $steps, $seed));
-    my $done = 0;
+    # the answer is a chunked pull: the status goes out at once, the body once the image is made, in 256 KB slices
+    # (body_send; a body over 1 MB whole would close the response). The client sees a body cut short as incomplete.
+    my ($done, $answer) = (0, undef);
     return pull(200, ['Content-Type' => $fmt eq 'png' ? 'image/png' : 'application/json'], sub {
+        return body_send($answer) if $answer;
         return undef if $done;
         return '' if $Q->poll->{status} eq 'running';
         $done = 1;
@@ -2130,14 +2134,16 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
         if (!defined $png) {  # (the status was sent: the error comes as the body)
             $why =~ s/ at \S+ line \d+\.?\n?\z//;
             $LOG->error(event => 'image', msg => "qwen-image-2.1: $why");
-            return \($J->encode({ error => { message => $why, type => 'server_error' } }));
+            $answer = { body => $J->encode({ error => { message => $why, type => 'server_error' } }), off => 0 };
+            return body_send($answer);
         }
         $LOG->info('request', event => 'image', msg => sprintf('qwen-image-2.1: %s, %d steps, seed %d, %.1f s, %d bytes of PNG', $size, $steps, $seed,
                                                                $secs, length $png));
-        return \$png if $fmt eq 'png';
         require MIME::Base64;
-        return \($J->encode({ created => time, data => [{ b64_json => MIME::Base64::encode_base64($png, '') }] }));
-    }, on_close => sub {  # the client left (a stop, a lost connection): nobody wants the image, so it is cancelled
+        my $body = $fmt eq 'png' ? $png : $J->encode({ created => time, data => [{ b64_json => MIME::Base64::encode_base64($png, '') }] });
+        $answer = { body => $body, off => 0 };
+        return body_send($answer);
+    }, chunked => 1, on_close => sub {  # the client left (a stop, a lost connection): nobody wants the image, so it is cancelled
         return unless $QI21{running};
         $QI21{gone} = 1;
         $Q->cancel;
