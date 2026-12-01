@@ -132,24 +132,29 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    reference's raw dumps (`tools/alpamayo2/ref_raw.py`): PASS on the 256-row prefix (embeddings 4.8e-4 relative; each step on the
    reference's action at most 4.6e-3) and on the 1024-row prefix with seed 2 (8.3e-4). The gate is the per-step check: the free-
    running sampler is not, because the sampled action is very sensitive to x (a 1e-4 change of the starting noise moves the
-   reference's own final action by 5%; the device's bf16 steps at 5e-3 give about 2e-2). Open: the attention kernel is one block
-   per (row, head), not tuned; the expert is verified on synthetic caches only. Stage 3 (2026-12-01), partly done. 3a, the vision tower: `qwenimage21_vision.cpp` now takes the prefix and the merged width
+   reference's own final action by 5%; the device's bf16 steps at 5e-3 give about 2e-2). Measured 2026-12-01 (`alpamayo_expert_verify`, 256-row prefix):
+   a step takes 174 ms of which 66 ms is the 64 attention calls (one block per row and head, the scores in shared memory; a version
+   with the query in shared memory and float4 key loads gave nothing, so it was reverted); the rest is the other device calls, each
+   synchronised. The expert is still verified on synthetic caches: a real one needs all 64 backbone layers. Stage 3 (2026-12-01), partly done. 3a, the vision tower: `qwenimage21_vision.cpp` now takes the prefix and the merged width
    (`dev_vision_encode_as`; Qwen-Image's entry point is unchanged, and its edit check passes on the rebuilt code: `ALL PASS`);
    `tests/alpamayo_vision_verify.cpp` on the checkpoint's 351 `vlm.model.visual.*` tensors (in `/data/alpamayo2-super/vision-only.
    safetensors`, fetched by byte range: the shard is 4.9 GB and its full download ran at about 1 MB/s): relative 9e-6 on the merged
    tokens and 3e-6 to 6e-6 on the deepstack features (`tools/alpamayo2/vision_ref.py`, transformers' Qwen3-VL vision model in fp32).
    3b, layer 0 with the final norm: `src/alpamayo_lm.{h,cpp}` (the expert's loop at the backbone's widths: 5120, 64 query and 8 KV
-   heads, MLP 25600, causal attention through `sddev::causal_attn`, at most 64 tokens for now); `tests/alpamayo_lm_verify.cpp` on
-   layer 0's eleven tensors (`/data/alpamayo2-super/layer0.safetensors`, 975 MB by byte range) and shard 14's final norm: relative
-   3.2e-4 against `tools/alpamayo2/lm_layer_ref.py` (24 tokens). Open: the other 63 layers are not checked: their weights are about
-   60 GB more, and `/data` has about 27 GB free (the full checkpoint is 71.6 GB, so it needs storage the session does not have,
-   or the user's decision on the disk); the causal attention for prompts longer than 64 tokens; the backbone's K and V as the
-   expert's cache (its layout and the reasoning's rows); the M-RoPE of the image tokens; the decode of the reasoning. Open, in order: stage 3, the backbone: the
-   64-layer Qwen3-VL text model with its cache (prompt and generated reasoning, the mask after the EOS), the vision tower with
-   the 5120 merger and its deepstack features (the engine's Qwen-Image tower is the same design at 4096), the M-RoPE for the
-   images, and the reasoning decode before the trajectory; a reference run for the backbone's stage dumps (CUDA or a CPU run of
-   the 32B model; the host code is reference only); the multi-camera input API; the card's numbers (LingoQA, AlpaSim, minADE)
-   need the dataset `nvidia/PhysicalAI-Autonomous-Vehicles`, which is gated too.
+   heads, MLP 25600), with a causal attention over the prompt up to 8192 tokens (the same kernel, `alp_attention`, causal). Checked
+   by `tests/alpamayo_lm_verify.cpp` on layer 0's eleven tensors (`/data/alpamayo2-super/layer0.safetensors`, 975 MB by byte range)
+   and shard 14's final norm, against `tools/alpamayo2/lm_layer_ref.py`: 24 tokens with an image block (relative 2.7e-4 on the
+   output, 2e-3 on the keys, 2e-3 on the values), and 300 tokens (2.5e-4, 1.7e-3, 1.5e-3). The M-RoPE positions (`mrope_positions`,
+   the image's grid at the current position, the next position after the larger side) are equal to transformers' get_rope_index on
+   all 72 values; the rotary tables use the interleaved sections (`mrope_tables`). The layer returns its keys (after the RoPE and
+   the norm) and values, per layer, as the expert's cache layout (`[layer][T][8][128]`). The expert takes the prompt's M-RoPE delta
+   (its rows at P + delta + t, as build_expert_pos_ids_and_attn_mask): `tests/alpamayo_expert_verify.cpp` on a reference with an
+   image prompt (delta -12) passes, per step 3.9e-3.
+   Open, and not doable with the storage here: the other 63 layers (about 60 GB of weights; `/data` has about 27 GB free and the full
+   checkpoint is 71.6 GB), so the expert's real cache, the reasoning's rows in the cache, and the decode of the reasoning before a
+   trajectory (about 4 tok/s at the bandwidth estimate). Open, needs a decision: the multi-camera input API (what the request carries:
+   per camera the frames with timestamps, the ego history with its timestamps, the prompt; and what it answers); the card's numbers
+   (LingoQA, AlpaSim, minADE) need the dataset `nvidia/PhysicalAI-Autonomous-Vehicles`, which is gated too.
 
 9. **Concurrency (`--parallel`).**
    - The default is `--parallel 2` (2026-12-01; `--draft` and a sidecar `parallel: 1` keep one conversation). So a model's

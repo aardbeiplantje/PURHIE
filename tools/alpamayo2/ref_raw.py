@@ -19,5 +19,5 @@ raw("emb0", d["emb0"].reshape(64, 1536))
 # Kp, Vp: [layer][1][8][P][128] -> [layer][P][8][128]
 raw("kp", d["Kp"].reshape(64, 8, P, 128).transpose(0, 2, 1, 3))
 raw("vp", d["Vp"].reshape(64, 8, P, 128).transpose(0, 2, 1, 3))
-open(os.path.join(out, "meta.txt"), "w").write(f"P {P}\n")
+open(os.path.join(out, "meta.txt"), "w").write(f"P {P} DELTA {int(d['delta']) if 'delta' in d.files else 0}\n")
 print("wrote", out, "P", P)

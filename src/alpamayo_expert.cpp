@@ -6,6 +6,7 @@
 
 #include "sd_device.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -93,6 +94,7 @@ void fourier(double x, float* out) {
 
 struct Expert::Impl {
     Files files;
+    double attn_seconds = 0;  /* the attention's time in the steps so far (the device synchronised by each call) */
     int P = 0;
     struct Layer {
         const uint16_t *ln1 = nullptr, *ln2 = nullptr, *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr;
@@ -105,7 +107,7 @@ struct Expert::Impl {
     DevBuf F, Y1, Y2, E, E2, a, q, att, o, g, u, d, cs, sn, outv;
     std::vector<DevBuf> K, V;  /* per layer: the prefix (P rows) and the expert's own rows (NA), [row][KV][HD] */
 
-    bool load_weights(const std::vector<const zimage::SafeTensors*>& files_in, int P_in, const float* kp, const float* vp) {
+    bool load_weights(const std::vector<const zimage::SafeTensors*>& files_in, int P_in, const float* kp, const float* vp, int rope_delta) {
         files.f = files_in;
         P = P_in;
         const std::string pre = "expert.";
@@ -151,12 +153,12 @@ struct Expert::Impl {
         g = DevBuf((size_t)NA * MLP, false); u = DevBuf((size_t)NA * MLP, false); d = DevBuf((size_t)NA * HID, false);
         outv = DevBuf((size_t)NA * ACT, false);
         cs = DevBuf((size_t)NA * 64, false); sn = DevBuf((size_t)NA * 64, false);
-        /* the RoPE of the expert's rows: position P + t (rope_deltas 0; the three M-RoPE streams are equal for text rows, so the
+        /* the RoPE of the expert's rows: position P + rope_delta + t (the three M-RoPE streams are equal for these rows, so the
          * interleaved sections reduce to plain rotate-half RoPE) */
         for (int t = 0; t < NA; ++t)
             for (int i = 0; i < 64; ++i) {
                 const double f = std::pow(THETA, -2.0 * i / HD);
-                const double ang = (double)(P + t) * f;
+                const double ang = (double)(P + rope_delta + t) * f;
                 cs.get()[t * 64 + i] = (float)std::cos(ang);
                 sn.get()[t * 64 + i] = (float)std::sin(ang);
             }
@@ -206,7 +208,9 @@ struct Expert::Impl {
             sddev::rms_norm(kt, NA * KV, HD, W.kn, EPS, kt);
             sddev::rope_half(q.get(), NA, HEADS, cs.get(), sn.get());
             sddev::rope_half(kt, NA, KV, cs.get(), sn.get());
-            sddev::alp_attention_full(q.get(), K[l].get(), V[l].get(), NA, P + NA, HEADS, KV, att.get());
+            const auto ta = std::chrono::steady_clock::now();
+            sddev::alp_attention(q.get(), NA, K[l].get(), V[l].get(), P + NA, 0, false, HEADS, KV, att.get());
+            attn_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
             sddev::linear_bf16(att.get(), NA, W.wo, HEADS * HD, HID, zeros.get(), o.get());
             sddev::add(E2.get(), o.get(), (size_t)NA * HID);
             sddev::rms_norm(E2.get(), NA, HID, W.ln2, EPS, a.get());
@@ -225,7 +229,7 @@ Expert::~Expert() {
     delete impl_;
 }
 
-bool Expert::load(const std::vector<const zimage::SafeTensors*>& files, int P, const float* kp, const float* vp) {
+bool Expert::load(const std::vector<const zimage::SafeTensors*>& files, int P, const float* kp, const float* vp, int rope_delta) {
     if (P < 0 || P + NA > 8192) {
         fprintf(stderr, "alpamayo expert: the prefix of %d positions (at most 8128: the attention's shared scores)\n", P);
         return false;
@@ -238,7 +242,7 @@ bool Expert::load(const std::vector<const zimage::SafeTensors*>& files, int P, c
     impl_ = new Impl();
     P_ = P;
     try {
-        if (!impl_->load_weights(files, P, kp, vp)) {
+        if (!impl_->load_weights(files, P, kp, vp, rope_delta)) {
             delete impl_;
             impl_ = nullptr;
             return false;
@@ -275,6 +279,10 @@ bool Expert::step(const float* x, float t, float* v) {
     }
     std::memcpy(v, impl_->outv.get(), sizeof(float) * (size_t)NA * ACT);
     return true;
+}
+
+double Expert::attention_seconds() const {
+    return impl_ ? impl_->attn_seconds : 0.0;
 }
 
 }  // namespace alpamayo

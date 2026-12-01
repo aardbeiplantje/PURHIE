@@ -3612,21 +3612,23 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS) qi21_gated_add_bf16(flo
     h[e] += tanhf(g[e]) * bf2f(y[e]);
 }
 
-// ---- Alpamayo 2 Super's action expert (alpamayo_expert.cpp): non-causal attention with grouped KV heads, every key visible (the
-// expert's 64 tokens see the backbone's cache and each other). One block per (query row, head): the scores of its L keys in
-// shared memory (L <= 8192), their softmax, then the 128 output dims: out[t][h][d] = sum_j p_j v[j][kvh][d], kvh = h / (H / KVH).
-// q [T][H][128], k and v [L][KVH][128] (the cache's rows, then the expert's own), out [T][H][128]; scale 1/sqrt(128).
-extern "C" __global__ void __launch_bounds__(SD_THREADS) alp_attn_full(const float* __restrict__ q, const float* __restrict__ k,
-                                                                       const float* __restrict__ v, int L, int H, int KVH,
-                                                                       float* __restrict__ out) {
+// ---- Alpamayo 2 Super's attention (alpamayo_expert.cpp, alpamayo_lm.cpp): grouped KV heads, FP32. One block per (query row t, head h):
+// the scores of its visible keys in shared memory (at most 8192), their softmax, then the 128 output dims. Row t sees the keys
+// j < n, with n = L (every key: the expert's non-causal attention over the cache and its own rows), or, causal, n = min(L, base + t + 1)
+// (the prompt: a row sees the cache's base rows and the rows up to itself). q [T][H][128]; k, v [L][KVH][128]; out [T][H][128]; scale
+// 1/sqrt(128).
+extern "C" __global__ void __launch_bounds__(SD_THREADS) alp_attn(const float* __restrict__ q, const float* __restrict__ k,
+                                                                 const float* __restrict__ v, int L, int base, int causal, int H,
+                                                                 int KVH, float* __restrict__ out) {
     __shared__ float sc[8192];
     __shared__ float red[SD_THREADS];
     const int t = blockIdx.x / H, h = blockIdx.x % H, kvh = h / (H / KVH);
     const int tid = threadIdx.x;
+    const int n = causal ? min(L, base + t + 1) : L;
     const float* qr = q + ((long)t * H + h) * 128;
     const float scale = rsqrtf(128.0f);
     float mx = -INFINITY;
-    for (int j = tid; j < L; j += SD_THREADS) {
+    for (int j = tid; j < n; j += SD_THREADS) {
         const float* kr = k + ((long)j * KVH + kvh) * 128;
         float s = 0.0f;
         for (int d = 0; d < 128; ++d) s += qr[d] * kr[d];
@@ -3643,7 +3645,7 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS) alp_attn_full(const flo
     const float gmax = red[0];
     __syncthreads();
     float sum = 0.0f;
-    for (int j = tid; j < L; j += SD_THREADS) {
+    for (int j = tid; j < n; j += SD_THREADS) {
         const float e = expf(sc[j] - gmax);
         sc[j] = e;
         sum += e;
@@ -3658,7 +3660,7 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS) alp_attn_full(const flo
     __syncthreads();
     if (tid < 128) {
         float o = 0.0f;
-        for (int j = 0; j < L; ++j) o += sc[j] * v[((long)j * KVH + kvh) * 128 + tid];
+        for (int j = 0; j < n; ++j) o += sc[j] * v[((long)j * KVH + kvh) * 128 + tid];
         out[((long)t * H + h) * 128 + tid] = o * inv;
     }
 }

@@ -26,8 +26,10 @@ public:
 
     /* The expert's tensors ("expert.*") are looked up in the shards (their device registration is the caller's: register_device).
      * P: the prefix length; kp, vp: the backbone's keys and values, FP32 [layer][P][8][128] (the row layout of the cache). Returns false
-     * (with a message on stderr) when a tensor is missing or of the wrong shape, or on a device error. */
-    bool load(const std::vector<const zimage::SafeTensors*>& files, int P, const float* kp, const float* vp);
+     * (with a message on stderr) when a tensor is missing or of the wrong shape, or on a device error.
+     * rope_delta: the M-RoPE delta of the prompt (mrope_positions: its max position + 1 - length; 0 for text only): the expert's
+     * rows are at positions P + rope_delta + t, as alpamayo2_super's build_expert_pos_ids_and_attn_mask */
+    bool load(const std::vector<const zimage::SafeTensors*>& files, int P, const float* kp, const float* vp, int rope_delta = 0);
 
     /* one flow step: x [64][2] (the action), t (the flow time), v [64][2] out (the velocity) */
     bool step(const float* x, float t, float* v);
@@ -36,6 +38,9 @@ public:
     bool embed(const float* x, float t, float* e);
 
     int prefix() const { return P_; }
+
+    /* the seconds the steps have spent in the attention (each call synchronised the device) */
+    double attention_seconds() const;
 
 private:
     struct Impl;

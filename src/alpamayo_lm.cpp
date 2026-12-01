@@ -4,6 +4,7 @@
 
 #include "sd_device.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -12,12 +13,60 @@
 
 namespace alpamayo {
 
+void mrope_positions(const std::vector<int>& types, const std::vector<std::array<int, 3>>& grids, int merge, std::vector<int> pos[3],
+                     int& delta) {
+    for (int k = 0; k < 3; ++k) pos[k].assign(types.size(), 0);
+    int cur = 0, img = 0;
+    size_t t = 0;
+    while (t < types.size()) {
+        if (types[t] == 0) {  /* a run of text: the positions count up, the same in the three streams */
+            size_t e = t;
+            while (e < types.size() && types[e] == 0) ++e;
+            for (size_t i = t; i < e; ++i)
+                for (int k = 0; k < 3; ++k) pos[k][i] = cur + (int)(i - t);
+            cur += (int)(e - t);
+            t = e;
+        } else {  /* an image: its grid of the merged patches from the current position (the height and the width vary, the temporal does not) */
+            size_t e = t;
+            while (e < types.size() && types[e] == 1) ++e;
+            const std::array<int, 3>& g = grids.at(img++);
+            const int gt = g[0], gh = g[1] / merge, gw = g[2] / merge;
+            if ((size_t)(gt * gh * gw) != e - t) throw std::runtime_error("mrope_positions: an image's tokens do not match its grid");
+            for (int i = 0; i < gt * gh * gw; ++i) {
+                const int w = i % gw, h = (i / gw) % gh, tt = i / (gh * gw);
+                pos[0][t + i] = cur + tt;
+                pos[1][t + i] = cur + h;
+                pos[2][t + i] = cur + w;
+            }
+            cur += std::max(g[1], g[2]) / merge;
+            t = e;
+        }
+    }
+    int mx = 0;
+    for (int k = 0; k < 3; ++k)
+        for (int v : pos[k]) mx = std::max(mx, v);
+    delta = types.empty() ? 0 : mx + 1 - (int)types.size();
+}
+
+void mrope_tables(const int* pos3, int T, float* cs, float* sn) {
+    for (int t = 0; t < T; ++t)
+        for (int i = 0; i < 64; ++i) {
+            /* the interleaved sections: frequency i takes the height (i % 3 == 1) or the width (i % 3 == 2) position below 60, else the
+             * temporal one */
+            const int axis = (i < 60 && i % 3) ? i % 3 : 0;
+            const double p = (double)pos3[axis * T + t];
+            const double f = std::pow(5000000.0, -2.0 * i / 128);  /* the backbone's rope_theta, head dim 128 */
+            cs[t * 64 + i] = (float)std::cos(p * f);
+            sn[t * 64 + i] = (float)std::sin(p * f);
+        }
+}
+
 namespace {
 
 const int HID = 5120, HEADS = 64, KV = 8, HD = 128, MLP = 25600;
 const float EPS = 1e-6f;
 const double THETA = 5000000.0;
-const int MAX_T = 64;  /* sddev::causal_attn's rows */
+const int MAX_T = 8192;  /* the attention's shared scores */
 
 class DevBuf {
 public:
@@ -102,12 +151,6 @@ struct Backbone::Impl {
         att = DevBuf((size_t)T * HEADS * HD, false);
         g = DevBuf((size_t)T * MLP, false); u = DevBuf((size_t)T * MLP, false); d = DevBuf((size_t)T * HID, false);
         cs = DevBuf((size_t)T * 64, false); sn = DevBuf((size_t)T * 64, false);
-        for (int t = 0; t < T; ++t)
-            for (int i = 0; i < 64; ++i) {
-                const double f = std::pow(THETA, -2.0 * i / HD);
-                cs.get()[t * 64 + i] = (float)std::cos((double)t * f);
-                sn.get()[t * 64 + i] = (float)std::sin((double)t * f);
-            }
     }
 };
 
@@ -137,7 +180,7 @@ bool Backbone::load(const std::vector<const zimage::SafeTensors*>& files, int la
     return true;
 }
 
-bool Backbone::prefill(const float* hidden, int T, float* out) {
+bool Backbone::prefill(const float* hidden, int T, float* out, const int* pos3, float* kcache, float* vcache) {
     if (!impl_) return false;
     if (T < 1 || T > MAX_T) {
         fprintf(stderr, "alpamayo backbone: a prefill of %d tokens (1 to %d for now)\n", T, MAX_T);
@@ -146,6 +189,17 @@ bool Backbone::prefill(const float* hidden, int T, float* out) {
     Impl& m = *impl_;
     try {
         m.ensure(T);
+        std::vector<int> text_pos;
+        if (!pos3) {
+            text_pos.resize((size_t)3 * T);
+            for (int k = 0; k < 3; ++k)
+                for (int t = 0; t < T; ++t) text_pos[(size_t)k * T + t] = t;
+            pos3 = text_pos.data();
+        }
+        std::vector<float> cs((size_t)T * 64), sn((size_t)T * 64);
+        mrope_tables(pos3, T, cs.data(), sn.data());
+        std::memcpy(m.cs.get(), cs.data(), sizeof(float) * cs.size());
+        std::memcpy(m.sn.get(), sn.data(), sizeof(float) * sn.size());
         std::memcpy(m.X.get(), hidden, sizeof(float) * (size_t)T * HID);
         for (size_t l = 0; l < m.layers.size(); ++l) {
             const Impl::Layer& W = m.layers[l];
@@ -157,7 +211,9 @@ bool Backbone::prefill(const float* hidden, int T, float* out) {
             sddev::rms_norm(m.k.get(), T * KV, HD, W.kn, EPS, m.k.get());
             sddev::rope_half(m.q.get(), T, HEADS, m.cs.get(), m.sn.get());
             sddev::rope_half(m.k.get(), T, KV, m.cs.get(), m.sn.get());
-            sddev::causal_attn(m.q.get(), m.k.get(), m.v.get(), T, HEADS, KV, m.att.get());
+            if (kcache) std::memcpy(kcache + l * (size_t)T * KV * HD, m.k.get(), sizeof(float) * (size_t)T * KV * HD);
+            if (vcache) std::memcpy(vcache + l * (size_t)T * KV * HD, m.v.get(), sizeof(float) * (size_t)T * KV * HD);
+            sddev::alp_attention(m.q.get(), T, m.k.get(), m.v.get(), T, 0, true, HEADS, KV, m.att.get());
             sddev::linear_bf16(m.att.get(), T, W.wo, HEADS * HD, HID, m.zeros.get(), m.o.get());
             sddev::add(m.X.get(), m.o.get(), (size_t)T * HID);
             sddev::rms_norm(m.X.get(), T, HID, W.ln2, EPS, m.a.get());

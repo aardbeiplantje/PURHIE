@@ -27,7 +27,8 @@ DIR = os.environ.get("ALP_DIR", "/data/alpamayo2-super")  # the shards and confi
 REPO = os.environ.get("ALP_REPO", "/work/rocm-hip/alpamayo2/src/alpamayo2_super")  # the code: aardbeiplantje/alpamayo2
 SEED = int(os.environ.get("SEED", "1"))
 P = int(os.environ.get("PREFIX", "256"))  # the prefix (cache) length
-OFFSET = P  # the expert's first position: the cache length (rope_deltas = 0 for this synthetic cache)
+DELTA = int(os.environ.get("DELTA", "0"))  # the prompt's M-RoPE delta (lm_layer_ref's positions: max + 1 - length; 0 for text only)
+OFFSET = P  # the expert's first position: the cache length, plus the M-RoPE delta
 NA = 64  # the waypoints: the expert's tokens
 NSTEPS = 10
 DEV = "cuda"
@@ -75,7 +76,7 @@ Vp = [(torch.randn(1, NKV, P, HD, generator=g) * 0.5).to(DEV, DT) for _ in range
 
 
 def pos_ids():
-    return (torch.arange(NA, device=DEV) + OFFSET).view(1, 1, NA).expand(3, 1, NA)
+    return (torch.arange(NA, device=DEV) + OFFSET + DELTA).view(1, 1, NA).expand(3, 1, NA)
 
 
 def ref_step(x, t):
@@ -141,8 +142,8 @@ if __name__ == "__main__":
             vs.append(v.clone().cpu().numpy())
             x = x + dt * v
         os.makedirs(f"{DIR}/ref", exist_ok=True)
-        np.savez(f"{DIR}/ref/expert_stage1_seed{SEED}_p{P}.npz", x0=x0.cpu().numpy(), x_final=x.cpu().numpy(),
+        np.savez(f"{DIR}/ref/expert_stage1_seed{SEED}_p{P}_d{DELTA}.npz", x0=x0.cpu().numpy(), x_final=x.cpu().numpy(),
                  v=np.stack(vs), t=ts.cpu().numpy(), emb0=emb0.cpu().numpy(),
-                 Kp=np.stack([k.cpu().numpy() for k in Kp]), Vp=np.stack([v_.cpu().numpy() for v_ in Vp]))
+                 Kp=np.stack([k.cpu().numpy() for k in Kp]), Vp=np.stack([v_.cpu().numpy() for v_ in Vp]), delta=DELTA)
         print("x_final: min", x.min().item(), "max", x.max().item(), "std", x.std().item(), flush=True)
-        print("saved", f"{DIR}/ref/expert_stage1_seed{SEED}_p{P}.npz", flush=True)
+        print("saved", f"{DIR}/ref/expert_stage1_seed{SEED}_p{P}_d{DELTA}.npz", flush=True)

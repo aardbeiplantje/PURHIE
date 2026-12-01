@@ -5,6 +5,9 @@
  * The device path is BF16 (linear_bf16 rounds its activations to BF16); the reference is FP32 on BF16-exact weights. */
 #include "alpamayo_expert.h"
 
+#include "sd_device.h"
+
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -43,7 +46,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string ref = argv[1], shards = argv[2];
-    int P = 0;
+    int P = 0, delta = 0;
     {
         std::ifstream m(ref + "/meta.txt");
         std::string key;
@@ -51,6 +54,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "%s/meta.txt: no prefix length\n", ref.c_str());
             return 2;
         }
+        if ((m >> key) && key == "DELTA") m >> delta;
     }
     std::vector<float> x0, ts, v_ref, x_final, emb0, kp, vp;
     if (!read_f32(ref + "/x0.f32", x0) || !read_f32(ref + "/ts.f32", ts) || !read_f32(ref + "/v.f32", v_ref) ||
@@ -76,7 +80,7 @@ int main(int argc, char** argv) {
     }
 
     alpamayo::Expert ex;
-    if (!ex.load({&s14, &s15}, P, kp.data(), vp.data())) return 1;
+    if (!ex.load({&s14, &s15}, P, kp.data(), vp.data(), delta)) return 1;
 
     int fails = 0;
     const double tol = 2e-2;  /* relative to the reference's largest value (BF16 activations) */
@@ -108,9 +112,11 @@ int main(int argc, char** argv) {
     {
         std::vector<float> xr = x0;
         int bad = 0;
-        double worst = 0;
+        double worst = 0, secs = 0;
         for (int i = 0; i < steps; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
             if (!ex.step(xr.data(), ts[i], v.data())) return 1;
+            secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             double e2, sc2;
             compare(v.data(), v_ref.data() + (size_t)i * 128, 128, e2, sc2);
             worst = std::fmax(worst, e2 / sc2);
@@ -120,6 +126,25 @@ int main(int argc, char** argv) {
         }
         printf("each step on the reference's action: worst relative velocity error %.2e, %d of %d steps over %.0e %s\n", worst, bad,
                steps, tol, bad ? "FAIL" : "ok");
+        printf("time per expert step (embedding, 64 layers, output; host and device, synchronised): %.1f ms\n", 1e3 * secs / steps);
+        printf("of which attention (the step's 64 calls, synchronised): %.1f ms a step\n", 1e3 * ex.attention_seconds() / (steps + 1));
+        /* the attention alone, at the same shapes (64 rows, 16 query heads, 8 KV heads, prefix + 64 keys): its share of a step */
+        const int L = P + 64;
+        float *qd = static_cast<float*>(sddev::alloc(sizeof(float) * 64 * 16 * 128, false)),
+              *kd = static_cast<float*>(sddev::alloc(sizeof(float) * (size_t)L * 8 * 128, false)),
+              *vd = static_cast<float*>(sddev::alloc(sizeof(float) * (size_t)L * 8 * 128, false)),
+              *od = static_cast<float*>(sddev::alloc(sizeof(float) * 64 * 16 * 128, false));
+        for (size_t i = 0; i < 64 * 16 * 128; ++i) qd[i] = 0.01f * (float)(i % 97);
+        for (size_t i = 0; i < (size_t)L * 8 * 128; ++i) { kd[i] = 0.01f * (float)(i % 89); vd[i] = 0.02f * (float)(i % 83); }
+        sddev::alp_attention(qd, 64, kd, vd, L, 0, false, 16, 8, od);  /* the first call loads and warms up */
+        const int reps = 64;
+        const auto ta = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps; ++r) sddev::alp_attention(qd, 64, kd, vd, L, 0, false, 16, 8, od);
+        const double attn_ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count() / reps;
+        printf("attention alone (64 rows, %d keys): %.3f ms a call; a step makes 64 of them: %.1f ms of the step\n", L, attn_ms,
+               64 * attn_ms);
+        sddev::release(qd, sizeof(float) * 64 * 16 * 128); sddev::release(od, sizeof(float) * 64 * 16 * 128);
+        sddev::release(kd, sizeof(float) * (size_t)L * 8 * 128); sddev::release(vd, sizeof(float) * (size_t)L * 8 * 128);
         fails += bad != 0;
     }
     double err, scale;
