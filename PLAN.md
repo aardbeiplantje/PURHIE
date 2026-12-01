@@ -89,8 +89,11 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
      as the DiT). The user chose the VL encoder.
 
 8. **Alpamayo 2 (Edge and Super).** Licence: OpenMDW-1.1 weights (gated on Hugging Face), Apache-2.0 code. The modeling code is
-   at `NVlabs/alpamayo2` (Super: `src/alpamayo2_super`) and `NVlabs/alpamayo2-edge` (Edge). Blocked: `add_repo` of `NVlabs/alpamayo2`
-   (read) was refused on 2026-12-01 ("you need push access"); the user decides whether to grant it. Edge: the weight headers are read
+   at `NVlabs/alpamayo2` (Super: `src/alpamayo2_super`) and `NVlabs/alpamayo2-edge` (Edge). Attached (2026-12-01, read only; pushes
+   refused: the Claude GitHub App is not installed for the aardbeiplantje copies): `aardbeiplantje/alpamayo2` (Super, HEAD `5977692`,
+   cloned to `/work/rocm-hip/alpamayo2`) and `aardbeiplantje/alpamayo2-edge` (Edge, HEAD `02f55a7`, `/work/rocm-hip/alpamayo2-edge`).
+   Both clones are untracked in this working tree. The upstream `NVlabs/alpamayo2` itself was refused by `add_repo` (it needs push
+   access). Edge: the weight headers are read
    (the language model: 28 layers, hidden 2048, 16 query / 8 KV heads of 128, `relu2` MLP, M-RoPE `[24, 20, 20]`, vocab 135168; the
    vision tower: 27 layers, hidden 1152, 16 heads, learned absolute positions; the action expert: 28 layers, hidden 512, non-causal
    attention over the VLM's keys and values).
@@ -116,8 +119,8 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    vision and text parts reuse, with the dimensions read from the headers and a name prefix; the expert and the action heads
    are new. Shards: 15 files, 71.6 GB; the free space on `/data` (42 GB at the 2026-11-30 check) cannot hold them. Estimates, not
    measured here, about 4 tok/s at 256 GB/s for the 64 GB of BF16 weights; prefill of the cameras is
-   compute-bound and not measured; the 64 GB fit the 128 GB of unified memory without quantization. Open, in order: the repository
-   (above); a reference run for stage dumps (CUDA or a CPU run of the 32B model; the host code is reference only); the vision
+   compute-bound and not measured; the 64 GB fit the 128 GB of unified memory without quantization. Open, in order: the port's
+   first stage (the expert and the action heads, read from `alpamayo2/src/alpamayo2_super`); a reference run for stage dumps (CUDA or a CPU run of the 32B model; the host code is reference only); the vision
    tower's deepstack and the M-RoPE in the engine; the expert's non-causal attention over the backbone's keys and values, the flow
    sampler and the action heads; the multi-camera input API; the card's numbers (LingoQA, AlpaSim, minADE) need the dataset
    `nvidia/PhysicalAI-Autonomous-Vehicles`, which is gated too.
