@@ -126,12 +126,19 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    transformers path exactly on the first step (max abs diff 0). The prefix cache is synthetic (seeded): the real one needs the
    backbone. The expert attends to the backbone's cache, which holds the prompt AND the reasoning generated up to its EOS
    (`_generate_with_shared_prefill`, `build_expert_pos_ids_and_attn_mask`), so a trajectory needs that reasoning decoded first
-   (about 4 tok/s at the bandwidth estimate). Next, stage 2: the HIP expert checked against
-   `/data/alpamayo2-super/ref/expert_stage1_seed1_p256.npz` (bf16 tolerance). Open, in order: the port's
-   first stage (the expert and the action heads, read from `alpamayo2/src/alpamayo2_super`); a reference run for stage dumps (CUDA or a CPU run of the 32B model; the host code is reference only); the vision
-   tower's deepstack and the M-RoPE in the engine; the expert's non-causal attention over the backbone's keys and values, the flow
-   sampler and the action heads; the multi-camera input API; the card's numbers (LingoQA, AlpaSim, minADE) need the dataset
-   `nvidia/PhysicalAI-Autonomous-Vehicles`, which is gated too.
+   (about 4 tok/s at the bandwidth estimate). Stage 2 done (2026-12-01): `src/alpamayo_expert.{h,cpp}` (the expert on the device: the action input projection, the
+   64 layers over the cache, the output head; the attention is `alp_attn_full` in `src/sd_gpu.hip`, non-causal, grouped KV
+   heads), checked by `tests/alpamayo_expert_verify.cpp` (`make build/alpamayo_expert_verify`; run from `build/co`) against the
+   reference's raw dumps (`tools/alpamayo2/ref_raw.py`): PASS on the 256-row prefix (embeddings 4.8e-4 relative; each step on the
+   reference's action at most 4.6e-3) and on the 1024-row prefix with seed 2 (8.3e-4). The gate is the per-step check: the free-
+   running sampler is not, because the sampled action is very sensitive to x (a 1e-4 change of the starting noise moves the
+   reference's own final action by 5%; the device's bf16 steps at 5e-3 give about 2e-2). Open: the attention kernel is one block
+   per (row, head), not tuned; the expert is verified on synthetic caches only. Open, in order: stage 3, the backbone: the
+   64-layer Qwen3-VL text model with its cache (prompt and generated reasoning, the mask after the EOS), the vision tower with
+   the 5120 merger and its deepstack features (the engine's Qwen-Image tower is the same design at 4096), the M-RoPE for the
+   images, and the reasoning decode before the trajectory; a reference run for the backbone's stage dumps (CUDA or a CPU run of
+   the 32B model; the host code is reference only); the multi-camera input API; the card's numbers (LingoQA, AlpaSim, minADE)
+   need the dataset `nvidia/PhysicalAI-Autonomous-Vehicles`, which is gated too.
 
 9. **Concurrency (`--parallel`).**
    - The default is `--parallel 2` (2026-12-01; `--draft` and a sidecar `parallel: 1` keep one conversation). So a model's

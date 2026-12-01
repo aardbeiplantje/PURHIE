@@ -3611,3 +3611,54 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS) qi21_gated_add_bf16(flo
     if (e >= n) return;
     h[e] += tanhf(g[e]) * bf2f(y[e]);
 }
+
+// ---- Alpamayo 2 Super's action expert (alpamayo_expert.cpp): non-causal attention with grouped KV heads, every key visible (the
+// expert's 64 tokens see the backbone's cache and each other). One block per (query row, head): the scores of its L keys in
+// shared memory (L <= 8192), their softmax, then the 128 output dims: out[t][h][d] = sum_j p_j v[j][kvh][d], kvh = h / (H / KVH).
+// q [T][H][128], k and v [L][KVH][128] (the cache's rows, then the expert's own), out [T][H][128]; scale 1/sqrt(128).
+extern "C" __global__ void __launch_bounds__(SD_THREADS) alp_attn_full(const float* __restrict__ q, const float* __restrict__ k,
+                                                                       const float* __restrict__ v, int L, int H, int KVH,
+                                                                       float* __restrict__ out) {
+    __shared__ float sc[8192];
+    __shared__ float red[SD_THREADS];
+    const int t = blockIdx.x / H, h = blockIdx.x % H, kvh = h / (H / KVH);
+    const int tid = threadIdx.x;
+    const float* qr = q + ((long)t * H + h) * 128;
+    const float scale = rsqrtf(128.0f);
+    float mx = -INFINITY;
+    for (int j = tid; j < L; j += SD_THREADS) {
+        const float* kr = k + ((long)j * KVH + kvh) * 128;
+        float s = 0.0f;
+        for (int d = 0; d < 128; ++d) s += qr[d] * kr[d];
+        s *= scale;
+        sc[j] = s;
+        mx = fmaxf(mx, s);
+    }
+    red[tid] = mx;
+    __syncthreads();
+    for (int st = SD_THREADS / 2; st > 0; st >>= 1) {
+        if (tid < st) red[tid] = fmaxf(red[tid], red[tid + st]);
+        __syncthreads();
+    }
+    const float gmax = red[0];
+    __syncthreads();
+    float sum = 0.0f;
+    for (int j = tid; j < L; j += SD_THREADS) {
+        const float e = expf(sc[j] - gmax);
+        sc[j] = e;
+        sum += e;
+    }
+    red[tid] = sum;
+    __syncthreads();
+    for (int st = SD_THREADS / 2; st > 0; st >>= 1) {
+        if (tid < st) red[tid] += red[tid + st];
+        __syncthreads();
+    }
+    const float inv = 1.0f / red[0];
+    __syncthreads();
+    if (tid < 128) {
+        float o = 0.0f;
+        for (int j = 0; j < L; ++j) o += sc[j] * v[((long)j * KVH + kvh) * 128 + tid];
+        out[((long)t * H + h) * 128 + tid] = o * inv;
+    }
+}

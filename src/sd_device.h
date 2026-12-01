@@ -143,6 +143,9 @@ void linear_bf16_f32(const float* x, int T, const uint16_t* W, int in, int out, 
 void linear_bf16_rows(const float* x, int T, const uint16_t* W, int in, int out, float* y);
 void dupup(const float* x, int H, int W, int in, int out, int factor_t, float* y);
 void attn21_text(const float* q, const float* k, const float* v, int J, int L, int heads, float* out);
+// Alpamayo's expert attention (sd_gpu.hip alp_attn_full): non-causal, grouped KV heads, every key of the L visible; q [T][H][128],
+// k, v [L][KVH][128], out [T][H][128] (FP32). L <= 8192.
+void alp_attention_full(const float* q, const float* k, const float* v, int T, int L, int H, int KVH, float* out);
 // the same causal rule for the rows [r0, r0 + n): row i sees the keys 0..i (FP32 [rows][heads][128])
 void attn21_causal(const float* q, const float* k, const float* v, int r0, int n, int heads, float* out);
 // the causal attention of the single last row kmax - 1 (decode): q, out [heads][128] (the row); k, v [kmax][heads][128]
