@@ -14,10 +14,13 @@ use JSON::PP ();
 our $VERSION = '0.01';
 
 our @EXPORT    = qw(json text stream pull sse run);
-our @EXPORT_OK = qw(dispatch);
+our @EXPORT_OK = qw(dispatch pump);
 
-# The route table: [method or undef for any, pattern, regex, [param names], handler]
+# The route table: [method or undef for any, pattern, regex, [param names], handler, light (1 or 0)]
 my @ROUTES;
+
+# pump's entry while run runs (undef otherwise): see pump
+our $PUMP;
 
 my $JSON = JSON::PP->new->utf8->canonical->allow_nonref->allow_blessed->convert_blessed;
 
@@ -32,9 +35,9 @@ my %REASON = (
 );
 
 # Adds a route: $method undef for any method; :name in the pattern matches one path segment, *name the rest
-# of the path, both land in $req->{params}
+# of the path, both land in $req->{params}. light => 1: the route may answer while a handler works (see pump).
 sub _add {
-    my ($method, $pattern, $handler) = @_;
+    my ($method, $pattern, $handler, %opt) = @_;
     croak "Web::Route: a route needs a pattern starting with / and a code reference"
         unless defined $pattern && $pattern =~ m{^/} && ref $handler eq 'CODE';
     my @names;
@@ -43,8 +46,29 @@ sub _add {
       : /^\*(\w+)\z/ ? do { push @names, $1; '(.*)' }
       : quotemeta
     } split m{(:\w+|\*\w+)}, $pattern;
-    push @ROUTES, [ defined $method ? uc $method : undef, $pattern, qr/\A$re\z/, \@names, $handler ];
+    push @ROUTES, [ defined $method ? uc $method : undef, $pattern, qr/\A$re\z/, \@names, $handler, $opt{light} ? 1 : 0 ];
     return;
+}
+
+# Is the route that answers $req light? (the first route of its method and path: as dispatch finds it)
+sub _light {
+    my ($req) = @_;
+    for my $r (@ROUTES) {
+        my @m = $req->{path} =~ $r->[2] or next;
+        next if defined $r->[0] && $r->[0] ne $req->{method};
+        return $r->[5];
+    }
+    return 0;
+}
+
+# pump(): one pass over the sockets, for a handler that works a long time (a server's generation: its token
+# callbacks, its prefill's progress). run is serving meanwhile: a waiting connection is taken and its request
+# read; a request for a light route is answered now (its handler must only read what the running handler is not
+# changing); any other is held, and run serves it after the handler returns, in order. Returns 1 when it took a
+# connection; 0 when none waited, or when no run is serving (then it does nothing). Cheap: a pass at most every
+# 20 ms, whatever the calls.
+sub pump {
+    return $PUMP ? $PUMP->() : 0;
 }
 
 # The route declarations live in the route:: package, called by their full name, so nothing is exported
@@ -298,6 +322,7 @@ sub run {
     local $SIG{INT} = local $SIG{TERM} = sub { $stop = 1 };
     $o{on_start}->($srv) if $o{on_start};
     my @live;  # open pull responses: { c, req, pull, out, done, t0, status }
+    my @held;  # [c, req, t0]: requests pump read that are not for a light route; served by the loop, in order
     my $log = sub {  # log: true = a line on STDERR; a code ref is called with (request, status, ms) instead
         my ($req, $status, $t0) = @_;
         return unless $o{log};
@@ -312,37 +337,62 @@ sub run {
         close $l->{c};
         $log->($l->{req}, $l->{status}, $l->{t0});
     };
+    # a request read (here, or held by pump) is dispatched and answered: a pull response stays open in @live
+    my $serve = sub {
+        my ($c, $req, $status, $msg, $t0) = @_;
+        if ($req) {
+            $req->{accepted} = $t0;  # when the loop read it: after the requests before it, so it shows a busy server
+            $req->{client_gone} = sub { _peer_closed($c) };
+        }
+        my $res = $req ? dispatch($req) : $status ? json({ error => $msg }, $status) : undef;
+        if ($res && ref $res->[2] eq 'Web::Route::Pull') {
+            if (_respond($c, $req, $res) && $req->{method} ne 'HEAD') {
+                $c->blocking(0);
+                push @live, { c => $c, req => $req, pull => $res->[2], out => '', t0 => $t0, status => $res->[0] };
+                return;
+            }
+            $res->[2]{on_close}->() if $res->[2]{on_close};
+        } elsif ($res) {
+            _respond($c, $req, $res);
+        }
+        close $c;
+        $log->($req, $res->[0], $t0) if $res;
+        return;
+    };
+    # pump: a pass for a handler that works long (see pump). Throttled: at most one pass per 20 ms.
+    my $next_pass = 0;
+    local $PUMP = sub {
+        my $now = Time::HiRes::time();
+        return 0 if $now < $next_pass;
+        $next_pass = $now + 0.02;
+        return 0 unless IO::Select->new($srv)->can_read(0);
+        my $c = $srv->accept or return 0;
+        my $t0 = Time::HiRes::time();
+        my ($req, $status, $msg) = _read_request($c, { %o, timeout => 1 });  # (a slow client holds the handler 1 s at most)
+        if ($req && !_light($req)) { push @held, [ $c, $req, $t0 ]; return 1 }
+        $serve->($c, $req, $status, $msg, $t0);
+        return 1;
+    };
     while (!$stop) {
         # the tick: once per round, whether or not a pull is open
         my $busy = $o{tick} ? eval { $o{tick}->() } // do { warn "Web::Route: tick: $@" if $@; 0 } : 0;
+        # a held request goes first, one a round (the open responses go on between them); it does not wait on the sockets
+        if (@held) {
+            my ($c, $req, $t0) = @{ shift @held };
+            $serve->($c, $req, undef, undef, $t0);
+            $busy = 1;
+        }
         # new connections: wait for one while nothing is open (at most tick_every seconds when there is a tick), else
         # only take what is waiting
         my $sel = IO::Select->new($srv, map { $_->{c} } @live);
-        my @ready = @live ? $sel->can_read($busy ? 0 : 0.005)
-                  : $o{tick} ? $sel->can_read($busy ? 0 : $o{tick_every}) : ($srv);
+        my @ready = @live || $o{tick} || @held ? $sel->can_read($busy ? 0 : @live ? 0.005 : $o{tick_every}) : ($srv);
         last if $stop;
         for my $r (@ready) {
             if ($r == $srv) {
                 my $c = $srv->accept or next;  # (a signal ends the wait)
                 my $t0 = Time::HiRes::time();
                 my ($req, $status, $msg) = _read_request($c, \%o);
-                if ($req) {
-                    $req->{accepted} = $t0;  # when the loop read it: after the requests before it, so it shows a busy server
-                    $req->{client_gone} = sub { _peer_closed($c) };
-                }
-                my $res = $req ? dispatch($req) : $status ? json({ error => $msg }, $status) : undef;
-                if ($res && ref $res->[2] eq 'Web::Route::Pull') {
-                    if (_respond($c, $req, $res) && $req->{method} ne 'HEAD') {
-                        $c->blocking(0);
-                        push @live, { c => $c, req => $req, pull => $res->[2], out => '', t0 => $t0, status => $res->[0] };
-                        next;
-                    }
-                    $res->[2]{on_close}->() if $res->[2]{on_close};
-                } elsif ($res) {
-                    _respond($c, $req, $res);
-                }
-                close $c;
-                $log->($req, $res->[0], $t0) if $res;
+                $serve->($c, $req, $status, $msg, $t0);
             } else {  # an open response's client: readable means it closed (or sent more, which is ignored)
                 my ($l) = grep { $_->{c} == $r } @live;
                 my $n = sysread($r, my $junk, 4096);
@@ -391,6 +441,7 @@ sub run {
         _send($l->{c}, $l->{out}) if length $l->{out};
         $close->($l, !$l->{done});
     }
+    close $_->[0] for @held;  # (held while a handler worked: not served now)
     close $srv;
     unlink $o{listen} if $o{listen} =~ m{/} && -S $o{listen};
     return;
@@ -464,6 +515,8 @@ arrive meanwhile wait in the socket's backlog.
 Add a route (C<route::any> and C<route::add> with an undef method: any method). In C<$pattern>, C<:name> matches one path segment and C<*name> the rest of the path, both
 URL-decoded into C<< $req->{params} >>. Routes are tried in the order they were added; a C<GET> route also
 answers C<HEAD>. A path that matches a route of another method gets 405 with an C<Allow> header, no match 404.
+A route given C<light => 1> (C<< route::get '/status' => sub {...}, light => 1 >>) may be answered while a handler
+works (see C<pump>): its handler must only read, what the running handler does not change.
 
 =item route::list(), route::clear()
 
@@ -530,8 +583,18 @@ C<max_header> (64 KB), C<max_body> (16 MB; 413 above), C<max_pending> (1 MB) and
 (called with the listening socket), C<tick> (called once per round, with or without an open C<pull> response; returning
 true means it did work, so the loop does not wait on the sockets; with none open, a round waits at most C<tick_every>
 seconds (1) for a request). Requests are read and dispatched one at a time
-as they come; only C<pull> bodies are served concurrently. Request bodies come with a C<Content-Length>: nginx sends them so with
+as they come; only C<pull> bodies are served concurrently. A handler that works long (a generation, token by
+token) calls C<pump> to let the loop look at the sockets meanwhile. Request bodies come with a C<Content-Length>: nginx sends them so with
 C<proxy_request_buffering on> (the default); a chunked request body gets 501.
+
+=item pump()
+
+One pass over the sockets, for a handler that works a long time (a handler dispatched under C<run>): a waiting
+connection is taken and its request read (1 s at most for its bytes); a request for a C<light> route is answered
+now, and any other is held: C<run> dispatches it after the handler returns, in order, one a round. Returns 1 when
+it took a connection, 0 otherwise, and does nothing outside C<run>. A pass runs at most every 20 ms, so a handler
+may call it for every token. No pull is driven and no C<tick> runs meanwhile (their work is not the handler's to
+interleave).
 
 =item dispatch(\%req)
 

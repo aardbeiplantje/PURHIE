@@ -392,8 +392,11 @@ in the usage chunk of a stream. `return_progress: true` in a stream asks for `pr
 `time_ms`) while the prompt is prefilled; without it the stream gets the SSE comment `: prefill N%`, which clients ignore.
 `GET /metrics` is Prometheus text: the completed requests, the requests running, the models loaded, the GPU's GTT and VRAM
 and busy percent (sysfs, amdgpu), the process's resident memory. `GET /v1/status` is what runs now: each model, its request's
-phase and prefill progress, the GPU and the process. On the serial path (`--parallel 1`) a generation blocks the server, so
-these are answered after it; with `--parallel 2` or more they are answered during it.
+phase and prefill progress, the GPU and the process. Both are answered during a generation: with `--parallel 2` or more (the
+default) the loop runs them with the other conversations; on the serial path (`--parallel 1`) the token and prefill callbacks
+call `Web::Route::pump` (one pass over the sockets, at most every 20 ms), which answers the light routes (`light => 1` in
+`route::get`: `/metrics`, `/v1/status`, `/health`) and holds any other request until the generation ends. A pass drives no
+pull and no tick, so the other models' work is not interleaved with the generation. `t/36-pump.t` (Web-Route) checks it.
 
 ## 12. Image to 3D (TRELLIS.2)
 

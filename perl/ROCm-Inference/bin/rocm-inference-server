@@ -43,7 +43,8 @@ my $no_draft = ($o{draft} // '') eq 'none';  # (no draft head, not even a model'
 delete $o{draft} if $no_draft;
 die "--draft goes with --model\n" if $o{draft} && !$o{model};
 die "--models-dir: no directory $o{'models-dir'}\n" if $o{'models-dir'} && !-d $o{'models-dir'};
-my $parallel = $o{parallel} // 1;
+# --parallel: 2 by default (two conversations at once); 1 with --draft, which is single-sequence (speculative decoding)
+my $parallel = $o{parallel} // ($o{draft} ? 1 : 2);
 die "--parallel N: 1 or more\n" if $parallel < 1;
 $o{'store-snapshots'} //= 'lazy';
 die "--store-snapshots: lazy or eager\n" unless $o{'store-snapshots'} =~ /\A(?:lazy|eager)\z/;
@@ -766,7 +767,7 @@ sub pick {
 if ($o{model}) {
     my $r = eval { add_model($o{model}, $o{name} // model_id($o{model}), draft => $o{draft}) } or die $@;
     die "--store, --draft, --parallel: not for an embedding model\n"
-        if $r->{info}{kind} eq 'embedding' && ($o{store} || $o{draft} || $parallel > 1);
+        if $r->{info}{kind} eq 'embedding' && ($o{store} || $o{draft} || ($o{parallel} // 1) > 1);
     load($r);
     $r->{used} = ++$stamp;
     $default{ $r->{info}{kind} } = $r;
@@ -786,7 +787,7 @@ sub model_entry {
     my ($ctx) = $r->{m} ? $r->{ctx} : settings($r);
     return { id => $r->{id}, object => 'model', created => $created, owned_by => 'rocm-inference',
              status => { value => $r->{m} ? 'loaded' : 'unloaded' }, kind => $r->{info}{kind}, arch => $r->{info}{arch},
-             endpoints => $ENDPOINTS{ $r->{info}{kind} }, capabilities => capabilities($r), limits => model_limits($r->{info}{kind}), parallel => cfg_of($r)->{parallel}, context_length => $ctx, n_ctx_train => $r->{info}{n_ctx_train},
+             endpoints => $ENDPOINTS{ $r->{info}{kind} }, capabilities => capabilities($r), limits => model_limits($r->{info}{kind}), parallel => seqs($r), context_length => $ctx, n_ctx_train => $r->{info}{n_ctx_train},
              bytes => $r->{info}{bytes} };
 }
 # What a model can do, as GET /v1/models lists it (the client picks a model by these): a chat model has completion and
@@ -941,8 +942,10 @@ sub build_info {
 # GET /v1/version: what this server is and what it can do, for a client to check before it relies on something. The build,
 # the API version, the kinds of model it serves (each one's limits are in GET /v1/models), the features of this build, and
 # the server's own settings that change what it does. It is under the same prefix as GET /v1/models, so the same gate applies.
-route::get '/metrics' => sub { [ 200, [ 'Content-Type' => 'text/plain; version=0.0.4; charset=utf-8' ], metrics_text() ] };
-route::get '/v1/status' => sub { status_view() };
+# (light: answered while a generation runs, the serial path's (Web::Route's pump): they only read the counters and the
+# requests' state, never a model or the model tables)
+route::get '/metrics' => sub { [ 200, [ 'Content-Type' => 'text/plain; version=0.0.4; charset=utf-8' ], metrics_text() ] }, light => 1;
+route::get '/v1/status' => sub { status_view() }, light => 1;
 route::get '/v1/version' => sub {
     my %kinds = map { $_->{kind} => 1 } _listed_models();
     {
@@ -960,7 +963,7 @@ route::get '/v1/version' => sub {
         },
     };
 };
-route::get '/health' => sub { { status => 'ok' } };
+route::get '/health' => sub { { status => 'ok' } }, light => 1;
 
 route::get '/v1/models' => sub {  # ?kind=image (or chat, embedding, speech, audio) lists the models of that kind
     my ($req) = @_;
@@ -1415,6 +1418,7 @@ sub on_event {
     if ($ev eq 'prefill_progress') {
         $q->{prefill_at} = $n0;  # (where a cancel finds it)
         $q->{prefill_total} = $n1;
+        Web::Route::pump() if $r->{cur};  # a serial prefill: the server answers its light routes meanwhile
         $LOG->progress($q->{req} // $r->{id}, $n0, $n1, %f);
         # the client is asked whether it is still there: an SSE comment (clients ignore it) also keeps a proxy from timing
         # out. A failed write means it has gone: the prefill is cancelled (a true return from here). A plain JSON reply
@@ -2443,6 +2447,7 @@ route::post '/v1/chat/completions' => sub {
     # the reasoning's tokens and its close (the reply's own thinking section, when it has one), for tg/s by part
     my $close = reply_tags($m)->{reasoning}[1];
     $opts->{on_token} = sub {
+        Web::Route::pump();  # (the serial path: the server answers its light routes between the tokens)
         $prefill //= [ last_prompt_stats($m) ];
         $prompt_tokens //= n_past($m);
         if ($_[0] >= 0) {
@@ -2657,6 +2662,7 @@ route::post '/v1/completions' => sub {
         my ($text, $acc) = ('', defined $want_lp ? lp_new() : undef);
         my $on_token = sub {
             my ($tok, $piece) = @_;
+            Web::Route::pump();  # (the serial path: the server answers its light routes between the tokens)
             my $now = Time::HiRes::time();
             if ($tok >= 0 && !token_is_eog($m, $tok)) {
                 $q->{first_at} //= $now;
@@ -3137,12 +3143,13 @@ more and C<f16> below that, or where the model's cache rows do not suit C<q8_0> 
 
 =item --parallel N
 
-Serve N conversations at once (default 1): N sequences, each its own KV cache of C<--ctx> positions (N times the
-memory). Every round of the server's loop advances each running conversation by one token, all in one forward pass
+Serve N conversations at once (default 2; 1 with C<--draft>): N sequences, each its own KV cache of C<--ctx> positions
+(N times the memory). Every round of the server's loop advances each running conversation by one token, all in one forward pass
 (batched decoding: 8 conversations get about 3.5 times the tokens per second of one); a request waits for a
 free sequence, preferably the one whose last prompt shares the most tokens with it (prefix reuse; with C<--store>
 any sequence resumes from the store's blocks). A new prompt is prefilled C<--prefill-chunk> tokens per round, so the
-running conversations go on meanwhile. Not with C<--draft>.
+running conversations go on meanwhile. Not with C<--draft> (speculative decoding is single-sequence: that defaults to 1,
+and an explicit N above 1 is refused).
 
 =item --prefill-chunk N
 
@@ -3249,9 +3256,10 @@ F<DIR> is an C<X-Accel-Redirect> to F</LOCATION/> with no body; any other client
 
 =item --draft F<file.gguf> | none
 
-An MTP draft head for speculative decoding (Qwen3.8-Flash-Next). Without it (and without C<--parallel>), a model
-whose file carries its own MTP block (converted from the BF16 release with it, C<blk.N.nextn.*>) drafts with that
-block, which costs no memory but its one-layer KV cache; C<none>: no draft head.
+An MTP draft head for speculative decoding (Qwen3.8-Flash-Next). Without it, a model whose file carries its own MTP block
+(converted from the BF16 release with it, C<blk.N.nextn.*>) drafts with that block, which costs no memory but its
+one-layer KV cache, when the model runs one conversation (C<--parallel 1>, the default with C<--draft>, or its
+NAME.json says so: at the default two conversations there is no draft); C<none>: no draft head.
 
 =item --store F<dir>
 
@@ -3380,7 +3388,8 @@ input longer than the embedding model's context (2048 tokens at most) is an erro
 
 Requests are served one at a time (with C<--parallel> N, N per model at once); a model keeps its last
 conversation, so its next turn only prefills what is new (C<--store> extends that to every conversation, of every
-model). A client that disconnects stops its reply.
+model). A client that disconnects stops its reply. A generation with one conversation (C<--parallel 1>) answers
+C<GET /metrics>, C<GET /v1/status> and C<GET /health> between its tokens; other requests wait for it to end.
 
 C<POST /v1/audio/generations> (with C<--audioldm2>): a JSON body with the C<prompt> (text to audio: the clip is made
 from it), C<negative_prompt> (optional), C<seconds> (1 to 10, 5 by default), C<steps> (1 to 200, 100 by default),

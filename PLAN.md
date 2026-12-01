@@ -91,6 +91,10 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    expert: 28 layers, hidden 512, non-causal attention over the VLM's keys and values).
 
 9. **Concurrency (`--parallel`).**
+   - The default is `--parallel 2` (2026-12-01; `--draft` and a sidecar `parallel: 1` keep one conversation). So a model's
+     MTP draft (its own block or a draft head) is off unless it runs one conversation: the cost of that default until the
+     first stage below lands. The serial path (one conversation) answers `/metrics`, `/v1/status` and `/health` between its
+     tokens (Web::Route's `pump`); the other requests wait for it.
    - Speculative decoding under `--parallel` (not started; three stages): per-sequence draft-head state and batched
      forward with single-token rows (a bit-for-bit check against the sequential path); verify rows (k+1 per sequence,
      tested against `forward_verify`); per-sequence rollback, and the server's loop with drafts per job. Blocked in the
@@ -102,8 +106,7 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
      `--store-max` 32 or more (one 130k-token 27B conversation is about 14 GB).
    - The 10 identical resends in opencode's log (5 each before two compactions, at about 210k tokens) look like failed
      requests whose replies the log lacks.
-   - Not done: a disk tier for the store; the store on by default in `run.sh`. Later: `--parallel` by default; several
-     models generating at once; loads off the request path (a request during a cold load waits minutes); fairness and
+   - Not done: a disk tier for the store; the store on by default in `run.sh`. Later: several models generating at once; loads off the request path (a request during a cold load waits minutes); fairness and
      queue limits per user; llama-server on the same GPU.
 
 10. **Server identity and logging.** With `--parallel`, the done line's store counters (the `kv` line) are the model's over
