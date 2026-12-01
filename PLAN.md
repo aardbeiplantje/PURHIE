@@ -88,11 +88,29 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    - The text encoder from the original checkpoint (the Qwen3 LLM through the qwen loader needs the same tensor source
      as the DiT). The user chose the VL encoder.
 
-8. **Alpamayo 2 Edge.** Licence confirmed (OpenMDW-1.1 weights, Apache-2.0 code). The modeling code is at
-   `NVlabs/alpamayo2-edge`, outside this session's GitHub scope: blocked until the user attaches the repository. The weight
-   headers are read (the language model: 28 layers, hidden 2048, 16 query / 8 KV heads of 128, `relu2` MLP, M-RoPE
-   `[24, 20, 20]`, vocab 135168; the vision tower: 27 layers, hidden 1152, 16 heads, learned absolute positions; the action
-   expert: 28 layers, hidden 512, non-causal attention over the VLM's keys and values).
+8. **Alpamayo 2 (Edge and Super).** Licence: OpenMDW-1.1 weights (gated on Hugging Face), Apache-2.0 code. The modeling code is
+   at `NVlabs/alpamayo2` (Super: `src/alpamayo2_super`) and `NVlabs/alpamayo2-edge` (Edge). Blocked: `add_repo` of `NVlabs/alpamayo2`
+   (read) was refused on 2026-12-01 ("you need push access"); the user decides whether to grant it. Edge: the weight headers are read
+   (the language model: 28 layers, hidden 2048, 16 query / 8 KV heads of 128, `relu2` MLP, M-RoPE `[24, 20, 20]`, vocab 135168; the
+   vision tower: 27 layers, hidden 1152, 16 heads, learned absolute positions; the action expert: 28 layers, hidden 512, non-causal
+   attention over the VLM's keys and values).
+   Super (`nvidia/Alpamayo2-Super`, card and `config.json`, read 2026-12-01): a Qwen3-VL-style backbone (the card says it is developed
+   from Cosmos 3 Super Reasoner): the text model 64 layers, hidden 5120, intermediate 25600, 64 query / 8 KV heads of 128, SiLU,
+   vocab 155776, M-RoPE `[24, 20, 20]`, rope_theta 5e6; the vision tower 27 layers, hidden 1152, intermediate 4304, 16 heads, patch
+   16, merge 2, deepstack indices [8, 16, 24], output 5120; the action expert: hidden 1536, 16 heads, head_dim 128, non-causal over
+   the backbone's keys and values; `PerWaypointActionInProjV2` (hidden 512, 2 layers, 20 Fourier features); the action space
+   `UnicycleAccelCurvatureActionSpace` (64 waypoints, 0.1 s apart, 6.4 s); discrete trajectory tokens (future 3000, history 1000).
+   The sampler is flow matching, Euler, 10 steps by default; classifier-free guidance off by default (weight 3.0). BF16 safetensors,
+   15 shards, 71.6 GB (the card says 34B parameters, the metadata 36B). The card's test: one H100 80GB, about 70 GiB peak (seven
+   cameras, four frames each, one sample, 10 steps, no guidance); six cameras not profiled. Needs PyTorch >= 2.8, transformers >=
+   4.57.1, CUDA 12 with nvcc, flash-attn, Python 3.12; no TensorRT or NeMo. Inputs: multi-camera frames and ego-motion history with
+   timestamps, plus text. Outputs: text (reasoning, VQA, meta-actions, grounding) and a trajectory of 64 waypoints. Estimates, not
+   measured here: decode is bandwidth-bound, about 4 tok/s at 256 GB/s for the 64 GB of BF16 weights; prefill of the cameras is
+   compute-bound and not measured; the 64 GB fit the 128 GB of unified memory without quantization. Open, in order: the repository
+   (above); a reference run for stage dumps (CUDA or a CPU run of the 32B model; the host code is reference only); the vision
+   tower's deepstack and the M-RoPE in the engine; the expert's non-causal attention over the backbone's keys and values, the flow
+   sampler and the action heads; the multi-camera input API; the card's numbers (LingoQA, AlpaSim, minADE) need the dataset
+   `nvidia/PhysicalAI-Autonomous-Vehicles`, which is gated too.
 
 9. **Concurrency (`--parallel`).**
    - The default is `--parallel 2` (2026-12-01; `--draft` and a sidecar `parallel: 1` keep one conversation). So a model's
