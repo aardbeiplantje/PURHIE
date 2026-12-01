@@ -8,6 +8,8 @@
 
 #include "zimage_dit.h"
 
+#include <string>
+
 namespace qwenimage21 {
 
 const int VISION_OUT = 4096;   /* the merged tokens' width: the language model's */
@@ -17,6 +19,11 @@ const int VISION_DEEPSTACK = 3;  /* the deepstack features, added after the lang
  * std 0.5); gh and gw even, at most 256. merged [(gh / 2) (gw / 2)][4096] and ds [3][(gh / 2) (gw / 2)][4096] (host). Returns false
  * on an error. */
 bool dev_vision21_encode(const zimage::SafeTensors& st, const float* pixels, int gh, int gw, float* merged, float* ds);
+
+/* The same tower under another checkpoint's tensor names and merged width: prefix "model.visual." and out 4096 is Qwen-Image 2.1's
+ * (dev_vision21_encode); Alpamayo 2 Super's Qwen3-VL vision tower is prefix "vlm.model.visual." with out 5120 (tools/alpamayo2/vision_ref.py). */
+bool dev_vision_encode_as(const zimage::SafeTensors& st, const std::string& prefix, int out, const float* pixels, int gh, int gw, float* merged,
+                          float* ds);
 
 }  // namespace qwenimage21
 

@@ -133,7 +133,18 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    reference's action at most 4.6e-3) and on the 1024-row prefix with seed 2 (8.3e-4). The gate is the per-step check: the free-
    running sampler is not, because the sampled action is very sensitive to x (a 1e-4 change of the starting noise moves the
    reference's own final action by 5%; the device's bf16 steps at 5e-3 give about 2e-2). Open: the attention kernel is one block
-   per (row, head), not tuned; the expert is verified on synthetic caches only. Open, in order: stage 3, the backbone: the
+   per (row, head), not tuned; the expert is verified on synthetic caches only. Stage 3 (2026-12-01), partly done. 3a, the vision tower: `qwenimage21_vision.cpp` now takes the prefix and the merged width
+   (`dev_vision_encode_as`; Qwen-Image's entry point is unchanged, and its edit check passes on the rebuilt code: `ALL PASS`);
+   `tests/alpamayo_vision_verify.cpp` on the checkpoint's 351 `vlm.model.visual.*` tensors (in `/data/alpamayo2-super/vision-only.
+   safetensors`, fetched by byte range: the shard is 4.9 GB and its full download ran at about 1 MB/s): relative 9e-6 on the merged
+   tokens and 3e-6 to 6e-6 on the deepstack features (`tools/alpamayo2/vision_ref.py`, transformers' Qwen3-VL vision model in fp32).
+   3b, layer 0 with the final norm: `src/alpamayo_lm.{h,cpp}` (the expert's loop at the backbone's widths: 5120, 64 query and 8 KV
+   heads, MLP 25600, causal attention through `sddev::causal_attn`, at most 64 tokens for now); `tests/alpamayo_lm_verify.cpp` on
+   layer 0's eleven tensors (`/data/alpamayo2-super/layer0.safetensors`, 975 MB by byte range) and shard 14's final norm: relative
+   3.2e-4 against `tools/alpamayo2/lm_layer_ref.py` (24 tokens). Open: the other 63 layers are not checked: their weights are about
+   60 GB more, and `/data` has about 27 GB free (the full checkpoint is 71.6 GB, so it needs storage the session does not have,
+   or the user's decision on the disk); the causal attention for prompts longer than 64 tokens; the backbone's K and V as the
+   expert's cache (its layout and the reasoning's rows); the M-RoPE of the image tokens; the decode of the reasoning. Open, in order: stage 3, the backbone: the
    64-layer Qwen3-VL text model with its cache (prompt and generated reasoning, the mask after the EOS), the vision tower with
    the 5120 merger and its deepstack features (the engine's Qwen-Image tower is the same design at 4096), the M-RoPE for the
    images, and the reasoning decode before the trajectory; a reference run for the backbone's stage dumps (CUDA or a CPU run of

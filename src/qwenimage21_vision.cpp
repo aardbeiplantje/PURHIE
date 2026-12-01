@@ -110,27 +110,27 @@ std::vector<float> linspace(int n) {
 
 }  // namespace
 
-bool dev_vision21_encode(const zimage::SafeTensors& st, const float* pixels, int gh, int gw, float* merged, float* ds) {
+bool dev_vision_encode_as(const zimage::SafeTensors& st, const std::string& p, int OUT, const float* pixels, int gh, int gw, float* merged,
+                          float* ds) {
     if (!sddev::enabled()) { fprintf(stderr, "qwenimage21 vision: no device\n"); return false; }
     if (gh < 2 || gw < 2 || gh % 2 || gw % 2 || gh > 256 || gw > 256) {
         fprintf(stderr, "qwenimage21 vision: a grid of %d x %d patches (even, 2 to 256)\n", gh, gw);
         return false;
     }
     const int T = gh * gw, M = T / 4;
-    const std::string p = "model.visual.";
     Lin patch, mfc1, mfc2, dfc1[VISION_DEEPSTACK], dfc2[VISION_DEEPSTACK];
     const uint16_t *pos = nullptr, *mnw = nullptr, *mnb = nullptr, *dnw[VISION_DEEPSTACK], *dnb[VISION_DEEPSTACK];
     if (!bf(st, p + "patch_embed.proj.weight", (size_t)C * IN, patch.W) || !bf(st, p + "patch_embed.proj.bias", C, patch.b) ||
         !bf(st, p + "pos_embed.weight", (size_t)SIDE * SIDE * C, pos) || !bf(st, p + "merger.norm.weight", C, mnw) ||
         !bf(st, p + "merger.norm.bias", C, mnb) || !load_lin(st, p + "merger.linear_fc1", MC, MC, mfc1) ||
-        !load_lin(st, p + "merger.linear_fc2", MC, VISION_OUT, mfc2))
+        !load_lin(st, p + "merger.linear_fc2", MC, OUT, mfc2))
         return false;
     patch.in = IN;
     patch.out = C;
     for (int i = 0; i < VISION_DEEPSTACK; ++i) {
         const std::string d = p + "deepstack_merger_list." + std::to_string(i) + ".";
         if (!bf(st, d + "norm.weight", MC, dnw[i]) || !bf(st, d + "norm.bias", MC, dnb[i]) ||
-            !load_lin(st, d + "linear_fc1", MC, MC, dfc1[i]) || !load_lin(st, d + "linear_fc2", MC, VISION_OUT, dfc2[i]))
+            !load_lin(st, d + "linear_fc1", MC, MC, dfc1[i]) || !load_lin(st, d + "linear_fc2", MC, OUT, dfc2[i]))
             return false;
     }
 
@@ -183,14 +183,14 @@ bool dev_vision21_encode(const zimage::SafeTensors& st, const float* pixels, int
     lin(patch, px.get(), T, posd.get(), X.get());
 
     /* a merger: (postshuffle) the LayerNorm over the 4 patches' 4608, else over each patch's 1152; fc1, the exact GELU, fc2 */
-    DevBuf mx((size_t)M * MC), mh((size_t)M * MC), mo((size_t)M * VISION_OUT);
+    DevBuf mx((size_t)M * MC), mh((size_t)M * MC), mo((size_t)M * OUT);
     auto merger = [&](bool post, const uint16_t* nw, const uint16_t* nb, const Lin& f1, const Lin& f2, float* host) {
         if (post) sddev::layer_norm_bf16(X.get(), M, MC, nw, nb, EPS, mx.get());
         else sddev::layer_norm_bf16(X.get(), T, C, nw, nb, EPS, mx.get());
         lin(f1, mx.get(), M, nullptr, mh.get());
         sddev::audio_gelu_erf(mh.get(), (size_t)M * MC);
         lin(f2, mh.get(), M, nullptr, mo.get());
-        std::memcpy(host, mo.get(), sizeof(float) * (size_t)M * VISION_OUT);
+        std::memcpy(host, mo.get(), sizeof(float) * (size_t)M * OUT);
     };
 
     for (int l = 0; l < DEPTH; ++l) {
@@ -215,10 +215,14 @@ bool dev_vision21_encode(const zimage::SafeTensors& st, const float* pixels, int
         sddev::gelu_tanh(h.get(), (size_t)T * FF);
         lin(wfc2, h.get(), T, X.get(), X.get());
         for (int i = 0; i < VISION_DEEPSTACK; ++i)
-            if (l == DS_LAYER[i]) merger(true, dnw[i], dnb[i], dfc1[i], dfc2[i], ds + (size_t)i * M * VISION_OUT);
+            if (l == DS_LAYER[i]) merger(true, dnw[i], dnb[i], dfc1[i], dfc2[i], ds + (size_t)i * M * OUT);
     }
     merger(false, mnw, mnb, mfc1, mfc2, merged);
     return true;
+}
+
+bool dev_vision21_encode(const zimage::SafeTensors& st, const float* pixels, int gh, int gw, float* merged, float* ds) {
+    return dev_vision_encode_as(st, "model.visual.", VISION_OUT, pixels, gh, gw, merged, ds);
 }
 
 }  // namespace qwenimage21
