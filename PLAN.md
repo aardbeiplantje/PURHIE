@@ -104,8 +104,18 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    15 shards, 71.6 GB (the card says 34B parameters, the metadata 36B). The card's test: one H100 80GB, about 70 GiB peak (seven
    cameras, four frames each, one sample, 10 steps, no guidance); six cameras not profiled. Needs PyTorch >= 2.8, transformers >=
    4.57.1, CUDA 12 with nvcc, flash-attn, Python 3.12; no TensorRT or NeMo. Inputs: multi-camera frames and ego-motion history with
-   timestamps, plus text. Outputs: text (reasoning, VQA, meta-actions, grounding) and a trajectory of 64 waypoints. Estimates, not
-   measured here: decode is bandwidth-bound, about 4 tok/s at 256 GB/s for the 64 GB of BF16 weights; prefill of the cameras is
+   timestamps, plus text. Outputs: text (reasoning, VQA, meta-actions, grounding) and a trajectory of 64 waypoints. Read 2026-12-01
+   from the weight index (1775 tensors) and the shard headers (range requests; no weight read): the names are the HF Qwen3-VL
+   layout: `vlm.model.language_model.layers.N.*` (64 layers: q_proj [8192, 5120], k_proj [1024, 5120], QK norms [128], gate_proj
+   [25600, 5120]), `vlm.model.visual.*` (27 blocks: qkv [3456, 1152], fc1 [4304, 1152], pos_embed [2304, 1152], merger fc2
+   [5120, 4608], deepstack_merger_list 0 to 2), `vlm.lm_head`, and `expert.expert.layers.N.*` (64 layers: q_proj [2048, 1536],
+   k_proj [1024, 1536], gate_proj [6144, 1536]), `expert.action_in_proj.encoder.trunk.0` [512, 60], `expert.action_out_proj`
+   [2, 1536]. The engine's Qwen-Image 2.1 code already has the vision tower (`src/qwenimage21_vision.cpp`: the same 27 blocks, 16
+   heads, deepstack 8/16/24, 4096 out where Super has 5120) and the Qwen3-VL text model with M-RoPE and deepstack
+   (`src/qwenimage21_text.cpp`: 36 layers, width 4096, 32/8 heads, FFN 12288); its names are ComfyUI's `model.visual.*`. So the
+   vision and text parts reuse, with the dimensions read from the headers and a name prefix; the expert and the action heads
+   are new. Shards: 15 files, 71.6 GB; the free space on `/data` (42 GB at the 2026-11-30 check) cannot hold them. Estimates, not
+   measured here, about 4 tok/s at 256 GB/s for the 64 GB of BF16 weights; prefill of the cameras is
    compute-bound and not measured; the 64 GB fit the 128 GB of unified memory without quantization. Open, in order: the repository
    (above); a reference run for stage dumps (CUDA or a CPU run of the 32B model; the host code is reference only); the vision
    tower's deepstack and the M-RoPE in the engine; the expert's non-causal attention over the backbone's keys and values, the flow
