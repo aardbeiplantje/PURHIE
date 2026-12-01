@@ -119,7 +119,15 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    vision and text parts reuse, with the dimensions read from the headers and a name prefix; the expert and the action heads
    are new. Shards: 15 files, 71.6 GB; the free space on `/data` (42 GB at the 2026-11-30 check) cannot hold them. Estimates, not
    measured here, about 4 tok/s at 256 GB/s for the 64 GB of BF16 weights; prefill of the cameras is
-   compute-bound and not measured; the 64 GB fit the 128 GB of unified memory without quantization. Open, in order: the port's
+   compute-bound and not measured; the 64 GB fit the 128 GB of unified memory without quantization. Stage 1 done (2026-12-01): `tools/alpamayo2/expert_ref.py`, the expert as a reference on the GPU (fp32, torch ROCm): the
+   expert's text model (64 layers, width 1536, 16/8 heads, Qwen3-VL text with interleaved M-RoPE) from shards 14 and 15 (717
+   tensors, 8.2 GB in `/data/alpamayo2-super`, not in the repo); the action input and output projections; the Euler loop of
+   `FlowMatching._euler` (10 steps over linspace(0, 1, 11), x ~ N(0, 1) of 64 x 2). A hand-written layer loop matches the
+   transformers path exactly on the first step (max abs diff 0). The prefix cache is synthetic (seeded): the real one needs the
+   backbone. The expert attends to the backbone's cache, which holds the prompt AND the reasoning generated up to its EOS
+   (`_generate_with_shared_prefill`, `build_expert_pos_ids_and_attn_mask`), so a trajectory needs that reasoning decoded first
+   (about 4 tok/s at the bandwidth estimate). Next, stage 2: the HIP expert checked against
+   `/data/alpamayo2-super/ref/expert_stage1_seed1_p256.npz` (bf16 tolerance). Open, in order: the port's
    first stage (the expert and the action heads, read from `alpamayo2/src/alpamayo2_super`); a reference run for stage dumps (CUDA or a CPU run of the 32B model; the host code is reference only); the vision
    tower's deepstack and the M-RoPE in the engine; the expert's non-causal attention over the backbone's keys and values, the flow
    sampler and the action heads; the multi-camera input API; the card's numbers (LingoQA, AlpaSim, minADE) need the dataset
