@@ -14,8 +14,8 @@
 #   INTERVAL        seconds between the image checks (default 10)
 #   PULL            1: docker pull before each check, for a registry image (default 0: the local build)
 #   ROCM_ARGS       the rocm-inference-server's options (default: --store-max 32 --parallel 4, and the expander below)
-#   EXPANDER        the chat model that expands a MiniMax-H3-Image prompt (default Qwen3.8-27B-Q4_0_ROCMFP4_FAST, the model the
-#                   release's expander is tuned from; empty turns it off). On when MODELS_DIR/expander-prompts has the release's
+#   EXPANDER        the chat model that expands a MiniMax-H3-Image prompt (default Qwen3.5-4B-ROCMFP4: a quicker thinking pass, so a
+#                   request finishes sooner; the PE expander is a Qwen3.8-27B fine-tune; empty turns it off). On when MODELS_DIR/expander-prompts has the release's
 #                   task_prompt.txt; a request can still say "expand": false
 #   ROCM_STORE_DIR  the KV block store on the host (default /mnt/data3/rocm-kvstore)
 #   MODELS_DIR      the models on the host (default /mnt/data3/models)
@@ -37,7 +37,7 @@ main() {
     export ZIMAGE_DIR=${ZIMAGE_DIR-/mnt/data1/comfyui-data/models}
     # the MiniMax prompt expansion (--expander): the chat model EXPANDER, with the release's prompts in MODELS_DIR/expander-prompts
     # (the server reads them from /models there); off without the prompts, so that the server starts either way
-    EXPANDER=${EXPANDER-Qwen3.8-27B-Q4_0_ROCMFP4_FAST}
+    EXPANDER=${EXPANDER-Qwen3.5-4B-ROCMFP4}
     expander_args=
     if [ -n "$EXPANDER" ] && [ -f "$MODELS_DIR/expander-prompts/task_prompt.txt" ]; then
         expander_args="--expander $EXPANDER --expander-prompts /models/expander-prompts"

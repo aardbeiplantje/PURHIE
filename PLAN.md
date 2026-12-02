@@ -107,8 +107,8 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
      PE), or the PE model (18 GB NVFP4, needs the converter); (4) MiniMax as an image job, as qwen-image-2.1 has (the
      synchronous request holds the server for minutes), and cancelling when the client leaves; (5) the released edit mode
      (`edit.py`: reference images), not started.
-   - The expander is on by default (2026-12-02): `serve.sh` passes `--expander Qwen3.8-27B-Q4_0_ROCMFP4_FAST` (the model the PE is
-     tuned from) with `--expander-prompts /models/expander-prompts` when the release's `task_prompt.txt` is in
+   - The expander is on by default (2026-12-02): `serve.sh` passes `--expander Qwen3.5-4B-ROCMFP4` (the served 4B: a quicker thinking
+     pass; the PE is a Qwen3.8-27B fine-tune, the closer match) with `--expander-prompts /models/expander-prompts` when the release's `task_prompt.txt` is in
      `MODELS_DIR/expander-prompts`; `EXPANDER=` turns it off. aicli's `generate_image` has the `expand` argument (true, false or
      empty) and names the caption in its result. Not tested with a model yet, and a long request needs the outer proxy's read
      timeout raised (the 504 of 2026-12-02: the proxy in front of nginx.conf's `/rocm/`, 900 s there).
