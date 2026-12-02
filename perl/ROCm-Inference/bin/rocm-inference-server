@@ -1921,9 +1921,31 @@ route::post '/v1/images/generations' => sub {
 # The MiniMax DiT stays open between images (the next image of the same prompt then skips its 20 s open), and is released after
 # this many seconds without an image: it is 66 GB pinned while it is open, which the chat models' memory check does not count.
 my $MM_IDLE = 300;
+
+# mm_busy(): a minimax-h3-image is being made. A job that has ended (its answer never taken: the pull died, say) no longer
+# counts, so the chats do not wait for it for ever; a job running for 30 minutes is cancelled.
+sub mm_busy {
+    return 0 unless $MM{job};
+    my $st = $MM{job}->poll;
+    if ($st == 0 && Time::HiRes::time() - $MM{t0} > 1800) {
+        $LOG->error(model => 'minimax-h3-image', event => 'image', msg => 'no end after 30 minutes: cancelled');
+        $MM{job}->cancel;
+        return 0;
+    }
+    return $st == 0 ? 1 : 0;
+}
+
+# mm_defer($req): a text generation waits for the image (the same request, once a round; logged once)
+sub mm_defer {
+    my ($req) = @_;
+    unless ($req->{mm_waiting_logged}++) {
+        $LOG->info('request', model => $MM{model} // 'minimax-h3-image', event => 'wait', msg => 'waits until the minimax-h3-image is done');
+    }
+    return Web::Route::defer();
+}
 my $MM_LAST;  # when the last minimax-h3-image ended (undef: none since the release)
 sub mm_idle_release {
-    return unless $MINIMAX && defined $MM_LAST && !$MM{job};
+    return unless $MINIMAX && defined $MM_LAST && !mm_busy();
     return if Time::HiRes::time() - $MM_LAST < $MM_IDLE;
     $MINIMAX->release;
     $MM_LAST = undef;
@@ -1935,7 +1957,7 @@ sub mm_idle_release {
 # meanwhile; the text generations wait (defer) until it is done. Its phases and steps are logged as they come, from the pull.
 sub mm_image_pull {
     my ($model, $backend, $prompt, $size, $seed, $fmt, $revised) = @_;
-    error(429, 'an image of minimax-h3-image is being made: try again when it is done', 'rate_limit_error') if $MM{job};
+    error(429, 'an image of minimax-h3-image is being made: try again when it is done', 'rate_limit_error') if mm_busy();
     error(429, 'the device is busy with an image of qwen-image-2.1: try again when it is done', 'rate_limit_error') if $QI21{running};
     my $job = eval { $backend->start($prompt, size => $size, seed => $seed) };
     error(500, 'minimax-h3-image: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error') unless $job;
@@ -2810,7 +2832,7 @@ route::post '/v1/chat/completions' => sub {
     my ($req) = @_;
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
-    return Web::Route::defer() if $MM{job};  # a minimax-h3-image is being made: the request waits until it is done
+    return mm_defer($req) if mm_busy();  # a minimax-h3-image is being made: the request waits until it is done
     my $r = pick($p, 'chat');
     my ($m, $name) = @$r{qw(m id)};
     my $q = request_ctx($req, $r);
@@ -3015,7 +3037,7 @@ route::post '/v1/completions' => sub {
     my ($req) = @_;
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
-    return Web::Route::defer() if $MM{job};  # a minimax-h3-image is being made: the request waits until it is done
+    return mm_defer($req) if mm_busy();  # a minimax-h3-image is being made: the request waits until it is done
     my $r = pick($p, 'chat');
     my ($m, $name) = @$r{qw(m id)};
     error(400, "'prompt' is the text the model continues (or an array of them, or token ids)") unless defined $p->{prompt};
