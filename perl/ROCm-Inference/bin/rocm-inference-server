@@ -3406,7 +3406,7 @@ if ($JOBS3D) {
 }
 job3d_load() if $JOBS3D && $AUX{trellis2};
 run(listen => $o{listen}, log => $LOG->enabled('info') ? \&access_line : 0, defined $o{mode} ? (mode => oct $o{mode}) : (),
-    (tick => \&tick));  # (a tick is a no-op for a model with no queued job)
+    (tick => \&tick, max_body => 64 << 20));  # (a tick is a no-op for a model with no queued job; max_body: a chat with pictures)
 # the server stops: an image being made is cancelled (its model closes after its current step, not after the whole image; its
 # image job ends as cancelled, and a queued one stays queued, lost with the process)
 if ($QI21{running} && $AUX{qwenimage21} && $AUX{qwenimage21}{m}) { $AUX{qwenimage21}{m}->cancel }
