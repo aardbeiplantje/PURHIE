@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -661,6 +662,7 @@ int mmdit_sample(mmdit_t* m, const float* text, int T, const float* noise, int h
         const size_t n = (size_t)24 * h * w;
         std::vector<float> x(noise, noise + n), v(n);
         for (int s = 0; s < kSteps; ++s) {
+            if (std::getenv("MM_PIPE_DEBUG")) std::fprintf(stderr, "dit step %d of %d\n", s + 1, kSteps);
             if (mmdit_velocity(m, text, T, x.data(), h, w, s, v.data()) != 0) return -1;
             // the velocity Euler step (MiniMaxH3Scheduler, velocity form): x += (sigma - sigma_next) * v
             const float dt = m->sigmas[(size_t)s] - m->sigmas[(size_t)s + 1];

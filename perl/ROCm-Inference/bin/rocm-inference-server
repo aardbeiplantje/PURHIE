@@ -336,6 +336,7 @@ audio_rescan() if $o{'models-dir'};  # (the models found at the start; the flags
 die "--minimax $o{minimax}: not a directory\n" if $o{minimax} && !-d $o{minimax};
 my $MINIMAX = $o{minimax} ? eval { ROCm::Inference::MiniMaxImage->new($o{minimax}) } : undef;
 die "--minimax $o{minimax}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{minimax} && !$MINIMAX;
+$ENV{MM_PIPE_DEBUG} = 1 if $MINIMAX && !defined $ENV{MM_PIPE_DEBUG};  # the engine's phases and DiT steps go to stderr, so to the log
 # the Z-Image-Turbo pipeline (--zimage DIR: the ComfyUI files of ROCm::Inference::ZImage); its name is "z-image-turbo".
 die "--zimage $o{zimage}: not a directory\n" if $o{zimage} && !-d $o{zimage};
 my $ZIMAGE = $o{zimage} ? eval { ROCm::Inference::ZImage->new($o{zimage}) } : undef;
@@ -344,6 +345,10 @@ die "--zimage $o{zimage}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o
 die "--flux2 $o{flux2}: not a directory\n" if $o{flux2} && !-d $o{flux2};
 my $FLUX2 = $o{flux2} ? eval { ROCm::Inference::Flux2->new($o{flux2}) } : undef;
 die "--flux2 $o{flux2}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{flux2} && !$FLUX2;
+# the image backends are announced at the start (their loads are otherwise silent): one line each
+for my $b ([ 'minimax-h3-image', $MINIMAX, $o{minimax} ], [ 'z-image-turbo', $ZIMAGE, $o{zimage} ], [ 'flux2-klein-4b', $FLUX2, $o{flux2} ]) {
+    $LOG->info('model', model => $b->[0], event => 'load', msg => "image model from $b->[2]") if $b->[1];
+}
 # the AudioLDM 2 pipeline (--audioldm2 DIR: the diffusers model directory of ROCm::Inference::AudioLDM2); its name is "audioldm2".
 die "--audioldm2 $o{audioldm2}: not a directory\n" if $o{audioldm2} && !-d $o{audioldm2};
 my $AUDIOLDM2 = $o{audioldm2} ? eval { ROCm::Inference::AudioLDM2->new($o{audioldm2}) } : undef;
@@ -1845,7 +1850,9 @@ route::post '/v1/images/generations' => sub {
     elsif ($AUX{sd} && $model eq $sd_name)     { $backend = eval { aux_get('sd') } or error(500, 'image model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) }
     else {
         error(503, 'no image model: start the server with --sd FILE.gguf, --minimax DIR, --zimage DIR, --qwen-image DIR or --flux2 DIR', 'server_error') unless $AUX{sd} || $MINIMAX || $ZIMAGE || $AUX{qwenimage21} || $FLUX2;
-        error(400, "model: '$model' is not served (this server has " . join(' and ', grep { defined } ($sd_name, $MINIMAX ? 'minimax-h3-image' : undef, $ZIMAGE ? 'z-image-turbo' : undef, $FLUX2 ? 'flux2-klein-4b' : undef, $AUX{qwenimage21} ? 'qwen-image-2.1' : undef)) . ')');
+        my $have = join(' and ', grep { defined } ($sd_name, $MINIMAX ? 'minimax-h3-image' : undef, $ZIMAGE ? 'z-image-turbo' : undef, $FLUX2 ? 'flux2-klein-4b' : undef, $AUX{qwenimage21} ? 'qwen-image-2.1' : undef));
+        $LOG->warn_(model => $model, event => 'refused', msg => "not served (this server has $have)");
+        error(400, "model: '$model' is not served (this server has $have)");
     }
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
@@ -1863,9 +1870,14 @@ route::post '/v1/images/generations' => sub {
     # steps: Z-Image-Turbo's (9 by default, as the ComfyUI workflow; the sd-turbo file takes its own one step)
     my $steps = $p->{steps};
     error(400, 'steps: a whole number from 1 to 50') if defined $steps && !($steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50);
+    $LOG->info('request', event => 'image', msg => "$model: started, $size, seed $seed" . (defined $steps ? ", $steps steps" : ''));
     my $png = eval { (defined $ZIMAGE && $backend == $ZIMAGE) || (defined $FLUX2 && $backend == $FLUX2) ? $backend->generate($prompt, size => $size, seed => $seed, steps => $steps)
                                          : $backend->generate($prompt, size => $size, seed => $seed) };
-    error(400, $@ =~ s/ at \S+ line \d+\.?\n?\z//r) if $@;
+    if ($@) {
+        my $why = $@ =~ s/ at \S+ line \d+\.?\n?\z//r;
+        $LOG->error(event => 'image', msg => sprintf('%s: failed after %.1f s: %s', $model, Time::HiRes::time() - $t0, $why));
+        error(400, $why);
+    }
     my $secs = Time::HiRes::time() - $t0;
     my $canvas = '';
     if (defined $MINIMAX && $backend == $MINIMAX) { my ($cw, $ch) = ROCm::Inference::MiniMaxImage::canvas(split /x/, $size); $canvas = ", canvas ${cw}x$ch" }
