@@ -1882,6 +1882,11 @@ route::post '/v1/images/generations' => sub {
     my $size = $p->{size} // ($ratio ? ROCm::Inference::Expand::ratio_size($ratio)
                 : $model eq 'minimax-h3-image' ? '1024x1024' : $model eq 'z-image-turbo' || $model eq 'flux2-klein-4b' ? '1024x1024' : '512x512');
     error(400, "size: WIDTHxHEIGHT, not '$size'") unless $size =~ /\A\d+x\d+\z/;
+    if (defined $MINIMAX && $backend == $MINIMAX) {  # the pipeline: multiples of 32, 256 to 2048 a side (its canvas is 2048 x 2048 at most)
+        my ($sw, $sh) = split /x/, $size;
+        error(400, "size: minimax-h3-image takes multiples of 32 from 256 to 2048 each side, at most 2048 x 2048 pixels, not $size")
+            unless $sw % 32 == 0 && $sh % 32 == 0 && $sw >= 256 && $sh >= 256 && $sw <= 2048 && $sh <= 2048;
+    }
     my $fmt = $p->{response_format} // 'b64_json';
     error(400, "response_format: b64_json or png, not '$fmt'") unless $fmt =~ /\A(?:b64_json|png)\z/;
     my $seed = $p->{seed} // 0;
@@ -1908,7 +1913,7 @@ route::post '/v1/images/generations' => sub {
     require MIME::Base64;
     my %item = (b64_json => MIME::Base64::encode_base64($png, ''));
     $item{revised_prompt} = $revised if defined $revised;  # (the expanded prompt, when the expansion ran)
-    return { created => time, data => [\%item] };
+    return { created => time, size => $size, data => [\%item] };  # (size: the one used, which an expansion's ratio may have chosen)
 };
 
 # mm_image_pull($model, $backend, $prompt, $size, $seed, $fmt, $revised): a minimax-h3-image on its own thread (a job), its answer
@@ -1956,7 +1961,7 @@ sub mm_image_pull {
         require MIME::Base64;
         my %item = (b64_json => MIME::Base64::encode_base64($png, ''));
         $item{revised_prompt} = $revised if defined $revised;  # (the expanded prompt, when the expansion ran)
-        $answer = { body => $J->encode({ created => time, data => [\%item] }), off => 0 };
+        $answer = { body => $J->encode({ created => time, size => $size, data => [\%item] }), off => 0 };
         return body_send($answer);
     }, chunked => 1, on_close => sub {  # the client left: nobody wants the image, so it is cancelled
         return unless $MM{job} && $MM{job} == $job;
