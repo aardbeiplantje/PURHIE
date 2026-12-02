@@ -328,6 +328,30 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
     - EXIF orientation is applied to every picture (decision 2026-11-29); the oracle (PIL's convert('RGB')) does not rotate, so a rotated
       photo's check must hand the oracle the rotated picture.
 
+21. **A download script to recreate `/models` (TODO, not started).** `tools/mmproj/fetch_vision.py` (committed with this item) fetches a
+    checkpoint's vision tensors into a checkpoint directory; the rest is open. Goal: a script that rebuilds what the server serves under
+    `MODELS_DIR`, from the Hugging Face repositories and the ComfyUI tree, with `rocm-convert` and each file's quantization (the file
+    name gives it). Inventory of `/mnt/data3/models` (= `/models`) on 2026-12-02:
+    - Chat GGUFs: `GLM-5.3-Flash-FAST`, `Qwen3.8-Flash-Next-Q4_0_ROCMFP4_FAST-PLE_Q8_0`, `Qwen3.8-27B-Q4_0_ROCMFP4_FAST`,
+      `Qwen3.6-35B-A3B-ROCMFP4`, `Qwen3.5-4B-ROCMFP4`, `Qwen3.5-0.8B-UD-Q8_K_XL`, `Qwen3-0.6B-Q8_0`, `gemma-4-26B-A4B-it-Q4_0_ROCMFP4`,
+      `embeddinggemma-300M-Q8_0`. Their source checkpoints and conversion options are not recorded in the repository: writing them down
+      is the first step.
+    - Vision towers (`NAME.mmproj.gguf` beside the chat GGUF): Qwen3.5-0.8B, Qwen3.5-4B-ROCMFP4, Qwen3.6-35B-A3B-ROCMFP4,
+      Qwen3.8-27B-Q4_0_ROCMFP4_FAST, Qwen3.8-Flash-Next-Q4_0_ROCMFP4_FAST-PLE_Q8_0. Four come from `fetch_vision.py` on Qwen/Qwen3.5-4B-Base,
+      Qwen/Qwen3.6-35B-A3B, Qwen/Qwen3.8-27B and Qwen/Qwen3.8-Flash-Next, then `rocm-convert --mmproj`. The 0.8B's is a copy of
+      `/data/vision-ref/q35-0.8b-mmproj.gguf`. Gemma has none (the engine has no gemma vision).
+    - Speech: `qwen3tts-talker.gguf` (BF16) and `qwen3tts-codec.gguf` (rocm-convert of the 0.6B Base checkpoint and of its speech
+      tokenizer's decoder), `whisper-tiny.gguf`, `voices/`.
+    - Image and 3D: `trellis2/` (TRELLIS.2-4B, TRELLIS-image-large/ckpts; DINOv3 and BiRefNet are links into the ComfyUI tree),
+      `audioldm2/`, `flux2-klein-4b/` (the transformer; its VAE and text encoder are links into the ComfyUI tree), `minimax-h3/` (the four
+      GGUFs that serving uses; `dit-fp4.gguf` and `te-quant/` are alternates).
+    - ComfyUI tree (`/mnt/data1/comfyui-data/models`, mounted at `/comfyui` in the agent container; not under `/models`): Z-Image,
+      Qwen-Image 2.1, BiRefNet, DINOv3, the FLUX.2 VAE and the Qwen3-4B text encoder. The script checks these are present; it does not fetch them.
+    - Not to recreate: `combined-test/` (hard links and duplicates, including `sd-turbo-f16` and the 122B file), `qwen3tts-talker-f32.gguf`.
+      These are cleanup candidates; the user decides.
+    Requirements: resumable downloads with a size or SHA-256 check (the links ran at 1 to 11 MB/s); each rebuilt file compared with the
+    current one (size, and `tests/mmproj_verify.py` for the towers); gated repositories (the Alpamayo 2 and PhysicalAI ones) left out.
+
 ## Audio, vision and image: what is open per feature
 
 | Feature | Open |
