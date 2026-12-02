@@ -55,6 +55,14 @@ int main(int argc, char** argv) {
     }
     std::printf("sync: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 
+    // (MM_JOB_RAW=file: the synchronous image's RGB, raw, for a comparison of two builds)
+    if (const char* raw = std::getenv("MM_JOB_RAW")) {
+        if (FILE* f = std::fopen(raw, "wb")) {
+            std::fwrite(sync_rgb.data(), 1, n, f);
+            std::fclose(f);
+        }
+    }
+
     // 2. the job, the same request (its prompt is cached now: the encoder is not run again)
     t0 = std::chrono::steady_clock::now();
     mm_gen_t* g = mm_gen_start(p, prompt, H, W, seed);

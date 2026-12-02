@@ -98,6 +98,14 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    - Tested 2026-12-02: the card's example prompt at 1024 x 1024, seed 42, through the server: photorealistic, with every object
      of the prompt (the farm-to-table feast, the candle, the wine). So the engine renders realism from a detailed prompt, and the
      cartoon from the short prompt comes from the prompt. One image, one seed; not compared with the card's own output.
+   - Speed, measured 2026-12-02 (a 1024 request, seed 42, 218 s sync): the text encoder's load 18 s and the DiT's open 20 s (disk
+     reads of 65 and 66 GB, once per image or per new prompt); the six steps 159 s (about 26 s each); the VAE 20 s. Per step the
+     linears are about 19 s and the attention about 4 s (the profiler counted the linears twice; fixed). The linears are about
+     147 TFLOP a step, so about 8 TFLOPS: below the 19 to 20 TFLOPS the Z-Image notes give the wmma256b kernel on QKV and MLP-up.
+     Tried: the hipBLASLt BF16-output path (`linear_bf16_via16`) for the DiT's linears: the output bytes were identical and the
+     time unchanged, so it was not taken here (probably hipBLASLt is inactive in this container; not verified), and it is reverted.
+     Left: (a) kernel work on the DiT's GEMM shapes (the largest share); (b) keep the DiT resident across consecutive images (saves
+     about 20 s, costs 66 GB of pinned memory); the canvas stays as the release has it.
    - Speed: a 1024 request is generated on a 2048 x 2048 canvas (the released pipeline's canvas, `canvas_size`), four times the
      image tokens. The card test took about four minutes; the first request also loads the text encoder (about 18 s) and opens
      the DiT (about 19 s), both per prompt.

@@ -197,7 +197,6 @@ int ubatch() {
 // for the call, then the BF16 kernels with the activations rounded on load as always (so a run differs from the BF16 one
 // by the weights' decoded values alone). The rows go in ubatch-row launches; the rows are independent
 void lin_apply(const mmdit::Lin& L0, const float* x, int T, float* y) {
-    const double t0 = g_prof.on ? now_s() : 0;
     static sddev::Floats* scr = new sddev::Floats();  // (the decoded weights; leaked, so no static teardown of device memory)
     static size_t scr_n = 0;                          // its capacity, in BF16 values
     mmdit::Lin Ld;
@@ -258,8 +257,7 @@ void lin_apply(const mmdit::Lin& L0, const float* x, int T, float* y) {
         if (L.wf) sddev::linear_f32(xr, n, L.wf, L.in, L.out, L.b.data(), yr);
         else sddev::linear_bf16(xr, n, L.w, L.in, L.out, L.b.data(), yr);
     }
-    if (g_prof.on) g_prof.lin += now_s() - t0;
-}
+}  // (the callers time their linears: counting here too doubled them)
 
 // y = RMS norm of each of `rows` rows of n values (w: the affine weight, or null), eps
 void rms(const float* x, long rows, int n, const float* w, float* y) {
