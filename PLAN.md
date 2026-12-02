@@ -244,6 +244,10 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
     higher than this container's: the source of the limit was not found here (not the TTM page limit, which is 128 GiB; not
     the cgroup, which has no limit; not `ulimit -l`). To check on a host: `reg_limit`-style, one 1 GB chunk at a time until
     the first `invalid argument`. Tests now take `ROCM_INFERENCE_TEST_STAGE` (a tmpfs directory) for the stage option.
+    2026-12-02: the 122B file was deleted to free 63 GB: `/models/combined-test/Qwen3.5-122B-A10B-FAST.gguf` and its second name
+    `/data/rocm-work/q35-122b/Qwen3.5-122B-A10B-FAST.gguf` were one file (the mmproj stays). `t/10` and `t/15` read the path from
+    `ROCM_INFERENCE_TEST_MODEL`. To run them again: convert the Qwen3.5-122B-A10B checkpoint with `rocm-convert` as
+    `q4_0_rocmfp4_fast` (the settings are at the top of `/data/rocm-work/q35-122b/convert.log`) and point the variable at it.
 14. **`--parallel 2` and a second big model (122B).** A server under `--parallel 2` that loads one 122B-sized file and then
     another (alpha, beta, alpha under `--models-max 1`) fails at beta's load: `hipHostRegister of 66353926592 bytes (a GGUF
     map) failed: invalid argument (-3)`. `--parallel 1` passes, in one process and across two; so do a single 122B load and
@@ -386,7 +390,7 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
       2026-12-02, `te-quant/text-encoder-q8_0.gguf` is kept; `/hf/MiniMax-H3-Image` is the source for remaking them with `rocm-convert --type`).
     - ComfyUI tree (`/mnt/data1/comfyui-data/models`, mounted at `/comfyui` in the agent container; not under `/models`): Z-Image,
       Qwen-Image 2.1, BiRefNet, DINOv3, the FLUX.2 VAE and the Qwen3-4B text encoder. The script checks these are present; it does not fetch them.
-    - Not to recreate: `combined-test/` (hard links and duplicates, including `sd-turbo-f16` and the 122B file), `qwen3tts-talker-f32.gguf`.
+    - Not to recreate: `combined-test/` (hard links and duplicates, including `sd-turbo-f16`; its 122B file was deleted 2026-12-02, see item 13), `qwen3tts-talker-f32.gguf`.
       These are cleanup candidates; the user decides.
     Requirements: in Perl (decision 2026-12-02; `tools/mmproj/fetch_vision.py` is Python with no PyTorch, so it is to be ported),
     resumable downloads with a size or SHA-256 check (the links ran at 1 to 11 MB/s); each rebuilt file compared with the
