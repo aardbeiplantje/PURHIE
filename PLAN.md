@@ -344,7 +344,8 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
       tokenizer's decoder), `whisper-tiny.gguf`, `voices/`.
     - Image and 3D: `trellis2/` (TRELLIS.2-4B, TRELLIS-image-large/ckpts; DINOv3 and BiRefNet are links into the ComfyUI tree),
       `audioldm2/`, `flux2-klein-4b/` (the transformer; its VAE and text encoder are links into the ComfyUI tree), `minimax-h3/` (the four
-      GGUFs that serving uses; `dit-fp4.gguf` and `te-quant/` are alternates).
+      GGUFs that serving uses; its alternates `dit-fp4.gguf` and `te-quant/text-encoder-q4_k.gguf` and `q5_1.gguf` were removed on
+      2026-12-02, `te-quant/text-encoder-q8_0.gguf` is kept; `/hf/MiniMax-H3-Image` is the source for remaking them with `rocm-convert --type`).
     - ComfyUI tree (`/mnt/data1/comfyui-data/models`, mounted at `/comfyui` in the agent container; not under `/models`): Z-Image,
       Qwen-Image 2.1, BiRefNet, DINOv3, the FLUX.2 VAE and the Qwen3-4B text encoder. The script checks these are present; it does not fetch them.
     - Not to recreate: `combined-test/` (hard links and duplicates, including `sd-turbo-f16` and the 122B file), `qwen3tts-talker-f32.gguf`.
