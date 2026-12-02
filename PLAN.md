@@ -87,6 +87,14 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    - DiT drift from block 30 (the engine's error grows against the fp32 chain). Not chased.
    - The text encoder from the original checkpoint (the Qwen3 LLM through the qwen loader needs the same tensor source
      as the DiT). The user chose the VL encoder.
+   - Prompt expansion (the card's step, found 2026-12-02): the released flow expands a short prompt before generating, with
+     H3-Image-Context-IR (MiniMax's remote API: not used, it sends the prompt out) or MiniMax-H3-Image-PE (local: a Qwen3.5 fine-tune
+     of Qwen3.8-27B, NVFP4, four shards of 17.9 GB). The engine has the NVFP4 type, but `rocm-convert` does not read those
+     safetensors. The expander's prompts are in the PE repo's `prompt/t2i/`: a system prompt, a 15.8 KB task template, and sampling
+     (thinking on, temperature 1.0, a JSON schema with `expanded_caption` and `aspect_ratio`). A thinking pass per image is long, so
+     it cannot run inside the image request (the server's loop is busy meanwhile). The first test, which needs nothing new: send the
+     card's own expanded prompt (`examples/request.t2i.json`, about 1,700 characters) at 1024 x 1024, seed 42. A photograph means the
+     cartoon came from the short prompt; a cartoon means the engine (open above).
 
 8. **Alpamayo 2 (Edge and Super).** Licence: OpenMDW-1.1 weights (gated on Hugging Face), Apache-2.0 code. The modeling code is
    at `NVlabs/alpamayo2` (Super: `src/alpamayo2_super`) and `NVlabs/alpamayo2-edge` (Edge). Attached (2026-12-01, read only; pushes
