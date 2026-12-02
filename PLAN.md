@@ -110,9 +110,14 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    - The expander is on by default (2026-12-02): `serve.sh` passes `--expander Qwen3.5-4B-ROCMFP4` (the served 4B: a quicker thinking
      pass; the PE is a Qwen3.8-27B fine-tune, the closer match) with `--expander-prompts /models/expander-prompts` when the release's `task_prompt.txt` is in
      `MODELS_DIR/expander-prompts`; `EXPANDER=` turns it off. aicli's `generate_image` has the `expand` argument (true, false or
-     empty) and names the caption in its result. Not tested with a model yet, and the 504 of 2026-12-02 is not explained yet: this
-     nginx.conf's `/rocm/` has `proxy_read_timeout 900s` (since 2026-11-16), and the `sum=` suffix is aicli's (ai.pm). Check the
-     container's access log at the request time (10:13:09Z = 11:13 local) for a `504` on `/rocm/v1/images/generations`.
+     empty) and names the caption in its result. Not tested with a model yet, and the 504s of 2026-12-02 (chat requests while an image runs): nginx's `proxy_send_timeout 10s` fired, since the single
+     server takes no connection during a synchronous MiniMax image (195 s at 2048 x 2048: six steps of about 20 s; the
+     partial requests after it are the 400s). Quick fix: 300 s in `nginx.conf` (done 2026-12-02). Proper fix: MiniMax as a
+     stepping job, as the qwen jobs are: the pipeline split into encode, DiT step and decode calls, the sync request held
+     and driven by the loop between steps, cancelled when the client leaves. Open: what a chat request gets while an image
+     runs (wait, 429 busy, or interleave at step boundaries as qwen does). The first 504 of 2026-12-02 (10:13Z, an image request)
+     is still unexplained: `nginx.conf`'s `/rocm/` has `proxy_read_timeout 900s` (since 2026-11-16), and the `sum=` suffix is
+     aicli's (ai.pm).
 
 8. **Alpamayo 2 (Edge and Super).** Licence: OpenMDW-1.1 weights (gated on Hugging Face), Apache-2.0 code. The modeling code is
    at `NVlabs/alpamayo2` (Super: `src/alpamayo2_super`) and `NVlabs/alpamayo2-edge` (Edge). Attached (2026-12-01, read only; pushes
