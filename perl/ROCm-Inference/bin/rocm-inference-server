@@ -1987,6 +1987,11 @@ sub mm_image_pull {
     });
 }
 
+# The expansions of this process, by prompt (the expander samples: a repeat of a prompt would give another caption, and the text
+# cache of the encoder, keyed on the caption, would miss): the same prompt gets the same caption, so the same seed the same picture
+my (%EXP_CACHE, @EXP_ORDER);
+my $EXP_KEEP = 64;
+
 # expand_prompt($model, $prompt): the prompt as the release expands it (--expander NAME): the chat model answers one caption and
 # one aspect ratio, with its thinking capped at --expander-thinking tokens. Returns { caption, ratio }, or undef when the model
 # fails or its answer is not usable (logged: the prompt is then used as it is). Synchronous: the loop waits for it.
@@ -2000,6 +2005,11 @@ sub expand_prompt {
     }
     error(503, "the expander $o{expander} is busy: try again", 'server_error') if $r->{busy};
     my $budget = $o{'expander-thinking'};  # 0: without thinking
+    my $key = join "\x1f", $o{expander}, $budget, $prompt;
+    if (my $hit = $EXP_CACHE{$key}) {
+        $LOG->info('request', model => $model, event => 'expand', msg => "cached: $hit->{ratio}, the caption of this prompt's earlier expansion");
+        return { %$hit };
+    }
     my $t0 = Time::HiRes::time();
     $LOG->info('request', model => $model, event => 'expand', msg => "started: $o{expander}, "
         . ($budget ? "thinking up to $budget tokens" : 'without thinking'));
@@ -2031,6 +2041,9 @@ sub expand_prompt {
     (my $line = $ans->{caption}) =~ s/\s+/ /g;  # the whole caption, on one log line
     $LOG->info('request', model => $model, event => 'expand', msg => sprintf('done: %s, %.1f s, %d chars: %s', $ans->{ratio}, $secs,
                length $ans->{caption}, $line));
+    $EXP_CACHE{$key} = { %$ans };
+    push @EXP_ORDER, $key;
+    delete $EXP_CACHE{ shift @EXP_ORDER } while @EXP_ORDER > $EXP_KEEP;
     return $ans;
 }
 
