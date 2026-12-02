@@ -58,6 +58,8 @@ hipFunction_t f_alp_attn = nullptr;  // Alpamayo's attention (alpamayo_expert.cp
 constexpr int kGroupSplit = 16;  // the group norm's partial sums per group
 constexpr size_t kColFloats = (size_t)1 << 25;  // the im2col chunk: at most 128 MB (a launch covers enough tiles to fill the GPU)
 constexpr size_t kScoreFloats = (size_t)1 << 22;  // the attention's score chunk: at most 16 MB
+constexpr long long kFlashLaunchPairs = (long long)1 << 27;  // the fused attention's query rows x keys x heads per launch (about 25 ms at 1.5 TFLOPS)
+constexpr long long kGemmLaunchMacs = (long long)1 << 33;    // the FP32 linear's rows x in x out per launch (about 17 ms at 1 TFLOPS)
 
 void check(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("sd device: ") + what + ": " + hipGetErrorString(e));
@@ -599,7 +601,14 @@ void linear_f32(const float* x, int T, const float* W, int in, int out, const fl
 
 // linear_f32 with the 128 x 128 tiles (gemm_conv_f32): the same product and bias, for the large linears of the vision tower
 void linear_f32_tiled(const float* x, int T, const float* W, int in, int out, const float* b, float* y) {
-    gemm_conv_f32(W, in, x, 1, in, y, 1, out, 1.0f, 0.0f, out, T, in, b);
+    // the rows in launches of a bounded work (a launch under about 50 ms, AGENTS.md): rows x in x out <= kGemmLaunchMacs, in steps
+    // of 128 rows. Each output row is its own, so the chunks give the same bits as one launch
+    const long long macs_per_row = (long long)in * out;
+    const int rows_per_launch = (int)std::min<long long>(T, std::max<long long>(128, kGemmLaunchMacs / macs_per_row / 128 * 128));
+    for (int r0 = 0; r0 < T; r0 += rows_per_launch) {
+        const int Tc = std::min(rows_per_launch, T - r0);
+        gemm_conv_f32(W, in, x + (size_t)r0 * in, 1, in, y + (size_t)r0 * out, 1, out, 1.0f, 0.0f, out, Tc, in, b);
+    }
     sync();
 }
 
@@ -1770,10 +1779,13 @@ void attention_f32_strided(const float* q, long ldq, int Tq, const float* k, lon
     auto a16 = [](const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; };
     if (flash && (D == 64 || D == 128) && a16(q) && a16(k) && a16(v) && a16(out) && ldq % 4 == 0 && ldk % 4 == 0 && ldv % 4 == 0 &&
         C % 4 == 0) {
-        /* the query rows in launches of 1024 (a launch under about 50 ms on the GPU the desktop shares: AGENTS.md); each row is its own,
-         * so the chunks give the same bits as one launch */
-        for (int r0 = 0; r0 < Tq; r0 += 1024) {
-            const int Rc = std::min(1024, Tq - r0);
+        /* the query rows in launches of a bounded work (a launch under about 50 ms on the GPU the desktop shares: AGENTS.md): up
+         * to 1024 rows, and fewer as the keys and heads grow (rows x keys x heads <= kFlashLaunchPairs, in steps of 64); each row is
+         * its own, so the chunks give the same bits as one launch */
+        const long long pairs_per_row = (long long)Tk * heads;
+        const int rows_per_launch = (int)std::min<long long>(1024, std::max<long long>(64, kFlashLaunchPairs / pairs_per_row / 64 * 64));
+        for (int r0 = 0; r0 < Tq; r0 += rows_per_launch) {
+            const int Rc = std::min(rows_per_launch, Tq - r0);
             const float* qc = q + (size_t)r0 * ldq;
             float* oc = out + (size_t)r0 * C;
             void* a[] = {(void*)&qc, (void*)&ldq, (void*)&Rc, (void*)&k, (void*)&ldk, (void*)&v, (void*)&ldv, (void*)&Tk, (void*)&C,
