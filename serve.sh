@@ -16,6 +16,8 @@
 #   ROCM_ARGS       the rocm-inference-server's options (default: --store-max 32 --parallel 4)
 #   ROCM_STORE_DIR  the KV block store on the host (default /mnt/data3/rocm-kvstore)
 #   MODELS_DIR      the models on the host (default /mnt/data3/models)
+#   ZIMAGE_DIR      the ComfyUI models tree on the host, mounted at /zimage and /comfyui (default /mnt/data1/comfyui-data/models;
+#                   empty turns off the ComfyUI models, and TRELLIS.2's links into it)
 #   RETRY           seconds before running again when image-watch fails (default 30)
 # The body is one function: bash reads all of it before it runs anything, so editing this file while a run is
 # waiting on the watcher cannot corrupt that run (the run ends with exec of this file, which reads the new version).
@@ -30,6 +32,7 @@ main() {
     export ROCM_ARGS=${ROCM_ARGS:---store-max 32 --parallel 4}
     export ROCM_STORE_DIR=${ROCM_STORE_DIR:-/mnt/data3/rocm-kvstore}
     export MODELS_DIR=${MODELS_DIR:-/mnt/data3/models}
+    export ZIMAGE_DIR=${ZIMAGE_DIR-/mnt/data1/comfyui-data/models}
 
     pull_opt=
     [ "$PULL" = 1 ] && pull_opt=--pull

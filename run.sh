@@ -22,16 +22,39 @@ HOST_TZ=${TZ:-$(timedatectl show -p Timezone --value 2>/dev/null || true)}
 [ -n "$HOST_TZ" ] || HOST_TZ=$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p')
 HOST_TZ=${HOST_TZ:-UTC}
 
-# Clean up any existing container
-docker stop $D >/dev/null 2>&1 || true
-while [ "$(docker ps -a -q -f name=^$D$)" ]; do
-    docker rm $D >/dev/null 2>&1 || true
-    sleep 1
-done
+# The model directories the server reads. Each defaults to a subdirectory of MODELS_DIR (the host's models directory, mounted at
+# /models) when it holds the files the server needs there, unless the variable is set (set to an empty value, it is off). Nothing
+# is copied. The ComfyUI tree is not under MODELS_DIR (it is large): serve.sh sets ZIMAGE_DIR to its host path, and it is mounted at
+# /zimage and at /comfyui. Some directories link into that tree with absolute paths (/comfyui/...), which resolve in the container
+# only, so they default on only when ZIMAGE_DIR is set.
+#   comfyui/         a ComfyUI models directory: Z-Image (--zimage) and Qwen-Image 2.1 (--qwen-image)
+#   audioldm2/       AudioLDM 2 (--audioldm2)
+#   trellis2/        TRELLIS.2 (--trellis2); its DINOv3 and BiRefNet are links into the ComfyUI tree
+#   flux2-klein-4b/  FLUX.2 klein 4B (--flux2); its VAE and text encoder are links into the ComfyUI tree
+#   minimax-h3/      MiniMax-H3-Image (--minimax)
+# A chat model's vision tower is NAME.mmproj.gguf beside NAME.gguf in MODELS_DIR: the server finds it at each load (no flag).
+default_dir() {  # default_dir VAR SUBDIR [FILE...]: VAR as set; else $MODELS_DIR/SUBDIR when it is a directory holding each FILE
+    local var=$1 sub=$2 dir f
+    shift 2
+    [ -n "${!var+set}" ] && return
+    [ -n "${MODELS_DIR:-}" ] || return
+    dir="$MODELS_DIR/$sub"
+    [ -d "$dir" ] || return
+    for f in "$@"; do [ -e "$dir/$f" ] || return; done
+    printf -v "$var" '%s' "$dir"
+}
+default_dir ZIMAGE_DIR comfyui diffusion_models/z_image_turbo_bf16.safetensors vae/ae.safetensors text_encoders/qwen_3_4b.safetensors
+default_dir AUDIOLDM2_DIR audioldm2 model_index.json
+if [ -n "${ZIMAGE_DIR:-}" ]; then
+    default_dir TRELLIS2_DIR trellis2 TRELLIS.2-4B
+fi
+# FLUX2_DIR is not a default: its open registers about 16 GB of weights at start, on top of Z-Image's and TRELLIS.2's, which may pass
+# the 29 GiB registration limit of one process (memory: hip-register-limit-29gb), and the server would stop at start. Set FLUX2_DIR to serve it.
+default_dir MINIMAX_DIR minimax-h3 dit-bf16.gguf text-encoder-bf16.gguf pdd-heads.gguf vae-decoder-f32.gguf
 
 # Now run
-# ZIMAGE_DIR set: the Z-Image files are mounted at /zimage and the server gets --zimage /zimage (unless ROCM_ARGS has one)
-# (a ComfyUI models directory: Qwen-Image 2.1's files there are served too, as qwen-image-2.1)
+# ZIMAGE_DIR set: the ComfyUI tree is mounted at /zimage (and at /comfyui, see below) and the server gets --zimage /zimage (unless
+# ROCM_ARGS has one). Qwen-Image 2.1's files there are served too, as qwen-image-2.1
 if [ -n "${ZIMAGE_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --zimage "* ]]; then
     ROCM_ARGS="${ROCM_ARGS:-} --zimage /zimage"
 fi
@@ -45,11 +68,37 @@ fi
 if [ -n "${TRELLIS2_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --trellis2 "* ]]; then
     ROCM_ARGS="${ROCM_ARGS:-} --trellis2 /trellis2"
 fi
+# FLUX2_DIR set: FLUX.2 klein 4B's directory is mounted at /flux2 and the server gets --flux2 /flux2 (unless ROCM_ARGS has one)
+if [ -n "${FLUX2_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --flux2 "* ]]; then
+    ROCM_ARGS="${ROCM_ARGS:-} --flux2 /flux2"
+fi
+# MINIMAX_DIR set: MiniMax-H3-Image's directory is mounted at /minimax and the server gets --minimax /minimax (unless ROCM_ARGS has one)
+if [ -n "${MINIMAX_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --minimax "* ]]; then
+    ROCM_ARGS="${ROCM_ARGS:-} --minimax /minimax"
+fi
 # ROCM_JOBS_DIR set: the 3D jobs' state (records, input images, models, stage outputs) is kept there, mounted at /jobs, so that
 # a job survives a restart of the container (the server gets --jobs /jobs unless ROCM_ARGS has one)
 if [ -n "${ROCM_JOBS_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --jobs "* ]]; then
     ROCM_ARGS="${ROCM_ARGS:-} --jobs /jobs"
 fi
+
+# DRY_RUN=1: print what this run would use and stop before touching the container
+if [ "${DRY_RUN:-0}" = 1 ]; then
+    echo "DRY_RUN: the directories and server options this run would use (MODELS_DIR=${MODELS_DIR:-unset}); nothing is stopped or started"
+    for v in ZIMAGE_DIR AUDIOLDM2_DIR TRELLIS2_DIR FLUX2_DIR MINIMAX_DIR ROCM_JOBS_DIR ROCM_STORE_DIR; do
+        echo "  $v=${!v:-(none)}"
+    done
+    echo "  ROCM_ARGS=${ROCM_ARGS:-}"
+    exit 0
+fi
+
+# Clean up any existing container
+docker stop $D >/dev/null 2>&1 || true
+while [ "$(docker ps -a -q -f name=^$D$)" ]; do
+    docker rm $D >/dev/null 2>&1 || true
+    sleep 1
+done
+
 exec docker run \
     --restart=always \
     --name $D \
@@ -74,8 +123,11 @@ exec docker run \
     $([ -n "$ROCM_STORE_DIR" ] && echo "-v $ROCM_STORE_DIR:/kvstore:rw") \
     $([ -n "$HF_HOME" ] && echo "-v $HF_HOME:/hf:rw") \
     $([ -n "$ZIMAGE_DIR" ] && echo "-v $ZIMAGE_DIR:/zimage:ro") \
+    $([ -n "$ZIMAGE_DIR" ] && echo "-v $ZIMAGE_DIR:/comfyui:ro") \
     $([ -n "$AUDIOLDM2_DIR" ] && echo "-v $AUDIOLDM2_DIR:/audioldm2:ro") \
     $([ -n "$TRELLIS2_DIR" ] && echo "-v $TRELLIS2_DIR:/trellis2:ro") \
+    $([ -n "$FLUX2_DIR" ] && echo "-v $FLUX2_DIR:/flux2:ro") \
+    $([ -n "$MINIMAX_DIR" ] && echo "-v $MINIMAX_DIR:/minimax:ro") \
     $([ -n "$ROCM_JOBS_DIR" ] && echo "-v $ROCM_JOBS_DIR:/jobs:rw") \
     -e TZ=$HOST_TZ \
     -e XDG_CACHE_HOME=${XDG_CACHE_HOME:-/dev/shm} \
