@@ -21,6 +21,7 @@ use ROCm::Inference::GGUF qw(gguf_read gguf_type_id);
 use ROCm::Inference::Log;
 use ROCm::Inference::Store qw(store_evict store_usage);
 use ROCm::Inference::Multipart;
+use ROCm::Inference::Expand;
 use Web::Route;
 
 my %o = (listen => './rocm-inference.sock', max_tokens => 0, 'models-margin' => 4, 'kv-budget' => 16,
@@ -29,7 +30,7 @@ GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'k
            'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'kv-type=s',
            'parallel=i', 'prefill-chunk=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
            'thinking-low=i', 'thinking-medium=i', 'thinking-high=i',
-           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'help')
+           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'help')
     or pod2usage(2);
 # The log: --nolog is level none; --log-level, --log-format, --log-color are checked by the formatter
 our $LOG = eval { ROCm::Inference::Log->new(level => ($o{log} // 1) ? ($o{'log-level'} // 'info') : 'none',
@@ -43,6 +44,13 @@ my $no_draft = ($o{draft} // '') eq 'none';  # (no draft head, not even a model'
 delete $o{draft} if $no_draft;
 die "--draft goes with --model\n" if $o{draft} && !$o{model};
 die "--models-dir: no directory $o{'models-dir'}\n" if $o{'models-dir'} && !-d $o{'models-dir'};
+# --expander NAME: the chat model that expands a MiniMax-H3-Image prompt, with the release's prompts from --expander-prompts DIR
+die "--expander needs --expander-prompts DIR (the PE repository's prompt/t2i)\n" if $o{expander} && !$o{'expander-prompts'};
+our $EXP = $o{expander} ? eval { ROCm::Inference::Expand::load_prompts($o{'expander-prompts'}) } : undef;
+die "--expander-prompts $o{'expander-prompts'}: " . ($@ =~ s/\s+\z//r) . "\n" if $o{expander} && !$EXP;
+$o{'expander-thinking'} //= 2048;
+$LOG->info('model', model => $o{expander}, event => 'load', msg => "expander: prompts from $o{'expander-prompts'}, thinking up to $o{'expander-thinking'} tokens")
+    if $EXP;
 # --parallel: 2 by default (two conversations at once); 1 with --draft, which is single-sequence (speculative decoding)
 my $parallel = $o{parallel} // ($o{draft} ? 1 : 2);
 die "--parallel N: 1 or more\n" if $parallel < 1;
@@ -1863,7 +1871,15 @@ route::post '/v1/images/generations' => sub {
     error(400, "prompt: at most $max_prompt characters") if length $prompt > $max_prompt;
     my $n = $p->{n} // 1;
     error(400, 'n: 1 (one image per request)') unless $n =~ /\A1\z/;
-    my $size = $p->{size} // ($model eq 'minimax-h3-image' ? '1024x1024' : $model eq 'z-image-turbo' || $model eq 'flux2-klein-4b' ? '1024x1024' : '512x512');
+    # the prompt expansion (--expander): on by default for minimax-h3-image; "expand": false sends the prompt as it is. Its
+    # aspect ratio sizes the image when the request gives no size
+    error(400, 'expand: true needs --expander (for minimax-h3-image)') if $p->{expand} && !($EXP && $model eq 'minimax-h3-image');
+    my ($revised, $ratio);
+    if ($EXP && $model eq 'minimax-h3-image' && ($p->{expand} // 1)) {
+        if (my $e = expand_prompt($model, $prompt)) { $prompt = $revised = $e->{caption}; $ratio = $e->{ratio} }
+    }
+    my $size = $p->{size} // ($ratio ? ROCm::Inference::Expand::ratio_size($ratio)
+                : $model eq 'minimax-h3-image' ? '1024x1024' : $model eq 'z-image-turbo' || $model eq 'flux2-klein-4b' ? '1024x1024' : '512x512');
     error(400, "size: WIDTHxHEIGHT, not '$size'") unless $size =~ /\A\d+x\d+\z/;
     my $fmt = $p->{response_format} // 'b64_json';
     error(400, "response_format: b64_json or png, not '$fmt'") unless $fmt =~ /\A(?:b64_json|png)\z/;
@@ -1888,8 +1904,54 @@ route::post '/v1/images/generations' => sub {
     $LOG->info('request', model => $model, event => 'image', msg => sprintf('done: %s%s, seed %d, %.1f s, %d bytes of PNG', $size, $canvas, $seed, $secs, length $png));
     return [200, ['Content-Type' => 'image/png'], $png] if $fmt eq 'png';
     require MIME::Base64;
-    return { created => time, data => [{ b64_json => MIME::Base64::encode_base64($png, '') }] };
+    my %item = (b64_json => MIME::Base64::encode_base64($png, ''));
+    $item{revised_prompt} = $revised if defined $revised;  # (the expanded prompt, when the expansion ran)
+    return { created => time, data => [\%item] };
 };
+
+# expand_prompt($model, $prompt): the prompt as the release expands it (--expander NAME): the chat model answers one caption and
+# one aspect ratio, with its thinking capped at --expander-thinking tokens. Returns { caption, ratio }, or undef when the model
+# fails or its answer is not usable (logged: the prompt is then used as it is). Synchronous: the loop waits for it.
+sub expand_prompt {
+    my ($model, $prompt) = @_;
+    scan();
+    my $r = $M{ $o{expander} };
+    if (!$r) {
+        $LOG->warn_(model => $model, event => 'expand', msg => "no model '$o{expander}' (--expander): the prompt is used as it is");
+        return undef;
+    }
+    error(503, "the expander $o{expander} is busy: try again", 'server_error') if $r->{busy};
+    my $budget = $o{'expander-thinking'};
+    my $t0 = Time::HiRes::time();
+    $LOG->info('request', model => $model, event => 'expand', msg => "started: $o{expander}, thinking up to $budget tokens");
+    local $r->{busy} = 1;
+    my ($content, $msg);
+    my $ok = eval {
+        load($r);
+        my $messages = ROCm::Inference::Expand::render_messages($EXP, $prompt);
+        ($content, undef, $msg) = chat($r->{m}, $messages, {
+            vars => { enable_thinking => 1 },
+            max_thinking_tokens => $budget,
+            max_new_tokens => $budget + 1024,
+            temperature => 1.0, top_p => 0.95, top_k => 20,
+        });
+        1;
+    };
+    my $secs = Time::HiRes::time() - $t0;
+    if (!$ok) {
+        my $why = ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) =~ s/\s+\z//r;
+        $LOG->error(model => $model, event => 'expand', msg => sprintf('failed after %.1f s: %s; the prompt is used as it is', $secs, $why));
+        return undef;
+    }
+    my ($ans, $reason) = ROCm::Inference::Expand::parse_answer($content);
+    if (!$ans) {
+        $LOG->warn_(model => $model, event => 'expand', msg => sprintf('not used after %.1f s (%s); the prompt is used as it is', $secs, $reason));
+        return undef;
+    }
+    $LOG->info('request', model => $model, event => 'expand', msg => sprintf('done: %s, %.1f s, %d chars: %s', $ans->{ratio}, $secs,
+               length $ans->{caption}, substr($ans->{caption}, 0, 160)));
+    return $ans;
+}
 
 # ---- 3D (TRELLIS.2). POST /v1/3d/generations starts a job on an image and answers at once with its id (a job takes minutes);
 # GET /v1/3d/generations/ID is its state (in_progress with the stage and its step, completed, failed); GET /v1/3d/generations/ID/content
@@ -3434,6 +3496,22 @@ transcription, with the checkpoint's chat template and the prompt (the OCR promp
 holds the checkpoint's two safetensors files and F<tokenizer.json>. The answer is C<{object: "ocr", model, text}>. Loaded by its first
 request (about 7 GB of files, a unit of the memory policy); one transcription at a time (429 while one runs; 503 while an image or a 3D job
 holds the device). Greedy decoding; a picture with more than 8192 patches of 14 x 14 (about 4000 merged tokens) is refused.
+
+=item --expander I<name>
+
+A chat model that expands a MiniMax-H3-Image prompt before the image, as the release does: a caption and an aspect ratio, from
+a thinking pass with the release's prompts (C<--expander-prompts>). A C<minimax-h3-image> request is expanded by default; C<"expand":
+false> sends the prompt as it is, and the response's C<data[0].revised_prompt> is the caption that was used. The ratio sizes the
+image when the request gives no C<size>. Synchronous: the server waits for the expansion, and the image after it.
+
+=item --expander-prompts F<dir>
+
+The release's C<prompt/t2i> directory (the PE repository): C<system_prompt.txt> and C<task_prompt.txt>. Its licence applies to
+them, so they are not copied into this repository.
+
+=item --expander-thinking I<n>
+
+The thinking budget of the expansion, in tokens (default 2048).
 
 =item --flux2 F<dir>
 
