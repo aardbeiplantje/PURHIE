@@ -1856,7 +1856,9 @@ route::post '/v1/images/generations' => sub {
     }
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
-    error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
+    # MiniMax-H3-Image takes up to 4096 tokens as the released API does (its text encoder truncates to them); the others 1000 characters
+    my $max_prompt = defined $MINIMAX && $backend == $MINIMAX ? 16384 : 1000;
+    error(400, "prompt: at most $max_prompt characters") if length $prompt > $max_prompt;
     my $n = $p->{n} // 1;
     error(400, 'n: 1 (one image per request)') unless $n =~ /\A1\z/;
     my $size = $p->{size} // ($model eq 'minimax-h3-image' ? '1024x1024' : $model eq 'z-image-turbo' || $model eq 'flux2-klein-4b' ? '1024x1024' : '512x512');

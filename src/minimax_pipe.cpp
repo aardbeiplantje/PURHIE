@@ -44,6 +44,9 @@ struct Layer50 {
     int E;
 };
 
+// The text the encoder takes at most: the released API's limit (its prompt is truncated to 4096 tokens); the cache holds this many
+static const int kMaxPromptTokens = 4096;
+
 // The prompt's hidden state after decoder layer 50 (index 49), one row per token; the prompt verbatim, no special tokens
 // (the tokenizer adds none for this model), as the M1 verifier checks against transformers.
 std::vector<float> encode_prompt(const char* gguf, const std::string& prompt, int* T_out) {
@@ -55,13 +58,18 @@ std::vector<float> encode_prompt(const char* gguf, const std::string& prompt, in
         inference_model* m;
         ~Free() { inference_free_model(m); }
     } guard{m};
-    if (inference_kv_cache_init(m, 1024) != 0) throw std::runtime_error(std::string("text encoder kv: ") + inference_get_last_error());
+    if (inference_kv_cache_init(m, kMaxPromptTokens) != 0) throw std::runtime_error(std::string("text encoder kv: ") + inference_get_last_error());
     phase("  te kv init", tq);
     int n = 0;
     int32_t* ids = inference_tokenize(m, prompt.c_str(), &n);
     if (!ids || n <= 0) throw std::runtime_error("text encoder: the prompt does not tokenize");
     std::vector<int> tokens(ids, ids + n);
     delete[] ids;
+    if ((int)tokens.size() > kMaxPromptTokens) {  // the released API's limit: the text is truncated to its first tokens
+        std::fprintf(stderr, "minimax: the prompt has %d tokens; the first %d are used\n", (int)tokens.size(), kMaxPromptTokens);
+        tokens.resize(kMaxPromptTokens);
+    }
+    n = (int)tokens.size();
     phase("  te tokenize", tq);
     if (std::getenv("MM_PIPE_DEBUG")) {
         std::fprintf(stderr, "prompt tokens %d:", n);
