@@ -95,6 +95,18 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
      it cannot run inside the image request (the server's loop is busy meanwhile). The first test, which needs nothing new: send the
      card's own expanded prompt (`examples/request.t2i.json`, about 1,700 characters) at 1024 x 1024, seed 42. A photograph means the
      cartoon came from the short prompt; a cartoon means the engine (open above).
+   - Tested 2026-12-02: the card's example prompt at 1024 x 1024, seed 42, through the server: photorealistic, with every object
+     of the prompt (the farm-to-table feast, the candle, the wine). So the engine renders realism from a detailed prompt, and the
+     cartoon from the short prompt comes from the prompt. One image, one seed; not compared with the card's own output.
+   - Speed: a 1024 request is generated on a 2048 x 2048 canvas (the released pipeline's canvas, `canvas_size`), four times the
+     image tokens. The card test took about four minutes; the first request also loads the text encoder (about 18 s) and opens
+     the DiT (about 19 s), both per prompt.
+   - Next, in order: (1) the build with the logging (triggered 2026-12-02 11:01): read the per-phase times from the log; (2) a
+     hand-written photographic description of a cat at the same settings, to confirm the prompt sets the style; (3) the
+     expander: a local chat model with the card's system prompt and task template (no download, a different model from the
+     PE), or the PE model (18 GB NVFP4, needs the converter); (4) MiniMax as an image job, as qwen-image-2.1 has (the
+     synchronous request holds the server for minutes), and cancelling when the client leaves; (5) the released edit mode
+     (`edit.py`: reference images), not started.
 
 8. **Alpamayo 2 (Edge and Super).** Licence: OpenMDW-1.1 weights (gated on Hugging Face), Apache-2.0 code. The modeling code is
    at `NVlabs/alpamayo2` (Super: `src/alpamayo2_super`) and `NVlabs/alpamayo2-edge` (Edge). Attached (2026-12-01, read only; pushes
