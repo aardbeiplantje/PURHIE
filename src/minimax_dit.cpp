@@ -668,14 +668,14 @@ int mmdit_sample_stop(mmdit_t* m, const float* text, int T, const float* noise, 
         const size_t n = (size_t)24 * h * w;
         std::vector<float> x(noise, noise + n), v(n);
         for (int s = 0; s < kSteps; ++s) {
+            if (stop && stop(ctx)) {  // (before the step's log line: a stopped step is not logged as run)
+                g_error = "cancelled";
+                return -2;
+            }
             {
                 char b[32];
                 std::snprintf(b, sizeof b, "%d of %d", s + 1, kSteps);
                 mm_note("step", b);
-            }
-            if (stop && stop(ctx)) {
-                g_error = "cancelled";
-                return -2;
             }
             if (mmdit_velocity(m, text, T, x.data(), h, w, s, v.data()) != 0) return -1;
             // the velocity Euler step (MiniMaxH3Scheduler, velocity form): x += (sigma - sigma_next) * v

@@ -110,8 +110,11 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
    - 2026-12-02, later: sizes up to 2048 x 2048 are accepted and checked (server and aicli); the answer names the size used.
      aicli no longer forces 1024 for minimax-h3-image, so the expansion's ratio sizes the picture; `expand` false is for a
      strict prompt. `tests/mm_job_verify.cpp` (`make build/mm_job_verify`) checks the job's pixels against the synchronous
-     pipeline and a cancel. Not built here: this container has no libjpeg headers (the image has them). Still open on the
-     GPU: that test at 1024 and 2048; the expansion still runs synchronously before the job (about 40 s of the loop).
+     pipeline and a cancel. Run on the GPU here (2026-12-02, after installing libjpeg-turbo8-dev): at 1024 x 1024 and at
+     2048 x 2048 the job's PNG pixels EQUAL the synchronous pipeline's for seed 42 (sync 224 s and 217 s; job 192 s and 182 s;
+     the second run reuses the cached prompt), and a cancelled job ends at -2 after its first step is refused. A 1024 request is
+     rendered on the same 2048 canvas as a 2048 one, so the two cost about the same. Open: the expansion still runs synchronously
+     before the job (about 40 s of the loop with thinking on).
    - The expander is on by default (2026-12-02): `serve.sh` passes `--expander Qwen3.5-4B-ROCMFP4` (the served 4B: a quicker thinking
      pass; the PE is a Qwen3.8-27B fine-tune, the closer match) with `--expander-prompts /models/expander-prompts` when the release's `task_prompt.txt` is in
      `MODELS_DIR/expander-prompts`; `EXPANDER=` turns it off. aicli's `generate_image` has the `expand` argument (true, false or
