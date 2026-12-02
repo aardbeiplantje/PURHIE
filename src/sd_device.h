@@ -257,6 +257,12 @@ void attention_f32(const float* q, int Tq, const float* k, const float* v, int T
 void attention_f32_strided(const float* q, long ldq, int Tq, const float* k, long ldk, const float* v, long ldv, int Tk, int C,
                            int heads, float* out);
 
+// The same over all positions (full attention, no mask) on the tensor cores for head size 64 (sd_gpu.hip attn_wmma_d64): the FP16
+// Q, K, V and weights (Q and K split into FP16 parts) with FP32 accumulation, so the results differ from attention_f32_strided's by the FP16 rounding. The vision
+// tower's attention; SD_ATTN_WMMA=0 (or another head size) takes attention_f32_strided.
+void attention_wmma_f32(const float* q, long ldq, int Tq, const float* k, long ldk, const float* v, long ldv, int Tk, int C, int heads,
+                        float* out);
+
 // TRELLIS.2 sparse-structure flow (sd_gpu.hip): x = x * s + sh per channel over [T][C]
 void ss_affine(float* x, int T, int C, const float* s, const float* sh);
 // The vision tower's position embedding (vision_gpu.cpp; sd_gpu.hip vis_pos_add): x[t][c] += ((p0 + p1) + p2) + p3 with

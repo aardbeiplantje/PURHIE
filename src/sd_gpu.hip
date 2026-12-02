@@ -3122,6 +3122,141 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS) attn_flash_d64(const fl
     attn_flash_body<64>(q, ldq, Tq, k, ldk, v, ldv, Tk, C, scale, out);
 }
 
+// ---- The vision tower's full attention on the tensor cores (sd_device attention_wmma_f32; head size 64): one wave per 16 queries of
+// one head, SD_THREADS / 32 waves (128 queries) per workgroup, sharing the key and value tiles of 64 positions, which are staged
+// through LDS (converted as they load, so the FP32 rows are not copied). Q and K are split into an FP16 part and its rounding (the
+// scores take three products), V is split the same way, and the weights are FP16; all accumulate in FP32. Operand layouts of the wave32 WMMA 16 x 16 x 16 (attention.hip): an A row i and a B
+// column i in lanes i and i + 16, 16 values each; a C column in lane % 16, element r = row 2 r + lane / 16. The row maxima and sums run
+// over the 16 lanes of a half wave (xor 8, 4, 2, 1). Each wave's weights go through LDS to become the A operand of the value product.
+typedef _Float16 wmma_v16h __attribute__((ext_vector_type(16)));
+typedef float wmma_v8f __attribute__((ext_vector_type(8)));
+#define WA_KT 64                  // positions per tile
+#define WA_LD 72                  // LDS row stride in halves (64 + 8): a row starts on a 16-byte boundary
+#define WA_WAVES (SD_THREADS / 32)
+// the weights (at most 1 after the max is subtracted) are stored times this: FP16 has no normal values below 6e-5, so the small
+// weights of a peaked softmax would lose their bits (2^12 keeps the largest, 4096, far under FP16's 65504)
+#define WA_WEIGHT_SCALE 4096.0f
+
+__device__ __forceinline__ wmma_v16h wa_load16(const _Float16* p) {  // 16 halves at a 16-byte aligned LDS address
+    union {
+        uint4 u[2];
+        wmma_v16h v;
+    } x;
+    x.u[0] = *reinterpret_cast<const uint4*>(p);
+    x.u[1] = *reinterpret_cast<const uint4*>(p + 8);
+    return x.v;
+}
+
+extern "C" __global__ void __launch_bounds__(SD_THREADS) attn_wmma_d64(const float* __restrict__ q, long ldq, int Tq,
+                                                                      const float* __restrict__ k, long ldk,
+                                                                      const float* __restrict__ v, long ldv, int Tk, int C,
+                                                                      int heads, float* __restrict__ out, float scale) {
+    __shared__ _Float16 sKh[WA_KT][WA_LD];         // the key tile: sKh[position][dim], the FP16 part of K ...
+    __shared__ _Float16 sKl[WA_KT][WA_LD];         // ... and the rounding left over (K = sKh + sKl to 2^-22)
+    __shared__ _Float16 sVth[64][WA_LD];           // the value tile, transposed: sVth[dim][position], the FP16 part of V ...
+    __shared__ _Float16 sVtl[64][WA_LD];           // ... and its rounding
+    __shared__ _Float16 sP[WA_WAVES][16][WA_LD];  // each wave's weights: sP[wave][query][position] of the tile
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, half = lane >> 4, col = lane & 15;
+    const int hd = blockIdx.y, qw = blockIdx.x * (16 * WA_WAVES) + w * 16;
+    // the query fragments (the A operand of the scores), the scale folded in before the rounding, as a FP16 part and the rounding
+    // left over: the scores are the sum of the two products (the FP16 rounding of Q and K alone moves a score by about 1e-3 of its
+    // size, and the softmax's exp makes that visible)
+    wmma_v16h qah[4], qal[4];
+    {
+        const int qi = qw + col;
+        for (int ks = 0; ks < 4; ++ks)
+            for (int j = 0; j < 16; ++j) {
+                const float x = qi < Tq ? q[(size_t)qi * ldq + hd * 64 + ks * 16 + j] * scale : 0.0f;
+                qah[ks][j] = (_Float16)x;
+                qal[ks][j] = (_Float16)(x - (float)qah[ks][j]);
+            }
+    }
+    wmma_v8f o[4];
+    for (int dt = 0; dt < 4; ++dt) o[dt] = wmma_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    float m[8], l[8];  // per row 2 r + half: the running max and this lane's share of the sum
+    for (int r = 0; r < 8; ++r) {
+        m[r] = -1e30f;
+        l[r] = 0.0f;
+    }
+    for (int t0 = 0; t0 < Tk; t0 += WA_KT) {
+        __syncthreads();  // the previous tile is done with the LDS
+        for (int idx = tid; idx < WA_KT * 16; idx += SD_THREADS) {  // one float4 (4 dims) of a position: 16 per position
+            const int p = idx >> 4, d4 = (idx & 15) * 4;
+            float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (t0 + p < Tk) {
+                kv = *reinterpret_cast<const float4*>(k + (size_t)(t0 + p) * ldk + hd * 64 + d4);
+                vv = *reinterpret_cast<const float4*>(v + (size_t)(t0 + p) * ldv + hd * 64 + d4);
+            }
+            const float kf[4] = {kv.x, kv.y, kv.z, kv.w};
+            for (int j = 0; j < 4; ++j) {
+                const _Float16 hi = (_Float16)kf[j];
+                sKh[p][d4 + j] = hi;
+                sKl[p][d4 + j] = (_Float16)(kf[j] - (float)hi);
+            }
+            const float vf[4] = {vv.x, vv.y, vv.z, vv.w};
+            for (int j = 0; j < 4; ++j) {
+                const _Float16 hi = (_Float16)vf[j];
+                sVth[d4 + j][p] = hi;
+                sVtl[d4 + j][p] = (_Float16)(vf[j] - (float)hi);
+            }
+        }
+        __syncthreads();
+        // the scores of the wave's 16 queries against the tile's 64 positions: four 16-position column tiles, the B column being
+        // the position (lane % 16 of the tile) with its 16 dims
+        wmma_v8f s[4];
+        for (int nt = 0; nt < 4; ++nt) s[nt] = wmma_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+        for (int ks = 0; ks < 4; ++ks)
+            for (int nt = 0; nt < 4; ++nt) {
+                const wmma_v16h kh = wa_load16(&sKh[nt * 16 + col][ks * 16]), kl = wa_load16(&sKl[nt * 16 + col][ks * 16]);
+                s[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qah[ks], kl, s[nt]);
+                s[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qal[ks], kh, s[nt]);
+                s[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qah[ks], kh, s[nt]);
+            }
+        // positions past the end see nothing
+        for (int nt = 0; nt < 4; ++nt)
+            if (t0 + nt * 16 + col >= Tk)
+                for (int r = 0; r < 8; ++r) s[nt][r] = -1e30f;
+        // the online softmax: the row's max over this tile joins the running max (the sum and output are rescaled by the change)
+        float alpha[8];
+        for (int r = 0; r < 8; ++r) {
+            float mx = fmaxf(fmaxf(s[0][r], s[1][r]), fmaxf(s[2][r], s[3][r]));
+            for (int off = 8; off >= 1; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off));
+            const float mn = fmaxf(m[r], mx);
+            alpha[r] = expf(m[r] - mn);
+            m[r] = mn;
+            float ps = 0.0f;
+            for (int nt = 0; nt < 4; ++nt) {
+                const float e = expf(s[nt][r] - mn);
+                s[nt][r] = e;
+                ps += e;
+            }
+            l[r] = l[r] * alpha[r] + ps;
+            for (int dt = 0; dt < 4; ++dt) o[dt][r] *= alpha[r];
+        }
+        // the weights to LDS (the C layout to the A layout of the value product)
+        for (int r = 0; r < 8; ++r)
+            for (int nt = 0; nt < 4; ++nt) sP[w][2 * r + half][nt * 16 + col] = (_Float16)(s[nt][r] * WA_WEIGHT_SCALE);
+        __syncthreads();
+        // O += P V: the A operand the wave's queries x 16 positions, the B operand 16 positions x the dims of a column tile
+        for (int ks = 0; ks < 4; ++ks) {
+            const wmma_v16h pa = wa_load16(&sP[w][col][ks * 16]);
+            for (int dt = 0; dt < 4; ++dt) {
+                const wmma_v16h vh = wa_load16(&sVth[dt * 16 + col][ks * 16]), vl = wa_load16(&sVtl[dt * 16 + col][ks * 16]);
+                o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vl, o[dt]);
+                o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vh, o[dt]);
+            }
+        }
+    }
+    // the sums over the 16 lanes of each half wave, then the rows
+    for (int r = 0; r < 8; ++r) {
+        float L = l[r];
+        for (int off = 8; off >= 1; off >>= 1) L += __shfl_xor(L, off);
+        const int row = qw + 2 * r + half;
+        if (row < Tq)
+            for (int dt = 0; dt < 4; ++dt) out[(size_t)row * C + hd * 64 + dt * 16 + col] = o[dt][r] / (L * WA_WEIGHT_SCALE);
+    }
+}
+
 // ---- BiRefNet (src/birefnet.cpp): the Swin backbone's windows and the decoder's steps. Tokens are [T][C] (row-major positions);
 // the decoder's maps are channel-major [C][H][W].
 

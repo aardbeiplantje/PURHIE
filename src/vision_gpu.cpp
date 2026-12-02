@@ -2,8 +2,9 @@
  * activations in shared device memory (sddev::alloc) and the F32 weights read in place from the mmproj's mapping, registered once
  * with the device (AGENTS.md: no copies of the weights). The host builds only the per-image tables: the pixel rows' copy in, the
  * position embedding's four corners and weights, the rotary angles. The blocks are device ops: linear_f32; LayerNorm as
- * layer_norm_plain then ss_affine; dino_rope on q and k (rotate_half); attention_f32_strided (full attention within the image, FP32);
- * the GELU and the residual adds. */
+ * layer_norm_plain then ss_affine; dino_rope on q and k (rotate_half); attention_wmma_f32 (full attention within the image, FP16
+ * operands with FP32 accumulation on the tensor cores; SD_ATTN_WMMA=0 gives the FP32 attention_f32_strided); the GELU and the
+ * residual adds. */
 #include "vision.h"
 #include "vision_internal.h"
 #include "gguf_mmap.h"
@@ -139,7 +140,7 @@ extern "C" int vision_encode_device(vision_model_t* vmh, const float* pixels, in
             /* the rotary on q and k (the rows are [q (H x hd), k, v]); v takes none */
             sddev::dino_rope(qkv.get(), N, 0, 3 * D, H, hd, cs.get(), sn.get());
             sddev::dino_rope(qkv.get() + D, N, 0, 3 * D, H, hd, cs.get(), sn.get());
-            sddev::attention_f32_strided(qkv.get(), 3 * D, N, qkv.get() + D, 3 * D, qkv.get() + 2 * D, 3 * D, N, D, H, att.get());
+            sddev::attention_wmma_f32(qkv.get(), 3 * D, N, qkv.get() + D, 3 * D, qkv.get() + 2 * D, 3 * D, N, D, H, att.get());
             sddev::linear_f32_tiled(att.get(), N, k.out_w, D, D, k.out_b, tmp.get());
             sddev::add(X.get(), tmp.get(), (size_t)N * D);
 

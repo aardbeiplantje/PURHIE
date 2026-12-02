@@ -49,7 +49,7 @@ hipFunction_t f_gemm_ah = nullptr, f_gemm_af = nullptr, f_im2col = nullptr, f_gn
               f_to_bf16 = nullptr, f_transpose_pad = nullptr, f_softmax_bf16 = nullptr, f_qi_linear_f8 = nullptr, f_qi_rms_f8 = nullptr, f_qi_affine = nullptr, f_qi_gelu = nullptr, f_qv_rms = nullptr, f_qv_patch = nullptr, f_qv_bias = nullptr, f_qv_upsample = nullptr, f_qi_hadamard = nullptr, f_qi_linear_i8 = nullptr, f_qi21_zc = nullptr, f_qi21_gather = nullptr, f_qi21_mul = nullptr, f_qi21_gated = nullptr, f_qi21_attn = nullptr, f_qi21_lbf = nullptr, f_qi21_gemv = nullptr, f_qi21_attnrow = nullptr, f_qi21_gemvv = nullptr, f_qi21_gemvs = nullptr, f_qi21_sumsl = nullptr, f_qi21_dupup = nullptr, f_gemm_af128 = nullptr, f_transpose_bf16 = nullptr, f_bias_cm = nullptr, f_zm_rms_mod_bf16 = nullptr, f_zm_swiglu_bf16 = nullptr, f_bf16_to_f32 = nullptr, f_round_bf16 = nullptr, f_gn_sum_part = nullptr, f_gn_var_part = nullptr, f_gn_apply_part = nullptr, f_im2col_bf16_tile = nullptr, f_hnr16 = nullptr, f_count_diff = nullptr, f_tp16 = nullptr, f_rga16 = nullptr, f_sw16 = nullptr, f_qv_patch16 = nullptr, f_qv_avgdown = nullptr, f_qv_lnb = nullptr, f_qv_convin4 = nullptr, f_qv_from16b = nullptr, f_qv_rms16 = nullptr;
 
 hipFunction_t f_ss_affine = nullptr, f_ss_gate_add = nullptr, f_ss_head_norm_rope = nullptr; hipFunction_t f_sp_hash_insert = nullptr, f_sp_neighbor_map = nullptr, f_sp_subm_conv_f16w = nullptr; hipFunction_t f_sp_c2s_mask = nullptr, f_sp_exclusive_scan_serial = nullptr, f_sp_c2s_fill = nullptr, f_sp_c2s_gather = nullptr; hipFunction_t f_simp_qem = nullptr, f_simp_cost = nullptr, f_simp_propagate = nullptr, f_simp_collapse = nullptr, f_simp_compress_v = nullptr, f_simp_compress_f = nullptr; hipFunction_t f_chart_face_geom = nullptr, f_chart_cones = nullptr, f_chart_perims = nullptr, f_chart_costs = nullptr, f_chart_propagate = nullptr, f_chart_collapse = nullptr, f_chart_refine = nullptr;
-hipFunction_t f_attn_flash128 = nullptr, f_attn_flash64 = nullptr;
+hipFunction_t f_attn_flash128 = nullptr, f_attn_flash64 = nullptr, f_attn_wmma64 = nullptr;
 hipFunction_t f_bir_window_gather = nullptr, f_bir_window_scatter_add = nullptr, f_bir_window_attn = nullptr, f_bir_patch_merge = nullptr, f_bir_resize_ac = nullptr, f_bir_bn_act = nullptr, f_bir_channel_mean = nullptr, f_bir_fill_channels = nullptr, f_bir_gate = nullptr, f_bir_patches = nullptr, f_bir_deform_cols = nullptr;
 hipFunction_t f_qi21_lnm16 = nullptr, f_qi21_ga16 = nullptr, f_solid_hollow = nullptr, f_solid_reach_init = nullptr, f_solid_unreached = nullptr, f_solid_fill_u32 = nullptr, f_solid_udf = nullptr, f_solid_sources = nullptr, f_solid_edt = nullptr, f_solid_flood_init = nullptr, f_solid_flood_sweep = nullptr, f_solid_field = nullptr, f_solid_row_cells = nullptr, f_solid_cell_edges = nullptr, f_solid_edge_verts = nullptr, f_solid_cell_tris = nullptr;
 hipFunction_t f_dino_rope = nullptr; hipFunction_t f_vis_pos_add = nullptr; hipFunction_t f_mesh_vertices = nullptr, f_mesh_edge_queries = nullptr, f_sp_lookup = nullptr, f_mesh_edge_valid = nullptr, f_mesh_quads = nullptr, f_mesh_triangles = nullptr; hipFunction_t f_ss_im2col3 = nullptr, f_ss_gemm_f16w = nullptr, f_ss_pixel_shuffle3 = nullptr;
@@ -142,7 +142,7 @@ bool init() {
         {&f_ss_im2col3, "ss_im2col3"}, {&f_ss_gemm_f16w, "ss_gemm_f16w"}, {&f_ss_pixel_shuffle3, "ss_pixel_shuffle3"},
         {&f_sp_hash_insert, "sp_hash_insert"}, {&f_sp_neighbor_map, "sp_neighbor_map"}, {&f_sp_subm_conv_f16w, "sp_subm_conv_f16w"},
         {&f_sp_c2s_mask, "sp_c2s_mask"}, {&f_sp_exclusive_scan_serial, "sp_exclusive_scan_serial"}, {&f_sp_c2s_fill, "sp_c2s_fill"}, {&f_sp_c2s_gather, "sp_c2s_gather"},
-        {&f_simp_qem, "simp_qem"}, {&f_simp_cost, "simp_cost"}, {&f_simp_propagate, "simp_propagate"}, {&f_simp_collapse, "simp_collapse"}, {&f_simp_compress_v, "simp_compress_v"}, {&f_simp_compress_f, "simp_compress_f"}, {&f_chart_face_geom, "chart_face_geom"}, {&f_chart_cones, "chart_cones"}, {&f_chart_perims, "chart_perims"}, {&f_chart_costs, "chart_costs"}, {&f_chart_propagate, "chart_propagate"}, {&f_chart_collapse, "chart_collapse"}, {&f_chart_refine, "chart_refine"}, {&f_bir_window_gather, "bir_window_gather"}, {&f_bir_window_scatter_add, "bir_window_scatter_add"}, {&f_bir_window_attn, "bir_window_attn"}, {&f_bir_patch_merge, "bir_patch_merge"}, {&f_bir_resize_ac, "bir_resize_ac"}, {&f_bir_bn_act, "bir_bn_act"}, {&f_bir_channel_mean, "bir_channel_mean"}, {&f_bir_fill_channels, "bir_fill_channels"}, {&f_bir_gate, "bir_gate"}, {&f_bir_patches, "bir_patches"}, {&f_bir_deform_cols, "bir_deform_cols"}, {&f_attn_flash128, "attn_flash_d128"}, {&f_attn_flash64, "attn_flash_d64"}, {&f_dino_rope, "dino_rope"}, {&f_mesh_vertices, "mesh_vertices"}, {&f_mesh_edge_queries, "mesh_edge_queries"}, {&f_sp_lookup, "sp_lookup"}, {&f_mesh_edge_valid, "mesh_edge_valid"}, {&f_mesh_quads, "mesh_quads"}, {&f_mesh_triangles, "mesh_triangles"},
+        {&f_simp_qem, "simp_qem"}, {&f_simp_cost, "simp_cost"}, {&f_simp_propagate, "simp_propagate"}, {&f_simp_collapse, "simp_collapse"}, {&f_simp_compress_v, "simp_compress_v"}, {&f_simp_compress_f, "simp_compress_f"}, {&f_chart_face_geom, "chart_face_geom"}, {&f_chart_cones, "chart_cones"}, {&f_chart_perims, "chart_perims"}, {&f_chart_costs, "chart_costs"}, {&f_chart_propagate, "chart_propagate"}, {&f_chart_collapse, "chart_collapse"}, {&f_chart_refine, "chart_refine"}, {&f_bir_window_gather, "bir_window_gather"}, {&f_bir_window_scatter_add, "bir_window_scatter_add"}, {&f_bir_window_attn, "bir_window_attn"}, {&f_bir_patch_merge, "bir_patch_merge"}, {&f_bir_resize_ac, "bir_resize_ac"}, {&f_bir_bn_act, "bir_bn_act"}, {&f_bir_channel_mean, "bir_channel_mean"}, {&f_bir_fill_channels, "bir_fill_channels"}, {&f_bir_gate, "bir_gate"}, {&f_bir_patches, "bir_patches"}, {&f_bir_deform_cols, "bir_deform_cols"}, {&f_attn_flash128, "attn_flash_d128"}, {&f_attn_flash64, "attn_flash_d64"}, {&f_attn_wmma64, "attn_wmma_d64"},{&f_dino_rope, "dino_rope"}, {&f_mesh_vertices, "mesh_vertices"}, {&f_mesh_edge_queries, "mesh_edge_queries"}, {&f_sp_lookup, "sp_lookup"}, {&f_mesh_edge_valid, "mesh_edge_valid"}, {&f_mesh_quads, "mesh_quads"}, {&f_mesh_triangles, "mesh_triangles"},
         {&f_qi21_lnm16, "qi21_ln_mod_bf16"}, {&f_qi21_ga16, "qi21_gated_add_bf16"}, {&f_solid_hollow, "solid_hollow"}, {&f_solid_reach_init, "solid_reach_init"}, {&f_solid_unreached, "solid_unreached"}, {&f_solid_fill_u32, "solid_fill_u32"}, {&f_solid_udf, "solid_udf"}, {&f_solid_sources, "solid_sources"}, {&f_solid_edt, "solid_edt"}, {&f_solid_flood_init, "solid_flood_init"}, {&f_solid_flood_sweep, "solid_flood_sweep"}, {&f_solid_field, "solid_field"}, {&f_solid_row_cells, "solid_row_cells"}, {&f_solid_cell_edges, "solid_cell_edges"}, {&f_solid_edge_verts, "solid_edge_verts"}, {&f_solid_cell_tris, "solid_cell_tris"},
     };
     for (const Entry& e : entries)
@@ -1762,6 +1762,36 @@ bool blt_attn_on() {
 
 void attention_f32(const float* q, int Tq, const float* k, const float* v, int Tk, int C, int heads, float* out) {
     attention_f32_strided(q, C, Tq, k, C, v, C, Tk, C, heads, out);
+}
+
+void attention_wmma_f32(const float* q, long ldq, int Tq, const float* k, long ldk, const float* v, long ldv, int Tk, int C, int heads,
+                        float* out) {
+    const int D = C / heads;
+    if (Tq <= 0 || Tk <= 0) return;
+    // SD_ATTN_WMMA=0 takes the FP32 path (attention_f32_strided) here too; the head size 64 is the vision tower's
+    static const bool wmma = [] {
+        const char* e = std::getenv("SD_ATTN_WMMA");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    auto a16 = [](const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; };
+    if (!wmma || D != 64 || heads <= 0 || !a16(q) || !a16(k) || !a16(v) || !a16(out) || ldq % 4 || ldk % 4 || ldv % 4 || C % 4) {
+        attention_f32_strided(q, ldq, Tq, k, ldk, v, ldv, Tk, C, heads, out);
+        return;
+    }
+    const float scale = 1.0f / std::sqrt((float)D);
+    // the query rows in launches of a bounded work, as the fused FP32 kernel (AGENTS.md: a launch under about 50 ms); each query row
+    // is its own, so the chunks give the same bits as one launch
+    const long long pairs_per_row = (long long)Tk * heads;
+    const int rows_per_launch = (int)std::min<long long>(Tq, std::max<long long>(128, kFlashLaunchPairs / pairs_per_row / 128 * 128));
+    for (int r0 = 0; r0 < Tq; r0 += rows_per_launch) {
+        const int Rc = std::min(rows_per_launch, Tq - r0);
+        const float* qc = q + (size_t)r0 * ldq;
+        float* oc = out + (size_t)r0 * C;
+        void* a[] = {(void*)&qc, (void*)&ldq, (void*)&Rc, (void*)&k, (void*)&ldk, (void*)&v, (void*)&ldv, (void*)&Tk, (void*)&C,
+                     (void*)&heads, (void*)&oc, (void*)&scale};
+        launch(f_attn_wmma64, dim3((unsigned)((Rc + 127) / 128), (unsigned)heads, 1), a);
+        sync();
+    }
 }
 
 void attention_f32_strided(const float* q, long ldq, int Tq, const float* k, long ldk, const float* v, long ldv, int Tk, int C,

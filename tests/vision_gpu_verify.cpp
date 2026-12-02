@@ -6,13 +6,15 @@
 //   vision_gpu_verify <mmproj.gguf> <h> <w> [seed]
 //
 // h and w are the grid in patches (divisible by the merge). Prints the timings of both paths. Exit 0 when every stage and the
-// output are within 1e-3 of the reference's magnitude. Run from build/co (the device kernels are loaded from there).
+// output are within the threshold of the reference's magnitude (1e-3 with SD_ATTN_WMMA=0, else 2e-3: see main). Run from build/co
+// (the device kernels are loaded from there).
 #include "vision.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <utility>
@@ -107,6 +109,10 @@ int main(int argc, char** argv) {
     }
     const double warm_ms = ms_since(t0);
 
+    // the pass threshold: 1e-3 with the FP32 attention (SD_ATTN_WMMA=0); the default attention has FP16 operands (Q and K, V split into
+    // FP16 parts, the weights FP16 at a scale), measured at about 1e-3 on these grids, so 2e-3 there
+    const char* wmma_env = std::getenv("SD_ATTN_WMMA");
+    const double tol = wmma_env && std::strcmp(wmma_env, "0") == 0 ? 1e-3 : 2e-3;
     bool ok = cpu.stages.size() == dev.stages.size();
     if (!ok) std::fprintf(stderr, "stage count: host %zu, device %zu\n", cpu.stages.size(), dev.stages.size());
     for (size_t i = 0; ok && i < cpu.stages.size(); ++i) {
@@ -121,7 +127,7 @@ int main(int argc, char** argv) {
         double max_abs = 0.0, scale = 0.0;
         diff(a.data, b.data, max_abs, scale);
         const double rel = scale > 0.0 ? max_abs / scale : max_abs;
-        const bool pass = rel < 1e-3;
+        const bool pass = rel < tol;
         std::printf("%-12s %6lld x %-5lld max |diff| %.3e  scale %.3e  relative %.3e  %s\n", a.name.c_str(), (long long)a.rows,
                     (long long)a.cols, max_abs, scale, rel, pass ? "ok" : "FAIL");
         ok = ok && pass;
@@ -130,7 +136,7 @@ int main(int argc, char** argv) {
         double max_abs = 0.0, scale = 0.0;
         diff(out_cpu, out_dev, max_abs, scale);
         const double rel = scale > 0.0 ? max_abs / scale : max_abs;
-        const bool pass = rel < 1e-3;
+        const bool pass = rel < tol;
         std::printf("%-12s %6zu x %-5d max |diff| %.3e  scale %.3e  relative %.3e  %s\n", "output", rows, n_out, max_abs, scale,
                     rel, pass ? "ok" : "FAIL");
         ok = ok && pass;
