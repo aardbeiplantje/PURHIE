@@ -113,8 +113,11 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
      pipeline and a cancel. Run on the GPU here (2026-12-02, after installing libjpeg-turbo8-dev): at 1024 x 1024 and at
      2048 x 2048 the job's PNG pixels EQUAL the synchronous pipeline's for seed 42 (sync 224 s and 217 s; job 192 s and 182 s;
      the second run reuses the cached prompt), and a cancelled job ends at -2 after its first step is refused. A 1024 request is
-     rendered on the same 2048 canvas as a 2048 one, so the two cost about the same. Open: the expansion still runs synchronously
-     before the job (about 40 s of the loop with thinking on).
+     rendered on the same 2048 canvas as a 2048 one, so the two cost about the same. The expansion runs without thinking now
+     (`--expander-thinking` defaults to 0): on the 4B, a probe of three short prompts (2026-12-02) gave usable JSON in 8 to 10 s,
+     captions of 690 to 950 characters and the ratios 3:4, 3:2 and 4:3. With thinking (2048 tokens) it took 60 to 66 s and the
+     captions were no better, and its ratios differed (4:5, 3:4, 4:5). The expansion still runs in the loop, but for seconds, not
+     minutes. Open: the 27B expander, which the probe did not run; the probe script was in the scratchpad.
    - The expander is on by default (2026-12-02): `serve.sh` passes `--expander Qwen3.5-4B-ROCMFP4` (the served 4B: a quicker thinking
      pass; the PE is a Qwen3.8-27B fine-tune, the closer match) with `--expander-prompts /models/expander-prompts` when the release's `task_prompt.txt` is in
      `MODELS_DIR/expander-prompts`; `EXPANDER=` turns it off. aicli's `generate_image` has the `expand` argument (true, false or

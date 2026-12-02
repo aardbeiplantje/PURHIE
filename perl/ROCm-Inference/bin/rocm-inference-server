@@ -48,8 +48,9 @@ die "--models-dir: no directory $o{'models-dir'}\n" if $o{'models-dir'} && !-d $
 die "--expander needs --expander-prompts DIR (the PE repository's prompt/t2i)\n" if $o{expander} && !$o{'expander-prompts'};
 our $EXP = $o{expander} ? eval { ROCm::Inference::Expand::load_prompts($o{'expander-prompts'}) } : undef;
 die "--expander-prompts $o{'expander-prompts'}: " . ($@ =~ s/\s+\z//r) . "\n" if $o{expander} && !$EXP;
-$o{'expander-thinking'} //= 2048;
-$LOG->info('model', model => $o{expander}, event => 'load', msg => "expander: prompts from $o{'expander-prompts'}, thinking up to $o{'expander-thinking'} tokens")
+$o{'expander-thinking'} //= 0;  # 0: without thinking (about 8 s an expansion with the 4B; the thinking pass 60 s, captions no better)
+$LOG->info('model', model => $o{expander}, event => 'load', msg => "expander: prompts from $o{'expander-prompts'}, "
+    . ($o{'expander-thinking'} ? "thinking up to $o{'expander-thinking'} tokens" : 'without thinking'))
     if $EXP;
 # --parallel: 2 by default (two conversations at once); 1 with --draft, which is single-sequence (speculative decoding)
 my $parallel = $o{parallel} // ($o{draft} ? 1 : 2);
@@ -1983,20 +1984,22 @@ sub expand_prompt {
         return undef;
     }
     error(503, "the expander $o{expander} is busy: try again", 'server_error') if $r->{busy};
-    my $budget = $o{'expander-thinking'};
+    my $budget = $o{'expander-thinking'};  # 0: without thinking
     my $t0 = Time::HiRes::time();
-    $LOG->info('request', model => $model, event => 'expand', msg => "started: $o{expander}, thinking up to $budget tokens");
+    $LOG->info('request', model => $model, event => 'expand', msg => "started: $o{expander}, "
+        . ($budget ? "thinking up to $budget tokens" : 'without thinking'));
     local $r->{busy} = 1;
     my ($content, $msg);
     my $ok = eval {
         load($r);
         my $messages = ROCm::Inference::Expand::render_messages($EXP, $prompt);
-        ($content, undef, $msg) = chat($r->{m}, $messages, {
-            vars => { enable_thinking => 1 },
-            max_thinking_tokens => $budget,
-            max_new_tokens => $budget + 1024,
+        my %copt = (
+            vars => { enable_thinking => $budget ? 1 : 0 },
+            max_new_tokens => ($budget || 0) + 1024,
             temperature => 1.0, top_p => 0.95, top_k => 20,
-        });
+        );
+        $copt{max_thinking_tokens} = $budget if $budget;
+        ($content, undef, $msg) = chat($r->{m}, $messages, \%copt);
         1;
     };
     my $secs = Time::HiRes::time() - $t0;
@@ -3576,7 +3579,8 @@ them, so they are not copied into this repository.
 
 =item --expander-thinking I<n>
 
-The thinking budget of the expansion, in tokens (default 2048).
+The thinking budget of the expansion, in tokens (default 0: without thinking, about 8 s an expansion with the 4B; a thinking pass
+of 2048 tokens took about 60 s and its captions were no better in the test of 2026-12-02).
 
 =item --flux2 F<dir>
 
