@@ -2570,6 +2570,21 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS) dino_rope(float* x, int
     row[d + D / 2] = b * cs[p * D + d + D / 2] + a * sn[p * D + d + D / 2];
 }
 
+// ---- the vision tower's position embedding (vision_gpu.cpp): x[t][c] += ((p0 + p1) + p2) + p3, p_k = pos[idx[t][k]][c] * w[t][k], the
+// four corners of the bilinear interpolation in vision.cpp's order. x [T][C]; pos [n_pos][C]; idx [T][4] ints; w [T][4] floats.
+extern "C" __global__ void __launch_bounds__(SD_THREADS) vis_pos_add(float* x, long n, int C, const float* pos, const int* idx,
+                                                                   const float* w) {
+    const long e = (long)blockIdx.x * SD_THREADS + threadIdx.x;
+    if (e >= n) return;
+    const long t = e / C;
+    const int c = (int)(e - t * C);
+    const float p0 = pos[(long)idx[4 * t] * C + c] * w[4 * t];
+    const float p1 = pos[(long)idx[4 * t + 1] * C + c] * w[4 * t + 1];
+    const float p2 = pos[(long)idx[4 * t + 2] * C + c] * w[4 * t + 2];
+    const float p3 = pos[(long)idx[4 * t + 3] * C + c] * w[4 * t + 3];
+    x[e] = x[e] + (((p0 + p1) + p2) + p3);
+}
+
 // ---- mesh simplification (trellis_simplify.cpp; CuMesh's simplify.cu in plain C): the quadric error of each vertex, the cost of each
 // edge collapse, the cheapest collapse of each face (packed cost and edge id, atomic minimum), then the collapses that are the cheapest
 // around both their ends, the vertices and faces compacted by an exclusive scan on the host driver. Layouts: vertices [V][3] floats,

@@ -35,6 +35,11 @@ typedef void (*vision_stage_fn)(const char* name, const float* data, int64_t n_r
  * Returns 0, or -1 (vision_last_error). */
 int vision_encode(vision_model_t* vm, const float* pixels, int h, int w, float* out, vision_stage_fn stage, void* ud);
 
+/* The same on the device (vision_gpu.cpp): the stages, the order of operations and the output of vision_encode, with the
+ * weights read in place from the mmproj's mapping and the activations on the GPU. Needs the device (sddev). Serving uses this;
+ * vision_encode stays the reference. Returns 0, or -1 (vision_last_error). */
+int vision_encode_device(vision_model_t* vm, const float* pixels, int h, int w, float* out, vision_stage_fn stage, void* ud);
+
 #ifdef __cplusplus
 }
 #endif

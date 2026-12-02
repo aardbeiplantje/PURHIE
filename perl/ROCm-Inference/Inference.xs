@@ -1300,9 +1300,10 @@ _vision_encode(vm, pixels, h, w)
     const size_t rows = (size_t)(h / m) * (w / m);
     SV* out = newSV(rows * n_out * sizeof(float));
     SvPOK_on(out);
-    if (vision_encode(v, (const float*)px, h, w, (float*)SvPVX(out), NULL, NULL) != 0) {
+    /* the device path: the serving encoder (vision_encode is the host reference, checked against it in tests) */
+    if (vision_encode_device(v, (const float*)px, h, w, (float*)SvPVX(out), NULL, NULL) != 0) {
         SvREFCNT_dec(out);
-        croak("ROCm::Inference: vision_encode: %s", vision_last_error());
+        croak("ROCm::Inference: vision_encode_device: %s", vision_last_error());
     }
     SvCUR_set(out, rows * n_out * sizeof(float));
     RETVAL = out;

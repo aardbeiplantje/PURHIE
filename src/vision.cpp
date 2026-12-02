@@ -3,6 +3,7 @@
  * Written to transformers' order of operations (see vision.h). Layout: a GGUF tensor [ne0, ne1] is row-major
  * [ne1][ne0] (ne0 fastest), so Linear weights are [out][in]. */
 #include "vision.h"
+#include "vision_internal.h"
 #include "gguf_mmap.h"
 
 #include <algorithm>
@@ -72,26 +73,9 @@ void prof_report(int blocks) {
                  g_prof_ms[P_ATT], g_prof_ms[P_NORM], g_prof_ms[P_ROPE_APPLY], g_prof_ms[P_ACT], g_prof_ms[P_MERGE]);
 }
 
-struct VBlock {
-    const float *ln1_w, *ln1_b, *ln2_w, *ln2_b;
-    const float *qkv_w, *qkv_b, *out_w, *out_b;
-    const float *up_w, *up_b, *down_w, *down_b;
-};
-
 }  // namespace
 
-struct vision_model {
-    gguf_model_t* g = nullptr;
-    int depth = 0, n_embd = 0, n_ff = 0, n_head = 0, patch = 0, tpatch = 0, merge = 0, n_out = 0, n_pos = 0, n_side = 0;
-    int in_dim = 0;  // C * T * P * P: a pixel row
-    float eps = 1e-6f;
-    float img_mean = 0.5f, img_std = 0.5f;
-    bool gelu_tanh = true;  // the blocks' MLP (config.hidden_act); the merger's GELU is exact
-    const float *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr;
-    const float *post_w = nullptr, *post_b = nullptr, *fc1_w = nullptr, *fc1_b = nullptr, *fc2_w = nullptr, *fc2_b = nullptr;
-    std::vector<VBlock> blocks;
-    ~vision_model() { if (g) gguf_mmap_close(g); }
-};
+void vision_set_error(const std::string& s) { set_err(s); }
 
 namespace {
 
@@ -203,6 +187,8 @@ float linspace_at(int i, int steps, float end) {
 }
 
 }  // namespace
+
+float vision_linspace(int i, int steps, float end) { return linspace_at(i, steps, end); }
 
 extern "C" {
 

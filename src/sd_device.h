@@ -95,6 +95,8 @@ void linear_tok(const float* x, int T, const uint16_t* W, int in, int out, const
 void linear_cm(const float* x, int T, const uint16_t* W, int in, int out, const uint16_t* b, float* y);
 // The same with float32 weights and bias (b may be null): y[t][o] = b[o] + sum_i x[t][i] W[o][i]
 void linear_f32(const float* x, int T, const float* W, int in, int out, const float* b, float* y);
+// linear_f32 on 128 x 128 tiles (the same product; the vision tower's linears)
+void linear_f32_tiled(const float* x, int T, const float* W, int in, int out, const float* b, float* y);
 // conv2d with F32 weights [cout][cin][k][k] (read in place) and F32 bias; the same im2col + GEMM as conv2d
 void conv2d_f32(const float* x, int cin, int H, int W, const float* w, int cout, const float* b, int k, int p, int st, float* y, int Ho, int Wo);
 /* the same convolution in FP32 throughout (no BF16 route): the accuracy-checked layers (AudioLDM 2's VAE) */
@@ -257,6 +259,9 @@ void attention_f32_strided(const float* q, long ldq, int Tq, const float* k, lon
 
 // TRELLIS.2 sparse-structure flow (sd_gpu.hip): x = x * s + sh per channel over [T][C]
 void ss_affine(float* x, int T, int C, const float* s, const float* sh);
+// The vision tower's position embedding (vision_gpu.cpp; sd_gpu.hip vis_pos_add): x[t][c] += ((p0 + p1) + p2) + p3 with
+// p_k = pos[idx4[t][k]][c] * w4[t][k], the four corners of the bilinear interpolation, over [T][C]
+void pos_interp_add(float* x, int T, int C, const float* pos, const int* idx4, const float* w4);
 // h += g * y per channel over [T][C]
 void ss_gate_add(float* h, int T, int C, const float* g, const float* y);
 // per token and head (rows of D = 128): x = normalize(x) * sqrt(D) * gamma, then the RoPE pairs by phases [T][D/2][2] when

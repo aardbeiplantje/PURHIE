@@ -52,7 +52,7 @@ hipFunction_t f_ss_affine = nullptr, f_ss_gate_add = nullptr, f_ss_head_norm_rop
 hipFunction_t f_attn_flash128 = nullptr, f_attn_flash64 = nullptr;
 hipFunction_t f_bir_window_gather = nullptr, f_bir_window_scatter_add = nullptr, f_bir_window_attn = nullptr, f_bir_patch_merge = nullptr, f_bir_resize_ac = nullptr, f_bir_bn_act = nullptr, f_bir_channel_mean = nullptr, f_bir_fill_channels = nullptr, f_bir_gate = nullptr, f_bir_patches = nullptr, f_bir_deform_cols = nullptr;
 hipFunction_t f_qi21_lnm16 = nullptr, f_qi21_ga16 = nullptr, f_solid_hollow = nullptr, f_solid_reach_init = nullptr, f_solid_unreached = nullptr, f_solid_fill_u32 = nullptr, f_solid_udf = nullptr, f_solid_sources = nullptr, f_solid_edt = nullptr, f_solid_flood_init = nullptr, f_solid_flood_sweep = nullptr, f_solid_field = nullptr, f_solid_row_cells = nullptr, f_solid_cell_edges = nullptr, f_solid_edge_verts = nullptr, f_solid_cell_tris = nullptr;
-hipFunction_t f_dino_rope = nullptr; hipFunction_t f_mesh_vertices = nullptr, f_mesh_edge_queries = nullptr, f_sp_lookup = nullptr, f_mesh_edge_valid = nullptr, f_mesh_quads = nullptr, f_mesh_triangles = nullptr; hipFunction_t f_ss_im2col3 = nullptr, f_ss_gemm_f16w = nullptr, f_ss_pixel_shuffle3 = nullptr;
+hipFunction_t f_dino_rope = nullptr; hipFunction_t f_vis_pos_add = nullptr; hipFunction_t f_mesh_vertices = nullptr, f_mesh_edge_queries = nullptr, f_sp_lookup = nullptr, f_mesh_edge_valid = nullptr, f_mesh_quads = nullptr, f_mesh_triangles = nullptr; hipFunction_t f_ss_im2col3 = nullptr, f_ss_gemm_f16w = nullptr, f_ss_pixel_shuffle3 = nullptr;
 constexpr int kThreads = 256;
 hipFunction_t f_alp_attn = nullptr;  // Alpamayo's attention (alpamayo_expert.cpp, alpamayo_lm.cpp; sd_gpu.hip alp_attn)
 constexpr int kGroupSplit = 16;  // the group norm's partial sums per group
@@ -136,7 +136,7 @@ bool init() {
         {&f_gn_sum, "sd_gn_sum"},       {&f_gn_sq, "sd_gn_sq"},         {&f_gn_apply, "sd_gn_apply"},
         {&f_silu, "sd_silu"},           {&f_add, "sd_add"},             {&f_upsample2, "sd_upsample2"},
         {&f_softmax, "sd_softmax"},     {&f_layer_norm, "sd_layer_norm"}, {&f_rms_norm, "sd_rms_norm"}, {&f_zm_modulate, "zimage_modulate"}, {&f_zm_gate_add, "zimage_gate_add"}, {&f_zm_swiglu, "zimage_swiglu"}, {&f_zm_rope, "zimage_rope"}, {&f_flux2_concat2, "flux2_concat2"}, {&f_zm_ln_plain, "zimage_layer_norm_plain"}, {&f_gn_f32, "zimage_group_norm_f32"}, {&f_to_tok, "zimage_to_tokens"}, {&f_to_chw, "zimage_to_chw"}, {&f_zq_rope, "zq_rope_half"}, {&f_zq_attn, "zq_causal_attn"}, {&f_geglu, "sd_geglu"},
-        {&f_ss_affine, "ss_affine"}, {&f_ss_gate_add, "ss_gate_add"}, {&f_ss_head_norm_rope, "ss_head_norm_rope"},
+        {&f_vis_pos_add, "vis_pos_add"}, {&f_ss_affine, "ss_affine"}, {&f_ss_gate_add, "ss_gate_add"}, {&f_ss_head_norm_rope, "ss_head_norm_rope"},
         {&f_ss_im2col3, "ss_im2col3"}, {&f_ss_gemm_f16w, "ss_gemm_f16w"}, {&f_ss_pixel_shuffle3, "ss_pixel_shuffle3"},
         {&f_sp_hash_insert, "sp_hash_insert"}, {&f_sp_neighbor_map, "sp_neighbor_map"}, {&f_sp_subm_conv_f16w, "sp_subm_conv_f16w"},
         {&f_sp_c2s_mask, "sp_c2s_mask"}, {&f_sp_exclusive_scan_serial, "sp_exclusive_scan_serial"}, {&f_sp_c2s_fill, "sp_c2s_fill"}, {&f_sp_c2s_gather, "sp_c2s_gather"},
@@ -594,6 +594,12 @@ void linear_bf16_xb(const uint16_t* xb, int T, const uint16_t* W, int in, int ou
 
 void linear_f32(const float* x, int T, const float* W, int in, int out, const float* b, float* y) {
     gemm<float>(f_gemm_af, W, in, x, 1, in, y, 1, out, nullptr, 1.0f, 0.0f, out, T, in, b);
+    sync();
+}
+
+// linear_f32 with the 128 x 128 tiles (gemm_conv_f32): the same product and bias, for the large linears of the vision tower
+void linear_f32_tiled(const float* x, int T, const float* W, int in, int out, const float* b, float* y) {
+    gemm_conv_f32(W, in, x, 1, in, y, 1, out, 1.0f, 0.0f, out, T, in, b);
     sync();
 }
 
@@ -1927,6 +1933,15 @@ void attention(const float* q, int Tq, const float* k, const float* v, int Tk, i
     if (Tq <= 0 || Tk <= 0) return;
     if (C / heads == 128) attention_flash(q, Tq, k, v, Tk, C, heads, out);
     else attention_f32(q, Tq, k, v, Tk, C, heads, out);
+}
+
+// The vision tower's position embedding (sd_gpu.hip vis_pos_add): see sd_device.h
+void pos_interp_add(float* x, int T, int C, const float* pos, const int* idx4, const float* w4) {
+    long n = (long)T * C;
+    int cc = C;
+    void* a[] = {(void*)&x, (void*)&n, (void*)&cc, (void*)&pos, (void*)&idx4, (void*)&w4};
+    launch(f_vis_pos_add, dim3((unsigned)((n + kThreads - 1) / kThreads), 1, 1), a);
+    sync();
 }
 
 // TRELLIS.2 sparse-structure flow (sd_gpu.hip, the ss_* kernels): see sd_device.h
