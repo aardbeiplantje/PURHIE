@@ -524,6 +524,10 @@ MM_DIT_VERIFY = $(BINDIR)/mm_dit_verify  # MiniMax-H3-Image's DiT vs diffusers i
 $(MM_DIT_VERIFY): $(TESTSDIR)/mm_dit_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/mm_dit_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
+MM_JOB_VERIFY = $(BINDIR)/mm_job_verify  # MiniMax-H3-Image job (mm_gen_*) against the synchronous pipeline: the same pixels, a cancel (tests/mm_job_verify.cpp)
+$(MM_JOB_VERIFY): $(TESTSDIR)/mm_job_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(SRCDIR)/minimax_pipe.h
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/mm_job_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -fopenmp -lz -o $@
+
 MM_PIPE_VERIFY = $(BINDIR)/mm_pipe_verify  # MiniMax-H3-Image end to end: one PNG from a prompt (tests/mm_pipe_verify.cpp)
 $(QWENIMAGE_VERIFY): $(TESTSDIR)/qwenimage_verify.cpp $(SRCDIR)/sd_device.cpp $(SRCDIR)/sd_device.h $(SRCDIR)/qwenimage_text.cpp $(SRCDIR)/qwenimage_text.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/qwenimage_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@

@@ -107,6 +107,11 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
      PE), or the PE model (18 GB NVFP4, needs the converter); (4) MiniMax as an image job, as qwen-image-2.1 has (the
      synchronous request holds the server for minutes), and cancelling when the client leaves; (5) the released edit mode
      (`edit.py`: reference images), not started.
+   - 2026-12-02, later: sizes up to 2048 x 2048 are accepted and checked (server and aicli); the answer names the size used.
+     aicli no longer forces 1024 for minimax-h3-image, so the expansion's ratio sizes the picture; `expand` false is for a
+     strict prompt. `tests/mm_job_verify.cpp` (`make build/mm_job_verify`) checks the job's pixels against the synchronous
+     pipeline and a cancel. Not built here: this container has no libjpeg headers (the image has them). Still open on the
+     GPU: that test at 1024 and 2048; the expansion still runs synchronously before the job (about 40 s of the loop).
    - The expander is on by default (2026-12-02): `serve.sh` passes `--expander Qwen3.5-4B-ROCMFP4` (the served 4B: a quicker thinking
      pass; the PE is a Qwen3.8-27B fine-tune, the closer match) with `--expander-prompts /models/expander-prompts` when the release's `task_prompt.txt` is in
      `MODELS_DIR/expander-prompts`; `EXPANDER=` turns it off. aicli's `generate_image` has the `expand` argument (true, false or
