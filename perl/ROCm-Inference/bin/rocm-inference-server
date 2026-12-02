@@ -2005,8 +2005,9 @@ sub expand_prompt {
         $LOG->warn_(model => $model, event => 'expand', msg => sprintf('not used after %.1f s (%s); the prompt is used as it is', $secs, $reason));
         return undef;
     }
+    (my $line = $ans->{caption}) =~ s/\s+/ /g;  # the whole caption, on one log line
     $LOG->info('request', model => $model, event => 'expand', msg => sprintf('done: %s, %.1f s, %d chars: %s', $ans->{ratio}, $secs,
-               length $ans->{caption}, substr($ans->{caption}, 0, 160)));
+               length $ans->{caption}, $line));
     return $ans;
 }
 
