@@ -28,7 +28,7 @@
 #include <vector>
 
 static int run_generate(mm_pipe_t* p, const char* prompt, int height, int width, unsigned long long seed, unsigned char* rgb,
-                        int (*stop)(void* ctx), void* ctx);
+                        int (*stop)(void* ctx), void* ctx, int fast);
 
 // a job of mm_gen_start: the image on its own thread, its cancel flag, and the log lines its thread writes (mm_note)
 struct mm_gen {
@@ -36,6 +36,7 @@ struct mm_gen {
     std::string prompt;
     int height = 0, width = 0;
     unsigned long long seed = 0;
+    int fast = 0;  // the linears of this image: the fast path or the exact one (mm_gen_start)
     std::vector<unsigned char> rgb;
     std::thread th;
     std::atomic<int> state{0};  // 0 running, 1 done, -1 failed, -2 cancelled
@@ -203,7 +204,7 @@ static int gen_stop(void* ctx) { return static_cast<mm_gen*>(ctx)->cancel.load()
 
 static void gen_main(mm_gen* g) {
     t_gen = g;
-    const int rc = run_generate(g->pipe, g->prompt.c_str(), g->height, g->width, g->seed, g->rgb.data(), gen_stop, g);
+    const int rc = run_generate(g->pipe, g->prompt.c_str(), g->height, g->width, g->seed, g->rgb.data(), gen_stop, g, g->fast);
     if (rc == 0) {
         g->state = 1;
     } else if (rc == -2) {
@@ -215,7 +216,7 @@ static void gen_main(mm_gen* g) {
     t_gen = nullptr;
 }
 
-mm_gen_t* mm_gen_start(mm_pipe_t* pipe, const char* prompt, int height, int width, unsigned long long seed) {
+mm_gen_t* mm_gen_start(mm_pipe_t* pipe, const char* prompt, int height, int width, unsigned long long seed, int fast) {
     if (!pipe || !prompt || height <= 0 || width <= 0 || height % 32 || width % 32) {
         g_error = "mm_gen_start: bad arguments (height and width: multiples of 32)";
         return nullptr;
@@ -226,6 +227,7 @@ mm_gen_t* mm_gen_start(mm_pipe_t* pipe, const char* prompt, int height, int widt
     g->height = height;
     g->width = width;
     g->seed = seed;
+    g->fast = fast ? 1 : 0;
     g->rgb.resize((size_t)3 * height * width);
     g->th = std::thread(gen_main, g);
     return g;
@@ -332,13 +334,13 @@ void resize_lanczos(const unsigned char* src, int sh, int sw, unsigned char* dst
             }
 }
 
-int mm_generate(mm_pipe_t* p, const char* prompt, int height, int width, unsigned long long seed, unsigned char* rgb) {
-    return run_generate(p, prompt, height, width, seed, rgb, nullptr, nullptr);
+int mm_generate(mm_pipe_t* p, const char* prompt, int height, int width, unsigned long long seed, unsigned char* rgb, int fast) {
+    return run_generate(p, prompt, height, width, seed, rgb, nullptr, nullptr, fast);
 }
 
 // the body of mm_generate and of a job: stop(ctx) is asked before each step and before the decoder (nonzero: stopped, -2)
 static int run_generate(mm_pipe_t* p, const char* prompt, int height, int width, unsigned long long seed, unsigned char* rgb,
-                        int (*stop)(void* ctx), void* ctx) {
+                        int (*stop)(void* ctx), void* ctx, int fast) {
     if (!p || !prompt || !rgb || height <= 0 || width <= 0 || height % 32 || width % 32) {
         g_error = "mm_generate: bad arguments (height and width: multiples of 32)";
         return -1;
@@ -379,7 +381,7 @@ static int run_generate(mm_pipe_t* p, const char* prompt, int height, int width,
                 phase("dit kept open", tp);
             }
             if (!p->dit_h) throw std::runtime_error(std::string("dit: ") + mmdit_last_error());
-            const int rc = mmdit_sample_stop(p->dit_h, text.data(), T, noise.data(), h, w, lat.data(), stop, ctx);
+            const int rc = mmdit_sample_stop(p->dit_h, text.data(), T, noise.data(), h, w, lat.data(), stop, ctx, fast);
             const std::string err = rc != 0 ? mmdit_last_error() : "";
             phase("sampler", tp);
             if (rc == -2) return -2;  // stopped

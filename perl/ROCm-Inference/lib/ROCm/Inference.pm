@@ -820,12 +820,13 @@ sub new {
 # release(): the DiT closed (its memory given back); the next image opens it again
 sub release { ROCm::Inference::_mm_release($_[0]{h}) }
 
-# start($prompt, size => 'WxH', seed => n): the image on its own thread, a job (poll, png, cancel, logs, error); the caller's loop
-# serves meanwhile (the image's phases and steps come as logs: $job->logs)
+# start($prompt, size => 'WxH', seed => n, fast => 0|1): the image on its own thread, a job (poll, png, cancel, logs, error); the
+# caller's loop serves meanwhile (the image's phases and steps come as logs: $job->logs). fast (default 1): the fast linears
+# (hipBLASLt, BF16 output: about twice as fast, the image a little different from fast => 0)
 sub start {
     my ($img, $prompt, %o) = @_;
     my ($w, $h) = split /x/, $o{size} // '1024x1024';
-    my $g = ROCm::Inference::_mm_gen_start($img->{h}, $prompt, $h, $w, $o{seed} // 0);
+    my $g = ROCm::Inference::_mm_gen_start($img->{h}, $prompt, $h, $w, $o{seed} // 0, $o{fast} // 1);
     return bless { g => $g, w => $w, h => $h }, 'ROCm::Inference::MiniMaxJob';
 }
 
@@ -868,7 +869,7 @@ sub generate {
     }
     die "size: multiples of 32 between 256 and 2048\n"
         unless $w % 32 == 0 && $h % 32 == 0 && $w >= 256 && $h >= 256 && $w <= 2048 && $h <= 2048;
-    return ROCm::Inference::_mm_generate_png($img->{h}, $prompt, $o{seed} // 0, $w, $h);
+    return ROCm::Inference::_mm_generate_png($img->{h}, $prompt, $o{seed} // 0, $w, $h, $o{fast} // 1);
 }
 
 sub DESTROY {

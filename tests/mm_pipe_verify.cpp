@@ -17,6 +17,8 @@ int main(int argc, char** argv) {
     }
     const int H = std::atoi(argv[5]), W = std::atoi(argv[6]);
     const unsigned long long seed = std::strtoull(argv[7], nullptr, 10);
+    // MM_FAST: 1 (the default, the fast linears) or 0 (the exact path)
+    const int fast = std::getenv("MM_FAST") ? std::atoi(std::getenv("MM_FAST")) : 1;
     const char* prompt = argc == 10 ? argv[9] : "a photo of a red fox in the snow";
     mm_pipe_t* p = mm_open(argv[1], argv[2], argv[3], argv[4]);
     if (!p) {
@@ -25,7 +27,7 @@ int main(int argc, char** argv) {
     }
     std::vector<unsigned char> rgb((size_t)H * W * 3);
     auto t0 = std::chrono::steady_clock::now();
-    if (mm_generate(p, prompt, H, W, seed, rgb.data()) != 0) {
+    if (mm_generate(p, prompt, H, W, seed, rgb.data(), fast) != 0) {
         std::fprintf(stderr, "generate: %s\n", mm_last_error());
         return 1;
     }

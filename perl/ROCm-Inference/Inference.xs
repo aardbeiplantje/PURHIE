@@ -1765,15 +1765,16 @@ _mm_set_log(cb)
     mm_set_log(g_mm_log_cb ? perl_mm_log : NULL, NULL);
 
 IV
-_mm_gen_start(h, prompt, height, width, seed)
+_mm_gen_start(h, prompt, height, width, seed, fast)
     IV h
     SV* prompt
     int height
     int width
     UV seed
+    int fast
   CODE:
     /* an image on its own thread: the loop polls it (_mm_gen_poll), takes its PNG when it is done (_mm_gen_png) */
-    mm_gen_t* g = mm_gen_start(INT2PTR(mm_pipe_t*, h), SvPV_nolen(prompt), height, width, (unsigned long long)seed);
+    mm_gen_t* g = mm_gen_start(INT2PTR(mm_pipe_t*, h), SvPV_nolen(prompt), height, width, (unsigned long long)seed, fast);
     if (!g) croak("ROCm::Inference: mm_gen_start: %s", mm_last_error());
     RETVAL = PTR2IV(g);
   OUTPUT:
@@ -1843,19 +1844,20 @@ _mm_gen_free(g)
     mm_gen_free(INT2PTR(mm_gen_t*, g));
 
 SV*
-_mm_generate_png(h, prompt, seed, width, height)
+_mm_generate_png(h, prompt, seed, width, height, fast)
     IV h
     SV* prompt
     UV seed
     int width
     int height
+    int fast
   CODE:
     /* one image of the MiniMax-H3-Image pipeline (the text encoder, the DiT, the VAE), as PNG bytes */
     unsigned char* rgb = (unsigned char*)malloc((size_t)3 * width * height);
     uint8_t* png = NULL;
     size_t n = 0;
     if (!rgb) croak("ROCm::Inference: out of memory");
-    if (mm_generate(INT2PTR(mm_pipe_t*, h), SvPV_nolen(prompt), height, width, (unsigned long long)seed, rgb) != 0) {
+    if (mm_generate(INT2PTR(mm_pipe_t*, h), SvPV_nolen(prompt), height, width, (unsigned long long)seed, rgb, fast) != 0) {
         free(rgb);
         croak("ROCm::Inference: mm_generate: %s", mm_last_error());
     }

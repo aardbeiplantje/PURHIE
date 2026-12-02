@@ -196,11 +196,23 @@ int ubatch() {
 // y = x W^T + b for the linear L, T token rows: its weight in place (BF16 or F32), or a quantized one decoded to BF16 once
 // for the call, then the BF16 kernels with the activations rounded on load as always (so a run differs from the BF16 one
 // by the weights' decoded values alone). The rows go in ubatch-row launches; the rows are independent
-// MMDIT_FAST set (the server's --minimax-fast): the linears in one launch, their output in BF16 through hipBLASLt: about twice as
-// fast, the image a little different (PSNR about 27 dB against the default). Off by default: the default's numbers are the checked ones
-static bool fast_linears() {
-    static const bool on = std::getenv("MMDIT_FAST") != nullptr;
-    return on;
+// The fast linears (mmdit_sample_stop's fast argument; the server's default, and its request's "fast"): the linears in
+// fast_rows-row launches, their output in BF16 through hipBLASLt: about twice as fast, the image a little different (PSNR
+// about 27 dB against the exact path). Per thread: a job's sample runs on its own thread, and the exact path's numbers are
+// the checked ones.
+static thread_local bool t_fast = false;
+static bool fast_linears() { return t_fast; }
+
+// the rows per fast launch: at most 2^38 multiply-adds (about 25 ms of hipBLASLt at the rates measured on the DiT's shapes,
+// against AGENTS.md's launch limit of about 50 ms; one 9216-row launch of the QKV took 64 ms), the rows split evenly over the
+// launches, and never under 1024 rows (linear_bf16_via16 takes the hipBLASLt path from 1024 rows; the image's 4096 tokens keep
+// every split above it)
+static int fast_rows(int T, const mmdit::Lin& L) {
+    constexpr double kFastLaunchMacs = 274877906944.0;  // 2^38
+    if (T <= 0) return 1;
+    const int cap = std::max(1024, (int)(kFastLaunchMacs / ((double)L.in * (double)L.out)));
+    const int launches = (T + cap - 1) / cap;
+    return (T + launches - 1) / launches;
 }
 
 void lin_apply(const mmdit::Lin& L0, const float* x, int T, float* y) {
@@ -257,14 +269,14 @@ void lin_apply(const mmdit::Lin& L0, const float* x, int T, float* y) {
         Lp = &Ld;
     }
     const mmdit::Lin& L = *Lp;
-    // the rows in ubatch-row launches; with MMDIT_FAST one launch over all the rows (the large-token GEMM paths take T >= 1024)
-    const int rows = fast_linears() ? T : ubatch();
+    // the rows in ubatch-row launches; the fast path in fast_rows-row launches
+    const int rows = fast_linears() ? fast_rows(T, L) : ubatch();
     for (int r = 0; r < T; r += rows) {
         const int n = std::min(rows, T - r);
         const float* xr = x + (size_t)r * L.in;
         float* yr = y + (size_t)r * L.out;
         if (L.wf) sddev::linear_f32(xr, n, L.wf, L.in, L.out, L.b.data(), yr);
-        else if (fast_linears()) sddev::linear_bf16_via16(xr, n, L.w, L.in, L.out, L.b.data(), yr);  // MMDIT_FAST: hipBLASLt, BF16 output
+        else if (fast_linears()) sddev::linear_bf16_via16(xr, n, L.w, L.in, L.out, L.b.data(), yr);  // the fast path: hipBLASLt, BF16 output
         else sddev::linear_bf16(xr, n, L.w, L.in, L.out, L.b.data(), yr);
     }
 }  // (the callers time their linears: counting here too doubled them)
@@ -663,15 +675,21 @@ int mmdit_velocity(mmdit_t* m, const float* text, int T, const float* sample, in
 }
 
 int mmdit_sample(mmdit_t* m, const float* text, int T, const float* noise, int h, int w, float* out) {
-    return mmdit_sample_stop(m, text, T, noise, h, w, out, nullptr, nullptr);
+    return mmdit_sample_stop(m, text, T, noise, h, w, out, nullptr, nullptr, 0);
 }
 
 int mmdit_sample_stop(mmdit_t* m, const float* text, int T, const float* noise, int h, int w, float* out,
-                      int (*stop)(void* ctx), void* ctx) {
+                      int (*stop)(void* ctx), void* ctx, int fast) {
     if (!m || !noise || !out) {
         g_error = "mmdit_sample: bad arguments";
         return -1;
     }
+    // the linears of this sample: the fast path or the exact one, for this thread's sample only
+    struct FastScope {
+        bool prev;
+        explicit FastScope(bool v) : prev(t_fast) { t_fast = v; }
+        ~FastScope() { t_fast = prev; }
+    } fast_scope(fast != 0);
     try {
         const size_t n = (size_t)24 * h * w;
         std::vector<float> x(noise, noise + n), v(n);
