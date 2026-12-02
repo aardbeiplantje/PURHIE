@@ -496,9 +496,10 @@ choice; FP8 sources stay FP8 in the engine's FP8 operand path.
 
 ## Decisions by the user
 
-- 2026-12-02: tooling is Perl, not Python: download, conversion and check scripts are Perl (`perl/ROCm-Inference/bin/` for the
-  converter's kind of tool). Python is for the reference oracles that run PyTorch (the original implementations: `tools/alpamayo2/`,
-  `tools/ocr_qwen25vl_oracle.py`, the diffusers and transformers oracles). A Python script with no PyTorch in it is ported to Perl.
+- 2026-12-02: new download, conversion and check scripts are Perl, to limit the dependencies: the server and `rocm-convert` are Perl
+  already, so a Perl script adds no interpreter. Python stays for the reference oracles that run PyTorch (the original implementations:
+  `tools/alpamayo2/`, `tools/ocr_qwen25vl_oracle.py`, the diffusers and transformers oracles). The project is Perl, C++, HIP and Python
+  already, so this limits new Python rather than banning it. A Python script with no PyTorch in it is ported to Perl when it is next touched.
 - 2026-11-30: the FLUX.2 klein float path is tabled ("table the float patch for now"); the bf16 noise floor is the current state.
 - 2026-11-30: the aicli `generate_image` default stays z-image-turbo; klein is listed by hand in the tool's description, not from the
   service's model list (the user's choice, for reliability).
