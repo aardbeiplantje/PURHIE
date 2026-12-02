@@ -15,6 +15,9 @@ typedef struct mm_pipe mm_pipe_t;
 
 mm_pipe_t* mm_open(const char* text_gguf, const char* dit_gguf, const char* pdd_gguf, const char* vae_gguf);
 void mm_close(mm_pipe_t* pipe);
+/* the DiT stays open between images (the next image takes no open); this closes it (its memory given back): the server calls it
+ * after a while without an image. Not while a job runs. A new prompt's encoder closes it too (the two are not resident together). */
+void mm_release(mm_pipe_t* pipe);
 const char* mm_last_error(void);
 
 /* The pipeline's log: its phases ("phase"), the prompt ("prompt") and the sampler's steps ("step") go to the hook as they happen (msg:

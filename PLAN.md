@@ -104,8 +104,17 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
      147 TFLOP a step, so about 8 TFLOPS: below the 19 to 20 TFLOPS the Z-Image notes give the wmma256b kernel on QKV and MLP-up.
      Tried: the hipBLASLt BF16-output path (`linear_bf16_via16`) for the DiT's linears: the output bytes were identical and the
      time unchanged, so it was not taken here (probably hipBLASLt is inactive in this container; not verified), and it is reverted.
-     Left: (a) kernel work on the DiT's GEMM shapes (the largest share); (b) keep the DiT resident across consecutive images (saves
-     about 20 s, costs 66 GB of pinned memory); the canvas stays as the release has it.
+     Done 2026-12-02: the DiT stays open between images (`mm_release` closes it; the server releases it after 300 s without an
+     image, and a new prompt's encoder closes it: the two are not resident together). The default path is bit-identical to before
+     (checked: the same PNG bytes for seed 42). In the test the saving was about 1 s, because the file was in the page cache; from
+     storage the open is about 20 s, so the saving is that much per image of the same prompt. Memory: 66 GB pinned while it is open,
+     which the chat models' memory check does not count (the 300 s release limits it).
+     The GEMMs: the DiT's linears ran in 256-row launches (`MMDIT_UBATCH`), which keeps the large-token GEMM paths (T >= 1024) off,
+     so they run at 5.5 TFLOPS. `MMDIT_FAST` (server `--minimax-fast`): one launch over all the rows, the output in BF16 through
+     hipBLASLt (`linear_bf16_via16`): the sampler 159 s to 81 s, the sync image 218 s to 140 s. The image differs from the default:
+     PSNR 26.8 dB, max difference 248 levels. It is off by default: the default's numbers are the checked ones, and the fidelity
+     against the release is still open (item 7). Open: whether to make the fast path the default (a numerics decision).
+     The canvas stays as the release has it.
    - Speed: a 1024 request is generated on a 2048 x 2048 canvas (the released pipeline's canvas, `canvas_size`), four times the
      image tokens. The card test took about four minutes; the first request also loads the text encoder (about 18 s) and opens
      the DiT (about 19 s), both per prompt.

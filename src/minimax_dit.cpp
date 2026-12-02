@@ -196,6 +196,13 @@ int ubatch() {
 // y = x W^T + b for the linear L, T token rows: its weight in place (BF16 or F32), or a quantized one decoded to BF16 once
 // for the call, then the BF16 kernels with the activations rounded on load as always (so a run differs from the BF16 one
 // by the weights' decoded values alone). The rows go in ubatch-row launches; the rows are independent
+// MMDIT_FAST set (the server's --minimax-fast): the linears in one launch, their output in BF16 through hipBLASLt: about twice as
+// fast, the image a little different (PSNR about 27 dB against the default). Off by default: the default's numbers are the checked ones
+static bool fast_linears() {
+    static const bool on = std::getenv("MMDIT_FAST") != nullptr;
+    return on;
+}
+
 void lin_apply(const mmdit::Lin& L0, const float* x, int T, float* y) {
     static sddev::Floats* scr = new sddev::Floats();  // (the decoded weights; leaked, so no static teardown of device memory)
     static size_t scr_n = 0;                          // its capacity, in BF16 values
@@ -250,11 +257,14 @@ void lin_apply(const mmdit::Lin& L0, const float* x, int T, float* y) {
         Lp = &Ld;
     }
     const mmdit::Lin& L = *Lp;
-    for (int r = 0; r < T; r += ubatch()) {  // the rows in ubatch-row launches
-        const int n = std::min(ubatch(), T - r);
+    // the rows in ubatch-row launches; with MMDIT_FAST one launch over all the rows (the large-token GEMM paths take T >= 1024)
+    const int rows = fast_linears() ? T : ubatch();
+    for (int r = 0; r < T; r += rows) {
+        const int n = std::min(rows, T - r);
         const float* xr = x + (size_t)r * L.in;
         float* yr = y + (size_t)r * L.out;
         if (L.wf) sddev::linear_f32(xr, n, L.wf, L.in, L.out, L.b.data(), yr);
+        else if (fast_linears()) sddev::linear_bf16_via16(xr, n, L.w, L.in, L.out, L.b.data(), yr);  // MMDIT_FAST: hipBLASLt, BF16 output
         else sddev::linear_bf16(xr, n, L.w, L.in, L.out, L.b.data(), yr);
     }
 }  // (the callers time their linears: counting here too doubled them)

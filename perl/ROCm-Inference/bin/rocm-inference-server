@@ -30,7 +30,7 @@ GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'k
            'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'kv-type=s',
            'parallel=i', 'prefill-chunk=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
            'thinking-low=i', 'thinking-medium=i', 'thinking-high=i',
-           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'help')
+           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'minimax-fast!', 'help')
     or pod2usage(2);
 # The log: --nolog is level none; --log-level, --log-format, --log-color are checked by the formatter
 our $LOG = eval { ROCm::Inference::Log->new(level => ($o{log} // 1) ? ($o{'log-level'} // 'info') : 'none',
@@ -346,6 +346,7 @@ audio_rescan() if $o{'models-dir'};  # (the models found at the start; the flags
 die "--minimax $o{minimax}: not a directory\n" if $o{minimax} && !-d $o{minimax};
 my $MINIMAX = $o{minimax} ? eval { ROCm::Inference::MiniMaxImage->new($o{minimax}) } : undef;
 die "--minimax $o{minimax}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{minimax} && !$MINIMAX;
+$ENV{MMDIT_FAST} = 1 if $o{'minimax-fast'};  # the engine reads it at its first linear: before any image
 ROCm::Inference::_mm_set_log(sub { $LOG->info('model', model => 'minimax-h3-image', event => $_[0], msg => $_[1]) }) if $MINIMAX;  # its phases, prompt and steps, as they happen
 # the Z-Image-Turbo pipeline (--zimage DIR: the ComfyUI files of ROCm::Inference::ZImage); its name is "z-image-turbo".
 die "--zimage $o{zimage}: not a directory\n" if $o{zimage} && !-d $o{zimage};
@@ -1917,6 +1918,18 @@ route::post '/v1/images/generations' => sub {
     return { created => time, size => $size, data => [\%item] };  # (size: the one used, which an expansion's ratio may have chosen)
 };
 
+# The MiniMax DiT stays open between images (the next image of the same prompt then skips its 20 s open), and is released after
+# this many seconds without an image: it is 66 GB pinned while it is open, which the chat models' memory check does not count.
+my $MM_IDLE = 300;
+my $MM_LAST;  # when the last minimax-h3-image ended (undef: none since the release)
+sub mm_idle_release {
+    return unless $MINIMAX && defined $MM_LAST && !$MM{job};
+    return if Time::HiRes::time() - $MM_LAST < $MM_IDLE;
+    $MINIMAX->release;
+    $MM_LAST = undef;
+    $LOG->info('model', model => 'minimax-h3-image', event => 'release', msg => "the DiT is released after $MM_IDLE s without an image");
+}
+
 # mm_image_pull($model, $backend, $prompt, $size, $seed, $fmt, $revised): a minimax-h3-image on its own thread (a job), its answer
 # a chunked pull as qwen's: the status goes out at once and the body when the image is made. The loop serves the other requests
 # meanwhile; the text generations wait (defer) until it is done. Its phases and steps are logged as they come, from the pull.
@@ -1938,6 +1951,7 @@ sub mm_image_pull {
         $done = 1;
         my $secs = Time::HiRes::time() - $MM{t0};
         %MM = ();
+        $MM_LAST = Time::HiRes::time();
         my ($png, $why);
         if ($st == 1) {
             $png = eval { $job->png };
@@ -1968,6 +1982,7 @@ sub mm_image_pull {
         return unless $MM{job} && $MM{job} == $job;
         $job->cancel;
         %MM = ();
+        $MM_LAST = Time::HiRes::time();
         $LOG->info('request', model => $model, event => 'image', msg => 'the client left: cancelled');
     });
 }
@@ -3302,6 +3317,7 @@ sub job_error {
 sub tick {
     job3d_reap() if defined $JOB3D_RUN;
     img_drive();  # (the image jobs: a poll, and the next one when the device is free)
+    mm_idle_release();  # (the MiniMax DiT stays open between images, and is released after a while without one)
     my $n = 0;
     for my $r (grep { $_->{m} } values %M) {
         my $m = $r->{m};
@@ -3564,6 +3580,12 @@ transcription, with the checkpoint's chat template and the prompt (the OCR promp
 holds the checkpoint's two safetensors files and F<tokenizer.json>. The answer is C<{object: "ocr", model, text}>. Loaded by its first
 request (about 7 GB of files, a unit of the memory policy); one transcription at a time (429 while one runs; 503 while an image or a 3D job
 holds the device). Greedy decoding; a picture with more than 8192 patches of 14 x 14 (about 4000 merged tokens) is refused.
+
+=item --minimax-fast
+
+The MiniMax DiT's linears in one launch, their output in BF16 through hipBLASLt: about twice as fast (a 1024 image took 140 s
+against 218 s, on 2026-12-02), the image a little different (PSNR about 27 dB against the default). Off by default: the default's
+numbers are the checked ones.
 
 =item --expander I<name>
 

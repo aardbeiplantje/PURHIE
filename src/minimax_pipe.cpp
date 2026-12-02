@@ -167,6 +167,7 @@ struct mm_pipe {
     std::string text, dit, pdd, vae;
     std::map<std::string, PromptEmbedding> cache;
     std::deque<std::string> cache_order;  // oldest first
+    mmdit_t* dit_h = nullptr;             // the DiT, open between images (mm_release, or a new prompt's encoder, closes it)
 };
 
 mm_pipe_t* mm_open(const char* text_gguf, const char* dit_gguf, const char* pdd_gguf, const char* vae_gguf) {
@@ -180,7 +181,20 @@ mm_pipe_t* mm_open(const char* text_gguf, const char* dit_gguf, const char* pdd_
     }
 }
 
-void mm_close(mm_pipe_t* pipe) { delete pipe; }
+static void release_dit(mm_pipe_t* p) {
+    if (!p->dit_h) return;
+    mmdit_close(p->dit_h);
+    p->dit_h = nullptr;
+}
+
+void mm_close(mm_pipe_t* pipe) {
+    if (pipe) release_dit(pipe);
+    delete pipe;
+}
+
+void mm_release(mm_pipe_t* pipe) {
+    if (pipe) release_dit(pipe);
+}
 
 const char* mm_last_error(void) { return g_error.c_str(); }
 
@@ -343,6 +357,7 @@ static int run_generate(mm_pipe_t* p, const char* prompt, int height, int width,
             T = hit->second.T;
             phase("text (cached)", tp);
         } else {
+            release_dit(p);  // the encoder and the DiT are not resident together (the memory)
             text = encode_prompt(p->text.c_str(), prompt, &T);
             phase("text encoder", tp);
             if (p->cache_order.size() >= kPromptCacheSize) {
@@ -356,12 +371,16 @@ static int run_generate(mm_pipe_t* p, const char* prompt, int height, int width,
         std::vector<float> noise, lat((size_t)24 * h * w);
         seeded_normal(seed, (size_t)24 * h * w, noise);
         {
-            mmdit_t* dit = mmdit_open(p->dit.c_str(), p->pdd.c_str());
-            phase("dit open", tp);
-            if (!dit) throw std::runtime_error(std::string("dit: ") + mmdit_last_error());
-            const int rc = mmdit_sample_stop(dit, text.data(), T, noise.data(), h, w, lat.data(), stop, ctx);
+            // the DiT stays open for the next image: opened here only when it is not (a prompt of the cache, the same DiT)
+            if (!p->dit_h) {
+                p->dit_h = mmdit_open(p->dit.c_str(), p->pdd.c_str());
+                phase("dit open", tp);
+            } else {
+                phase("dit kept open", tp);
+            }
+            if (!p->dit_h) throw std::runtime_error(std::string("dit: ") + mmdit_last_error());
+            const int rc = mmdit_sample_stop(p->dit_h, text.data(), T, noise.data(), h, w, lat.data(), stop, ctx);
             const std::string err = rc != 0 ? mmdit_last_error() : "";
-            mmdit_close(dit);
             phase("sampler", tp);
             if (rc == -2) return -2;  // stopped
             if (rc != 0) throw std::runtime_error("sampler: " + err);
@@ -371,7 +390,7 @@ static int run_generate(mm_pipe_t* p, const char* prompt, int height, int width,
         std::vector<float> planes((size_t)3 * canvas_h * canvas_w);
         {
             mmvae_t* vae = mmvae_open(p->vae.c_str());
-            phase("dit close", tp);
+            phase("vae open", tp);
             if (!vae) throw std::runtime_error(std::string("vae: ") + mmvae_last_error());
             const int rc = mmvae_decode(vae, lat.data(), h, w, planes.data());
             const std::string err = rc != 0 ? mmvae_last_error() : "";

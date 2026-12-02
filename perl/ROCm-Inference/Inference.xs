@@ -1745,6 +1745,13 @@ _mm_close(h)
     mm_close(INT2PTR(mm_pipe_t*, h));
 
 void
+_mm_release(h)
+    IV h
+  CODE:
+    /* the DiT is closed (its memory given back); the next image opens it again */
+    mm_release(INT2PTR(mm_pipe_t*, h));
+
+void
 _mm_set_log(cb)
     SV* cb
   CODE:

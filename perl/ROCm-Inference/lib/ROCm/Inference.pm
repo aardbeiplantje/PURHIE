@@ -817,6 +817,9 @@ sub new {
     return bless { h => $h, dir => $dir }, $class;
 }
 
+# release(): the DiT closed (its memory given back); the next image opens it again
+sub release { ROCm::Inference::_mm_release($_[0]{h}) }
+
 # start($prompt, size => 'WxH', seed => n): the image on its own thread, a job (poll, png, cancel, logs, error); the caller's loop
 # serves meanwhile (the image's phases and steps come as logs: $job->logs)
 sub start {
