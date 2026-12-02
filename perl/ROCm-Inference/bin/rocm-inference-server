@@ -336,7 +336,7 @@ audio_rescan() if $o{'models-dir'};  # (the models found at the start; the flags
 die "--minimax $o{minimax}: not a directory\n" if $o{minimax} && !-d $o{minimax};
 my $MINIMAX = $o{minimax} ? eval { ROCm::Inference::MiniMaxImage->new($o{minimax}) } : undef;
 die "--minimax $o{minimax}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{minimax} && !$MINIMAX;
-$ENV{MM_PIPE_DEBUG} = 1 if $MINIMAX && !defined $ENV{MM_PIPE_DEBUG};  # the engine's phases and DiT steps go to stderr, so to the log
+ROCm::Inference::_mm_set_log(sub { $LOG->info('model', model => 'minimax-h3-image', event => $_[0], msg => $_[1]) }) if $MINIMAX;  # its phases, prompt and steps, as they happen
 # the Z-Image-Turbo pipeline (--zimage DIR: the ComfyUI files of ROCm::Inference::ZImage); its name is "z-image-turbo".
 die "--zimage $o{zimage}: not a directory\n" if $o{zimage} && !-d $o{zimage};
 my $ZIMAGE = $o{zimage} ? eval { ROCm::Inference::ZImage->new($o{zimage}) } : undef;
@@ -347,12 +347,14 @@ my $FLUX2 = $o{flux2} ? eval { ROCm::Inference::Flux2->new($o{flux2}) } : undef;
 die "--flux2 $o{flux2}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{flux2} && !$FLUX2;
 # the image backends are announced at the start (their loads are otherwise silent): one line each
 for my $b ([ 'minimax-h3-image', $MINIMAX, $o{minimax} ], [ 'z-image-turbo', $ZIMAGE, $o{zimage} ], [ 'flux2-klein-4b', $FLUX2, $o{flux2} ]) {
-    $LOG->info('model', model => $b->[0], event => 'load', msg => "image model from $b->[2]") if $b->[1];
+    $LOG->info('model', model => $b->[0], event => 'load', msg => "loaded from $b->[2]") if $b->[1];
 }
 # the AudioLDM 2 pipeline (--audioldm2 DIR: the diffusers model directory of ROCm::Inference::AudioLDM2); its name is "audioldm2".
 die "--audioldm2 $o{audioldm2}: not a directory\n" if $o{audioldm2} && !-d $o{audioldm2};
 my $AUDIOLDM2 = $o{audioldm2} ? eval { ROCm::Inference::AudioLDM2->new($o{audioldm2}) } : undef;
 die "--audioldm2 $o{audioldm2}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{audioldm2} && !$AUDIOLDM2;
+$LOG->info('model', model => 'audioldm2', event => 'load', msg => "loaded from $o{audioldm2}") if $AUDIOLDM2;
+$LOG->info('model', model => 'trellis-2', event => 'available', msg => "from $o{trellis2}; loaded on its first request") if $o{trellis2};
 # TRELLIS.2 (--trellis2 DIR: the files of ROCm::Inference::Trellis2): an image to a textured 3D model (binary glTF); its name is
 # "trellis-2". A unit of the memory policy (its files, about 16 GB, are registered for the device when it is loaded): loaded by its
 # first request, unloaded when another model needs the room and no job runs. The files are checked at the start.
@@ -1872,18 +1874,18 @@ route::post '/v1/images/generations' => sub {
     # steps: Z-Image-Turbo's (9 by default, as the ComfyUI workflow; the sd-turbo file takes its own one step)
     my $steps = $p->{steps};
     error(400, 'steps: a whole number from 1 to 50') if defined $steps && !($steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50);
-    $LOG->info('request', event => 'image', msg => "$model: started, $size, seed $seed" . (defined $steps ? ", $steps steps" : ''));
+    $LOG->info('request', model => $model, event => 'image', msg => "started: $size, seed $seed" . (defined $steps ? ", $steps steps" : ''));
     my $png = eval { (defined $ZIMAGE && $backend == $ZIMAGE) || (defined $FLUX2 && $backend == $FLUX2) ? $backend->generate($prompt, size => $size, seed => $seed, steps => $steps)
                                          : $backend->generate($prompt, size => $size, seed => $seed) };
     if ($@) {
         my $why = $@ =~ s/ at \S+ line \d+\.?\n?\z//r;
-        $LOG->error(event => 'image', msg => sprintf('%s: failed after %.1f s: %s', $model, Time::HiRes::time() - $t0, $why));
+        $LOG->error(model => $model, event => 'image', msg => sprintf('failed after %.1f s: %s', Time::HiRes::time() - $t0, $why));
         error(400, $why);
     }
     my $secs = Time::HiRes::time() - $t0;
     my $canvas = '';
     if (defined $MINIMAX && $backend == $MINIMAX) { my ($cw, $ch) = ROCm::Inference::MiniMaxImage::canvas(split /x/, $size); $canvas = ", canvas ${cw}x$ch" }
-    $LOG->info('request', event => 'image', msg => sprintf('%s: %s%s, seed %d, %.1f s, %d bytes of PNG', $model, $size, $canvas, $seed, $secs, length $png));
+    $LOG->info('request', model => $model, event => 'image', msg => sprintf('done: %s%s, seed %d, %.1f s, %d bytes of PNG', $size, $canvas, $seed, $secs, length $png));
     return [200, ['Content-Type' => 'image/png'], $png] if $fmt eq 'png';
     require MIME::Base64;
     return { created => time, data => [{ b64_json => MIME::Base64::encode_base64($png, '') }] };

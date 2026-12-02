@@ -4,6 +4,7 @@
 // 50 blocks (AdaLN modulation per row from the (timestep, modality) table; fused QKV with RMS-normed heads and a 3-axis
 // rotary on 96 of the 128 channels; SwiGLU), the final layer's AdaLN, the step's PDD head, and the unpatchify.
 #include "minimax_dit.h"
+#include "minimax_pipe.h"  // (mm_note: the sampler's steps)
 
 #include "gguf_mmap.h"
 #include "kernel_loader.h"
@@ -662,7 +663,11 @@ int mmdit_sample(mmdit_t* m, const float* text, int T, const float* noise, int h
         const size_t n = (size_t)24 * h * w;
         std::vector<float> x(noise, noise + n), v(n);
         for (int s = 0; s < kSteps; ++s) {
-            if (std::getenv("MM_PIPE_DEBUG")) std::fprintf(stderr, "dit step %d of %d\n", s + 1, kSteps);
+            {
+                char b[32];
+                std::snprintf(b, sizeof b, "%d of %d", s + 1, kSteps);
+                mm_note("step", b);
+            }
             if (mmdit_velocity(m, text, T, x.data(), h, w, s, v.data()) != 0) return -1;
             // the velocity Euler step (MiniMaxH3Scheduler, velocity form): x += (sigma - sigma_next) * v
             const float dt = m->sigmas[(size_t)s] - m->sigmas[(size_t)s + 1];

@@ -24,6 +24,22 @@
 #include <string>
 #include <vector>
 
+static mm_log_fn g_log_fn = nullptr;
+static void* g_log_ctx = nullptr;
+
+void mm_set_log(mm_log_fn fn, void* ctx) {
+    g_log_fn = fn;
+    g_log_ctx = ctx;
+}
+
+void mm_note(const char* event, const char* msg) {
+    if (g_log_fn) {
+        g_log_fn(g_log_ctx, event, msg);
+        return;
+    }
+    if (std::getenv("MM_PIPE_DEBUG")) std::fprintf(stderr, "%s %s\n", event, msg);
+}
+
 namespace {
 
 std::string g_error;
@@ -33,9 +49,11 @@ static double phase_now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 static void phase(const char* name, double& t) {
-    if (!std::getenv("MM_PIPE_DEBUG")) return;
     const double now = phase_now();
-    std::fprintf(stderr, "phase %-16s %7.2f s\n", name, now - t);
+    while (*name == ' ') ++name;
+    char b[160];
+    std::snprintf(b, sizeof b, "%s %.2f s", name, now - t);
+    mm_note("phase", b);
     t = now;
 }
 
@@ -66,15 +84,17 @@ std::vector<float> encode_prompt(const char* gguf, const std::string& prompt, in
     std::vector<int> tokens(ids, ids + n);
     delete[] ids;
     if ((int)tokens.size() > kMaxPromptTokens) {  // the released API's limit: the text is truncated to its first tokens
-        std::fprintf(stderr, "minimax: the prompt has %d tokens; the first %d are used\n", (int)tokens.size(), kMaxPromptTokens);
+        char b[160];
+        std::snprintf(b, sizeof b, "truncated: %d tokens, the first %d are used", (int)tokens.size(), kMaxPromptTokens);
+        mm_note("prompt", b);
         tokens.resize(kMaxPromptTokens);
     }
     n = (int)tokens.size();
     phase("  te tokenize", tq);
-    if (std::getenv("MM_PIPE_DEBUG")) {
-        std::fprintf(stderr, "prompt tokens %d:", n);
-        for (int i = 0; i < n && i < 16; ++i) std::fprintf(stderr, " %d", tokens[i]);
-        std::fprintf(stderr, "\n");
+    {
+        char b[64];
+        std::snprintf(b, sizeof b, "%d tokens", n);
+        mm_note("prompt", b);
     }
     const int E = m->n_embd;
     if (E != 5120) throw std::runtime_error("text encoder: not the Qwen3-VL text width (5120)");

@@ -34,6 +34,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* the MiniMax pipeline's log (mm_note): the Perl sub that _mm_set_log gives, called in this thread while the pipeline runs */
+static SV* g_mm_log_cb = NULL;
+static void perl_mm_log(void* ctx, const char* event, const char* msg) {
+    dTHX;
+    dSP;
+    (void)ctx;
+    if (!g_mm_log_cb) return;
+    ENTER;
+    SAVETMPS;
+    PUSHMARK(SP);
+    XPUSHs(sv_2mortal(newSVpv(event, 0)));
+    XPUSHs(sv_2mortal(newSVpv(msg, 0)));
+    PUTBACK;
+    call_sv(g_mm_log_cb, G_DISCARD | G_EVAL);
+    FREETMPS;
+    LEAVE;
+}
+
 /* a speech handle: the talker and the codec of one voice-capable model pair */
 typedef struct {
     qwen3tts_model_t* m;
@@ -1725,6 +1743,18 @@ _mm_close(h)
     IV h
   CODE:
     mm_close(INT2PTR(mm_pipe_t*, h));
+
+void
+_mm_set_log(cb)
+    SV* cb
+  CODE:
+    /* the sub that gets the pipeline's events: (event, message); a non-reference clears it */
+    if (g_mm_log_cb) {
+        SvREFCNT_dec(g_mm_log_cb);
+        g_mm_log_cb = NULL;
+    }
+    if (SvROK(cb)) g_mm_log_cb = newSVsv(cb);
+    mm_set_log(g_mm_log_cb ? perl_mm_log : NULL, NULL);
 
 SV*
 _mm_generate_png(h, prompt, seed, width, height)

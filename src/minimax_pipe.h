@@ -15,6 +15,12 @@ mm_pipe_t* mm_open(const char* text_gguf, const char* dit_gguf, const char* pdd_
 void mm_close(mm_pipe_t* pipe);
 const char* mm_last_error(void);
 
+/* The pipeline's log: its phases ("phase"), the prompt ("prompt") and the sampler's steps ("step") go to the hook as they happen (msg:
+ * the text). With no hook they go to stderr under MM_PIPE_DEBUG. fn NULL clears the hook. */
+typedef void (*mm_log_fn)(void* ctx, const char* event, const char* msg);
+void mm_set_log(mm_log_fn fn, void* ctx);
+void mm_note(const char* event, const char* msg);
+
 /* rgb: height * width * 3 bytes. height and width: multiples of 32 (the latent grid is 16 px and the patch is 2 latent cells).
  * The seed draws the initial noise (not torch's sequence). Returns 0, or -1. */
 int mm_generate(mm_pipe_t* pipe, const char* prompt, int height, int width, unsigned long long seed, unsigned char* rgb);
