@@ -655,6 +655,11 @@ int mmdit_velocity(mmdit_t* m, const float* text, int T, const float* sample, in
 }
 
 int mmdit_sample(mmdit_t* m, const float* text, int T, const float* noise, int h, int w, float* out) {
+    return mmdit_sample_stop(m, text, T, noise, h, w, out, nullptr, nullptr);
+}
+
+int mmdit_sample_stop(mmdit_t* m, const float* text, int T, const float* noise, int h, int w, float* out,
+                      int (*stop)(void* ctx), void* ctx) {
     if (!m || !noise || !out) {
         g_error = "mmdit_sample: bad arguments";
         return -1;
@@ -667,6 +672,10 @@ int mmdit_sample(mmdit_t* m, const float* text, int T, const float* noise, int h
                 char b[32];
                 std::snprintf(b, sizeof b, "%d of %d", s + 1, kSteps);
                 mm_note("step", b);
+            }
+            if (stop && stop(ctx)) {
+                g_error = "cancelled";
+                return -2;
             }
             if (mmdit_velocity(m, text, T, x.data(), h, w, s, v.data()) != 0) return -1;
             // the velocity Euler step (MiniMaxH3Scheduler, velocity form): x += (sigma - sigma_next) * v

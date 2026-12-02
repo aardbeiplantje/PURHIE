@@ -817,6 +817,36 @@ sub new {
     return bless { h => $h, dir => $dir }, $class;
 }
 
+# start($prompt, size => 'WxH', seed => n): the image on its own thread, a job (poll, png, cancel, logs, error); the caller's loop
+# serves meanwhile (the image's phases and steps come as logs: $job->logs)
+sub start {
+    my ($img, $prompt, %o) = @_;
+    my ($w, $h) = split /x/, $o{size} // '1024x1024';
+    my $g = ROCm::Inference::_mm_gen_start($img->{h}, $prompt, $h, $w, $o{seed} // 0);
+    return bless { g => $g, w => $w, h => $h }, 'ROCm::Inference::MiniMaxJob';
+}
+
+package ROCm::Inference::MiniMaxJob;
+
+sub poll   { ROCm::Inference::_mm_gen_poll($_[0]{g}) }    # 0 running, 1 done, -1 failed, -2 cancelled
+sub png    { my ($j) = @_; ROCm::Inference::_mm_gen_png($j->{g}, $j->{w}, $j->{h}) }
+sub cancel { ROCm::Inference::_mm_gen_cancel($_[0]{g}) }
+sub error  { ROCm::Inference::_mm_gen_error($_[0]{g}) }
+sub logs {  # the lines written since the last call: ([event, message], ...)
+    my ($j) = @_;
+    my @l = ROCm::Inference::_mm_gen_logs($j->{g});
+    my @p;
+    push @p, [ splice(@l, 0, 2) ] while @l;
+    return @p;
+}
+sub DESTROY {  # the job is cancelled and joined when it is dropped (a client left, or the server stops)
+    my ($j) = @_;
+    ROCm::Inference::_mm_gen_free($j->{g}) if $j->{g};
+    $j->{g} = 0;
+}
+
+package ROCm::Inference::MiniMaxImage;
+
 # The canvas the released pipeline generates a request on (get_image_canvas_size): scaled up to 2048 x 2048 pixels at the
 # same aspect ratio, each side rounded to a multiple of 32 (the engine's canvas_size; the result is resized back).
 sub canvas {

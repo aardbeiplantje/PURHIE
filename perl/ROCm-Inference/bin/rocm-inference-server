@@ -76,6 +76,7 @@ die "--voices: no directory $o{voices}\n" if $o{voices} && !-d $o{voices};
 die "--sd: no file $o{sd}\n" if $o{sd} && !-f $o{sd};
 my (%AUX, %AUX_FLAG);  # kind (whisper, tts, sd) -> its record; the kinds given by flags
 my %QI21;  # the image of qwen-image-2.1 being made (see qi21_request)
+my %MM;    # the minimax-h3-image being made (see mm_image_pull): its job and its start; the text generations wait while it is set
 my %OCR;   # the transcription being made (see ocr_request)
 # The kinds of the models in GET /v1/models and the endpoints each one is served at (the client routes by these)
 my %ENDPOINTS = (chat => ["/v1/chat/completions", "/v1/completions"], embedding => ["/v1/embeddings"],
@@ -1891,6 +1892,7 @@ route::post '/v1/images/generations' => sub {
     my $steps = $p->{steps};
     error(400, 'steps: a whole number from 1 to 50') if defined $steps && !($steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50);
     $LOG->info('request', model => $model, event => 'image', msg => "started: $size, seed $seed" . (defined $steps ? ", $steps steps" : ''));
+    return mm_image_pull($model, $backend, $prompt, $size, $seed, $fmt, $revised) if defined $MINIMAX && $backend == $MINIMAX;
     my $png = eval { (defined $ZIMAGE && $backend == $ZIMAGE) || (defined $FLUX2 && $backend == $FLUX2) ? $backend->generate($prompt, size => $size, seed => $seed, steps => $steps)
                                          : $backend->generate($prompt, size => $size, seed => $seed) };
     if ($@) {
@@ -1908,6 +1910,61 @@ route::post '/v1/images/generations' => sub {
     $item{revised_prompt} = $revised if defined $revised;  # (the expanded prompt, when the expansion ran)
     return { created => time, data => [\%item] };
 };
+
+# mm_image_pull($model, $backend, $prompt, $size, $seed, $fmt, $revised): a minimax-h3-image on its own thread (a job), its answer
+# a chunked pull as qwen's: the status goes out at once and the body when the image is made. The loop serves the other requests
+# meanwhile; the text generations wait (defer) until it is done. Its phases and steps are logged as they come, from the pull.
+sub mm_image_pull {
+    my ($model, $backend, $prompt, $size, $seed, $fmt, $revised) = @_;
+    error(429, 'an image of minimax-h3-image is being made: try again when it is done', 'rate_limit_error') if $MM{job};
+    error(429, 'the device is busy with an image of qwen-image-2.1: try again when it is done', 'rate_limit_error') if $QI21{running};
+    my $job = eval { $backend->start($prompt, size => $size, seed => $seed) };
+    error(500, 'minimax-h3-image: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error') unless $job;
+    my ($w, $h) = split /x/, $size;
+    %MM = (job => $job, t0 => Time::HiRes::time());
+    my ($done, $answer);
+    return pull(200, ['Content-Type' => $fmt eq 'png' ? 'image/png' : 'application/json'], sub {
+        for my $l ($job->logs) { $LOG->info('model', model => $model, event => $l->[0], msg => $l->[1]) }
+        return body_send($answer) if $answer;
+        return undef if $done;
+        my $st = $job->poll;
+        return '' if $st == 0;
+        $done = 1;
+        my $secs = Time::HiRes::time() - $MM{t0};
+        %MM = ();
+        my ($png, $why);
+        if ($st == 1) {
+            $png = eval { $job->png };
+            $why = ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) if $@;
+        } else {
+            $why = $st == -2 ? 'cancelled' : $job->error;
+        }
+        if (!defined $png) {
+            $why = 'no image' unless defined $why && length $why;
+            $why =~ s/\s+\z//;
+            $LOG->error(model => $model, event => 'image', msg => sprintf('failed after %.1f s: %s', $secs, $why));
+            $answer = { body => $J->encode({ error => { message => $why, type => 'server_error' } }), off => 0 };
+            return body_send($answer);
+        }
+        my ($cw, $ch) = ROCm::Inference::MiniMaxImage::canvas($w, $h);
+        $LOG->info('request', model => $model, event => 'image', msg => sprintf('done: %s, canvas %dx%d, seed %d, %.1f s, %d bytes of PNG',
+                   $size, $cw, $ch, $seed, $secs, length $png));
+        if ($fmt eq 'png') {
+            $answer = { body => $png, off => 0 };
+            return body_send($answer);
+        }
+        require MIME::Base64;
+        my %item = (b64_json => MIME::Base64::encode_base64($png, ''));
+        $item{revised_prompt} = $revised if defined $revised;  # (the expanded prompt, when the expansion ran)
+        $answer = { body => $J->encode({ created => time, data => [\%item] }), off => 0 };
+        return body_send($answer);
+    }, chunked => 1, on_close => sub {  # the client left: nobody wants the image, so it is cancelled
+        return unless $MM{job} && $MM{job} == $job;
+        $job->cancel;
+        %MM = ();
+        $LOG->info('request', model => $model, event => 'image', msg => 'the client left: cancelled');
+    });
+}
 
 # expand_prompt($model, $prompt): the prompt as the release expands it (--expander NAME): the chat model answers one caption and
 # one aspect ratio, with its thinking capped at --expander-thinking tokens. Returns { caption, ratio }, or undef when the model
@@ -2716,6 +2773,7 @@ route::post '/v1/chat/completions' => sub {
     my ($req) = @_;
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
+    return Web::Route::defer() if $MM{job};  # a minimax-h3-image is being made: the request waits until it is done
     my $r = pick($p, 'chat');
     my ($m, $name) = @$r{qw(m id)};
     my $q = request_ctx($req, $r);
@@ -2920,6 +2978,7 @@ route::post '/v1/completions' => sub {
     my ($req) = @_;
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
+    return Web::Route::defer() if $MM{job};  # a minimax-h3-image is being made: the request waits until it is done
     my $r = pick($p, 'chat');
     my ($m, $name) = @$r{qw(m id)};
     error(400, "'prompt' is the text the model continues (or an array of them, or token ids)") unless defined $p->{prompt};

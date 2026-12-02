@@ -16,13 +16,35 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <deque>
+#include <mutex>
+#include <thread>
 #include <map>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+static int run_generate(mm_pipe_t* p, const char* prompt, int height, int width, unsigned long long seed, unsigned char* rgb,
+                        int (*stop)(void* ctx), void* ctx);
+
+// a job of mm_gen_start: the image on its own thread, its cancel flag, and the log lines its thread writes (mm_note)
+struct mm_gen {
+    mm_pipe_t* pipe = nullptr;
+    std::string prompt;
+    int height = 0, width = 0;
+    unsigned long long seed = 0;
+    std::vector<unsigned char> rgb;
+    std::thread th;
+    std::atomic<int> state{0};  // 0 running, 1 done, -1 failed, -2 cancelled
+    std::atomic<bool> cancel{false};
+    std::string error;
+    std::mutex mu;
+    std::deque<std::pair<std::string, std::string>> logs;
+};
+static thread_local mm_gen* t_gen = nullptr;
 
 static mm_log_fn g_log_fn = nullptr;
 static void* g_log_ctx = nullptr;
@@ -33,6 +55,11 @@ void mm_set_log(mm_log_fn fn, void* ctx) {
 }
 
 void mm_note(const char* event, const char* msg) {
+    if (t_gen) {  // a job's thread: its lines are kept for the loop (mm_gen_next_log)
+        std::lock_guard<std::mutex> lk(t_gen->mu);
+        t_gen->logs.emplace_back(event, msg);
+        return;
+    }
     if (g_log_fn) {
         g_log_fn(g_log_ctx, event, msg);
         return;
@@ -157,6 +184,70 @@ void mm_close(mm_pipe_t* pipe) { delete pipe; }
 
 const char* mm_last_error(void) { return g_error.c_str(); }
 
+// ---- the jobs: the image on its own thread (mm_gen_start); the thread's log lines wait for mm_gen_next_log
+static int gen_stop(void* ctx) { return static_cast<mm_gen*>(ctx)->cancel.load() ? 1 : 0; }
+
+static void gen_main(mm_gen* g) {
+    t_gen = g;
+    const int rc = run_generate(g->pipe, g->prompt.c_str(), g->height, g->width, g->seed, g->rgb.data(), gen_stop, g);
+    if (rc == 0) {
+        g->state = 1;
+    } else if (rc == -2) {
+        g->state = -2;
+    } else {
+        g->error = g_error;
+        g->state = -1;
+    }
+    t_gen = nullptr;
+}
+
+mm_gen_t* mm_gen_start(mm_pipe_t* pipe, const char* prompt, int height, int width, unsigned long long seed) {
+    if (!pipe || !prompt || height <= 0 || width <= 0 || height % 32 || width % 32) {
+        g_error = "mm_gen_start: bad arguments (height and width: multiples of 32)";
+        return nullptr;
+    }
+    mm_gen* g = new mm_gen;
+    g->pipe = pipe;
+    g->prompt = prompt;
+    g->height = height;
+    g->width = width;
+    g->seed = seed;
+    g->rgb.resize((size_t)3 * height * width);
+    g->th = std::thread(gen_main, g);
+    return g;
+}
+
+int mm_gen_poll(mm_gen_t* g) { return g->state.load(); }
+
+int mm_gen_take(mm_gen_t* g, unsigned char* rgb) {
+    if (g->state.load() != 1) {
+        g_error = "mm_gen_take: the image is not done";
+        return -1;
+    }
+    std::memcpy(rgb, g->rgb.data(), g->rgb.size());
+    return 0;
+}
+
+void mm_gen_cancel(mm_gen_t* g) { g->cancel = true; }
+
+const char* mm_gen_error(mm_gen_t* g) { return g->error.c_str(); }
+
+int mm_gen_next_log(mm_gen_t* g, char* event, size_t ecap, char* msg, size_t mcap) {
+    std::lock_guard<std::mutex> lk(g->mu);
+    if (g->logs.empty()) return 0;
+    std::snprintf(event, ecap, "%s", g->logs.front().first.c_str());
+    std::snprintf(msg, mcap, "%s", g->logs.front().second.c_str());
+    g->logs.pop_front();
+    return 1;
+}
+
+void mm_gen_free(mm_gen_t* g) {
+    if (!g) return;
+    g->cancel = true;
+    if (g->th.joinable()) g->th.join();
+    delete g;
+}
+
 // The canvas the released pipeline generates on (get_image_canvas_size): a request below 2048 x 2048 pixels is generated on a
 // canvas scaled up to that area at the same aspect ratio, each side rounded to a multiple of 32; the result is then resized back (Lanczos, below).
 void canvas_size(int height, int width, int* ch, int* cw) {
@@ -228,6 +319,12 @@ void resize_lanczos(const unsigned char* src, int sh, int sw, unsigned char* dst
 }
 
 int mm_generate(mm_pipe_t* p, const char* prompt, int height, int width, unsigned long long seed, unsigned char* rgb) {
+    return run_generate(p, prompt, height, width, seed, rgb, nullptr, nullptr);
+}
+
+// the body of mm_generate and of a job: stop(ctx) is asked before each step and before the decoder (nonzero: stopped, -2)
+static int run_generate(mm_pipe_t* p, const char* prompt, int height, int width, unsigned long long seed, unsigned char* rgb,
+                        int (*stop)(void* ctx), void* ctx) {
     if (!p || !prompt || !rgb || height <= 0 || width <= 0 || height % 32 || width % 32) {
         g_error = "mm_generate: bad arguments (height and width: multiples of 32)";
         return -1;
@@ -262,12 +359,14 @@ int mm_generate(mm_pipe_t* p, const char* prompt, int height, int width, unsigne
             mmdit_t* dit = mmdit_open(p->dit.c_str(), p->pdd.c_str());
             phase("dit open", tp);
             if (!dit) throw std::runtime_error(std::string("dit: ") + mmdit_last_error());
-            const int rc = mmdit_sample(dit, text.data(), T, noise.data(), h, w, lat.data());
+            const int rc = mmdit_sample_stop(dit, text.data(), T, noise.data(), h, w, lat.data(), stop, ctx);
             const std::string err = rc != 0 ? mmdit_last_error() : "";
             mmdit_close(dit);
             phase("sampler", tp);
+            if (rc == -2) return -2;  // stopped
             if (rc != 0) throw std::runtime_error("sampler: " + err);
         }
+        if (stop && stop(ctx)) return -2;
         // 3. the VAE decoder (the latents' normalization is applied inside), then the pixels
         std::vector<float> planes((size_t)3 * canvas_h * canvas_w);
         {

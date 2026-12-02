@@ -28,6 +28,10 @@ int mmdit_velocity(mmdit_t* model, const float* text, int T, const float* sample
  * latents (the VAE's input, before its normalization). Returns 0, or -1. */
 int mmdit_sample(mmdit_t* model, const float* text, int T, const float* noise, int h, int w, float* out);
 
+/* as mmdit_sample, but stop(ctx) is asked before each step: nonzero stops it (returns -2, "cancelled") */
+int mmdit_sample_stop(mmdit_t* model, const float* text, int T, const float* noise, int h, int w, float* out,
+                      int (*stop)(void* ctx), void* ctx);
+
 #ifdef __cplusplus
 }
 #endif

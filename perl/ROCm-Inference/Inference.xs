@@ -1756,6 +1756,84 @@ _mm_set_log(cb)
     if (SvROK(cb)) g_mm_log_cb = newSVsv(cb);
     mm_set_log(g_mm_log_cb ? perl_mm_log : NULL, NULL);
 
+IV
+_mm_gen_start(h, prompt, height, width, seed)
+    IV h
+    SV* prompt
+    int height
+    int width
+    UV seed
+  CODE:
+    /* an image on its own thread: the loop polls it (_mm_gen_poll), takes its PNG when it is done (_mm_gen_png) */
+    mm_gen_t* g = mm_gen_start(INT2PTR(mm_pipe_t*, h), SvPV_nolen(prompt), height, width, (unsigned long long)seed);
+    if (!g) croak("ROCm::Inference: mm_gen_start: %s", mm_last_error());
+    RETVAL = PTR2IV(g);
+  OUTPUT:
+    RETVAL
+
+IV
+_mm_gen_poll(g)
+    IV g
+  CODE:
+    RETVAL = mm_gen_poll(INT2PTR(mm_gen_t*, g));
+  OUTPUT:
+    RETVAL
+
+SV*
+_mm_gen_png(g, width, height)
+    IV g
+    int width
+    int height
+  CODE:
+    unsigned char* rgb = (unsigned char*)malloc((size_t)3 * width * height);
+    uint8_t* png = NULL;
+    size_t n = 0;
+    if (!rgb) croak("ROCm::Inference: out of memory");
+    if (mm_gen_take(INT2PTR(mm_gen_t*, g), rgb) != 0) {
+        free(rgb);
+        croak("ROCm::Inference: mm_gen_take: %s", mm_gen_error(INT2PTR(mm_gen_t*, g)));
+    }
+    if (sd_encode_png(rgb, width, height, &png, &n) != 0) {
+        free(rgb);
+        croak("ROCm::Inference: sd_encode_png: %s", sd_last_error());
+    }
+    free(rgb);
+    RETVAL = newSVpvn((const char*)png, (STRLEN)n);
+    sd_free_png(png);
+  OUTPUT:
+    RETVAL
+
+void
+_mm_gen_cancel(g)
+    IV g
+  CODE:
+    mm_gen_cancel(INT2PTR(mm_gen_t*, g));
+
+SV*
+_mm_gen_error(g)
+    IV g
+  CODE:
+    RETVAL = newSVpv(mm_gen_error(INT2PTR(mm_gen_t*, g)), 0);
+  OUTPUT:
+    RETVAL
+
+void
+_mm_gen_logs(g)
+    IV g
+  PPCODE:
+    /* the lines the job's thread wrote since the last call: event, message, event, message ... */
+    char ev[64], msg[1024];
+    while (mm_gen_next_log(INT2PTR(mm_gen_t*, g), ev, sizeof ev, msg, sizeof msg)) {
+        XPUSHs(sv_2mortal(newSVpv(ev, 0)));
+        XPUSHs(sv_2mortal(newSVpv(msg, 0)));
+    }
+
+void
+_mm_gen_free(g)
+    IV g
+  CODE:
+    mm_gen_free(INT2PTR(mm_gen_t*, g));
+
 SV*
 _mm_generate_png(h, prompt, seed, width, height)
     IV h

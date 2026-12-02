@@ -14,7 +14,7 @@ use JSON::PP ();
 our $VERSION = '0.01';
 
 our @EXPORT    = qw(json text stream pull sse run);
-our @EXPORT_OK = qw(dispatch pump);
+our @EXPORT_OK = qw(dispatch pump defer);
 
 # The route table: [method or undef for any, pattern, regex, [param names], handler, light (1 or 0)]
 my @ROUTES;
@@ -135,10 +135,15 @@ sub sse {
 sub _response {
     my ($r) = @_;
     return [ 204, [], '' ] unless defined $r;
+    return $r if ref $r eq 'Web::Route::Defer';
     return $r if ref $r eq 'ARRAY' && @$r == 3 && $r->[0] =~ /^\d{3}\z/ && ref $r->[1] eq 'ARRAY';
     return json($r) if ref $r eq 'HASH' || ref $r eq 'ARRAY';
     return text("$r");
 }
+
+# defer(): a route's answer when it cannot answer yet (a device busy with a job): the request waits, in order, and run calls
+# its route again, one a round, while the loop serves the rest
+sub defer { return bless {}, 'Web::Route::Defer' }
 
 # dispatch(\%req): the response to a parsed request (also for tests without a socket)
 sub dispatch {
@@ -348,6 +353,10 @@ sub run {
             $req->{client_gone} = sub { _peer_closed($c) };
         }
         my $res = $req ? dispatch($req) : $status ? json({ error => $msg }, $status) : undef;
+        if (ref $res eq 'Web::Route::Defer') {  # not yet: held again, in order (the connection stays open)
+            push @held, [ $c, $req, $t0 ];
+            return 1;
+        }
         if ($res && ref $res->[2] eq 'Web::Route::Pull') {
             if (_respond($c, $req, $res) && $req->{method} ne 'HEAD') {
                 $c->blocking(0);
@@ -382,8 +391,7 @@ sub run {
         # a held request goes first, one a round (the open responses go on between them); it does not wait on the sockets
         if (@held) {
             my ($c, $req, $t0) = @{ shift @held };
-            $serve->($c, $req, undef, undef, $t0);
-            $busy = 1;
+            $busy = 1 unless $serve->($c, $req, undef, undef, $t0);  # (a deferred one waits: no busy round for it)
         }
         # new connections: wait for one while nothing is open (at most tick_every seconds when there is a tick), else
         # only take what is waiting
@@ -606,6 +614,11 @@ now, and any other is held: C<run> dispatches it after the handler returns, in o
 it took a connection, 0 otherwise, and does nothing outside C<run>. A pass runs at most every 20 ms, so a handler
 may call it for every token. No pull is driven and no C<tick> runs meanwhile (their work is not the handler's to
 interleave).
+
+=item defer()
+
+A route's answer when it cannot answer yet (a device busy with a job, say): the request waits, in order, and C<run> calls its
+route again, one a round, while the loop serves the other requests. Returns an object only C<run> understands.
 
 =item dispatch(\%req)
 
