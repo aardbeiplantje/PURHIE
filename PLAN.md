@@ -391,9 +391,15 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     --bf16-linear-inputs` (`/data/flux2-klein9b-ref/text-a`): RMS relative 4.7e-5, 8.4e-5, 2.8e-4 after layers 9, 18, 27; the
     4B regression is unchanged. Done: the 9B DiT at full depth (8 double, 24 single; NVFP4 linears, no guidance):
     `tests/flux2_dit_verify /data/flux2-klein9b-ref/dit-full` against `tools/flux2_bfl_transformer_oracle.py --variant klein9b
-    --bf16-linear-inputs`; every tap RMS relative at most 2.4e-3, 1.1 s on the device. Not on the engine yet: the server entry,
-    the tokenizer folder of klein 9B (the oracle used Qwen3-8B's own tokenizer; the 9B repo's copy is not local), and the BF16
-    file (`/models/FLUX.2-klein-9b`, still downloading) on the BF16 path of `lin()`.
+    --bf16-linear-inputs`; every tap RMS relative at most 2.4e-3, 1.1 s on the device. The BF16 file (`/models/FLUX.2-klein-9b`,
+    18.16 GB, complete) at full depth: the taps to the last double block pass (at most 4e-3), the last single block is 3.1e-2
+    and the output 2.1e-2 against the float64 reference (`--float64`). The engine's `linear_bf16` at these shapes (K up to
+    16384) matches a float64 product of the same BF16 values to RMS 3e-5 (`tests/flux2_bf16_linear_verify`). The bar is below
+    this model's rounding floor: the float32 oracle is 3.5e-2 from the float64 one at the last single block, and rounding the
+    linears' inputs to BF16 alone moves the float64 output 4.2e-2 (6.4e-2 at the last single block). Open: the engine's image
+    attention at the first double block is 6.3e-4 from float64 (the float32 oracle 4.6e-5); a stage bar for the BF16 file has
+    to be the measured floor, not 1e-2. Not on the engine yet: the server entry, and the tokenizer folder of klein 9B (the
+    oracle used Qwen3-8B's own tokenizer; the 9B repo's copy is not local).
 19. **CAD and PCB design (investigated 2026-11-26, not started; the user's question after the whistle case).** A working
     object (a whistle: a windway, a chamber, an edge) is CAD, not a generated mesh. The field's 2026 answer: a model writes
     CAD code (CadQuery or build123d Python, OpenSCAD) that a CAD kernel (OpenCascade) runs into an exact, editable B-rep, then

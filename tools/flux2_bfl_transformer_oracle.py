@@ -19,7 +19,7 @@ Quantised weights are dequantised to float32: FP8 as fp8 * weight_scale, NVFP4 b
 the blocks run are read. --bf16-linear-inputs rounds the input of each linear stored as BF16 to BF16 (the engine's BF16 products take
 BF16 activations); the quantised layers keep float32 inputs, as the engine's FP8 and NVFP4 products do.
 Usage: flux2_bfl_transformer_oracle.py OUT [--variant dev|klein9b] [--double N] [--single N] [--h 8] [--w 8] [--t 0.7]
-                                       [--guidance 4.0] [--seed 0] [--weights FILE] [--bf16-linear-inputs]
+                                       [--guidance 4.0] [--seed 0] [--weights FILE] [--bf16-linear-inputs] [--float64]
 """
 import argparse
 import os
@@ -62,8 +62,8 @@ def needed_keys(double, single, guidance):
     return keys
 
 
-def load_bfl(path, keys):
-    """The named tensors as float32, and the set of the keys stored quantised (FP8 or NVFP4)."""
+def load_bfl(path, keys, dtype=torch.float32):
+    """The named tensors as dtype, and the set of the keys stored quantised (FP8 or NVFP4)."""
     out, quantised = {}, set()
     with safe_open(path, framework="pt") as f:
         present = set(f.keys())
@@ -78,7 +78,7 @@ def load_bfl(path, keys):
             elif t.dtype == torch.uint8:  # NVFP4: packed E2M1 codes, E4M3 block scales, an F32 per-tensor scale
                 t = dequantize_nvfp4(t, f.get_tensor(base + ".weight_scale"), f.get_tensor(base + ".weight_scale_2"))
                 quantised.add(k)
-            out[k] = t.to(torch.float32)
+            out[k] = t.to(dtype)
     return out, quantised
 
 
@@ -103,8 +103,11 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--weights", default=None)
     ap.add_argument("--bf16-linear-inputs", action="store_true")
+    ap.add_argument("--float64", action="store_true",
+                    help="the whole check in float64: the conditioning floor (the same weights and inputs, twice the precision)")
     a = ap.parse_args()
     v = VARIANTS[a.variant]
+    dtype = torch.float64 if a.float64 else torch.float32
     double = a.double if a.double is not None else v["double"]
     single = a.single if a.single is not None else v["single"]
     weights = a.weights or v["weights"]
@@ -122,7 +125,7 @@ def main():
     model.eval()
 
     keys = needed_keys(double, single, v["guidance"])
-    bfl, quantised = load_bfl(weights, keys)
+    bfl, quantised = load_bfl(weights, keys, dtype)
     shapes = {k: tuple(bfl[k].shape) for k in keys}
     diffusers_sd = convert_flux2_transformer_checkpoint_to_diffusers(bfl)
     del bfl
@@ -135,7 +138,7 @@ def main():
 
     if a.bf16_linear_inputs:
         def round_input(module, inputs):
-            return (inputs[0].to(torch.bfloat16).to(torch.float32),) + tuple(inputs[1:])
+            return (inputs[0].to(torch.bfloat16).to(dtype),) + tuple(inputs[1:])
 
         stored_bf16 = bf16_modules(shapes, quantised)
         for name, mod in model.named_modules():
@@ -145,16 +148,16 @@ def main():
     h, w = a.h, a.w
     N = h * w
     g = torch.Generator().manual_seed(a.seed)
-    packed = torch.randn(1, 128, h, w, generator=g)
+    packed = torch.randn(1, 128, h, w, generator=g).to(dtype)
     tokens = packed.permute(0, 2, 3, 1).reshape(1, N, 128)  # token (i, j) = packed[:, i, j]
-    text = torch.randn(1, TXT_T, v["ctx"], generator=g) * 0.1
+    text = (torch.randn(1, TXT_T, v["ctx"], generator=g) * 0.1).to(dtype)
     # the pipeline's position ids: image (0, i, j, 0), text (0, 0, 0, l)
-    img_ids = torch.zeros(1, N, 4)
+    img_ids = torch.zeros(1, N, 4, dtype=dtype)
     ii, jj = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
-    img_ids[0, :, 1] = ii.reshape(-1).float()
-    img_ids[0, :, 2] = jj.reshape(-1).float()
-    txt_ids = torch.zeros(1, TXT_T, 4)
-    txt_ids[0, :, 3] = torch.arange(TXT_T).float()
+    img_ids[0, :, 1] = ii.reshape(-1).to(dtype)
+    img_ids[0, :, 2] = jj.reshape(-1).to(dtype)
+    txt_ids = torch.zeros(1, TXT_T, 4, dtype=dtype)
+    txt_ids[0, :, 3] = torch.arange(TXT_T).to(dtype)
 
     taps = {}
 
@@ -182,10 +185,10 @@ def main():
         out = model(
             hidden_states=tokens,
             encoder_hidden_states=text,
-            timestep=torch.tensor([a.t], dtype=torch.float32),
+            timestep=torch.tensor([a.t], dtype=dtype),
             img_ids=img_ids,
             txt_ids=txt_ids,
-            guidance=torch.tensor([a.guidance], dtype=torch.float32) if v["guidance"] else None,
+            guidance=torch.tensor([a.guidance], dtype=dtype) if v["guidance"] else None,
             return_dict=False,
         )[0]
     write(a.out, "packed.f32", packed[0].numpy())
@@ -209,7 +212,7 @@ def main():
         if v["guidance"]:
             f.write(f"guidance {a.guidance}\n")
         f.write(f"seed {a.seed}\ndouble {double}\nsingle {single}\nbf16_linear_inputs {int(a.bf16_linear_inputs)}\n")
-        f.write(f"variant {a.variant}\nweights {weights}\ndim {dim}\n")
+        f.write(f"variant {a.variant}\nweights {weights}\ndim {dim}\nprecision {'float64' if a.float64 else 'float32'}\n")
     print(f"{a.variant}: tokens {N} image + {TXT_T} text, {double} double and {single} single blocks, out {tuple(out.shape)}, "
           f"written to {a.out}")
 
