@@ -22,8 +22,9 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
    JSON booleans in native calls) and `c6510a3` (the tool text, t/142's checks). This host has no curl binding for the suite. The
    real-model check of the tool text is done by the user (2026-12-03). Item 18's aicli tests are part of this.
 3. **FLUX.2 klein 4B and 9B (item 18):** the 4B's open part is the aicli tests in item 2. The 9B NVFP4's decode was wrong in the
-   oracle and the engine (high-first codes, blocked scales: fixed and committed); open: the server's NVFP4 image with the text encoder (blocked earlier
-   by the container's pinned-memory budget: a restart may clear it), and the image build (`.build-trigger` on request only).
+   oracle and the engine (high-first codes, blocked scales: fixed and committed). The server finds the three klein models in
+   `--models-dir` and loads each on its first request (measured: the 4B and the NVFP4 9B). Open: the BF16 9B on the server, all
+   three wanted at once against the memory budget, and whether run.sh's FLUX.2 flags can go.
 4. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
 5. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
    Both carried from 2026-11-30; not touched since.
@@ -401,10 +402,15 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     this model's rounding floor: the float32 oracle is 3.5e-2 from the float64 one at the last single block, and rounding the
     linears' inputs to BF16 alone moves the float64 output 4.2e-2 (6.4e-2 at the last single block). Open: the engine's image
     attention at the first double block is 6.3e-4 from float64 (the float32 oracle 4.6e-5); a stage bar for the BF16 file has
-    to be the measured floor, not 1e-2. The server: `flux2-klein-9b-nvfp4` and `flux2-klein-9b` are two names in one process
-    (`--flux2-9b-nvfp4 FILE`, `--flux2-9b FILE`, `--flux2-9b-text DIR` (Qwen3-8B, shared), `--flux2-vae FILE`; the BF16 one
-    windowed). run.sh gives them their flags when `FLUX.2-klein-9b-nvfp4/`, `FLUX.2-klein-9b/`, `Qwen3-8B/` are in MODELS_DIR and the
-    ComfyUI VAE is there; the 4B and the 9B pair open with Z-Image and MiniMax in one process (measured 2026-12-03, about 58 GB of
+    to be the measured floor, not 1e-2. The server (2026-12-03): the three klein models are aux records found in `--models-dir`
+    (`flux2-klein-4b/`, `FLUX.2-klein-9b-nvfp4/`, `FLUX.2-klein-9b/`; the 9B pair also needs `Qwen3-8B/` and the ComfyUI VAE under
+    `--zimage`). Each is listed as usable, loaded by its first request, and unloaded (LRU, `make_room`) when another model needs the
+    room; the scan runs at each listing and image request, so a model that appears is served without a restart. The flags
+    (`--flux2 DIR`, `--flux2-9b-nvfp4 FILE`, `--flux2-9b FILE`, `--flux2-9b-text DIR`, `--flux2-vae FILE`) give the same models at
+    other paths. Measured with `perl` (512 px, seed 0, `--models-dir /models`): the 4B and the NVFP4 9B each load on their first
+    request, the images are right (the 4B's sign reads "HELCO", the NVFP4's "HELLO"), and with `--models-max 1` the 9B's load unloads
+    the 4B. Not measured: the BF16 9B on the server, and the budget when all three are wanted at once. The older text (the
+    flags at start, run.sh) is replaced: run.sh still passes the flags, which are now redundant. The 4B and the 9B pair open with Z-Image and MiniMax in one process (measured 2026-12-03, about 58 GB of
     files; the 9B images are byte-identical to the one-model runs). Both open together and generate (`perl` smoke, 512 px, seed 0): the
     BF16 image is right (a red minifigure with a sign reading "HELLLO"); the NVFP4 image was a dark texture. The cause was the
     NVFP4 decode, in the oracle and the engine alike (so the stage checks passed): the checkpoint stores each code pair high nibble

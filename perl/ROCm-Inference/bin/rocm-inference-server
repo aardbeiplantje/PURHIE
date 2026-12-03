@@ -11,6 +11,7 @@ use File::Basename qw(basename);
 use B ();
 use Encode ();
 use JSON::PP ();
+use Scalar::Util ();
 use MIME::Base64 qw(encode_base64 decode_base64);
 use Pod::Usage qw(pod2usage);
 use Time::HiRes ();
@@ -83,7 +84,8 @@ my %OCR;   # the transcription being made (see ocr_request)
 my %ENDPOINTS = (chat => ["/v1/chat/completions", "/v1/completions"], embedding => ["/v1/embeddings"],
                  transcription => ["/v1/audio/transcriptions"], speech => ["/v1/audio/speech", "/v1/audio/voices"],
                  image => ["/v1/images/generations"], audio => ["/v1/audio/generations"], '3d' => ["/v1/3d/generations"], ocr => ["/v1/ocr"]);
-my %AUX_KIND = (whisper => "transcription", tts => "speech", sd => "image", trellis2 => "3d", qwenimage21 => "image", ocr => "ocr");
+my %AUX_KIND = (whisper => "transcription", tts => "speech", sd => "image", trellis2 => "3d", qwenimage21 => "image", ocr => "ocr",
+                'flux2-4b' => "image", 'flux2-9b-nvfp4' => "image", 'flux2-9b' => "image");
 # the limits the requests are checked against: GET /v1/models lists each model's (model_limits), GET /v1/version the server's
 my $API_VERSION     = 1;      # the API's version: a client checks it before it relies on a field of a newer one
 my $LOGPROBS_MAX    = 5;      # a raw completion's logprobs: the most probable alternatives per token, 0 to 5
@@ -126,6 +128,8 @@ sub aux_load {
           : $kind eq 'trellis2' ? ROCm::Inference::Trellis2->new($a->{path}, comfyui => $o{zimage})
           : $kind eq 'qwenimage21' ? ROCm::Inference::QwenImage21->new($a->{path})
           : $kind eq 'ocr' ? ROCm::Inference::OCR->new($a->{path})
+          : $kind eq 'flux2-4b' ? ROCm::Inference::Flux2->new($a->{path})
+          : $kind =~ /\Aflux2-9b/ ? flux2_9b($a, $kind eq 'flux2-9b')
           :                      sd_load($a->{path});
         };
         last if $m;
@@ -153,6 +157,94 @@ sub aux_get {
     my $m = aux_load($kind);
     $a->{used} = ++$stamp;
     return $m;
+}
+# ---- FLUX.2 klein (text to image; four steps, no guidance). Each model is an aux record, a unit of the memory policy: loaded by its
+# first request, unloaded when another model needs the room (aux_load, make_room). The models are found in --models-dir each time it
+# is scanned (scan_flux2): FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors (flux2-klein-9b-nvfp4), FLUX.2-klein-9b/
+# flux-2-klein-9b.safetensors (flux2-klein-9b, its BF16 transformer registered block by block) and flux2-klein-4b/ (its four files,
+# flux2-klein-4b). The 9B pair needs Qwen3-8B/ beside them (its model.safetensors.index.json and tokenizer.json, one text encoder for
+# both) and the FLUX.2 VAE: the ComfyUI tree's vae/flux2-vae.safetensors under --zimage. The flags give the same models at other paths
+# (--flux2 DIR, --flux2-9b-nvfp4 FILE, --flux2-9b FILE, --flux2-9b-text DIR, --flux2-vae FILE); they are checked at the start.
+my %FLUX2_NAME = ('flux2-4b' => 'flux2-klein-4b', 'flux2-9b-nvfp4' => 'flux2-klein-9b-nvfp4', 'flux2-9b' => 'flux2-klein-9b');
+my %FLUX2_OPT  = ('flux2-4b' => 'flux2', 'flux2-9b-nvfp4' => 'flux2-9b-nvfp4', 'flux2-9b' => 'flux2-9b');  # the flag of each
+my %FLUX2_FLAG;     # the kinds given by a flag: a scan does not drop them
+my %FLUX2_SHARDS;   # a sharded text encoder's index -> its shard files (read once)
+my %FLUX2_TEXT;     # the Qwen3-8B text encoder of the 9B pipelines, by its index: weak, so the last pipeline that uses it frees it
+# the shard files of a sharded text encoder (the index's weight_map, beside the index): undef when the index is unreadable
+sub flux2_text_shards {
+    my ($index) = @_;
+    return undef unless defined $index && -f $index;
+    return $FLUX2_SHARDS{$index} if $FLUX2_SHARDS{$index};
+    open my $fh, '<', $index or return undef;
+    my $j = eval { JSON::PP::decode_json(do { local $/; <$fh> }) } or return undef;
+    my $dir = $index =~ s{/[^/]*\z}{}r;
+    my %seen = map { ("$dir/$_" => 1) } values %{ ref $j->{weight_map} eq 'HASH' ? $j->{weight_map} : {} };
+    return undef unless %seen;
+    return $FLUX2_SHARDS{$index} = [ sort keys %seen ];
+}
+# the 9B pair's shared files: the flags', else Qwen3-8B/ and the VAE of --zimage's ComfyUI tree in --models-dir
+sub flux2_k9 {
+    my $dir  = $o{'models-dir'};
+    my $text = $o{'flux2-9b-text'} // ($dir ? "$dir/Qwen3-8B" : undef);
+    return { vae => $o{'flux2-vae'} // ($o{zimage} ? "$o{zimage}/vae/flux2-vae.safetensors" : undef),
+             text => defined $text ? "$text/model.safetensors.index.json" : undef,
+             tokenizer => defined $text ? "$text/tokenizer.json" : undef };
+}
+# the path of a FLUX.2 model: the 4B's directory, a 9B's transformer file; the flag's, else in --models-dir; undef when neither
+sub flux2_path {
+    my ($kind) = @_;
+    my $dir = $o{'models-dir'};
+    return $o{flux2} // ($dir ? "$dir/flux2-klein-4b" : undef) if $kind eq 'flux2-4b';
+    return $o{'flux2-9b-nvfp4'} // ($dir ? "$dir/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors" : undef) if $kind eq 'flux2-9b-nvfp4';
+    return $o{'flux2-9b'} // ($dir ? "$dir/FLUX.2-klein-9b/flux-2-klein-9b.safetensors" : undef);
+}
+# a FLUX.2 model's record, or undef when a file it reads is missing (the 9B's text shards come from its index)
+sub flux2_record {
+    my ($kind, $path, $k9) = @_;
+    my @files;
+    if ($kind eq 'flux2-4b') {
+        @files = map { "$path/$_" } qw(transformer.safetensors vae.safetensors text_encoder.safetensors tokenizer/tokenizer.json);
+    }
+    else {
+        my $shards = flux2_text_shards($k9->{text}) or return undef;
+        @files = ($path, $k9->{vae}, $k9->{text}, $k9->{tokenizer}, @$shards);
+    }
+    my $bytes = 0;
+    for my $f (@files) {
+        return undef unless defined $f && -f $f;
+        $bytes += (-s _) || 0;
+    }
+    return { id => $FLUX2_NAME{$kind}, aux => $kind, path => $path, k9 => $k9, info => { bytes => $bytes }, dir => 1, m => undef,
+             used => 0, queue => [], running => [] };
+}
+# The FLUX.2 models as the directory and the flags give them now: a usable one is added (listed as unloaded, logged once), one whose
+# files are gone is dropped unless loaded (a flag's stays). A loaded model keeps its record while its path stands.
+sub scan_flux2 {
+    for my $kind (sort keys %FLUX2_NAME) {
+        my $path = flux2_path($kind);
+        my $rec  = defined $path ? flux2_record($kind, $path, $kind eq 'flux2-4b' ? undef : flux2_k9()) : undef;
+        my $cur  = $AUX{$kind};
+        if ($rec) {
+            next if $cur && ($cur->{m} || $cur->{path} eq $path);
+            $AUX{$kind} = $rec;
+            $LOG->info('model', model => $rec->{id}, event => 'available', msg => "from $path; loaded on its first request");
+        }
+        elsif ($cur && !$cur->{m} && !$FLUX2_FLAG{$kind}) { delete $AUX{$kind} }
+    }
+}
+# a FLUX.2 klein 9B pipeline of record $a: the NVFP4 transformer whole, or (window) the BF16 one registered block by block. The
+# Qwen3-8B encoder is shared while a pipeline holds it (the weak copy here reuses it, and the last pipeline frees it).
+sub flux2_9b {
+    my ($a, $window) = @_;
+    my $index = $a->{k9}{text};
+    my $text = $FLUX2_TEXT{$index};
+    unless ($text) {
+        $text = ROCm::Inference::Flux2::Text->new($index);
+        $FLUX2_TEXT{$index} = $text;
+        Scalar::Util::weaken($FLUX2_TEXT{$index});
+    }
+    return ROCm::Inference::Flux2->klein9b(transformer => $a->{path}, vae => $a->{k9}{vae}, text => $text,
+                                           tokenizer => $a->{k9}{tokenizer}, window => $window ? 1 : 0);
 }
 # a flag's model is loaded at the start: an error there ends the start
 for my $kind (sort grep { $AUX_FLAG{$_} } keys %AUX) {
@@ -354,36 +446,18 @@ ROCm::Inference::_mm_set_log(sub { $LOG->info('model', model => 'minimax-h3-imag
 die "--zimage $o{zimage}: not a directory\n" if $o{zimage} && !-d $o{zimage};
 my $ZIMAGE = $o{zimage} ? eval { ROCm::Inference::ZImage->new($o{zimage}) } : undef;
 die "--zimage $o{zimage}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{zimage} && !$ZIMAGE;
-# FLUX.2 klein 4B (--flux2 DIR: the four files of ROCm::Inference::Flux2); its name is "flux2-klein-4b"
-die "--flux2 $o{flux2}: not a directory\n" if $o{flux2} && !-d $o{flux2};
-my $FLUX2 = $o{flux2} ? eval { ROCm::Inference::Flux2->new($o{flux2}) } : undef;
-die "--flux2 $o{flux2}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{flux2} && !$FLUX2;
-# FLUX.2 klein 9B (--flux2-9b-nvfp4 FILE, --flux2-9b FILE: the BFL transformers, NVFP4 and BF16; --flux2-9b-text DIR: Qwen3-8B, its
-# model.safetensors.index.json and tokenizer.json; --flux2-vae FILE: flux2-vae.safetensors). Their names are "flux2-klein-9b-nvfp4" and
-# "flux2-klein-9b". One text encoder serves both; the BF16 transformer is registered block by block (window). It runs with --flux2 and
-# Z-Image in one process too: measured on gfx1151, those open and generate together (about 58 GB of files), the images the same as alone.
-my ($K9N, $K9B);
-my @k9 = grep { defined $o{$_} } qw(flux2-9b-nvfp4 flux2-9b flux2-9b-text flux2-vae);
-if (@k9) {
-    die "--flux2-9b-nvfp4 or --flux2-9b (or both), with --flux2-9b-text DIR and --flux2-vae FILE\n"
-        unless ($o{'flux2-9b-nvfp4'} || $o{'flux2-9b'}) && $o{'flux2-9b-text'} && $o{'flux2-vae'};
-    for my $f ($o{'flux2-9b-nvfp4'}, $o{'flux2-9b'}, $o{'flux2-vae'}) { die "$f: no such file\n" if defined $f && !-f $f }
-    die "--flux2-9b-text $o{'flux2-9b-text'}: not a directory\n" unless -d $o{'flux2-9b-text'};
-    my $text = eval { ROCm::Inference::Flux2::Text->new("$o{'flux2-9b-text'}/model.safetensors.index.json") };
-    die "--flux2-9b-text $o{'flux2-9b-text'}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" unless $text;
-    my %k9 = (vae => $o{'flux2-vae'}, text => $text, tokenizer => "$o{'flux2-9b-text'}/tokenizer.json");
-    if ($o{'flux2-9b-nvfp4'}) {
-        $K9N = eval { ROCm::Inference::Flux2->klein9b(%k9, transformer => $o{'flux2-9b-nvfp4'}, window => 0) };
-        die "--flux2-9b-nvfp4 $o{'flux2-9b-nvfp4'}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" unless $K9N;
-    }
-    if ($o{'flux2-9b'}) {
-        $K9B = eval { ROCm::Inference::Flux2->klein9b(%k9, transformer => $o{'flux2-9b'}, window => 1) };
-        die "--flux2-9b $o{'flux2-9b'}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" unless $K9B;
-    }
+# FLUX.2 klein (see scan_flux2 above): the flags' models are checked here, and the models directory's are found; each loads on its
+# first request. The 9B pair runs with Z-Image and the 4B in one process too (measured on gfx1151: about 58 GB of files together).
+for my $kind (sort keys %FLUX2_OPT) {
+    my $opt = $FLUX2_OPT{$kind};
+    next unless defined $o{$opt};
+    flux2_record($kind, $o{$opt}, $kind eq 'flux2-4b' ? undef : flux2_k9())
+        or die "--$opt $o{$opt}: its files are missing or unreadable (the 9B pair also reads Qwen3-8B: --flux2-9b-text DIR, and the VAE: --flux2-vae FILE)\n";
+    $FLUX2_FLAG{$kind} = 1;
 }
-# the image backends are announced at the start (their loads are otherwise silent): one line each
-for my $b ([ 'minimax-h3-image', $MINIMAX, $o{minimax} ], [ 'z-image-turbo', $ZIMAGE, $o{zimage} ], [ 'flux2-klein-4b', $FLUX2, $o{flux2} ],
-           [ 'flux2-klein-9b-nvfp4', $K9N, $o{'flux2-9b-nvfp4'} ], [ 'flux2-klein-9b', $K9B, $o{'flux2-9b'} ]) {
+scan_flux2();
+# the image backends given by flags are announced at the start (their loads are otherwise silent): one line each
+for my $b ([ 'minimax-h3-image', $MINIMAX, $o{minimax} ], [ 'z-image-turbo', $ZIMAGE, $o{zimage} ]) {
     $LOG->info('model', model => $b->[0], event => 'load', msg => "loaded from $b->[2]") if $b->[1];
 }
 # the AudioLDM 2 pipeline (--audioldm2 DIR: the diffusers model directory of ROCm::Inference::AudioLDM2); its name is "audioldm2".
@@ -460,6 +534,7 @@ sub add_model {
 # architecture (the first that set_draft_model takes).
 my (%scanned, %dir_drafts);
 sub scan {
+    scan_flux2();
     my $dir = $o{'models-dir'} or return;
     opendir my $dh, $dir or return;
     my (%seen, @drafts);
@@ -783,7 +858,7 @@ sub pick {
         if (defined $want) {  # a speech or image model asked for in a chat: the endpoint it is served at
             my ($aux) = grep { $_->{id} eq $want } values %AUX;
             my $kind = $aux ? $AUX_KIND{ $aux->{aux} } : $want eq 'minimax-h3-image' && $MINIMAX ? 'image'
-                : $want eq 'flux2-klein-4b' && $FLUX2 ? 'image' : $want eq 'flux2-klein-9b-nvfp4' && $K9N ? 'image' : $want eq 'flux2-klein-9b' && $K9B ? 'image' : $want eq 'z-image-turbo' && $ZIMAGE ? 'image' : $want eq 'audioldm2' && $AUDIOLDM2 ? 'audio' : undef;
+                : $want eq 'z-image-turbo' && $ZIMAGE ? 'image' : $want eq 'audioldm2' && $AUDIOLDM2 ? 'audio' : undef;
             error(400, "'$want' is a $kind model: use $ENDPOINTS{$kind}[0]") if $kind;
         }
         error(404, "model '$want' not found (GET /v1/models lists them)", 'not_found_error')
@@ -886,7 +961,7 @@ my %IMAGE_INFO = (
                           note => "with hollow_mm: each hollow's drain hole, this wide, from its lowest point down (0: none)" } },
     },
     'flux2-klein-9b-nvfp4' => {
-        description => 'Text to image with FLUX.2 klein 9B, NVFP4 (--flux2-9b-nvfp4 FILE). Four steps, no guidance, the default size 1024 x 1024.',
+        description => 'Text to image with FLUX.2 klein 9B, NVFP4 (FLUX.2-klein-9b-nvfp4/ in --models-dir, or --flux2-9b-nvfp4 FILE). Four steps, no guidance, the default size 1024 x 1024.',
         usage => 'POST /v1/images/generations {"model":"flux2-klein-9b-nvfp4","prompt":"a red lego minifigure holding a sign that says HELLO","size":"1024x1024","steps":4,"seed":0}',
         parameters => { %IMAGE_COMMON,
             size => { type => 'string', default => '1024x1024', note => 'WIDTHxHEIGHT, multiples of 16 from 64 to 1024' },
@@ -894,7 +969,7 @@ my %IMAGE_INFO = (
             seed => { type => 'integer', default => 0, min => 0, note => 'the same prompt, size, steps and seed give the same image' } },
     },
     'flux2-klein-9b' => {
-        description => 'Text to image with FLUX.2 klein 9B, BF16 (--flux2-9b FILE). Four steps, no guidance, the default size 1024 x 1024.',
+        description => 'Text to image with FLUX.2 klein 9B, BF16 (FLUX.2-klein-9b/ in --models-dir, or --flux2-9b FILE). Four steps, no guidance, the default size 1024 x 1024.',
         usage => 'POST /v1/images/generations {"model":"flux2-klein-9b","prompt":"a red lego minifigure holding a sign that says HELLO","size":"1024x1024","steps":4,"seed":0}',
         parameters => { %IMAGE_COMMON,
             size => { type => 'string', default => '1024x1024', note => 'WIDTHxHEIGHT, multiples of 16 from 64 to 1024' },
@@ -902,7 +977,7 @@ my %IMAGE_INFO = (
             seed => { type => 'integer', default => 0, min => 0, note => 'the same prompt, size, steps and seed give the same image' } },
     },
     'flux2-klein-4b' => {
-        description => 'Text to image with FLUX.2 klein 4B (--flux2 DIR). Four steps, no guidance, the default size 1024 x 1024.',
+        description => 'Text to image with FLUX.2 klein 4B (flux2-klein-4b/ in --models-dir, or --flux2 DIR). Four steps, no guidance, the default size 1024 x 1024.',
         usage => 'POST /v1/images/generations {"model":"flux2-klein-4b","prompt":"a red lego minifigure holding a sign that says HELLO","size":"1024x1024","steps":4,"seed":0}',
         parameters => { %IMAGE_COMMON,
             size => { type => 'string', default => '1024x1024', note => 'WIDTHxHEIGHT, multiples of 16 from 64 to 1024' },
@@ -963,15 +1038,6 @@ sub _listed_models {  # every model the server serves: the chat and embedding on
             ($MINIMAX ? { id => 'minimax-h3-image', object => 'model', created => $created, owned_by => 'rocm-inference',
                           status => { value => 'loaded' }, kind => 'image', arch => undef, endpoints => $ENDPOINTS{image}, capabilities => ['image'],
                           context_length => undef, n_ctx_train => undef, bytes => undef } : ()),
-            ($FLUX2 ? { id => 'flux2-klein-4b', object => 'model', created => $created, owned_by => 'rocm-inference',
-                        status => { value => 'loaded' }, kind => 'image', arch => undef, endpoints => $ENDPOINTS{image}, capabilities => ['image'],
-                        context_length => undef, n_ctx_train => undef, bytes => undef } : ()),
-            ($K9N ? { id => 'flux2-klein-9b-nvfp4', object => 'model', created => $created, owned_by => 'rocm-inference',
-                      status => { value => 'loaded' }, kind => 'image', arch => undef, endpoints => $ENDPOINTS{image}, capabilities => ['image'],
-                      context_length => undef, n_ctx_train => undef, bytes => undef } : ()),
-            ($K9B ? { id => 'flux2-klein-9b', object => 'model', created => $created, owned_by => 'rocm-inference',
-                      status => { value => 'loaded' }, kind => 'image', arch => undef, endpoints => $ENDPOINTS{image}, capabilities => ['image'],
-                      context_length => undef, n_ctx_train => undef, bytes => undef } : ()),
             ($ZIMAGE ? { id => 'z-image-turbo', object => 'model', created => $created, owned_by => 'rocm-inference',
                          status => { value => 'loaded' }, kind => 'image', arch => undef, endpoints => $ENDPOINTS{image}, capabilities => ['image'],
                          context_length => undef, n_ctx_train => undef, bytes => undef } : ()),
@@ -1899,22 +1965,27 @@ route::post '/v1/images/generations' => sub {
     my ($req) = @_;
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
+    scan_flux2();  # (a FLUX.2 model that appeared in --models-dir is served without a restart)
     my $sd_name = $AUX{sd} ? $AUX{sd}{id} : undef;
     # the model: minimax-h3-image (--minimax) or the sd-turbo file's name (--sd, or in --models-dir); with no model given, the first one started
     my $model = $p->{model} // ($MINIMAX ? 'minimax-h3-image' : $sd_name // ($ZIMAGE ? 'z-image-turbo' : $AUX{qwenimage21} ? 'qwen-image-2.1' : undef));
     # (qwen-image-2.1 has its own busy answers: 429 while it makes an image, 503 while a 3D job runs)
     return qi21_request($req, $p) if $AUX{qwenimage21} && defined $model && $model eq 'qwen-image-2.1';
     job3d_busy($req);
-    my $backend;
+    my ($backend, $flux_model);
+    my @flux = sort { $a->{id} cmp $b->{id} } grep { $_->{aux} =~ /\Aflux2-/ } values %AUX;  # the FLUX.2 models (scan_flux2)
     if ($MINIMAX && $model eq 'minimax-h3-image') { $backend = $MINIMAX; $model = 'minimax-h3-image' }
     elsif ($ZIMAGE && $model eq 'z-image-turbo') { $backend = $ZIMAGE }
-    elsif ($FLUX2 && $model eq 'flux2-klein-4b') { $backend = $FLUX2 }
-    elsif ($K9N && $model eq 'flux2-klein-9b-nvfp4') { $backend = $K9N }
-    elsif ($K9B && $model eq 'flux2-klein-9b') { $backend = $K9B }
+    elsif (defined $model && (my ($f) = grep { $_->{id} eq $model } @flux)) {
+        # (loaded now when it is not: its first request; the other models make room for it)
+        $backend = eval { aux_get($f->{aux}) } or error(500, "image model $model: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r || 'no model'));
+        $flux_model = 1;
+    }
     elsif ($AUX{sd} && $model eq $sd_name)     { $backend = eval { aux_get('sd') } or error(500, 'image model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) }
     else {
-        error(503, 'no image model: start the server with --sd FILE.gguf, --minimax DIR, --zimage DIR, --qwen-image DIR or --flux2 DIR or --flux2-9b-nvfp4 / --flux2-9b', 'server_error') unless $AUX{sd} || $MINIMAX || $ZIMAGE || $AUX{qwenimage21} || $FLUX2 || $K9N || $K9B;
-        my $have = join(' and ', grep { defined } ($sd_name, $MINIMAX ? 'minimax-h3-image' : undef, $ZIMAGE ? 'z-image-turbo' : undef, $FLUX2 ? 'flux2-klein-4b' : undef, $K9N ? 'flux2-klein-9b-nvfp4' : undef, $K9B ? 'flux2-klein-9b' : undef, $AUX{qwenimage21} ? 'qwen-image-2.1' : undef));
+        error(503, 'no image model: start the server with --sd FILE.gguf, --minimax DIR, --zimage DIR, --qwen-image DIR, or FLUX.2 klein files in --models-dir', 'server_error')
+            unless $AUX{sd} || $MINIMAX || $ZIMAGE || $AUX{qwenimage21} || @flux;
+        my $have = join(' and ', grep { defined } ($sd_name, $MINIMAX ? 'minimax-h3-image' : undef, $ZIMAGE ? 'z-image-turbo' : undef, (map { $_->{id} } @flux), $AUX{qwenimage21} ? 'qwen-image-2.1' : undef));
         $LOG->warn_(model => $model, event => 'refused', msg => "not served (this server has $have)");
         error(400, "model: '$model' is not served (this server has $have)");
     }
@@ -1956,7 +2027,7 @@ route::post '/v1/images/generations' => sub {
         my $fast = defined $f ? ($f ? 1 : 0) : $MM_FAST;
         return mm_image_pull($model, $backend, $prompt, $size, $seed, $fmt, $revised, $fast);
     }
-    my $png = eval { (defined $ZIMAGE && $backend == $ZIMAGE) || (defined $FLUX2 && $backend == $FLUX2) || (defined $K9N && $backend == $K9N) || (defined $K9B && $backend == $K9B)
+    my $png = eval { (defined $ZIMAGE && $backend == $ZIMAGE) || $flux_model
                                          ? $backend->generate($prompt, size => $size, seed => $seed, steps => $steps)
                                          : $backend->generate($prompt, size => $size, seed => $seed) };
     if ($@) {
@@ -3702,7 +3773,8 @@ of 2048 tokens took about 60 s and its captions were no better in the test of 20
 FLUX.2 klein 4B, text to image (four steps, no guidance, 1024 x 1024 by default). The directory holds C<transformer.safetensors>
 (the klein repository's transformer), C<vae.safetensors> (flux2-vae.safetensors), C<text_encoder.safetensors> (Qwen3-4B: the
 ComfyUI file) and C<tokenizer/tokenizer.json> (the klein repository's). Its name is C<flux2-klein-4b>, served at
-C</v1/images/generations>. The weights are read in place: about 16 GB resident with the text encoder.
+C</v1/images/generations>. The weights are read in place: about 16 GB resident with the text encoder. Without the flag it is found
+in --models-dir as F<flux2-klein-4b/>; it loads on its first request and unloads when another model needs the room.
 
 =item --flux2-9b-nvfp4 F<file>
 
@@ -3712,8 +3784,9 @@ FLUX.2 klein 9B, text to image (four steps, no guidance, 1024 x 1024 by default)
 checkpoint (served as C<flux2-klein-9b-nvfp4>), C<--flux2-9b> the BF16 one (served as C<flux2-klein-9b>, its transformer registered
 block by block). Both take C<--flux2-9b-text DIR> (Qwen3-8B: its C<model.safetensors.index.json> and C<tokenizer.json>; one text
 encoder for both) and C<--flux2-vae FILE> (flux2-vae.safetensors). Either flux2 name, or both, may be given; they may run with C<--flux2>
-and C<--zimage> in one process. run.sh gives them their flags from the models directory (FLUX.2-klein-9b-nvfp4/, FLUX.2-klein-9b/,
-Qwen3-8B/, and the ComfyUI tree's VAE) when those are there.
+and C<--zimage> in one process. Without the flags they are found in the models directory (F<FLUX.2-klein-9b-nvfp4/>, F<FLUX.2-klein-9b/>,
+F<Qwen3-8B/>, and the VAE of the C<--zimage> tree) as they appear; each loads on its first request and unloads when another model needs
+the room.
 
 =item --qwen-image F<dir>
 
