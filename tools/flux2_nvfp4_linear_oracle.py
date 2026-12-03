@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """FLUX.2 klein 9B NVFP4's linear layers for the engine's stage check (tests/flux2_nvfp4_verify.cpp): for each named layer of the
-NVFP4 checkpoint, the reference output of BFL's own dequantisation (diffusers' quantizers/bfl/utils.py dequantize_nvfp4) and y = x W^T in
-float64 for T seeded random inputs. Writes OUT/NAME/x.f32 ([T][in] float32), OUT/NAME/y.f32 ([T][out] float32) and OUT/NAME/meta.txt.
+NVFP4 checkpoint, the reference output of its dequantisation (flux2_nvfp4_decode.dequantize: the high-first codes and the blocked scales,
+as the file stores them) and y = x W^T in float64 for T seeded random inputs. Writes OUT/NAME/x.f32 ([T][in] float32), OUT/NAME/y.f32
+([T][out] float32) and OUT/NAME/meta.txt.
 
 Usage: flux2_nvfp4_linear_oracle.py OUT [--file FILE] [--tokens 8] [--seed 0] NAME...
 """
 import argparse
 import os
+import sys
 
 import numpy as np
 import torch
-from diffusers.quantizers.bfl.utils import dequantize_nvfp4
 from safetensors import safe_open
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from flux2_nvfp4_decode import dequantize as dequantize_nvfp4  # noqa: E402
 
 
 def main():

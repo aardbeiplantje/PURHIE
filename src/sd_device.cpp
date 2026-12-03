@@ -628,8 +628,9 @@ void linear_f8(const float* x, int T, const uint8_t* W, float wscale, int in, in
     sync();
 }
 
-// NVFP4 linear (sd_gpu.hip qi_linear_fp4): W [out][in / 2] the packed E2M1 codes (the even input in the low nibble) and S [out][in / 16]
-// the E4M3 block scales, both read in place; s2 the fp32 per-tensor scale. y[t][o] = sum_i x[t][i] fp4(W[o][i]) e4m3(S[o][i / 16]) s2 + b[o].
+// NVFP4 linear (sd_gpu.hip qi_linear_fp4): W [out][in / 2] the packed E2M1 codes (the even input in the high nibble) and S the E4M3 block
+// scales of [out][in / 16] in the blocked (128 x 4 tile) order, both read in place; s2 the fp32 per-tensor scale.
+// y[t][o] = sum_i x[t][i] fp4(W[o][i]) e4m3(S[o][i / 16]) s2 + b[o].
 // The rows go in launches of 256 (a launch's work grows with its rows: the 50 ms rule).
 void linear_fp4(const float* x, int T, const uint8_t* W, const uint8_t* S, float s2, int in, int out, const void* b, int bias_kind,
                 float* y) {

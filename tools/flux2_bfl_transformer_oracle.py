@@ -15,7 +15,8 @@ seeded latent and a seeded text conditioning, with the taps the engine exposes (
   out          [128][h][w]   the output
 Variants: dev (the dev checkpoint: FP8 E4M3 MLP and single linears with a per-tensor scale, 48 heads, a guidance embedding, a 15360-wide
 text conditioning) and klein9b (FLUX.2 klein 9B: NVFP4 block linears, BF16 elsewhere, 32 heads, no guidance, a 12288-wide text).
-Quantised weights are dequantised to float32: FP8 as fp8 * weight_scale, NVFP4 by diffusers' BFL dequantize_nvfp4. Only the tensors of
+Quantised weights are dequantised to float32: FP8 as fp8 * weight_scale, NVFP4 by flux2_nvfp4_decode.dequantize (the checkpoint's high-first
+codes and blocked scales; diffusers' dequantize_nvfp4 reads both wrongly). Only the tensors of
 the blocks run are read. --bf16-linear-inputs rounds the input of each linear stored as BF16 to BF16 (the engine's BF16 products take
 BF16 activations); the quantised layers keep float32 inputs, as the engine's FP8 and NVFP4 products do.
 Usage: flux2_bfl_transformer_oracle.py OUT [--variant dev|klein9b] [--double N] [--single N] [--h 8] [--w 8] [--t 0.7]
@@ -23,13 +24,16 @@ Usage: flux2_bfl_transformer_oracle.py OUT [--variant dev|klein9b] [--double N] 
 """
 import argparse
 import os
+import sys
 
 import numpy as np
 import torch
 from diffusers.loaders.single_file_utils import convert_flux2_transformer_checkpoint_to_diffusers
 from diffusers.models.transformers.transformer_flux2 import Flux2Transformer2DModel
-from diffusers.quantizers.bfl.utils import dequantize_nvfp4
 from safetensors import safe_open
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from flux2_nvfp4_decode import dequantize as dequantize_nvfp4  # noqa: E402
 
 TXT_T = 26  # the text tokens of the check (seeded)
 VARIANTS = {

@@ -1440,8 +1440,10 @@ __device__ __forceinline__ float fp4_e2m1(uint32_t c) {
 }
 
 /* NVFP4 linear (the FLUX.2 klein 9B checkpoint's layers): y[t][o] = sum_i x[t][i] W[o][i] with W[o][i] = fp4(code) * e4m3(S[o][i / 16]) * s2,
- * the packed codes W [out][in / 2] (the even input in the low nibble) and the E4M3 block scales S [out][in / 16] read in place. The tile is
- * qi_linear_f8's: a 16-input step is one block scale per row, so each step decodes its 64 x 16 weights into shared memory. */
+ * the packed codes W [out][in / 2] (the even input in the HIGH nibble, as the BFL checkpoint stores them) and the E4M3 block scales
+ * S read in place in the checkpoint's blocked order: the 128 x 4 tiles of cuBLAS's block-scale layout, each tile's 512 bytes in the
+ * order (row % 32, row / 32 % 4, column % 4), tiles row-major over (row / 128, column / 4) with the column count padded to 4. The tile
+ * is qi_linear_f8's: a 16-input step is one block scale per row, so each step decodes its 64 x 16 weights into shared memory. */
 extern "C" __global__ void __launch_bounds__(256)
 qi_linear_fp4(const float* __restrict__ x, int T, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, float s2, int in, int out,
               const void* __restrict__ bias, int bias_kind, float* __restrict__ y) {
@@ -1451,6 +1453,7 @@ qi_linear_fp4(const float* __restrict__ x, int T, const uint8_t* __restrict__ W,
     const int tx = tid & 15, ty = tid >> 4;
     const int t0 = blockIdx.y * 64, o0 = blockIdx.x * 64;
     const int groups = in / 16;
+    const int tile_cols = (groups + 3) >> 2;  // the block scales' 4-column tiles per 128-row band
     float acc[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -1466,8 +1469,10 @@ qi_linear_fp4(const float* __restrict__ x, int T, const uint8_t* __restrict__ W,
             float w = 0.0f;
             if (o < out) {
                 const uint32_t byte = W[(size_t)o * (in / 2) + (k0 >> 1) + (k >> 1)];
-                const uint32_t code = (k & 1) ? (byte >> 4) : (byte & 15u);
-                w = fp4_e2m1(code) * (qi_e4m3(S[(size_t)o * groups + (k0 >> 4)]) * s2);
+                const uint32_t code = (k & 1) ? (byte & 15u) : (byte >> 4);
+                const int g = k0 >> 4;  // the block scale's column
+                const size_t sidx = (size_t)((o >> 7) * tile_cols + (g >> 2)) * 512 + (size_t)(o & 31) * 16 + (size_t)((o >> 5) & 3) * 4 + (g & 3);
+                w = fp4_e2m1(code) * (qi_e4m3(S[sidx]) * s2);
             }
             Bs[k][r] = w;
         }

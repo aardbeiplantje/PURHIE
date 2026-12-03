@@ -63,20 +63,24 @@ enum class Q { BF16, F8, FP4 };
 struct Lin {
     Q q = Q::BF16;
     const void* w = nullptr;      /* BF16 bits [out][in], E4M3 bytes [out][in], or the packed E2M1 codes [out][in / 2] */
-    const uint8_t* bs = nullptr;  /* NVFP4: the E4M3 block scales [out][in / 16] */
+    const uint8_t* bs = nullptr;  /* NVFP4: the E4M3 block scales [out][in / 16], in the checkpoint's blocked order (see sd_gpu.hip) */
     float scale = 1.f;            /* E4M3: the per-tensor scale (value = fp8 * scale); NVFP4: the F32 per-tensor scale (weight_scale_2) */
 };
 
-/* the layer's rows from row0 on, each with `in` columns (a slice of a fused tensor: q, k, v; the SwiGLU's gate and value) */
+/* the layer's rows from row0 on, each with `in` columns (a slice of a fused tensor: q, k, v; the SwiGLU's gate and value). An NVFP4
+ * slice starts on a 128-row band (every fused tensor's slices do: the widths are multiples of 128): the block scales are stored in
+ * 128-row bands of 512-byte tiles (sd_gpu.hip), so the band's offset is whole tiles */
 Lin rows(const Lin& L, size_t row0, size_t in) {
     Lin r = L;
     switch (L.q) {
         case Q::BF16: r.w = static_cast<const uint16_t*>(L.w) + row0 * in; break;
         case Q::F8: r.w = static_cast<const uint8_t*>(L.w) + row0 * in; break;
-        case Q::FP4:
+        case Q::FP4: {
             r.w = static_cast<const uint8_t*>(L.w) + row0 * (in / 2);
-            r.bs = L.bs + row0 * (in / 16);
+            const size_t tile_cols = (in / 16 + 3) / 4;
+            r.bs = L.bs + (row0 / 128) * tile_cols * 512;
             break;
+        }
     }
     return r;
 }

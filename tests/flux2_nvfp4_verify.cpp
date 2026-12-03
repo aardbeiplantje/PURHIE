@@ -1,10 +1,10 @@
 // FLUX.2 klein 9B's NVFP4 linears on the engine (sddev::linear_fp4: sd_gpu.hip qi_linear_fp4, the packed E2M1 codes read in place with
-// their E4M3 block scales and the F32 per-tensor scale) against diffusers' BFL dequantisation (tools/flux2_nvfp4_linear_oracle.py:
-// W = dequantize_nvfp4 of the checkpoint, y = x W^T in float64 for the same float32 inputs). Both sides multiply the same values, so
+// their blocked E4M3 block scales and the F32 per-tensor scale) against the checkpoint's dequantisation (tools/flux2_nvfp4_linear_oracle.py:
+// W = flux2_nvfp4_decode.dequantize of the checkpoint, y = x W^T in float64 for the same float32 inputs). Both sides multiply the same values, so
 // the only difference is float32 accumulation; the criterion is the RMS relative error below 1e-4 per layer.
 // Then the time of the first layer at 4608 tokens (the 1024 x 1024 image's tokens with its text), device only, best of 3.
 // Usage: flux2_nvfp4_verify [REF] [WEIGHTS] [NAME...]
-//   REF      the oracle's directory (NAME/x.f32, NAME/y.f32, NAME/meta.txt; default /data/flux2-nvfp4-ref)
+//   REF      the oracle's directory (NAME/x.f32, NAME/y.f32, NAME/meta.txt; default /data/flux2-nvfp4-ref-blocked)
 //   WEIGHTS  the NVFP4 checkpoint (default /models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors)
 //   NAME     the layers (default single_blocks.0.linear1 single_blocks.0.linear2)
 // Run from build/co (the kernels), as the other device checks.
@@ -49,7 +49,7 @@ static bool compare(const std::string& what, const std::vector<float>& got, cons
 }
 
 int main(int argc, char** argv) {
-    const std::string ref = argc > 1 ? argv[1] : "/data/flux2-nvfp4-ref";
+    const std::string ref = argc > 1 ? argv[1] : "/data/flux2-nvfp4-ref-blocked";
     const std::string weights = argc > 2 ? argv[2] : "/models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors";
     std::vector<std::string> names;
     for (int i = 3; i < argc; ++i) names.push_back(argv[i]);

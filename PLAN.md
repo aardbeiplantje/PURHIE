@@ -21,7 +21,10 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
 2. **aicli suite, not run on this host.** `aicli.git`: `prove -I. t` in the user's environment for `5f348aa` (the fast argument,
    JSON booleans in native calls) and `c6510a3` (the tool text, t/142's checks). This host has no curl binding for the suite. The
    real-model check of the tool text is done by the user (2026-12-03). Item 18's aicli tests are part of this.
-3. **FLUX.2 klein 4B (item 18):** the open part is the aicli tests in item 2. The rest is done.
+3. **FLUX.2 klein 4B and 9B (item 18):** the 4B's open part is the aicli tests in item 2. The 9B NVFP4's decode was wrong in the
+   oracle and the engine (high-first codes, blocked scales: fixed and committed); open: the 8 + 24 block reference's check (regenerated,
+   not yet run), the server's NVFP4 image (blocked by the container's pinned-memory budget: a restart clears it), and the image build
+   (`.build-trigger` on request only).
 4. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
 5. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
    Both carried from 2026-11-30; not touched since.
@@ -403,10 +406,16 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     windowed). run.sh gives them their flags when `FLUX.2-klein-9b-nvfp4/`, `FLUX.2-klein-9b/`, `Qwen3-8B/` are in MODELS_DIR and the
     ComfyUI VAE is there; the 4B and the 9B pair open with Z-Image and MiniMax in one process (measured 2026-12-03, about 58 GB of
     files; the 9B images are byte-identical to the one-model runs). Both open together and generate (`perl` smoke, 512 px, seed 0): the
-    BF16 image is right (a red minifigure with a sign reading "HELLLO"); the NVFP4 image is a dark texture. Its DiT matches its
-    diffusers reference at full depth with the real prompt's text (512 px, 1024 image tokens: output RMS 1.3e-3), and its
-    linears match at 1054 rows, so the open question is the NVFP4 checkpoint's own sampling (diffusers' sampler on that file
-    would settle it), not an engine stage. The tokenizer folder of klein 9B is not local (the oracle used Qwen3-8B's own).
+    BF16 image is right (a red minifigure with a sign reading "HELLLO"); the NVFP4 image was a dark texture. The cause was the
+    NVFP4 decode, in the oracle and the engine alike (so the stage checks passed): the checkpoint stores each code pair high nibble
+    first and the block scales in cuBLAS's blocked 128 x 4 tile order, and both read them low-first and row-major. Found by the
+    per-layer error (the old decode 1.45 relative to the BF16 weights, uncorrelated; the fixed one about 0.095 on every layer), and
+    confirmed by a per-block least-squares scale fit and the to_blocked permutation (99.9% within 10%). Fixed in
+    `tools/flux2_nvfp4_decode.py` (the oracle) and `sd_gpu.hip` (`qi_linear_fp4`, `flux2_dit.cpp` `rows()`). Checked after the fix:
+    the engine's linear against the fixed oracle at RMS 1e-6 (`flux2_nvfp4_verify`, 1054 rows, ALL PASS); the 2 + 2 block DiT at 256
+    px (`dit-blocked2`, every tap PASS); a 512 px sampler with the DiT and VAE only (a correct picture). Open: the 8 + 24 block
+    reference (regenerated at 8 x 8) and the server's end-to-end NVFP4 image, which the container's pinned-memory budget blocked
+    (leftover allocations; a restart clears it). The tokenizer folder of klein 9B is not local (the oracle used Qwen3-8B's own).
 19. **CAD and PCB design (investigated 2026-11-26, not started; the user's question after the whistle case).** A working
     object (a whistle: a windway, a chamber, an edge) is CAD, not a generated mesh. The field's 2026 answer: a model writes
     CAD code (CadQuery or build123d Python, OpenSCAD) that a CAD kernel (OpenCascade) runs into an exact, editable B-rep, then
