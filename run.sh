@@ -30,9 +30,8 @@ HOST_TZ=${HOST_TZ:-UTC}
 #   comfyui/         a ComfyUI models directory: Z-Image (--zimage) and Qwen-Image 2.1 (--qwen-image)
 #   audioldm2/       AudioLDM 2 (--audioldm2)
 #   trellis2/        TRELLIS.2 (--trellis2); its DINOv3 and BiRefNet are links into the ComfyUI tree
-#   flux2-klein-4b/  FLUX.2 klein 4B (--flux2); its VAE and text encoder are links into the ComfyUI tree
-#   FLUX.2-klein-9b-nvfp4/ and FLUX.2-klein-9b/  FLUX.2 klein 9B, NVFP4 and BF16 (--flux2-9b-nvfp4, --flux2-9b); Qwen3-8B/ is their
-#                    text encoder, and the VAE is the ComfyUI tree's (ZIMAGE_DIR)
+#   flux2-klein-4b/, FLUX.2-klein-9b-nvfp4/ and FLUX.2-klein-9b/  FLUX.2 klein (4B, 9B NVFP4, 9B BF16): the server finds them here, no
+#                    flag; the 9B pair reads Qwen3-8B/ from here, and the 4B's and 9B's VAE and text encoder are links into the ComfyUI tree
 #   minimax-h3/      MiniMax-H3-Image (--minimax)
 # A chat model's vision tower is NAME.mmproj.gguf beside NAME.gguf in MODELS_DIR: the server finds it at each load (no flag).
 default_dir() {  # default_dir VAR SUBDIR [FILE...]: VAR as set; else $MODELS_DIR/SUBDIR when it is a directory holding each FILE
@@ -49,17 +48,6 @@ default_dir ZIMAGE_DIR comfyui diffusion_models/z_image_turbo_bf16.safetensors v
 default_dir AUDIOLDM2_DIR audioldm2 model_index.json
 if [ -n "${ZIMAGE_DIR:-}" ]; then
     default_dir TRELLIS2_DIR trellis2 TRELLIS.2-4B
-    # klein's VAE and text encoder are links into the ComfyUI tree (mounted at /comfyui with ZIMAGE_DIR), so it defaults on only with it.
-    # The server opens klein at its start, with Z-Image and the klein 9B pair below: measured on gfx1151, all of them open and generate
-    # in one process (about 58 GB of files). FLUX2_DIR= (set empty) turns the 4B off.
-    default_dir FLUX2_DIR flux2-klein-4b transformer.safetensors tokenizer/tokenizer.json
-    # The klein 9B's checkpoints (NVFP4 and BF16: flux2-klein-9b-nvfp4 and flux2-klein-9b) with Qwen3-8B's text encoder, and the FLUX.2 VAE
-    # from the ComfyUI tree (the 4B's VAE too): on when they are all there. Each variable set empty turns its part off.
-    if [ -f "$ZIMAGE_DIR/vae/flux2-vae.safetensors" ]; then
-        default_dir FLUX2_9B_NVFP4_DIR FLUX.2-klein-9b-nvfp4 flux-2-klein-9b-nvfp4.safetensors
-        default_dir FLUX2_9B_DIR FLUX.2-klein-9b flux-2-klein-9b.safetensors
-        default_dir FLUX2_9B_TEXT_DIR Qwen3-8B model.safetensors.index.json tokenizer.json
-    fi
 fi
 default_dir MINIMAX_DIR minimax-h3 dit-bf16.gguf text-encoder-bf16.gguf pdd-heads.gguf vae-decoder-f32.gguf
 
@@ -79,29 +67,10 @@ fi
 if [ -n "${TRELLIS2_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --trellis2 "* ]]; then
     ROCM_ARGS="${ROCM_ARGS:-} --trellis2 /trellis2"
 fi
-# FLUX2_DIR set: FLUX.2 klein 4B's directory is mounted at /flux2 and the server gets --flux2 /flux2 (unless ROCM_ARGS has one)
-if [ -n "${FLUX2_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --flux2 "* ]]; then
-    ROCM_ARGS="${ROCM_ARGS:-} --flux2 /flux2"
-fi
-# FLUX2_9B_* set: the klein 9B checkpoints are mounted at /flux2-9b-nvfp4 and /flux2-9b, Qwen3-8B at /flux2-9b-text, and the FLUX.2 VAE is
-# read from /comfyui (ZIMAGE_DIR, so it needs that); the server gets their flags (unless ROCM_ARGS has them)
-if [ -n "${FLUX2_9B_TEXT_DIR:-}" ] && [ -n "${FLUX2_9B_NVFP4_DIR:-}${FLUX2_9B_DIR:-}" ]; then
-    if [ -z "${ZIMAGE_DIR:-}" ]; then
-        echo "run.sh: the klein 9B is left out: it needs ZIMAGE_DIR (its FLUX.2 VAE is in the ComfyUI tree)" >&2
-    else
-        if [ -n "${FLUX2_9B_NVFP4_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --flux2-9b-nvfp4 "* ]]; then
-            ROCM_ARGS="${ROCM_ARGS:-} --flux2-9b-nvfp4 /flux2-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors"
-        fi
-        if [ -n "${FLUX2_9B_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --flux2-9b "* ]]; then
-            ROCM_ARGS="${ROCM_ARGS:-} --flux2-9b /flux2-9b/flux-2-klein-9b.safetensors"
-        fi
-        if [[ " ${ROCM_ARGS:-} " != *" --flux2-9b-text "* ]]; then
-            ROCM_ARGS="${ROCM_ARGS:-} --flux2-9b-text /flux2-9b-text"
-        fi
-        if [[ " ${ROCM_ARGS:-} " != *" --flux2-vae "* ]]; then
-            ROCM_ARGS="${ROCM_ARGS:-} --flux2-vae /comfyui/vae/flux2-vae.safetensors"
-        fi
-    fi
+# The FLUX.2 klein models need no flag: the server finds them in /models. Their links into the ComfyUI tree (the 4B's text encoder and VAE,
+# the 9B pair's VAE) resolve only with ZIMAGE_DIR, which mounts that tree at /comfyui and /zimage, so say so when they are there without it
+if [ -z "${ZIMAGE_DIR:-}" ] && [ -n "${MODELS_DIR:-}" ] && { [ -d "$MODELS_DIR/flux2-klein-4b" ] || [ -d "$MODELS_DIR/FLUX.2-klein-9b-nvfp4" ] || [ -d "$MODELS_DIR/FLUX.2-klein-9b" ]; }; then
+    echo "run.sh: the FLUX.2 klein models in MODELS_DIR are left out: they need ZIMAGE_DIR (their VAE and text encoder are in the ComfyUI tree)" >&2
 fi
 # MINIMAX_DIR set: MiniMax-H3-Image's directory is mounted at /minimax and the server gets --minimax /minimax (unless ROCM_ARGS has one)
 if [ -n "${MINIMAX_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --minimax "* ]]; then
@@ -116,7 +85,7 @@ fi
 # DRY_RUN=1: print what this run would use and stop before touching the container
 if [ "${DRY_RUN:-0}" = 1 ]; then
     echo "DRY_RUN: the directories and server options this run would use (MODELS_DIR=${MODELS_DIR:-unset}); nothing is stopped or started"
-    for v in ZIMAGE_DIR AUDIOLDM2_DIR TRELLIS2_DIR FLUX2_DIR FLUX2_9B_NVFP4_DIR FLUX2_9B_DIR FLUX2_9B_TEXT_DIR MINIMAX_DIR ROCM_JOBS_DIR ROCM_STORE_DIR; do
+    for v in ZIMAGE_DIR AUDIOLDM2_DIR TRELLIS2_DIR MINIMAX_DIR ROCM_JOBS_DIR ROCM_STORE_DIR; do
         echo "  $v=${!v:-(none)}"
     done
     echo "  ROCM_ARGS=${ROCM_ARGS:-}"
@@ -157,10 +126,6 @@ exec docker run \
     $([ -n "$ZIMAGE_DIR" ] && echo "-v $ZIMAGE_DIR:/comfyui:ro") \
     $([ -n "$AUDIOLDM2_DIR" ] && echo "-v $AUDIOLDM2_DIR:/audioldm2:ro") \
     $([ -n "$TRELLIS2_DIR" ] && echo "-v $TRELLIS2_DIR:/trellis2:ro") \
-    $([ -n "$FLUX2_DIR" ] && echo "-v $FLUX2_DIR:/flux2:ro") \
-    $([ -n "$FLUX2_9B_NVFP4_DIR" ] && echo "-v $FLUX2_9B_NVFP4_DIR:/flux2-9b-nvfp4:ro") \
-    $([ -n "$FLUX2_9B_DIR" ] && echo "-v $FLUX2_9B_DIR:/flux2-9b:ro") \
-    $([ -n "$FLUX2_9B_TEXT_DIR" ] && echo "-v $FLUX2_9B_TEXT_DIR:/flux2-9b-text:ro") \
     $([ -n "$MINIMAX_DIR" ] && echo "-v $MINIMAX_DIR:/minimax:ro") \
     $([ -n "$ROCM_JOBS_DIR" ] && echo "-v $ROCM_JOBS_DIR:/jobs:rw") \
     -e TZ=$HOST_TZ \
