@@ -196,6 +196,10 @@ bool register_weights(const void* base, size_t bytes) {
     return hipHostRegister(const_cast<void*>(base), bytes, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained) == hipSuccess;
 }
 
+void wait_device() {
+    if (g_state == 1) check(hipStreamSynchronize(nullptr), "stream");
+}
+
 void unregister_weights(const void* base) {
     if (base && g_state == 1) (void)hipHostUnregister(const_cast<void*>(base));
 }

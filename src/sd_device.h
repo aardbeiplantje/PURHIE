@@ -18,6 +18,8 @@ bool enabled();
 // when the registration fails. unregister_weights is the mapping's release (a no-op for an unregistered base).
 bool register_weights(const void* base, size_t bytes);
 void unregister_weights(const void* base);
+// Waits until the device's queued work is done: a registration is released only after the kernels that read it have finished.
+void wait_device();
 
 // One sd_model at a time on the device: the callers hold this for a whole UNet or VAE call (the streams sync per op).
 std::recursive_mutex& run_mutex();

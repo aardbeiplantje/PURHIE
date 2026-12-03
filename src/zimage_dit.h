@@ -30,6 +30,13 @@ public:
      * is released with the object (hipHostUnregister before the unmap: an unmapped range that stays registered keeps its bytes
      * against the process's registration limit, about 29 GB, until the process ends) */
     bool register_device() const;
+    /* the registration of the named tensors only: the page-aligned runs of the mapping that hold them, merged (for a file larger than
+     * the process's registration limit, as FLUX.2 dev's 35 GB). Released with the object, as register_device. False if a tensor is
+     * absent or a registration fails (the runs this call registered are released again). Call it once per object. */
+    bool register_tensors(const std::vector<std::string>& names) const;
+    /* releases the runs register_tensors registered (a window, for a file larger than the registration limit); the device must be
+     * idle (sddev::wait_device) first. The next window may register the same pages again. */
+    void release_registered() const;
     /* a BF16 tensor's bits in the mapping (read in place by the GPU), its shape; false if absent or not BF16 */
     bool bf16_in_place(const std::string& name, const uint16_t*& ptr, std::vector<size_t>& shape) const;
     /* the same for an F16 tensor (raw bits, read in place) */
@@ -48,6 +55,7 @@ private:
     size_t size_ = 0;
     size_t data_ = 0;
     mutable bool registered_ = false;
+    mutable std::vector<const void*> runs_;  /* the register_tensors runs' starts (released in the destructor) */
     std::string error_;
 };
 

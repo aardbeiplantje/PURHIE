@@ -3,9 +3,12 @@
 #include "zimage_dit.h"
 #include "sd_device.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -122,6 +125,7 @@ SafeTensors::SafeTensors(const std::string& path) {
 SafeTensors::~SafeTensors() {
     if (base_) {
         if (registered_) sddev::unregister_weights(base_);  // before the unmap: the registration's bytes are given back
+        for (const void* r : runs_) sddev::unregister_weights(r);
         munmap((void*)base_, size_);
     }
 }
@@ -149,6 +153,44 @@ bool SafeTensors::register_device() const {
     if (base_ == nullptr || !sddev::register_weights(base_, size_)) return false;
     registered_ = true;
     return true;
+}
+
+bool SafeTensors::register_tensors(const std::vector<std::string>& names) const {
+    if (base_ == nullptr) return false;
+    /* the mapping is whole pages, so the runs are page-aligned: each tensor's bytes widened to its pages, the overlapping ones merged */
+    const uintptr_t page = 4096;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(base_);
+    const uintptr_t hi = lo + ((size_ + page - 1) & ~(page - 1));
+    std::vector<std::pair<uintptr_t, uintptr_t>> spans;
+    for (const std::string& name : names) {
+        auto it = t_.find(name);
+        if (it == t_.end()) return false;
+        const uintptr_t a = lo + data_ + it->second.begin, b = lo + data_ + it->second.end;
+        if (b <= a) continue;
+        spans.push_back({a & ~(page - 1), std::min(hi, (b + page - 1) & ~(page - 1))});
+    }
+    std::sort(spans.begin(), spans.end());
+    std::vector<std::pair<uintptr_t, uintptr_t>> runs;
+    for (const auto& s : spans) {
+        if (!runs.empty() && s.first <= runs.back().second) runs.back().second = std::max(runs.back().second, s.second);
+        else runs.push_back(s);
+    }
+    std::vector<const void*> done;
+    for (const auto& r : runs) {
+        const void* start = reinterpret_cast<const void*>(r.first);
+        if (!sddev::register_weights(start, r.second - r.first)) {
+            for (const void* d : done) sddev::unregister_weights(d);
+            return false;
+        }
+        done.push_back(start);
+    }
+    runs_.insert(runs_.end(), done.begin(), done.end());
+    return true;
+}
+
+void SafeTensors::release_registered() const {
+    for (const void* r : runs_) sddev::unregister_weights(r);
+    runs_.clear();
 }
 
 bool SafeTensors::bf16_in_place(const std::string& name, const uint16_t*& ptr, std::vector<size_t>& shape) const {

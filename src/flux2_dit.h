@@ -1,29 +1,47 @@
-/* FLUX.2 klein 4B's transformer on the device (diffusers' Flux2Transformer2DModel with the klein config: 5 double-stream and 20
- * single-stream blocks, width 3072, 24 heads of 128, 4-axis RoPE, no guidance embedding), AGENTS.md rules: the BF16 weights read in
- * place from the mapping, the activations in shared memory, the FP32 ops of the device library. */
+/* FLUX.2's transformer on the device, for two checkpoints read from their tensors: klein 4B (diffusers' names, BF16 linears, width
+ * 3072, 5 double-stream and 20 single-stream blocks, no guidance) and dev (BFL's names: a fused qkv, FP8 E4M3 feed-forwards and single
+ * linears with a per-tensor weight scale, width 6144, 8 and 48 blocks, a guidance embedding). AGENTS.md rules: the weights read in place
+ * from the mapping, the activations in shared memory, the FP32 ops of the device library. */
 #ifndef FLUX2_DIT_H
 #define FLUX2_DIT_H
 
 #include "zimage_dit.h"
 
+#include <string>
 #include <vector>
 
 namespace flux2 {
 
 /* the streams a stage check compares (token-major, host memory; filled when a Taps pointer is given) */
 struct Taps {
-    std::vector<float> img_embed, txt_embed, temb;  /* [N][3072], [T][3072], [3072] */
-    std::vector<float> dbl0_img, dbl0_txt, dblN_img, dblN_txt;  /* after double block 0 and after the last one */
-    std::vector<float> sgl0, sglN;  /* [S][3072]: the joint [text; image] stream after single block 0 and after the last one */
-    std::vector<float> norm_out;    /* [N][3072]: the output's AdaLN (the projection's input) */
-    std::vector<float> dbl0_attn, dbl0_ff;  /* [N][3072]: double block 0, the image stream's attention output and feed-forward output */
+    std::vector<float> img_embed, txt_embed, temb;  /* [N][D], [T][D], [D] */
+    std::vector<float> dbl0_img, dbl0_txt, dblN_img, dblN_txt;  /* after double block 0 and after the last one run */
+    std::vector<float> sgl0, sglN;  /* [S][D]: the joint [text; image] stream after single block 0 and after the last one run */
+    std::vector<float> norm_out;    /* [N][D]: the output's AdaLN (the projection's input) */
+    std::vector<float> dbl0_attn, dbl0_ff;  /* [N][D]: double block 0, the image stream's attention output and feed-forward output */
 };
 
-/* text [T][7680] (the prompt's conditioning: the text stage's stack, host memory), packed latent [128][h][w] (host memory), t: the
+/* the options of a run: the guidance (dev only: its guidance embedding's value, the pipeline's guidance scale), and how many blocks run
+ * (0: all of them; a stage check at a smaller depth) */
+struct Options {
+    float guidance = 0.f;
+    int double_blocks = 0;
+    int single_blocks = 0;
+    /* windowed residency (dev, for a file larger than the process's registration limit): the caller registers nothing; dev_dit
+     * registers the tensors of each block just before it runs, and releases them after the device is idle */
+    bool window = false;
+};
+
+/* the tensors a run reads (the names of the blocks it runs), for SafeTensors::register_tensors: the file is larger than the process's
+ * registration limit for dev, so only these are registered. */
+std::vector<std::string> dit_tensor_names(const zimage::SafeTensors& st, const Options& opt = Options());
+
+/* text [T][CTX] (the prompt's conditioning: the text stage's stack, host memory), packed latent [128][h][w] (host memory), t: the
  * pipeline's timestep / 1000 (the transformer multiplies it by 1000); out [128][h][w] (host memory): the velocity, channel-major.
+ * The weights' tensors must be registered for the device (SafeTensors::register_device, or register_tensors with dit_tensor_names).
  * Returns false on an error. */
 bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const float* packed, int h, int w, float t, float* out,
-             Taps* taps = nullptr);
+             Taps* taps = nullptr, const Options& opt = Options());
 
 }  // namespace flux2
 
