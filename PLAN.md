@@ -360,10 +360,29 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     aicli listing (`aicli.git` `8eed588`: the model is listed by hand; the default stays z-image-turbo). Open: the aicli tool's own tests
     (they need the Debian packages `JSON::XS` and `Net::Curl`) and a live run through the tool. The float path for bit-level parity is
     tabled (see Tabled).
-    Dev: not started. Its DiT is FP8 mixed (the FP8 layers stay FP8 in the FP8 operand path); its text encoder is
-    `text_encoders/mistral_3_small_flux2_bf16` (not on the engine); its VAE is ComfyUI's `vae/flux2-vae`, the file klein's VAE links to.
-    Needs: the DiT on the engine, the text encoder, a stage check against a python oracle, and a server route. Open: the sampler's steps
-    and the LoRA's role (`Flux_2-Turbo-LoRA`).
+    Dev: the DiT is on the engine (2026-12-03): the same `dev_dit` as klein, its dims and names read from the file, with the FP8 E4M3
+    feed-forwards and single linears (`sddev::linear_f8`), the guidance embedding, and the output AdaLN in (shift, scale) order.
+    `tools/flux2_dev_transformer_oracle.py` at 1 + 1 and 2 + 2 blocks: `tests/flux2_dit_verify` ALL PASS (RMS 1e-3 to 3e-3). The
+    35 GB file is above the process's registration limit, so the full 8 + 48 run registers each block's tensors as it runs
+    (`Options::window`); it completes (15.9 s a call at 64 tokens; the registration is most of it, not yet optimised). Its FP8 mixed
+    DiT is `diffusion_models/flux2_dev_fp8mixed.safetensors`; its VAE is ComfyUI's `vae/flux2-vae`, the file klein's VAE links to.
+    The text encoder is on the engine (2026-12-03): `flux2::dev_mistral_stack` (`src/flux2_text.cpp`), Mistral-Small-3.1's 30 text
+    layers from `text_encoders/mistral_3_small_flux2_bf16` (35.6 GB: each layer registered as it runs), the taps after layers 10 and
+    20 and after layer 30 through the final norm (HF's hidden_states[k] in transformers 5.5.1: the last one is normed), right padding
+    to 512 as the pipeline pads, the real keys only for the pad rows. `tools/flux2_dev_text_oracle.py` (the public Mistral-Small-3.1
+    tokenizer and chat template in `/data/mistral-small-3.1-tokenizer`, BFL's system message and format) and `tests/flux2_mistral_verify`:
+    ALL PASS. The tolerance is the oracle's own noise: the same oracle in float64 (`--float64`) differs from the float32 one by RMS
+    1.4e-3, 6.4e-3 and 2.9e-2 at the three taps, and the engine is within 2x of that at each (1.75e-3, 6.8e-3, 3.0e-2; the pad rows are
+    the noisier, their norms being about 3 against 8 for the real rows). Open: the tokenizer on the engine (the tekken vocabulary is
+    the one embedded in the file; the stage check takes the oracle's ids), and FLUX.2's own tokenizer folder (gated, not read: the
+    chat template and the right padding are the public Mistral-Small-3.1 files' — to confirm against that folder).
+    Needs: the tokenizer on the engine, the sampler with guidance, a server route, and the registration kept across steps.
+    Open: the sampler's steps and the LoRA's role (`Flux_2-Turbo-LoRA`).
+    FLUX.2 klein 9B NVFP4 (`/models/FLUX.2-klein-9b-nvfp4`, the user's download, 2026-12-03): `flux-2-klein-9b-nvfp4.safetensors` (5.76
+    GB, materialized from the repo's local LFS object, sha256 checked) holds 8 double and 24 single blocks of width 4096, txt_in
+    [4096, 12288] (a three-layer stack of a 4096-wide text encoder: Qwen3-8B, to confirm), the linears as NVFP4 (U8 packed, F8_E4M3
+    scale per 16-element block, F32 per-tensor `weight_scale_2`, F32 `input_scale`; some layers BF16). Not on the engine: the NVFP4
+    linear, the 9B text encoder (not local), the 9B DiT check.
 19. **CAD and PCB design (investigated 2026-11-26, not started; the user's question after the whistle case).** A working
     object (a whistle: a windway, a chamber, an edge) is CAD, not a generated mesh. The field's 2026 answer: a model writes
     CAD code (CadQuery or build123d Python, OpenSCAD) that a CAD kernel (OpenCascade) runs into an exact, editable B-rep, then
