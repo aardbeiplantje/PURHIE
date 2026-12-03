@@ -1,7 +1,9 @@
-/* FLUX.2's transformer on the device, for two checkpoints read from their tensors: klein 4B (diffusers' names, BF16 linears, width
- * 3072, 5 double-stream and 20 single-stream blocks, no guidance) and dev (BFL's names: a fused qkv, FP8 E4M3 feed-forwards and single
- * linears with a per-tensor weight scale, width 6144, 8 and 48 blocks, a guidance embedding). AGENTS.md rules: the weights read in place
- * from the mapping, the activations in shared memory, the FP32 ops of the device library. */
+/* FLUX.2's transformer on the device, for checkpoints read from their tensors: klein 4B (diffusers' names, BF16 linears, width 3072,
+ * 5 double-stream and 20 single-stream blocks, no guidance) and the BFL layout (a fused qkv, single_blocks, SwiGLU feed-forwards): dev
+ * (width 6144, 8 and 48 blocks, a guidance embedding) and klein 9B (width 4096, 8 and 24 blocks, no guidance). Each linear is read as
+ * its tensor stores it, by dtype: BF16, E4M3 with a per-tensor scale (dev's feed-forwards), or NVFP4 (klein 9B's block linears, packed
+ * codes with E4M3 block scales and an F32 per-tensor scale). AGENTS.md rules: the weights read in place from the mapping, the activations
+ * in shared memory, the FP32 ops of the device library. */
 #ifndef FLUX2_DIT_H
 #define FLUX2_DIT_H
 

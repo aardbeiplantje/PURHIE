@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""FLUX.2's transformer in BFL's layout (diffusers' Flux2Transformer2DModel, the checkpoint's weights converted by diffusers'
+convert_flux2_transformer_checkpoint_to_diffusers) for the engine's stage check (tests/flux2_dit_verify.cpp): one denoising call on a
+seeded latent and a seeded text conditioning, with the taps the engine exposes (token-major float32 files in OUT):
+  packed.f32   [128][h][w]   the packed latent (the input)
+  text.f32     [T][CTX]      the text conditioning (seeded)
+  img_embed    [N][D]        x_embedder(tokens)
+  txt_embed    [T][D]        context_embedder(text)
+  temb         [D]           the timestep (and guidance) embedding after its linears
+  dbl0_img, dbl0_txt         after double block 0
+  dbl0_attn, dbl0_ff         double block 0's attention and feed-forward outputs (the image stream)
+  sgl0         [S][D]        after single block 0 (the joint [text; image] stream, S = T + N)
+  norm_out     [N][D]        the output's AdaLN (the projection's input)
+  dblN_img, dblN_txt, sglN   after the last double and single block run (written for klein9b; the dev check runs one block of each)
+  out          [128][h][w]   the output
+Variants: dev (the dev checkpoint: FP8 E4M3 MLP and single linears with a per-tensor scale, 48 heads, a guidance embedding, a 15360-wide
+text conditioning) and klein9b (FLUX.2 klein 9B: NVFP4 block linears, BF16 elsewhere, 32 heads, no guidance, a 12288-wide text).
+Quantised weights are dequantised to float32: FP8 as fp8 * weight_scale, NVFP4 by diffusers' BFL dequantize_nvfp4. Only the tensors of
+the blocks run are read. --bf16-linear-inputs rounds the input of each linear stored as BF16 to BF16 (the engine's BF16 products take
+BF16 activations); the quantised layers keep float32 inputs, as the engine's FP8 and NVFP4 products do.
+Usage: flux2_bfl_transformer_oracle.py OUT [--variant dev|klein9b] [--double N] [--single N] [--h 8] [--w 8] [--t 0.7]
+                                       [--guidance 4.0] [--seed 0] [--weights FILE] [--bf16-linear-inputs]
+"""
+import argparse
+import os
+
+import numpy as np
+import torch
+from diffusers.loaders.single_file_utils import convert_flux2_transformer_checkpoint_to_diffusers
+from diffusers.models.transformers.transformer_flux2 import Flux2Transformer2DModel
+from diffusers.quantizers.bfl.utils import dequantize_nvfp4
+from safetensors import safe_open
+
+TXT_T = 26  # the text tokens of the check (seeded)
+VARIANTS = {
+    "dev": {"weights": "/comfyui/diffusion_models/flux2_dev_fp8mixed.safetensors", "heads": 48, "ctx": 15360,
+            "guidance": True, "double": 1, "single": 1},
+    "klein9b": {"weights": "/models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors", "heads": 32, "ctx": 12288,
+                "guidance": False, "double": 8, "single": 24},
+}
+
+
+def write(out, name, arr):
+    np.ascontiguousarray(arr, dtype=np.float32).tofile(os.path.join(out, name))
+
+
+def needed_keys(double, single, guidance):
+    keys = ["img_in.weight", "txt_in.weight", "time_in.in_layer.weight", "time_in.out_layer.weight",
+            "double_stream_modulation_img.lin.weight", "double_stream_modulation_txt.lin.weight",
+            "single_stream_modulation.lin.weight", "final_layer.adaLN_modulation.1.weight", "final_layer.linear.weight"]
+    if guidance:
+        keys += ["guidance_in.in_layer.weight", "guidance_in.out_layer.weight"]
+    for i in range(double):
+        p = f"double_blocks.{i}."
+        for s in ("img", "txt"):
+            keys += [f"{p}{s}_attn.qkv.weight", f"{p}{s}_attn.proj.weight",
+                     f"{p}{s}_attn.norm.query_norm.scale", f"{p}{s}_attn.norm.key_norm.scale",
+                     f"{p}{s}_mlp.0.weight", f"{p}{s}_mlp.2.weight"]
+    for i in range(single):
+        p = f"single_blocks.{i}."
+        keys += [f"{p}linear1.weight", f"{p}linear2.weight", f"{p}norm.query_norm.scale", f"{p}norm.key_norm.scale"]
+    return keys
+
+
+def load_bfl(path, keys):
+    """The named tensors as float32, and the set of the keys stored quantised (FP8 or NVFP4)."""
+    out, quantised = {}, set()
+    with safe_open(path, framework="pt") as f:
+        present = set(f.keys())
+        for k in keys:
+            if k not in present:
+                raise SystemExit(f"{path}: no tensor {k}")
+            t = f.get_tensor(k)
+            base = k[: -len(".weight")] if k.endswith(".weight") else k
+            if t.dtype == torch.float8_e4m3fn:
+                t = t.to(torch.float32) * f.get_tensor(base + ".weight_scale").to(torch.float32)
+                quantised.add(k)
+            elif t.dtype == torch.uint8:  # NVFP4: packed E2M1 codes, E4M3 block scales, an F32 per-tensor scale
+                t = dequantize_nvfp4(t, f.get_tensor(base + ".weight_scale"), f.get_tensor(base + ".weight_scale_2"))
+                quantised.add(k)
+            out[k] = t.to(torch.float32)
+    return out, quantised
+
+
+def bf16_modules(shapes, quantised):
+    """The diffusers modules' weights (name.weight) stored BF16 in the checkpoint: the converter run on markers (one column, the first
+    dimension as the BFL tensor's rows, 1 where the BFL tensor is quantised), so the BF16 layers are the ones it renames."""
+    markers = {k: torch.full((shape[0], 1), 1.0 if k in quantised else 0.0) for k, shape in shapes.items()}
+    conv = convert_flux2_transformer_checkpoint_to_diffusers(markers)
+    return {k for k, v in conv.items() if k.endswith(".weight") and float(v[0, 0]) < 0.5}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("out")
+    ap.add_argument("--variant", choices=sorted(VARIANTS), default="dev")
+    ap.add_argument("--double", type=int, default=None, help="double-stream blocks run (default: the variant's full model)")
+    ap.add_argument("--single", type=int, default=None, help="single-stream blocks run (default: the variant's full model)")
+    ap.add_argument("--h", type=int, default=8)
+    ap.add_argument("--w", type=int, default=8)
+    ap.add_argument("--t", type=float, default=0.7, help="the pipeline's timestep / 1000 (the transformer multiplies by 1000)")
+    ap.add_argument("--guidance", type=float, default=4.0, help="the guidance (dev only)")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--weights", default=None)
+    ap.add_argument("--bf16-linear-inputs", action="store_true")
+    a = ap.parse_args()
+    v = VARIANTS[a.variant]
+    double = a.double if a.double is not None else v["double"]
+    single = a.single if a.single is not None else v["single"]
+    weights = a.weights or v["weights"]
+    dim = v["heads"] * 128
+    os.makedirs(a.out, exist_ok=True)
+
+    # the config: 128 channels in and out, 128-wide heads, mlp ratio 3, 4-axis RoPE with theta 2000, eps 1e-6
+    config = dict(patch_size=1, in_channels=128, out_channels=None, num_layers=double, num_single_layers=single,
+                  attention_head_dim=128, num_attention_heads=v["heads"], joint_attention_dim=v["ctx"],
+                  timestep_guidance_channels=256, mlp_ratio=3.0, axes_dims_rope=(32, 32, 32, 32), rope_theta=2000, eps=1e-6,
+                  guidance_embeds=v["guidance"])
+    # built on the meta device: the weights are assigned from the converted state dict, so the model is not allocated twice
+    with torch.device("meta"):
+        model = Flux2Transformer2DModel(**config)
+    model.eval()
+
+    keys = needed_keys(double, single, v["guidance"])
+    bfl, quantised = load_bfl(weights, keys)
+    shapes = {k: tuple(bfl[k].shape) for k in keys}
+    diffusers_sd = convert_flux2_transformer_checkpoint_to_diffusers(bfl)
+    del bfl
+    missing, unexpected = model.load_state_dict(diffusers_sd, strict=False, assign=True)
+    if missing or unexpected:
+        raise SystemExit(f"weights do not match the transformer: missing {missing[:5]} unexpected {unexpected[:5]}")
+    del diffusers_sd
+    if any(p.is_meta for p in model.parameters()):
+        raise SystemExit("some parameters were not loaded")
+
+    if a.bf16_linear_inputs:
+        def round_input(module, inputs):
+            return (inputs[0].to(torch.bfloat16).to(torch.float32),) + tuple(inputs[1:])
+
+        stored_bf16 = bf16_modules(shapes, quantised)
+        for name, mod in model.named_modules():
+            if isinstance(mod, torch.nn.Linear) and f"{name}.weight" in stored_bf16:
+                mod.register_forward_pre_hook(round_input)
+
+    h, w = a.h, a.w
+    N = h * w
+    g = torch.Generator().manual_seed(a.seed)
+    packed = torch.randn(1, 128, h, w, generator=g)
+    tokens = packed.permute(0, 2, 3, 1).reshape(1, N, 128)  # token (i, j) = packed[:, i, j]
+    text = torch.randn(1, TXT_T, v["ctx"], generator=g) * 0.1
+    # the pipeline's position ids: image (0, i, j, 0), text (0, 0, 0, l)
+    img_ids = torch.zeros(1, N, 4)
+    ii, jj = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+    img_ids[0, :, 1] = ii.reshape(-1).float()
+    img_ids[0, :, 2] = jj.reshape(-1).float()
+    txt_ids = torch.zeros(1, TXT_T, 4)
+    txt_ids[0, :, 3] = torch.arange(TXT_T).float()
+
+    taps = {}
+
+    def keep(name):
+        def hook(module, inputs, output):
+            if isinstance(output, tuple):  # a double block: (encoder hidden states, hidden states)
+                taps[name + "_txt"], taps[name + "_img"] = output[0], output[1]
+            else:
+                taps[name] = output
+        return hook
+
+    model.x_embedder.register_forward_hook(keep("img_embed"))
+    model.context_embedder.register_forward_hook(keep("txt_embed"))
+    model.time_guidance_embed.register_forward_hook(keep("temb"))
+    model.transformer_blocks[0].register_forward_hook(keep("dbl0"))
+    model.single_transformer_blocks[0].register_forward_hook(keep("sgl0"))
+    model.norm_out.register_forward_hook(keep("norm_out"))
+    model.transformer_blocks[0].attn.register_forward_hook(keep("dbl0_attn"))
+    model.transformer_blocks[0].ff.register_forward_hook(keep("dbl0_ff"))
+    if a.variant == "klein9b":
+        model.transformer_blocks[-1].register_forward_hook(keep("dblN"))
+        model.single_transformer_blocks[-1].register_forward_hook(keep("sglN"))
+
+    with torch.no_grad():
+        out = model(
+            hidden_states=tokens,
+            encoder_hidden_states=text,
+            timestep=torch.tensor([a.t], dtype=torch.float32),
+            img_ids=img_ids,
+            txt_ids=txt_ids,
+            guidance=torch.tensor([a.guidance], dtype=torch.float32) if v["guidance"] else None,
+            return_dict=False,
+        )[0]
+    write(a.out, "packed.f32", packed[0].numpy())
+    write(a.out, "text.f32", text[0].numpy())
+    write(a.out, "img_embed", taps["img_embed"][0].numpy())
+    write(a.out, "txt_embed", taps["txt_embed"][0].numpy())
+    write(a.out, "temb", taps["temb"][0].numpy())
+    write(a.out, "dbl0_img", taps["dbl0_img"][0].numpy())
+    write(a.out, "dbl0_txt", taps["dbl0_txt"][0].numpy())
+    write(a.out, "dbl0_attn", taps["dbl0_attn_txt"][0].numpy())
+    write(a.out, "dbl0_ff", taps["dbl0_ff"][0].numpy())
+    write(a.out, "sgl0", taps["sgl0"][0].numpy())
+    write(a.out, "norm_out", taps["norm_out"][0].numpy())
+    if a.variant == "klein9b":
+        write(a.out, "dblN_img", taps["dblN_img"][0].numpy())
+        write(a.out, "dblN_txt", taps["dblN_txt"][0].numpy())
+        write(a.out, "sglN", taps["sglN"][0].numpy())
+    write(a.out, "out", out[0].reshape(h, w, 128).permute(2, 0, 1).numpy())
+    with open(os.path.join(a.out, "meta.txt"), "w") as f:
+        f.write(f"h {h}\nw {w}\nN {N}\nT {TXT_T}\nt {a.t}\n")
+        if v["guidance"]:
+            f.write(f"guidance {a.guidance}\n")
+        f.write(f"seed {a.seed}\ndouble {double}\nsingle {single}\nbf16_linear_inputs {int(a.bf16_linear_inputs)}\n")
+        f.write(f"variant {a.variant}\nweights {weights}\ndim {dim}\n")
+    print(f"{a.variant}: tokens {N} image + {TXT_T} text, {double} double and {single} single blocks, out {tuple(out.shape)}, "
+          f"written to {a.out}")
+
+
+if __name__ == "__main__":
+    main()

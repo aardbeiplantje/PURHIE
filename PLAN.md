@@ -362,7 +362,7 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     tabled (see Tabled).
     Dev: the DiT is on the engine (2026-12-03): the same `dev_dit` as klein, its dims and names read from the file, with the FP8 E4M3
     feed-forwards and single linears (`sddev::linear_f8`), the guidance embedding, and the output AdaLN in (shift, scale) order.
-    `tools/flux2_dev_transformer_oracle.py` at 1 + 1 and 2 + 2 blocks: `tests/flux2_dit_verify` ALL PASS (RMS 1e-3 to 3e-3). The
+    `tools/flux2_bfl_transformer_oracle.py --variant dev` at 1 + 1 and 2 + 2 blocks: `tests/flux2_dit_verify` ALL PASS (RMS 1e-3 to 3e-3). The
     35 GB file is above the process's registration limit, so the full 8 + 48 run registers each block's tensors as it runs
     (`Options::window`); it completes (15.9 s a call at 64 tokens; the registration is most of it, not yet optimised). Its FP8 mixed
     DiT is `diffusion_models/flux2_dev_fp8mixed.safetensors`; its VAE is ComfyUI's `vae/flux2-vae`, the file klein's VAE links to.
@@ -389,8 +389,11 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     `model.safetensors.index.json`; `dev_text_encode(_stack)` reads the width, heads, MLP and layer count from the tensors (the 4B
     and 8B both run). `tests/flux2_text_verify` against `tools/flux2_klein_text_oracle.py --hf /models/Qwen3-8B
     --bf16-linear-inputs` (`/data/flux2-klein9b-ref/text-a`): RMS relative 4.7e-5, 8.4e-5, 2.8e-4 after layers 9, 18, 27; the
-    4B regression is unchanged. Not on the engine: the 9B DiT check (NVFP4 linears, no guidance), the server entry, and the
-    tokenizer folder of klein 9B (the oracle used Qwen3-8B's own tokenizer; the 9B repo's copy is not local).
+    4B regression is unchanged. Done: the 9B DiT at full depth (8 double, 24 single; NVFP4 linears, no guidance):
+    `tests/flux2_dit_verify /data/flux2-klein9b-ref/dit-full` against `tools/flux2_bfl_transformer_oracle.py --variant klein9b
+    --bf16-linear-inputs`; every tap RMS relative at most 2.4e-3, 1.1 s on the device. Not on the engine yet: the server entry,
+    the tokenizer folder of klein 9B (the oracle used Qwen3-8B's own tokenizer; the 9B repo's copy is not local), and the BF16
+    file (`/models/FLUX.2-klein-9b`, still downloading) on the BF16 path of `lin()`.
 19. **CAD and PCB design (investigated 2026-11-26, not started; the user's question after the whistle case).** A working
     object (a whistle: a windway, a chamber, an edge) is CAD, not a generated mesh. The field's 2026 answer: a model writes
     CAD code (CadQuery or build123d Python, OpenSCAD) that a CAD kernel (OpenCascade) runs into an exact, editable B-rep, then

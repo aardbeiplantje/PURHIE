@@ -25,6 +25,14 @@ public:
     bool ok() const { return !maps_.empty(); }
     const std::string& error() const { return error_; }
     bool has(const std::string& name) const { return t_.count(name) != 0; }
+    /* a tensor's dtype (its safetensors name: BF16, F32, F8_E4M3, U8, ...) and shape; false if absent */
+    bool info(const std::string& name, std::string& dtype, std::vector<size_t>& shape) const {
+        auto it = t_.find(name);
+        if (it == t_.end()) return false;
+        dtype = it->second.dtype;
+        shape = it->second.shape;
+        return true;
+    }
     /* the tensor as float (BF16 converted), its shape; false if absent (host path) */
     bool get(const std::string& name, std::vector<float>& out, std::vector<size_t>& shape) const;
     /* device path: the mapping registered for the GPU (read in place, no copy); false if the registration fails. The registration

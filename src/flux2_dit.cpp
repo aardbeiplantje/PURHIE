@@ -2,9 +2,11 @@
  * the timestep (and guidance) embedding and the modulations (linear of silu(temb)), the joint double-stream blocks (LayerNorm and
  * AdaLN, joint attention over [text; image] with per-head RMS norms and RoPE, SwiGLU feed-forwards, gated residuals), the
  * single-stream blocks on the joint stream (one projection of q, k, v and the SwiGLU's input, one output projection of [attention |
- * SwiGLU]), and the output's AdaLN and projection. The dev checkpoint is BFL's layout (diffusers' converter maps it to the same
- * blocks): the fused qkv rows are q, k, v; the output AdaLN's halves are (shift, scale). The streams of the text and the image are
- * two parts of one buffer (the text rows first), so the joint attention and the single blocks work on it in place. */
+ * SwiGLU]), and the output's AdaLN and projection. The BFL layout (dev, klein 9B; diffusers' converter maps it to the same blocks):
+ * the fused qkv rows are q, k, v; the output AdaLN's halves are (shift, scale). Each linear is read as its file stores it, by its
+ * tensor's dtype: BF16, E4M3 with a per-tensor scale, or NVFP4 (packed codes, E4M3 block scales, a per-tensor scale). The streams of
+ * the text and the image are two parts of one buffer (the text rows first), so the joint attention and the single blocks work on it
+ * in place. */
 #include "flux2_dit.h"
 
 #include "sd_device.h"
@@ -46,32 +48,47 @@ private:
     size_t n_ = 0;
 };
 
-/* the dimensions of a checkpoint, read from its tensors' shapes; dev: BFL's names, the FP8 feed-forwards and single linears, the
- * guidance embedding and the output AdaLN's (shift, scale) order */
+/* the dimensions of a checkpoint, read from its tensors' names and shapes. bfl: BFL's names (the fused qkv, single_blocks, the
+ * SwiGLU feed-forwards: dev and klein 9B); guidance: the file has the guidance embedding (dev; klein is distilled without it) */
 struct Cfg {
     int D = 0, H = 0, MLP = 0, CTX = 0, NDB = 0, NSB = 0;
-    bool dev = false;
+    bool bfl = false, guidance = false;
 };
 
-/* a linear layer's weight [out][in] in place: BF16 bits, or E4M3 bytes with the tensor's per-tensor scale (value = fp8 * scale) */
+/* how a linear's weight is stored: BF16 bits, E4M3 bytes with a per-tensor scale, or NVFP4 (packed E2M1 codes, E4M3 block scales, an
+ * F32 per-tensor scale) */
+enum class Q { BF16, F8, FP4 };
+
+/* a linear layer's weight [out][in] in place (see Q) */
 struct Lin {
-    const void* w = nullptr;
-    bool f8 = false;
-    float scale = 1.f;
+    Q q = Q::BF16;
+    const void* w = nullptr;      /* BF16 bits [out][in], E4M3 bytes [out][in], or the packed E2M1 codes [out][in / 2] */
+    const uint8_t* bs = nullptr;  /* NVFP4: the E4M3 block scales [out][in / 16] */
+    float scale = 1.f;            /* E4M3: the per-tensor scale (value = fp8 * scale); NVFP4: the F32 per-tensor scale (weight_scale_2) */
 };
 
 /* the layer's rows from row0 on, each with `in` columns (a slice of a fused tensor: q, k, v; the SwiGLU's gate and value) */
 Lin rows(const Lin& L, size_t row0, size_t in) {
     Lin r = L;
-    r.w = static_cast<const uint8_t*>(L.w) + row0 * in * (L.f8 ? 1 : 2);
+    switch (L.q) {
+        case Q::BF16: r.w = static_cast<const uint16_t*>(L.w) + row0 * in; break;
+        case Q::F8: r.w = static_cast<const uint8_t*>(L.w) + row0 * in; break;
+        case Q::FP4:
+            r.w = static_cast<const uint8_t*>(L.w) + row0 * (in / 2);
+            r.bs = L.bs + row0 * (in / 16);
+            break;
+    }
     return r;
 }
 
-/* y[T][out] = x[T][in] W^T: the BF16 product (the input rounded to BF16: the tensor cores), or the E4M3 product with the scale (the
- * activations in FP32); zeros: at least out zeros (the bias of the BF16 product) */
+/* y[T][out] = x[T][in] W^T: the BF16 product (the input rounded to BF16: the tensor cores), or the E4M3 or NVFP4 product with the
+ * scale (the activations in FP32); zeros: at least out zeros (the bias of the BF16 product) */
 void apply(const float* x, int T, const Lin& L, int in, int out, const float* zeros, float* y) {
-    if (L.f8) sddev::linear_f8(x, T, static_cast<const uint8_t*>(L.w), L.scale, in, out, nullptr, 0, y);
-    else sddev::linear_bf16(x, T, static_cast<const uint16_t*>(L.w), in, out, zeros, y);
+    switch (L.q) {
+        case Q::BF16: sddev::linear_bf16(x, T, static_cast<const uint16_t*>(L.w), in, out, zeros, y); break;
+        case Q::F8: sddev::linear_f8(x, T, static_cast<const uint8_t*>(L.w), L.scale, in, out, nullptr, 0, y); break;
+        case Q::FP4: sddev::linear_fp4(x, T, static_cast<const uint8_t*>(L.w), L.bs, L.scale, in, out, nullptr, 0, y); break;
+    }
 }
 
 /* a BF16 tensor by name (in place), of the expected shape */
@@ -84,30 +101,70 @@ bool bf16(const zimage::SafeTensors& st, const std::string& name, std::vector<si
     return true;
 }
 
-/* a BF16 linear [out][in] by its tensor's name */
-bool lin_bf16(const zimage::SafeTensors& st, const std::string& name, size_t out, size_t in, Lin& L) {
-    const uint16_t* p = nullptr;
-    if (!bf16(st, name, {out, in}, p)) return false;
-    L = Lin{p, false, 1.f};
+/* an F32 scalar tensor by name */
+bool f32_scalar(const zimage::SafeTensors& st, const std::string& name, float& v) {
+    const float* p = nullptr;
+    std::vector<size_t> s;
+    if (!st.f32_in_place(name, p, s) || !(s.empty() || (s.size() == 1 && s[0] == 1))) {
+        fprintf(stderr, "flux2 dit: %s is missing or not a scalar\n", name.c_str());
+        return false;
+    }
+    v = p[0];
     return true;
 }
 
-/* an E4M3 linear [out][in]: base + ".weight" and its per-tensor scale base + ".weight_scale" (an F32 scalar) */
-bool lin_f8(const zimage::SafeTensors& st, const std::string& base, size_t out, size_t in, Lin& L) {
-    const uint8_t* p = nullptr;
+/* a linear layer by its weight's tensor name (base + ".weight"): the dtype decides the layout, the shape must be [out][in] (NVFP4:
+ * [out][in / 2] packed, with base.weight_scale [out][in / 16] and base.weight_scale_2) */
+bool lin(const zimage::SafeTensors& st, const std::string& wname, size_t out, size_t in, Lin& L) {
+    std::string dt;
     std::vector<size_t> s;
-    if (!st.fp8_in_place(base + ".weight", p, s) || s != std::vector<size_t>{out, in}) {
-        fprintf(stderr, "flux2 dit: %s.weight is missing or not the expected E4M3 shape\n", base.c_str());
-        return false;
+    if (!st.info(wname, dt, s)) { fprintf(stderr, "flux2 dit: %s is missing\n", wname.c_str()); return false; }
+    const std::string base = wname.substr(0, wname.size() - std::string(".weight").size());
+    if (dt == "BF16") {
+        const uint16_t* p = nullptr;
+        if (!bf16(st, wname, {out, in}, p)) return false;
+        L = Lin();
+        L.q = Q::BF16;
+        L.w = p;
+        return true;
     }
-    const float* sc = nullptr;
-    std::vector<size_t> ss;
-    if (!st.f32_in_place(base + ".weight_scale", sc, ss) || !(ss.empty() || (ss.size() == 1 && ss[0] == 1))) {
-        fprintf(stderr, "flux2 dit: %s.weight_scale is missing or not a scalar\n", base.c_str());
-        return false;
+    if (dt == "F8_E4M3") {
+        const uint8_t* p = nullptr;
+        if (!st.fp8_in_place(wname, p, s) || s != std::vector<size_t>{out, in}) {
+            fprintf(stderr, "flux2 dit: %s is not the expected E4M3 shape\n", wname.c_str());
+            return false;
+        }
+        float sc = 1.f;
+        if (!f32_scalar(st, base + ".weight_scale", sc)) return false;
+        L = Lin();
+        L.q = Q::F8;
+        L.w = p;
+        L.scale = sc;
+        return true;
     }
-    L = Lin{p, true, sc[0]};
-    return true;
+    if (dt == "U8") {
+        const uint8_t* p = nullptr;
+        if (in % 16 != 0 || !st.u8_in_place(wname, p, s) || s != std::vector<size_t>{out, in / 2}) {
+            fprintf(stderr, "flux2 dit: %s is not the expected NVFP4 shape\n", wname.c_str());
+            return false;
+        }
+        const uint8_t* bs = nullptr;
+        std::vector<size_t> bss;
+        if (!st.fp8_in_place(base + ".weight_scale", bs, bss) || bss != std::vector<size_t>{out, in / 16}) {
+            fprintf(stderr, "flux2 dit: %s.weight_scale is missing or not [out][in / 16]\n", base.c_str());
+            return false;
+        }
+        float s2 = 1.f;
+        if (!f32_scalar(st, base + ".weight_scale_2", s2)) return false;
+        L = Lin();
+        L.q = Q::FP4;
+        L.w = p;
+        L.bs = bs;
+        L.scale = s2;
+        return true;
+    }
+    fprintf(stderr, "flux2 dit: %s is %s, not a BF16, E4M3 or NVFP4 linear\n", wname.c_str(), dt.c_str());
+    return false;
 }
 
 /* the double-stream block's weights: the joint attention's (text: the add_ projections), the feed-forwards' (linear_in is [2 MLP][D]:
@@ -128,28 +185,28 @@ struct Weights {
     std::vector<SingleW> sgl;
 };
 
-/* the checkpoint's dimensions: klein (diffusers' names) or dev (BFL's); false if the file is neither */
+/* the checkpoint's dimensions: klein (diffusers' names) or the BFL layout (dev, klein 9B); false if the file is neither */
 bool read_cfg(const zimage::SafeTensors& st, Cfg& c) {
     c = Cfg();
-    c.dev = st.has("single_blocks.0.linear1.weight");
-    const uint16_t* p = nullptr;
-    const uint8_t* q = nullptr;
+    c.bfl = st.has("single_blocks.0.linear1.weight");
+    c.guidance = st.has("guidance_in.in_layer.weight");
+    std::string dt;
     std::vector<size_t> s;
-    if (c.dev) {
-        if (!st.bf16_in_place("img_in.weight", p, s) || s.size() != 2) return false;
+    if (c.bfl) {
+        if (!st.info("img_in.weight", dt, s) || s.size() != 2) return false;
         c.D = (int)s[0];
-        if (!st.bf16_in_place("txt_in.weight", p, s) || s.size() != 2) return false;
-        c.CTX = (int)s[1];
-        if (!st.fp8_in_place("double_blocks.0.img_mlp.0.weight", q, s) || s.size() != 2) return false;
+        if (!st.info("txt_in.weight", dt, s) || s.size() != 2) return false;
+        c.CTX = (int)s[1] * (dt == "U8" ? 2 : 1);  /* packed NVFP4 stores two inputs per byte */
+        if (!st.info("double_blocks.0.img_mlp.0.weight", dt, s) || s.size() != 2) return false;
         c.MLP = (int)(s[0] / 2);
         for (int i = 0; st.has("double_blocks." + std::to_string(i) + ".img_attn.qkv.weight"); ++i) c.NDB = i + 1;
         for (int i = 0; st.has("single_blocks." + std::to_string(i) + ".linear1.weight"); ++i) c.NSB = i + 1;
     } else {
-        if (!st.bf16_in_place("x_embedder.weight", p, s) || s.size() != 2) return false;
+        if (!st.info("x_embedder.weight", dt, s) || s.size() != 2) return false;
         c.D = (int)s[0];
-        if (!st.bf16_in_place("context_embedder.weight", p, s) || s.size() != 2) return false;
+        if (!st.info("context_embedder.weight", dt, s) || s.size() != 2) return false;
         c.CTX = (int)s[1];
-        if (!st.bf16_in_place("transformer_blocks.0.ff.linear_in.weight", p, s) || s.size() != 2) return false;
+        if (!st.info("transformer_blocks.0.ff.linear_in.weight", dt, s) || s.size() != 2) return false;
         c.MLP = (int)(s[0] / 2);
         for (int i = 0; st.has("transformer_blocks." + std::to_string(i) + ".attn.to_q.weight"); ++i) c.NDB = i + 1;
         for (int i = 0; st.has("single_transformer_blocks." + std::to_string(i) + ".attn.to_qkv_mlp_proj.weight"); ++i) c.NSB = i + 1;
@@ -171,26 +228,26 @@ void split_single(const Lin& qkvm, int D, int MLP, SingleW& s) {
 
 bool load_klein(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
     const size_t D = c.D, MLP = c.MLP, CTX = c.CTX;
-    if (!lin_bf16(st, "x_embedder.weight", D, IN, W.x_emb) || !lin_bf16(st, "context_embedder.weight", D, CTX, W.ctx_emb) ||
-        !lin_bf16(st, "time_guidance_embed.timestep_embedder.linear_1.weight", D, TEMB, W.t1) ||
-        !lin_bf16(st, "time_guidance_embed.timestep_embedder.linear_2.weight", D, D, W.t2) ||
-        !lin_bf16(st, "double_stream_modulation_img.linear.weight", 6 * D, D, W.mod_img) ||
-        !lin_bf16(st, "double_stream_modulation_txt.linear.weight", 6 * D, D, W.mod_txt) ||
-        !lin_bf16(st, "single_stream_modulation.linear.weight", 3 * D, D, W.mod_single) ||
-        !lin_bf16(st, "norm_out.linear.weight", 2 * D, D, W.norm_out) || !lin_bf16(st, "proj_out.weight", IN, D, W.proj_out))
+    if (!lin(st, "x_embedder.weight", D, IN, W.x_emb) || !lin(st, "context_embedder.weight", D, CTX, W.ctx_emb) ||
+        !lin(st, "time_guidance_embed.timestep_embedder.linear_1.weight", D, TEMB, W.t1) ||
+        !lin(st, "time_guidance_embed.timestep_embedder.linear_2.weight", D, D, W.t2) ||
+        !lin(st, "double_stream_modulation_img.linear.weight", 6 * D, D, W.mod_img) ||
+        !lin(st, "double_stream_modulation_txt.linear.weight", 6 * D, D, W.mod_txt) ||
+        !lin(st, "single_stream_modulation.linear.weight", 3 * D, D, W.mod_single) ||
+        !lin(st, "norm_out.linear.weight", 2 * D, D, W.norm_out) || !lin(st, "proj_out.weight", IN, D, W.proj_out))
         return false;
     W.dbl.resize(c.NDB);
     W.sgl.resize(c.NSB);
     for (int i = 0; i < c.NDB; ++i) {
         const std::string p = "transformer_blocks." + std::to_string(i) + ".";
         DoubleW& b = W.dbl[i];
-        if (!lin_bf16(st, p + "attn.to_q.weight", D, D, b.wq) || !lin_bf16(st, p + "attn.to_k.weight", D, D, b.wk) ||
-            !lin_bf16(st, p + "attn.to_v.weight", D, D, b.wv) || !lin_bf16(st, p + "attn.add_q_proj.weight", D, D, b.waq) ||
-            !lin_bf16(st, p + "attn.add_k_proj.weight", D, D, b.wak) || !lin_bf16(st, p + "attn.add_v_proj.weight", D, D, b.wav) ||
-            !lin_bf16(st, p + "attn.to_out.0.weight", D, D, b.wo) || !lin_bf16(st, p + "attn.to_add_out.weight", D, D, b.woadd) ||
-            !lin_bf16(st, p + "ff.linear_in.weight", 2 * MLP, D, b.ffin) || !lin_bf16(st, p + "ff.linear_out.weight", D, MLP, b.ffo) ||
-            !lin_bf16(st, p + "ff_context.linear_in.weight", 2 * MLP, D, b.cffin) ||
-            !lin_bf16(st, p + "ff_context.linear_out.weight", D, MLP, b.cffo))
+        if (!lin(st, p + "attn.to_q.weight", D, D, b.wq) || !lin(st, p + "attn.to_k.weight", D, D, b.wk) ||
+            !lin(st, p + "attn.to_v.weight", D, D, b.wv) || !lin(st, p + "attn.add_q_proj.weight", D, D, b.waq) ||
+            !lin(st, p + "attn.add_k_proj.weight", D, D, b.wak) || !lin(st, p + "attn.add_v_proj.weight", D, D, b.wav) ||
+            !lin(st, p + "attn.to_out.0.weight", D, D, b.wo) || !lin(st, p + "attn.to_add_out.weight", D, D, b.woadd) ||
+            !lin(st, p + "ff.linear_in.weight", 2 * MLP, D, b.ffin) || !lin(st, p + "ff.linear_out.weight", D, MLP, b.ffo) ||
+            !lin(st, p + "ff_context.linear_in.weight", 2 * MLP, D, b.cffin) ||
+            !lin(st, p + "ff_context.linear_out.weight", D, MLP, b.cffo))
             return false;
         if (!bf16(st, p + "attn.norm_q.weight", {(size_t)HDIM}, b.nq) || !bf16(st, p + "attn.norm_k.weight", {(size_t)HDIM}, b.nk) ||
             !bf16(st, p + "attn.norm_added_q.weight", {(size_t)HDIM}, b.naq) ||
@@ -201,8 +258,8 @@ bool load_klein(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
         const std::string p = "single_transformer_blocks." + std::to_string(i) + ".";
         SingleW& s = W.sgl[i];
         Lin qkvm;
-        if (!lin_bf16(st, p + "attn.to_qkv_mlp_proj.weight", 3 * D + 2 * MLP, D, qkvm) ||
-            !lin_bf16(st, p + "attn.to_out.weight", D, D + MLP, s.wo) ||
+        if (!lin(st, p + "attn.to_qkv_mlp_proj.weight", 3 * D + 2 * MLP, D, qkvm) ||
+            !lin(st, p + "attn.to_out.weight", D, D + MLP, s.wo) ||
             !bf16(st, p + "attn.norm_q.weight", {(size_t)HDIM}, s.nq) || !bf16(st, p + "attn.norm_k.weight", {(size_t)HDIM}, s.nk))
             return false;
         split_single(qkvm, c.D, c.MLP, s);
@@ -210,16 +267,17 @@ bool load_klein(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
     return true;
 }
 
-bool load_dev(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
+bool load_bfl(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
     const size_t D = c.D, MLP = c.MLP, CTX = c.CTX;
-    if (!lin_bf16(st, "img_in.weight", D, IN, W.x_emb) || !lin_bf16(st, "txt_in.weight", D, CTX, W.ctx_emb) ||
-        !lin_bf16(st, "time_in.in_layer.weight", D, TEMB, W.t1) || !lin_bf16(st, "time_in.out_layer.weight", D, D, W.t2) ||
-        !lin_bf16(st, "guidance_in.in_layer.weight", D, TEMB, W.g1) || !lin_bf16(st, "guidance_in.out_layer.weight", D, D, W.g2) ||
-        !lin_bf16(st, "double_stream_modulation_img.lin.weight", 6 * D, D, W.mod_img) ||
-        !lin_bf16(st, "double_stream_modulation_txt.lin.weight", 6 * D, D, W.mod_txt) ||
-        !lin_bf16(st, "single_stream_modulation.lin.weight", 3 * D, D, W.mod_single) ||
-        !lin_bf16(st, "final_layer.adaLN_modulation.1.weight", 2 * D, D, W.norm_out) ||
-        !lin_bf16(st, "final_layer.linear.weight", IN, D, W.proj_out))
+    if (!lin(st, "img_in.weight", D, IN, W.x_emb) || !lin(st, "txt_in.weight", D, CTX, W.ctx_emb) ||
+        !lin(st, "time_in.in_layer.weight", D, TEMB, W.t1) || !lin(st, "time_in.out_layer.weight", D, D, W.t2) ||
+        !lin(st, "double_stream_modulation_img.lin.weight", 6 * D, D, W.mod_img) ||
+        !lin(st, "double_stream_modulation_txt.lin.weight", 6 * D, D, W.mod_txt) ||
+        !lin(st, "single_stream_modulation.lin.weight", 3 * D, D, W.mod_single) ||
+        !lin(st, "final_layer.adaLN_modulation.1.weight", 2 * D, D, W.norm_out) ||
+        !lin(st, "final_layer.linear.weight", IN, D, W.proj_out))
+        return false;
+    if (c.guidance && (!lin(st, "guidance_in.in_layer.weight", D, TEMB, W.g1) || !lin(st, "guidance_in.out_layer.weight", D, D, W.g2)))
         return false;
     W.dbl.resize(c.NDB);
     W.sgl.resize(c.NSB);
@@ -227,10 +285,10 @@ bool load_dev(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
         const std::string p = "double_blocks." + std::to_string(i) + ".";
         DoubleW& b = W.dbl[i];
         Lin qkv, tqkv;
-        if (!lin_bf16(st, p + "img_attn.qkv.weight", 3 * D, D, qkv) || !lin_bf16(st, p + "txt_attn.qkv.weight", 3 * D, D, tqkv) ||
-            !lin_bf16(st, p + "img_attn.proj.weight", D, D, b.wo) || !lin_bf16(st, p + "txt_attn.proj.weight", D, D, b.woadd) ||
-            !lin_f8(st, p + "img_mlp.0", 2 * MLP, D, b.ffin) || !lin_f8(st, p + "img_mlp.2", D, MLP, b.ffo) ||
-            !lin_f8(st, p + "txt_mlp.0", 2 * MLP, D, b.cffin) || !lin_f8(st, p + "txt_mlp.2", D, MLP, b.cffo))
+        if (!lin(st, p + "img_attn.qkv.weight", 3 * D, D, qkv) || !lin(st, p + "txt_attn.qkv.weight", 3 * D, D, tqkv) ||
+            !lin(st, p + "img_attn.proj.weight", D, D, b.wo) || !lin(st, p + "txt_attn.proj.weight", D, D, b.woadd) ||
+            !lin(st, p + "img_mlp.0.weight", 2 * MLP, D, b.ffin) || !lin(st, p + "img_mlp.2.weight", D, MLP, b.ffo) ||
+            !lin(st, p + "txt_mlp.0.weight", 2 * MLP, D, b.cffin) || !lin(st, p + "txt_mlp.2.weight", D, MLP, b.cffo))
             return false;
         b.wq = rows(qkv, 0, D);
         b.wk = rows(qkv, D, D);
@@ -248,7 +306,7 @@ bool load_dev(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
         const std::string p = "single_blocks." + std::to_string(i) + ".";
         SingleW& s = W.sgl[i];
         Lin qkvm;
-        if (!lin_f8(st, p + "linear1", 3 * D + 2 * MLP, D, qkvm) || !lin_f8(st, p + "linear2", D, D + MLP, s.wo) ||
+        if (!lin(st, p + "linear1.weight", 3 * D + 2 * MLP, D, qkvm) || !lin(st, p + "linear2.weight", D, D + MLP, s.wo) ||
             !bf16(st, p + "norm.query_norm.scale", {(size_t)HDIM}, s.nq) || !bf16(st, p + "norm.key_norm.scale", {(size_t)HDIM}, s.nk))
             return false;
         split_single(qkvm, c.D, c.MLP, s);
@@ -256,7 +314,7 @@ bool load_dev(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
     return true;
 }
 
-bool load(const zimage::SafeTensors& st, const Cfg& c, Weights& W) { return c.dev ? load_dev(st, c, W) : load_klein(st, c, W); }
+bool load(const zimage::SafeTensors& st, const Cfg& c, Weights& W) { return c.bfl ? load_bfl(st, c, W) : load_klein(st, c, W); }
 
 void copy_out(const float* src, size_t n, std::vector<float>* dst) {
     if (dst) dst->assign(src, src + n);
@@ -307,37 +365,48 @@ void sinusoid(double v, float* dst) {
     }
 }
 
-/* the dev checkpoint's tensor names by part: the embedders and the modulations (read at the start of a run), the output projection
- * (read at its end), and each block's (read when it runs). Each block's list is the tensors its kernels read. */
-void dev_top_names(std::vector<std::string>& n) {
-    for (const char* s : {"img_in.weight", "txt_in.weight", "time_in.in_layer.weight", "time_in.out_layer.weight",
-                          "guidance_in.in_layer.weight", "guidance_in.out_layer.weight", "double_stream_modulation_img.lin.weight",
-                          "double_stream_modulation_txt.lin.weight", "single_stream_modulation.lin.weight",
-                          "final_layer.adaLN_modulation.1.weight"})
-        n.push_back(s);
+/* a linear's tensors for registration: its weight, and its scales (E4M3: weight_scale; NVFP4: weight_scale and weight_scale_2) */
+void linear_names(const zimage::SafeTensors& st, const std::string& wname, std::vector<std::string>& n) {
+    n.push_back(wname);
+    std::string dt;
+    std::vector<size_t> s;
+    if (!st.info(wname, dt, s)) return;
+    const std::string base = wname.substr(0, wname.size() - std::string(".weight").size());
+    if (dt == "F8_E4M3") n.push_back(base + ".weight_scale");
+    if (dt == "U8") {
+        n.push_back(base + ".weight_scale");
+        n.push_back(base + ".weight_scale_2");
+    }
 }
 
-void dev_double_names(int i, std::vector<std::string>& n) {
+/* the BFL layout's tensor names by part: the embedders and the modulations (read at the start of a run), the output projection (read
+ * at its end), and each block's (read when it runs). Each block's list is the tensors its kernels read. */
+void bfl_top_names(const zimage::SafeTensors& st, bool guidance, std::vector<std::string>& n) {
+    std::vector<std::string> names = {"img_in.weight", "txt_in.weight", "time_in.in_layer.weight", "time_in.out_layer.weight",
+                                      "double_stream_modulation_img.lin.weight", "double_stream_modulation_txt.lin.weight",
+                                      "single_stream_modulation.lin.weight", "final_layer.adaLN_modulation.1.weight"};
+    if (guidance) {
+        names.push_back("guidance_in.in_layer.weight");
+        names.push_back("guidance_in.out_layer.weight");
+    }
+    for (const std::string& s : names) linear_names(st, s, n);
+}
+
+void bfl_double_names(const zimage::SafeTensors& st, int i, std::vector<std::string>& n) {
     const std::string p = "double_blocks." + std::to_string(i) + ".";
     for (const char* s : {"img", "txt"}) {
-        n.push_back(p + s + "_attn.qkv.weight");
-        n.push_back(p + s + "_attn.proj.weight");
+        linear_names(st, p + s + "_attn.qkv.weight", n);
+        linear_names(st, p + s + "_attn.proj.weight", n);
         n.push_back(p + s + "_attn.norm.query_norm.scale");
         n.push_back(p + s + "_attn.norm.key_norm.scale");
     }
     for (const char* f : {"img_mlp", "txt_mlp"})
-        for (const char* k : {".0", ".2"}) {
-            n.push_back(p + f + k + ".weight");
-            n.push_back(p + f + k + ".weight_scale");
-        }
+        for (const char* k : {".0", ".2"}) linear_names(st, p + f + k + ".weight", n);
 }
 
-void dev_single_names(int i, std::vector<std::string>& n) {
+void bfl_single_names(const zimage::SafeTensors& st, int i, std::vector<std::string>& n) {
     const std::string p = "single_blocks." + std::to_string(i) + ".";
-    for (const char* l : {"linear1", "linear2"}) {
-        n.push_back(p + l + ".weight");
-        n.push_back(p + l + ".weight_scale");
-    }
+    for (const char* l : {"linear1", "linear2"}) linear_names(st, p + l + ".weight", n);
     n.push_back(p + "norm.query_norm.scale");
     n.push_back(p + "norm.key_norm.scale");
 }
@@ -375,11 +444,11 @@ std::vector<std::string> dit_tensor_names(const zimage::SafeTensors& st, const O
     if (!read_cfg(st, c)) return names;
     const int NDB = opt.double_blocks > 0 ? std::min(opt.double_blocks, c.NDB) : c.NDB;
     const int NSB = opt.single_blocks > 0 ? std::min(opt.single_blocks, c.NSB) : c.NSB;
-    if (c.dev) {
-        dev_top_names(names);
-        names.push_back("final_layer.linear.weight");
-        for (int i = 0; i < NDB; ++i) dev_double_names(i, names);
-        for (int i = 0; i < NSB; ++i) dev_single_names(i, names);
+    if (c.bfl) {
+        bfl_top_names(st, c.guidance, names);
+        linear_names(st, "final_layer.linear.weight", names);
+        for (int i = 0; i < NDB; ++i) bfl_double_names(st, i, names);
+        for (int i = 0; i < NSB; ++i) bfl_single_names(st, i, names);
     } else {
         for (const char* n : {"x_embedder.weight", "context_embedder.weight", "time_guidance_embed.timestep_embedder.linear_1.weight",
                               "time_guidance_embed.timestep_embedder.linear_2.weight", "double_stream_modulation_img.linear.weight",
@@ -409,8 +478,8 @@ bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const floa
     if (!sddev::enabled()) { fprintf(stderr, "flux2 dit: no device\n"); return false; }
     if (!text || !packed || !out || T < 1 || h < 1 || w < 1) return false;
     Cfg c;
-    if (!read_cfg(st, c)) { fprintf(stderr, "flux2 dit: the file is neither FLUX.2 klein nor dev\n"); return false; }
-    if (opt.window && !c.dev) { fprintf(stderr, "flux2 dit: windowed residency is for dev\n"); return false; }
+    if (!read_cfg(st, c)) { fprintf(stderr, "flux2 dit: the file is neither FLUX.2 klein (diffusers' names) nor BFL's layout\n"); return false; }
+    if (opt.window && !c.bfl) { fprintf(stderr, "flux2 dit: windowed residency is for the BFL layout\n"); return false; }
     const int D = c.D, MLP = c.MLP, CTX = c.CTX, H = c.H;
     const int NDB = opt.double_blocks > 0 ? std::min(opt.double_blocks, c.NDB) : c.NDB;
     const int NSB = opt.single_blocks > 0 ? std::min(opt.single_blocks, c.NSB) : c.NSB;
@@ -419,7 +488,7 @@ bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const floa
     if (!load(st, c, W)) return false;
     Windows win(st, opt.window);
     std::vector<std::string> names;
-    dev_top_names(names);
+    bfl_top_names(st, c.guidance, names);
     if (!win.open(names)) return false;  /* the embedders and the modulations: used before the blocks */
     DevBuf zeros((size_t)(3 * D + 2 * MLP), true);  /* the bias of every BF16 linear: none (zeros) */
 
@@ -436,7 +505,7 @@ bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const floa
     apply(te.get(), 1, W.t1, TEMB, D, zeros.get(), t1.get());
     sddev::silu(t1.get(), D);
     apply(t1.get(), 1, W.t2, D, D, zeros.get(), temb.get());
-    if (c.dev) {
+    if (c.guidance) {
         DevBuf ge((size_t)TEMB), g1((size_t)D), gemb((size_t)D);
         sinusoid(opt.guidance, ge.get());
         apply(ge.get(), 1, W.g1, TEMB, D, zeros.get(), g1.get());
@@ -471,7 +540,7 @@ bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const floa
     for (int l = 0; l < NDB; ++l) {
         if (opt.window) {
             names.clear();
-            if (c.dev) dev_double_names(l, names);
+            bfl_double_names(st, l, names);
             if (!win.open(names)) return false;
         }
         const DoubleW& b = W.dbl[l];
@@ -520,7 +589,7 @@ bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const floa
     for (int l = 0; l < NSB; ++l) {
         if (opt.window) {
             names.clear();
-            dev_single_names(l, names);
+            bfl_single_names(st, l, names);
             if (!win.open(names)) return false;
         }
         const SingleW& s = W.sgl[l];
@@ -549,15 +618,15 @@ bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const floa
     }
     if (taps && NSB > 0) copy_out(joint.get(), (size_t)S * D, &taps->sglN);
 
-    /* the output: AdaLN, then the projection to the 128 channels. The linear's halves are (scale, shift) in klein, (shift, scale) in dev */
-    const float *sc_o = c.dev ? mod_o.get() + D : mod_o.get(), *sh_o = c.dev ? mod_o.get() : mod_o.get() + D;
+    /* the output: AdaLN, then the projection to the 128 channels. The linear's halves are (scale, shift) in klein, (shift, scale) in BFL's */
+    const float *sc_o = c.bfl ? mod_o.get() + D : mod_o.get(), *sh_o = c.bfl ? mod_o.get() : mod_o.get() + D;
     DevBuf nf((size_t)N * D), pr((size_t)N * IN), outd((size_t)IN * N);
     sddev::layer_norm_plain(img, N, D, EPS, nf.get());
     sddev::affine(nf.get(), N, D, sc_o, sh_o);
     if (taps) copy_out(nf.get(), (size_t)N * D, &taps->norm_out);
     if (opt.window) {
         names.clear();
-        names.push_back("final_layer.linear.weight");
+        linear_names(st, "final_layer.linear.weight", names);
         if (!win.open(names)) return false;
     }
     apply(nf.get(), N, W.proj_out, D, IN, zeros.get(), pr.get());

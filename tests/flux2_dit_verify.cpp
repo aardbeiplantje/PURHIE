@@ -1,11 +1,14 @@
 // FLUX.2's transformer on the engine (flux2::dev_dit) against diffusers' Flux2Transformer2DModel, for klein 4B (tools/flux2_transformer_oracle.py)
-// and for dev (tools/flux2_dev_transformer_oracle.py: the dev checkpoint's FP8 layers dequantised, run at a smaller depth). The same weights,
-// float32 on the CPU with the BF16 rounding of the linear layers' inputs (klein) or the oracle's float32 (dev). Every stream the oracle taps
-// is compared (embeddings, the timestep and guidance embedding, the first and last double block, the first and last single block) and
-// the output. A dev reference (its meta.txt has a guidance line) runs at the depth its meta.txt names, and taps only what it wrote.
+// and for the BFL layout (tools/flux2_bfl_transformer_oracle.py: dev's FP8 layers and klein 9B's NVFP4 layers dequantised; a dev reference
+// runs at the smaller depth its meta.txt names). The same weights, float32 on the CPU with the BF16 rounding of the BF16 layers' inputs
+// (the oracle's --bf16-linear-inputs; the quantised layers keep float32 inputs, as the engine's FP8 and NVFP4 products do). Every stream
+// the oracle taps is compared (embeddings, the timestep and guidance embedding, the first and last double block, the first and last
+// single block) and the output. A reference with a guidance line is dev; the rest are klein's (their meta.txt names the depth).
 // Usage: flux2_dit_verify [REF] [WEIGHTS]
-//   REF      the oracle's directory (meta.txt, packed.f32, text.f32, the taps, out; default /data/flux2-klein-ref/dit-a)
-//   WEIGHTS  the transformer (default /data/flux2-klein-4b/transformer.safetensors; dev: /comfyui/diffusion_models/flux2_dev_fp8mixed.safetensors)
+//   REF      the oracle's directory (meta.txt, packed.f32, text.f32, the taps, out; default /data/flux2-klein-ref/dit-a;
+//            klein 9B: /data/flux2-klein9b-ref/dit-full)
+//   WEIGHTS  the transformer (default /data/flux2-klein-4b/transformer.safetensors; dev: /comfyui/diffusion_models/flux2_dev_fp8mixed.safetensors;
+//            klein 9B: /models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors)
 // Run from build/co (the kernels), as the other device checks.
 #include "flux2_dit.h"
 
