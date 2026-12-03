@@ -1,7 +1,8 @@
-/* FLUX.2 klein 4B, text to image, in the engine (the C API for the Perl module): the prompt through the Qwen3 chat template with
- * thinking disabled and the tokenizer, the text stage (Qwen3-4B, layers 9/18/27: flux2_text), the sampler (flux2_pipe.h), the VAE decode
- * (zimage_vae.h's dev_vae2_decode) and the 8-bit pixels. The files: the klein transformer (diffusers names), the VAE (flux2-vae.safetensors)
- * and the Qwen3-4B text encoder (the ComfyUI safetensors, BF16, read in place); the tokenizer is the Qwen3 vocabulary and merges. */
+/* FLUX.2 klein, text to image, in the engine (the C API for the Perl module): the prompt through the Qwen3 chat template with
+ * thinking disabled and the tokenizer, the text stage (Qwen3, layers 9/18/27: flux2_text), the sampler (flux2_pipe.h), the VAE decode
+ * (zimage_vae.h's dev_vae2_decode) and the 8-bit pixels. The transformer: the klein 4B's (diffusers names) or the BFL layout of klein 9B
+ * (NVFP4 or BF16). The text encoder is a handle of its own (f2_text_open), shared by the pipelines that use it: the two klein 9B variants
+ * share one Qwen3-8B, so its registration is made once. The tokenizer is the Qwen3 vocabulary and merges. */
 #ifndef FLUX2_API_H
 #define FLUX2_API_H
 
@@ -12,10 +13,18 @@ extern "C" {
 #endif
 
 typedef struct f2_pipe f2_pipe_t;
+typedef struct f2_text f2_text_t;
 
-/* vocab: nv token strings by id; merges: nm merge rules "a b". Returns NULL on error (f2_last_error). */
-f2_pipe_t* f2_open(const char* dit_path, const char* vae_path, const char* te_path, const char** vocab, size_t nv, const char** merges,
-                   size_t nm);
+/* a text encoder (the Qwen3 safetensors: one file, or a sharded set's index), registered for the device. Returns NULL on error
+ * (f2_last_error). A pipeline keeps the encoder while it is open, so f2_text_close may come first. */
+f2_text_t* f2_text_open(const char* te_path);
+void f2_text_close(f2_text_t* text);
+
+/* the pipeline: the transformer (dit_path), the VAE (vae_path), the text encoder (f2_text_open's), and the tokenizer (vocab: nv token
+ * strings by id; merges: nm merge rules "a b"). window: the transformer's tensors are registered block by block as they run (the BFL file
+ * too large to register with the rest: klein 9B's BF16); else the whole transformer is registered here. Returns NULL on error. */
+f2_pipe_t* f2_open(const char* dit_path, const char* vae_path, f2_text_t* text, const char** vocab, size_t nv, const char** merges,
+                   size_t nm, int window);
 void f2_close(f2_pipe_t* pipe);
 const char* f2_last_error(void);
 

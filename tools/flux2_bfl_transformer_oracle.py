@@ -103,6 +103,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--weights", default=None)
     ap.add_argument("--bf16-linear-inputs", action="store_true")
+    ap.add_argument("--text", default=None, help="the text conditioning: a float32 [T][ctx] raw file (default: seeded random text)")
     ap.add_argument("--float64", action="store_true",
                     help="the whole check in float64: the conditioning floor (the same weights and inputs, twice the precision)")
     a = ap.parse_args()
@@ -150,14 +151,18 @@ def main():
     g = torch.Generator().manual_seed(a.seed)
     packed = torch.randn(1, 128, h, w, generator=g).to(dtype)
     tokens = packed.permute(0, 2, 3, 1).reshape(1, N, 128)  # token (i, j) = packed[:, i, j]
-    text = (torch.randn(1, TXT_T, v["ctx"], generator=g) * 0.1).to(dtype)
+    if a.text:  # the text conditioning of a prompt (the text stage's stack, float32 [T][ctx] raw), as the sampler gets it
+        text = torch.from_numpy(np.fromfile(a.text, dtype=np.float32)).reshape(1, -1, v["ctx"]).to(dtype)
+    else:
+        text = (torch.randn(1, TXT_T, v["ctx"], generator=g) * 0.1).to(dtype)
+    T = text.shape[1]
     # the pipeline's position ids: image (0, i, j, 0), text (0, 0, 0, l)
     img_ids = torch.zeros(1, N, 4, dtype=dtype)
     ii, jj = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
     img_ids[0, :, 1] = ii.reshape(-1).to(dtype)
     img_ids[0, :, 2] = jj.reshape(-1).to(dtype)
-    txt_ids = torch.zeros(1, TXT_T, 4, dtype=dtype)
-    txt_ids[0, :, 3] = torch.arange(TXT_T).to(dtype)
+    txt_ids = torch.zeros(1, T, 4, dtype=dtype)
+    txt_ids[0, :, 3] = torch.arange(T).to(dtype)
 
     taps = {}
 
@@ -208,12 +213,12 @@ def main():
         write(a.out, "sglN", taps["sglN"][0].numpy())
     write(a.out, "out", out[0].reshape(h, w, 128).permute(2, 0, 1).numpy())
     with open(os.path.join(a.out, "meta.txt"), "w") as f:
-        f.write(f"h {h}\nw {w}\nN {N}\nT {TXT_T}\nt {a.t}\n")
+        f.write(f"h {h}\nw {w}\nN {N}\nT {T}\nt {a.t}\n")
         if v["guidance"]:
             f.write(f"guidance {a.guidance}\n")
         f.write(f"seed {a.seed}\ndouble {double}\nsingle {single}\nbf16_linear_inputs {int(a.bf16_linear_inputs)}\n")
         f.write(f"variant {a.variant}\nweights {weights}\ndim {dim}\nprecision {'float64' if a.float64 else 'float32'}\n")
-    print(f"{a.variant}: tokens {N} image + {TXT_T} text, {double} double and {single} single blocks, out {tuple(out.shape)}, "
+    print(f"{a.variant}: tokens {N} image + {T} text, {double} double and {single} single blocks, out {tuple(out.shape)}, "
           f"written to {a.out}")
 
 

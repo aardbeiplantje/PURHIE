@@ -2270,12 +2270,30 @@ _t2_take(h)
     RETVAL
 
 IV
-_f2_open(dit, vae, te, vocab, merges)
+_f2_text_open(te)
+    const char* te
+  CODE:
+    /* the FLUX.2 text encoder (flux2_api.h): one Qwen3 file or a sharded set's index, registered once; shared by the pipelines */
+    f2_text_t* t = f2_text_open(te);
+    if (!t) croak("ROCm::Inference: f2_text_open: %s", f2_last_error());
+    RETVAL = PTR2IV(t);
+  OUTPUT:
+    RETVAL
+
+void
+_f2_text_close(h)
+    IV h
+  CODE:
+    f2_text_close(INT2PTR(f2_text_t*, h));
+
+IV
+_f2_open(dit, vae, text, vocab, merges, window)
     const char* dit
     const char* vae
-    const char* te
+    IV text
     SV* vocab
     SV* merges
+    int window
   CODE:
     /* the FLUX.2 klein pipeline (flux2_api.h): the vocabulary and the merges are arrays of strings (the Qwen3 tokenizer.json) */
     AV* va;
@@ -2295,7 +2313,7 @@ _f2_open(dit, vae, te, vocab, merges)
     if (!vp || !mp) croak("ROCm::Inference: out of memory");
     for (i = 0; i < nv; ++i) vp[i] = SvPV_nolen(*av_fetch(va, i, 0));
     for (i = 0; i < nm; ++i) mp[i] = SvPV_nolen(*av_fetch(ma, i, 0));
-    p = f2_open(dit, vae, te, vp, (size_t)nv, mp, (size_t)nm);
+    p = f2_open(dit, vae, INT2PTR(f2_text_t*, text), vp, (size_t)nv, mp, (size_t)nm, window);
     free(vp);
     free(mp);
     if (!p) croak("ROCm::Inference: f2_open: %s", f2_last_error());

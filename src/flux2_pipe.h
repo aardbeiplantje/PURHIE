@@ -1,4 +1,4 @@
-/* FLUX.2 klein 4B's sampling (diffusers' Flux2KleinPipeline loop with its FlowMatchEulerDiscreteScheduler): the schedule (the
+/* FLUX.2 klein's sampling (diffusers' Flux2KleinPipeline loop with its FlowMatchEulerDiscreteScheduler): the schedule (the
  * empirical mu of the image's token count, the exponential time shift), the Euler steps over the transformer (flux2_dit.h), the
  * decode (the VAE: zimage_vae.h's dev_vae2_decode). */
 #ifndef FLUX2_PIPE_H
@@ -15,11 +15,13 @@ namespace flux2 {
  * (steps + 1 values), timesteps = 1000 sigma (steps values) */
 void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<float>& timesteps);
 
-/* the start noise [128][h][w] (host, channel-major: the pipeline's packed latents) and the text conditioning [T][7680] (host) ->
- * latents_out [128][h][w] (after the last step, host) and image_out [3][16h][16w] (the decoder's raw output, host). Returns false on an
- * error. dit: the transformer's weights, vae: the VAE's. */
+/* the start noise [128][h][w] (host, channel-major: the pipeline's packed latents) and the text conditioning [T][CTX] (host, CTX the
+ * transformer's text input: 3 x the text encoder's width) -> latents_out [128][h][w] (after the last step, host) and image_out
+ * [3][16h][16w] (the decoder's raw output, host). Returns false on an error. dit: the transformer's weights, vae: the VAE's. window:
+ * the transformer's tensors are registered block by block (dev_dit's windowed residency; the caller registers nothing of the
+ * transformer), else they must be registered already. */
 bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,
-                  int w, int steps, float* latents_out, float* image_out);
+                  int w, int steps, float* latents_out, float* image_out, bool window = false);
 
 }  // namespace flux2
 

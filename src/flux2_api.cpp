@@ -1,4 +1,4 @@
-/* FLUX.2 klein 4B's text to image on the host side (flux2_api.h): the chat template and the tokenizer, then the device path. */
+/* FLUX.2 klein's text to image on the host side (flux2_api.h): the chat template and the tokenizer, then the device path. */
 #include "flux2_api.h"
 
 #include "flux2_pipe.h"
@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -20,29 +21,90 @@ std::string g_error;
  * <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n  (the markers and the think tags are special ids) */
 const int kImStart = 151644, kImEnd = 151645, kThinkOpen = 151667, kThinkClose = 151668;
 const int kLayers[3] = {9, 18, 27};  /* the hidden states of the text stage (flux2_text: the three stacked) */
-const int kTextDim = 7680;           /* 3 x 2560 */
 
 }  // namespace
 
+struct f2_text {
+    std::shared_ptr<zimage::SafeTensors> te;  /* shared with the pipelines that use it: it stays mapped while any of them is open */
+};
+
 struct f2_pipe {
-    zimage::SafeTensors dit, vae, te;
+    std::shared_ptr<zimage::SafeTensors> text;
+    zimage::SafeTensors dit, vae;
     tokenizer_t* tok = nullptr;
-    f2_pipe(const std::string& d, const std::string& v, const std::string& t) : dit(d), vae(v), te(t) {}
+    int text_dim = 0;  /* the text stage's width (its three layers) = the transformer's text input */
+    bool window = false;
+    f2_pipe(const std::string& d, const std::string& v) : dit(d), vae(v) {}
 };
 
 extern "C" {
 
-f2_pipe_t* f2_open(const char* dit_path, const char* vae_path, const char* te_path, const char** vocab, size_t nv, const char** merges,
-                   size_t nm) {
+f2_text_t* f2_text_open(const char* te_path) {
     g_error.clear();
-    f2_pipe_t* p = new f2_pipe(dit_path, vae_path, te_path);
-    if (!p->dit.ok() || !p->vae.ok() || !p->te.ok()) {
-        g_error = "flux2: " + std::string(!p->dit.ok() ? p->dit.error() : !p->vae.ok() ? p->vae.error() : p->te.error());
+    if (!te_path) {
+        g_error = "flux2: a text encoder path is needed";
+        return nullptr;
+    }
+    auto te = std::make_shared<zimage::SafeTensors>(te_path);
+    if (!te->ok()) {
+        g_error = "flux2: " + te->error();
+        return nullptr;
+    }
+    if (!te->register_device()) {
+        g_error = "flux2: the text encoder's registration failed";
+        return nullptr;
+    }
+    return new f2_text{te};
+}
+
+void f2_text_close(f2_text_t* text) { delete text; }
+
+f2_pipe_t* f2_open(const char* dit_path, const char* vae_path, f2_text_t* text, const char** vocab, size_t nv, const char** merges,
+                   size_t nm, int window) {
+    g_error.clear();
+    if (!dit_path || !vae_path || !text || !text->te) {
+        g_error = "flux2: the transformer, the VAE and a text encoder are needed";
+        return nullptr;
+    }
+    f2_pipe_t* p = new f2_pipe(dit_path, vae_path);
+    p->text = text->te;
+    p->window = window != 0;
+    if (!p->dit.ok() || !p->vae.ok()) {
+        g_error = "flux2: " + std::string(!p->dit.ok() ? p->dit.error() : p->vae.error());
         delete p;
         return nullptr;
     }
-    if (!p->dit.register_device() || !p->vae.register_device() || !p->te.register_device()) {
-        g_error = "flux2: the weights' registration failed";
+    /* the text width: the encoder's three layers (3 x its width, the model's embedding) must be the transformer's text input, read
+     * from its tensor: txt_in (the BFL layout) or context_embedder (diffusers'); an NVFP4 input packs two values per byte */
+    std::string dtype;
+    std::vector<size_t> shape;
+    if (!p->text->info("model.embed_tokens.weight", dtype, shape) || shape.size() != 2) {
+        g_error = "flux2: the text encoder has no model.embed_tokens.weight (Qwen3 with HF names)";
+        delete p;
+        return nullptr;
+    }
+    const size_t width3 = 3 * shape[1];
+    const char* input = p->dit.has("txt_in.weight") ? "txt_in.weight" : "context_embedder.weight";
+    if (!p->dit.info(input, dtype, shape) || shape.size() != 2) {
+        g_error = "flux2: the transformer has no text input (txt_in or context_embedder)";
+        delete p;
+        return nullptr;
+    }
+    const size_t ctx = shape[1] * (dtype == "U8" ? 2 : 1);
+    if (ctx != width3) {
+        g_error = "flux2: the transformer's text input " + std::to_string(ctx) + " is not 3 x the text encoder's width " +
+                  std::to_string(width3);
+        delete p;
+        return nullptr;
+    }
+    p->text_dim = (int)ctx;
+    if (!p->window && !p->dit.register_device()) {
+        g_error = "flux2: the transformer's registration failed";
+        delete p;
+        return nullptr;
+    }
+    if (!p->vae.register_device()) {
+        g_error = "flux2: the VAE's registration failed";
         delete p;
         return nullptr;
     }
@@ -97,12 +159,12 @@ int run(f2_pipe_t* pipe, const char* prompt, int height, int width, int steps, c
             throw std::runtime_error("the size must be multiples of 16 from 64 to 2048, and the steps at least 1");
         const std::vector<int> ids = prompt_ids(pipe, prompt);
         const int L = (int)ids.size();
-        std::vector<float> text((size_t)L * kTextDim);
-        if (!zimage::dev_text_encode_stack(pipe->te, ids.data(), L, kLayers, 3, text.data()))
+        std::vector<float> text((size_t)L * pipe->text_dim);
+        if (!zimage::dev_text_encode_stack(*pipe->text, ids.data(), L, kLayers, 3, text.data()))
             throw std::runtime_error("the text encoder failed");
         const int gh = height / 16, gw = width / 16;
         std::vector<float> pix((size_t)3 * height * width);
-        if (!flux2::dev_generate(pipe->dit, pipe->vae, text.data(), L, noise, gh, gw, steps, nullptr, pix.data()))
+        if (!flux2::dev_generate(pipe->dit, pipe->vae, text.data(), L, noise, gh, gw, steps, nullptr, pix.data(), pipe->window))
             throw std::runtime_error("the sampler or the decoder failed");
         /* [-1, 1] floats (channel-major) to 8-bit HWC, rounded and clamped */
         for (int y = 0; y < height; ++y)

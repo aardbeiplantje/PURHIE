@@ -108,10 +108,11 @@ int main(int argc, char** argv) {
     opt.guidance = (float)guidance;
     opt.double_blocks = depth_d;
     opt.single_blocks = depth_s;
-    /* the third argument: "window" (dev's default: each block's tensors registered as it runs, the whole file never registered) or
-     * "full" (the tensors of the blocks run registered at once: the same numbers, for a comparison) */
+    /* the third argument: "window" (dev's default: each block's tensors registered as it runs, the whole file never registered; klein
+     * 9B's BF16 file, too large to register with its text encoder, runs this way in the server) or "full" (the tensors of the blocks
+     * run registered at once: the same numbers, for a comparison) */
     const std::string mode = argc > 3 ? argv[3] : (dev ? "window" : "full");
-    opt.window = dev && mode == "window";
+    opt.window = mode == "window";
     zimage::SafeTensors st(weights);
     if (!st.ok()) {
         printf("[FAIL] the weights: %s\n", st.error().c_str());

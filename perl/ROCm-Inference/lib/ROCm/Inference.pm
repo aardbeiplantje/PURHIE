@@ -987,6 +987,23 @@ sub DESTROY {
 # (vae/qwen_image_2.1_vae_bf16.safetensors) and the Qwen tokenizer.json beside the text encoders (text_encoders/tokenizer.json, the one
 # Z-Image reads). The pipeline is engine code (src/qwenimage21_pipe.h); an image is made on a background thread, one at a time, so the
 # caller polls it.
+# The FLUX.2 text encoder: a Qwen3 file, or a sharded set's index (model.safetensors.index.json), registered for the device once. The
+# pipelines that use it hold it, so it is released when the last of them is gone; two klein 9B pipelines share one (Qwen3-8B).
+package ROCm::Inference::Flux2::Text;
+
+sub new {
+    my ($class, $file) = @_;
+    die "flux2: no file $file\n" unless -f $file;
+    my $h = ROCm::Inference::_f2_text_open($file);
+    return bless { h => $h, file => $file }, $class;
+}
+
+sub DESTROY {
+    my ($text) = @_;
+    ROCm::Inference::_f2_text_close($text->{h}) if $text->{h};
+    $text->{h} = 0;
+}
+
 # FLUX.2 klein 4B (text to image; four steps, no guidance; --flux2 DIR): the directory holds transformer.safetensors (the klein
 # repository's transformer), vae.safetensors (flux2-vae.safetensors), text_encoder.safetensors (Qwen3-4B: the ComfyUI file) and
 # tokenizer/tokenizer.json (the klein repository's). The files are read in place; the pipeline is engine code (src/flux2_api.h).
@@ -998,8 +1015,22 @@ sub new {
              tokenizer => "$dir/tokenizer/tokenizer.json");
     for my $file (values %f) { die "flux2: no file $file\n" unless -f $file }
     my ($vocab, $merges) = ROCm::Inference::ZImage::_tokenizer($f{tokenizer});
-    my $h = ROCm::Inference::_f2_open(@f{qw(dit vae te)}, $vocab, $merges);
-    return bless { h => $h, dir => $dir }, $class;
+    my $text = ROCm::Inference::Flux2::Text->new($f{te});
+    my $h = ROCm::Inference::_f2_open($f{dit}, $f{vae}, $text->{h}, $vocab, $merges, 0);
+    return bless { h => $h, dir => $dir, text => $text }, $class;
+}
+
+# FLUX.2 klein 9B (text to image; four steps, no guidance; BFL layout): transformer => FILE (the NVFP4 or the BF16 checkpoint), vae =>
+# FILE (flux2-vae.safetensors), text => a ROCm::Inference::Flux2::Text (Qwen3-8B, shared with the other 9B pipeline), tokenizer =>
+# FILE (the Qwen3 tokenizer.json), window => 1 for a transformer too large to register with the text encoder (the BF16 checkpoint: its
+# tensors are registered block by block). The files are read in place.
+sub klein9b {
+    my ($class, %o) = @_;
+    for my $k (qw(transformer vae text tokenizer)) { die "flux2 klein 9B: no $k\n" unless $o{$k} }
+    for my $file (@o{qw(transformer vae tokenizer)}) { die "flux2 klein 9B: no file $file\n" unless -f $file }
+    my ($vocab, $merges) = ROCm::Inference::ZImage::_tokenizer($o{tokenizer});
+    my $h = ROCm::Inference::_f2_open($o{transformer}, $o{vae}, $o{text}{h}, $vocab, $merges, $o{window} ? 1 : 0);
+    return bless { h => $h, dir => $o{transformer}, text => $o{text} }, $class;
 }
 
 # $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N): PNG bytes (1024 x 1024 and four steps by default)

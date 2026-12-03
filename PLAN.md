@@ -398,8 +398,13 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     this model's rounding floor: the float32 oracle is 3.5e-2 from the float64 one at the last single block, and rounding the
     linears' inputs to BF16 alone moves the float64 output 4.2e-2 (6.4e-2 at the last single block). Open: the engine's image
     attention at the first double block is 6.3e-4 from float64 (the float32 oracle 4.6e-5); a stage bar for the BF16 file has
-    to be the measured floor, not 1e-2. Not on the engine yet: the server entry, and the tokenizer folder of klein 9B (the
-    oracle used Qwen3-8B's own tokenizer; the 9B repo's copy is not local).
+    to be the measured floor, not 1e-2. The server: `flux2-klein-9b-nvfp4` and `flux2-klein-9b` are two names in one process
+    (`--flux2-9b-nvfp4 FILE`, `--flux2-9b FILE`, `--flux2-9b-text DIR` (Qwen3-8B, shared), `--flux2-vae FILE`; the BF16 one
+    windowed; not with `--flux2`, the registration limit). Both open together and generate (`perl` smoke, 512 px, seed 0): the
+    BF16 image is right (a red minifigure with a sign reading "HELLLO"); the NVFP4 image is a dark texture. Its DiT matches its
+    diffusers reference at full depth with the real prompt's text (512 px, 1024 image tokens: output RMS 1.3e-3), and its
+    linears match at 1054 rows, so the open question is the NVFP4 checkpoint's own sampling (diffusers' sampler on that file
+    would settle it), not an engine stage. The tokenizer folder of klein 9B is not local (the oracle used Qwen3-8B's own).
 19. **CAD and PCB design (investigated 2026-11-26, not started; the user's question after the whistle case).** A working
     object (a whistle: a windway, a chamber, an edge) is CAD, not a generated mesh. The field's 2026 answer: a model writes
     CAD code (CadQuery or build123d Python, OpenSCAD) that a CAD kernel (OpenCascade) runs into an exact, editable B-rep, then

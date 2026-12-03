@@ -40,15 +40,17 @@ void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<fl
 }
 
 bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,
-                  int w, int steps, float* latents_out, float* image_out) {
+                  int w, int steps, float* latents_out, float* image_out, bool window) {
     if (!text || !noise || !image_out || T < 1 || h < 1 || w < 1 || steps < 1) return false;
     const int N = h * w, C = 128;
     std::vector<float> sigmas, timesteps;
     klein_schedule(N, steps, sigmas, timesteps);
+    Options opt;
+    opt.window = window;
     std::vector<float> x(noise, noise + (size_t)C * N), v((size_t)C * N);
     for (int i = 0; i < steps; ++i) {
         /* the transformer gets the pipeline's timestep / 1000, which is the sigma (it multiplies by 1000 itself) */
-        if (!dev_dit(dit, text, T, x.data(), h, w, sigmas[(size_t)i], v.data())) {
+        if (!dev_dit(dit, text, T, x.data(), h, w, sigmas[(size_t)i], v.data(), nullptr, opt)) {
             fprintf(stderr, "flux2 sampler: step %d failed\n", i);
             return false;
         }

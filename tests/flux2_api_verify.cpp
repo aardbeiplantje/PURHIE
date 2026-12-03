@@ -50,9 +50,15 @@ int main(int argc, char** argv) {
     std::vector<const char*> vocab, merges;
     for (const auto& s : vocab_s) vocab.push_back(s.c_str());
     for (const auto& s : merges_s) merges.push_back(s.c_str());
-    f2_pipe_t* p = f2_open(dit.c_str(), vae.c_str(), te.c_str(), vocab.data(), vocab.size(), merges.data(), merges.size());
+    f2_text_t* text = f2_text_open(te.c_str());
+    if (!text) {
+        printf("[FAIL] f2_text_open: %s\n", f2_last_error());
+        return 1;
+    }
+    f2_pipe_t* p = f2_open(dit.c_str(), vae.c_str(), text, vocab.data(), vocab.size(), merges.data(), merges.size(), 0);
     if (!p) {
         printf("[FAIL] f2_open: %s\n", f2_last_error());
+        f2_text_close(text);
         return 1;
     }
 
@@ -115,6 +121,7 @@ int main(int argc, char** argv) {
     fails += !seeded_ok;
 
     f2_close(p);
+    f2_text_close(text);
     printf("%s\n", fails ? "FAILED" : "ALL PASS");
     return fails ? 1 : 0;
 }
