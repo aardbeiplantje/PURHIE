@@ -47,9 +47,11 @@ default_dir ZIMAGE_DIR comfyui diffusion_models/z_image_turbo_bf16.safetensors v
 default_dir AUDIOLDM2_DIR audioldm2 model_index.json
 if [ -n "${ZIMAGE_DIR:-}" ]; then
     default_dir TRELLIS2_DIR trellis2 TRELLIS.2-4B
+    # klein's VAE and text encoder are links into the ComfyUI tree (mounted at /comfyui with ZIMAGE_DIR), so it defaults on only with it.
+    # The server opens klein at its start: about 16 GB of weights are registered then, on top of Z-Image's and MiniMax's, and the registered
+    # bytes must stay under the process's limit (memory: hip-register-limit-29gb). FLUX2_DIR= (set empty) turns it off.
+    default_dir FLUX2_DIR flux2-klein-4b transformer.safetensors tokenizer/tokenizer.json
 fi
-# FLUX2_DIR is not a default: its open registers about 16 GB of weights at start, on top of Z-Image's and TRELLIS.2's, which may pass
-# the 29 GiB registration limit of one process (memory: hip-register-limit-29gb), and the server would stop at start. Set FLUX2_DIR to serve it.
 default_dir MINIMAX_DIR minimax-h3 dit-bf16.gguf text-encoder-bf16.gguf pdd-heads.gguf vae-decoder-f32.gguf
 
 # Now run
