@@ -2730,8 +2730,8 @@ sub convert {
     $self->{kv} = [];
     $self->{kv_at} = {};
     # (the vocabulary's size: the largest id of the model's and the added tokens, not the codec's vocab_size)
-    my $tc = ROCm::Inference::Convert::json_file(File::Spec->catfile($self->{dir}, 'tokenizer_config.json')) // {};
-    my $n_vocab = 1 + (sort { $b <=> $a } ((values %$vocab), map { 0 + $_ } keys %{$tc->{added_tokens_decoder} // {}}))[0];
+    my $tkc = ROCm::Inference::Convert::json_file(File::Spec->catfile($self->{dir}, 'tokenizer_config.json')) // {};
+    my $n_vocab = 1 + (sort { $b <=> $a } ((values %$vocab), map { 0 + $_ } keys %{$tkc->{added_tokens_decoder} // {}}))[0];
     $self->vocab_gpt2(pre => 'qwen2', n => $n_vocab);
     push @kv, @{$self->{kv}};
     my @specs;

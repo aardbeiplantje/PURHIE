@@ -27,8 +27,7 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
    Both carried from 2026-11-30; not touched since.
 6. **Image jobs and the disconnect fix (item 16):** the builds triggered since 2026-12-01 finished with exit 0 (`build-watch.log`). Open:
    the user's serve check of the image, and the vision decision in item 1.
-7. **Open, not scheduled:** `convert_verify` (item 4); `regress-full` (item 5); OCR decode speed at 77 ms a token (item 20: the user's
-   decision, 2026-11-30).
+7. **Open, not scheduled:** `regress-full` (item 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30).
 
 ## Status in brief
 
@@ -77,7 +76,8 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
    conversation (with the store, item 2, a container restart no longer resets the prefill). Measured here on 2026-11-30 at 1.3k tokens:
    prefill 1.5 tok/s, decode 1.0 to 1.2 tok/s. Earlier, 2.9 tok/s CPU-only (not reconciled with this).
 
-4. **`tests/convert_verify.sh` in full.** Not run yet: `/data` had 42 GB free (`df`, 2026-11-30); the run needs several GB.
+4. **`tests/convert_verify.sh` in full.** Passed 2026-12-03: 27 comparisons, no differences, exit 0 (`/data` had 137 GB free). The
+   run's 44 compile warnings about a shadowed `$tc` in `Convert.pm` are fixed (the tokenizer config's variable is `$tkc`).
 
 5. **The full regression tier (`make regress-full`).** It has perplexity rows for models not run here (Flash, the 122B and
    120B files) that need `tests/regress.sh --update` on those rows.
