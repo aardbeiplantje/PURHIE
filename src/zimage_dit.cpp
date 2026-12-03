@@ -225,6 +225,14 @@ bool SafeTensors::fp8_in_place(const std::string& name, const uint8_t*& ptr, std
     return true;
 }
 
+bool SafeTensors::u8_in_place(const std::string& name, const uint8_t*& ptr, std::vector<size_t>& shape) const {
+    auto it = t_.find(name);
+    if (it == t_.end() || it->second.dtype != "U8") return false;
+    ptr = reinterpret_cast<const uint8_t*>(base_ + data_ + it->second.begin);
+    shape = it->second.shape;
+    return true;
+}
+
 bool SafeTensors::f32_in_place(const std::string& name, const float*& ptr, std::vector<size_t>& shape) const {
     auto it = t_.find(name);
     if (it == t_.end() || it->second.dtype != "F32") return false;

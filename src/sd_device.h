@@ -106,6 +106,10 @@ void conv2d_f32_exact(const float* x, int cin, int H, int W, const float* w, int
 // Qwen-Image's FP8 E4M3 linear (sd_gpu.hip qi_linear_f8): W [out][in] raw bytes read in place, times wscale; the bias is
 // bias_kind 0 none, 1 E4M3, 2 BF16 bits, 3 F32. y[t][o] = wscale sum_i x[t][i] W[o][i] + b[o]
 void linear_f8(const float* x, int T, const uint8_t* W, float wscale, int in, int out, const void* b, int bias_kind, float* y);
+// NVFP4 linear (sd_gpu.hip qi_linear_fp4): W [out][in / 2] packed E2M1 codes (the even input in the low nibble), S [out][in / 16] E4M3
+// block scales, s2 the fp32 per-tensor scale, read in place; y[t][o] = sum_i x[t][i] fp4(W[o][i]) e4m3(S[o][i / 16]) s2 + b[o]
+void linear_fp4(const float* x, int T, const uint8_t* W, const uint8_t* S, float s2, int in, int out, const void* b, int bias_kind,
+                float* y);
 // Qwen-Image's norms and elementwise ops (sd_gpu.hip): the RMS norm with E4M3 weights; x[t][c] = x[t][c] (1 + s[c]) + b[c] in
 // place; GELU (tanh approximation) in place
 void rms_norm_f8(const float* x, int T, int C, const uint8_t* w, float eps, float* y);

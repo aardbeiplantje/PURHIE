@@ -381,8 +381,12 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     FLUX.2 klein 9B NVFP4 (`/models/FLUX.2-klein-9b-nvfp4`, the user's download, 2026-12-03): `flux-2-klein-9b-nvfp4.safetensors` (5.76
     GB, materialized from the repo's local LFS object, sha256 checked) holds 8 double and 24 single blocks of width 4096, txt_in
     [4096, 12288] (a three-layer stack of a 4096-wide text encoder: Qwen3-8B, to confirm), the linears as NVFP4 (U8 packed, F8_E4M3
-    scale per 16-element block, F32 per-tensor `weight_scale_2`, F32 `input_scale`; some layers BF16). Not on the engine: the NVFP4
-    linear, the 9B text encoder (not local), the 9B DiT check.
+    scale per 16-element block, F32 per-tensor `weight_scale_2`, F32 `input_scale`; some layers BF16). Done: the NVFP4 linear
+    (`sddev::linear_fp4`, sd_gpu.hip `qi_linear_fp4`; `tests/flux2_nvfp4_verify` against diffusers' BFL dequantisation,
+    `tools/flux2_nvfp4_linear_oracle.py`: RMS relative 1.1e-6 on `single_blocks.0.linear1` and 2.2e-6 on `linear2`; 510 ms for
+    `linear1` at 4608 tokens in 18 launches of 256 rows). Not on the engine: the 9B text encoder (Qwen3-8B, the config checked
+    against the files: 36 layers, width 4096, 32/8 heads of 128, MLP 12288, theta 1e6; `/models/Qwen3-8B` holds only shard 5 of
+    5), and the 9B DiT check.
 19. **CAD and PCB design (investigated 2026-11-26, not started; the user's question after the whistle case).** A working
     object (a whistle: a windway, a chamber, an edge) is CAD, not a generated mesh. The field's 2026 answer: a model writes
     CAD code (CadQuery or build123d Python, OpenSCAD) that a CAD kernel (OpenCascade) runs into an exact, editable B-rep, then

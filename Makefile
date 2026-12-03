@@ -613,6 +613,11 @@ FLUX2_MISTRAL_VERIFY = $(BINDIR)/flux2_mistral_verify
 $(FLUX2_MISTRAL_VERIFY): $(TESTSDIR)/flux2_mistral_verify.cpp $(SRCDIR)/flux2_text.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/flux2_mistral_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
+# FLUX.2 klein 9B's NVFP4 linears against diffusers' BFL dequantisation (tools/flux2_nvfp4_linear_oracle.py; run from build/co)
+FLUX2_NVFP4_VERIFY = $(BINDIR)/flux2_nvfp4_verify
+$(FLUX2_NVFP4_VERIFY): $(TESTSDIR)/flux2_nvfp4_verify.cpp $(SRCDIR)/sd_device.h $(SRCDIR)/zimage_dit.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/flux2_nvfp4_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
+
 $(OCR_PICTURE_VERIFY): $(TESTSDIR)/ocr_picture_verify.cpp $(SRCDIR)/qwen25vl_preprocess.h $(SRCDIR)/qwen25vl_vision.h $(SRCDIR)/qwen25vl_lm.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/ocr_picture_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 

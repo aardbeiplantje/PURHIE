@@ -1421,6 +1421,86 @@ qi_linear_f8(const float* __restrict__ x, int T, const uint8_t* __restrict__ W, 
     }
 }
 
+// The NVFP4 value of a 4-bit E2M1 code (bit 3 the sign, bits 2-0 the magnitude: 0, 0.5, 1, 1.5, 2, 3, 4, 6), as ModelOpt and BFL's
+// checkpoints (diffusers' quantizers/bfl: E2M1_LUT); a code 8 (-0) is -0
+__device__ __forceinline__ float fp4_e2m1(uint32_t c) {
+    const uint32_t m = c & 7u;
+    float v;
+    switch (m) {
+        case 0: v = 0.0f; break;
+        case 1: v = 0.5f; break;
+        case 2: v = 1.0f; break;
+        case 3: v = 1.5f; break;
+        case 4: v = 2.0f; break;
+        case 5: v = 3.0f; break;
+        case 6: v = 4.0f; break;
+        default: v = 6.0f; break;
+    }
+    return (c & 8u) ? -v : v;
+}
+
+/* NVFP4 linear (the FLUX.2 klein 9B checkpoint's layers): y[t][o] = sum_i x[t][i] W[o][i] with W[o][i] = fp4(code) * e4m3(S[o][i / 16]) * s2,
+ * the packed codes W [out][in / 2] (the even input in the low nibble) and the E4M3 block scales S [out][in / 16] read in place. The tile is
+ * qi_linear_f8's: a 16-input step is one block scale per row, so each step decodes its 64 x 16 weights into shared memory. */
+extern "C" __global__ void __launch_bounds__(256)
+qi_linear_fp4(const float* __restrict__ x, int T, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, float s2, int in, int out,
+              const void* __restrict__ bias, int bias_kind, float* __restrict__ y) {
+    __shared__ float As[16][64 + 1];
+    __shared__ float Bs[16][64 + 1];
+    const int tid = threadIdx.x;
+    const int tx = tid & 15, ty = tid >> 4;
+    const int t0 = blockIdx.y * 64, o0 = blockIdx.x * 64;
+    const int groups = in / 16;
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    for (int k0 = 0; k0 < in; k0 += 16) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int e = tid + j * 256;  // 1024 elements per tile: 64 rows x 16 k
+            const int r = e >> 4, k = e & 15;
+            const int t = t0 + r, o = o0 + r;
+            As[k][r] = (t < T) ? x[(size_t)t * in + k0 + k] : 0.0f;
+            float w = 0.0f;
+            if (o < out) {
+                const uint32_t byte = W[(size_t)o * (in / 2) + (k0 >> 1) + (k >> 1)];
+                const uint32_t code = (k & 1) ? (byte >> 4) : (byte & 15u);
+                w = fp4_e2m1(code) * (qi_e4m3(S[(size_t)o * groups + (k0 >> 4)]) * s2);
+            }
+            Bs[k][r] = w;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = As[k][ty * 4 + i];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) b[j] = Bs[k][tx * 4 + j];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] += a[i] * b[j];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int o = o0 + tx * 4 + j;
+        if (o >= out) continue;
+        float bv = 0.0f;
+        if (bias_kind == 2) bv = __uint_as_float((uint32_t)static_cast<const uint16_t*>(bias)[o] << 16);
+        else if (bias_kind == 3) bv = static_cast<const float*>(bias)[o];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int t = t0 + ty * 4 + i;
+            if (t < T) y[(size_t)t * out + o] = acc[i][j] + bv;
+        }
+    }
+}
+
 // Qwen-Image's RMS norm with E4M3 weights (the q/k norms of 128, the text norm of 3584; no scale): one block per row of x [T][C]
 extern "C" __global__ void __launch_bounds__(SD_THREADS) qi_rms_norm_f8(const float* x, int C, const uint8_t* w, float eps, float* y) {
     __shared__ float red[SD_THREADS];

@@ -45,6 +45,9 @@ public:
     bool i8_in_place(const std::string& name, const int8_t*& ptr, std::vector<size_t>& shape) const;
     /* an F8_E4M3 tensor's bytes in the mapping (read in place by the GPU's FP8 linear), its shape; false if absent or not F8 */
     bool fp8_in_place(const std::string& name, const uint8_t*& ptr, std::vector<size_t>& shape) const;
+    /* a U8 tensor's bytes in the mapping (the NVFP4 packed E2M1 weights, read in place by the GPU's FP4 linear), its shape; false if
+     * absent or not U8 */
+    bool u8_in_place(const std::string& name, const uint8_t*& ptr, std::vector<size_t>& shape) const;
     /* an F32 tensor's floats in the mapping (read in place by the GPU) */
     bool f32_in_place(const std::string& name, const float*& ptr, std::vector<size_t>& shape) const;
 
