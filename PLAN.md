@@ -400,7 +400,9 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     attention at the first double block is 6.3e-4 from float64 (the float32 oracle 4.6e-5); a stage bar for the BF16 file has
     to be the measured floor, not 1e-2. The server: `flux2-klein-9b-nvfp4` and `flux2-klein-9b` are two names in one process
     (`--flux2-9b-nvfp4 FILE`, `--flux2-9b FILE`, `--flux2-9b-text DIR` (Qwen3-8B, shared), `--flux2-vae FILE`; the BF16 one
-    windowed; not with `--flux2`, the registration limit). Both open together and generate (`perl` smoke, 512 px, seed 0): the
+    windowed). run.sh gives them their flags when `FLUX.2-klein-9b-nvfp4/`, `FLUX.2-klein-9b/`, `Qwen3-8B/` are in MODELS_DIR and the
+    ComfyUI VAE is there; the 4B and the 9B pair open with Z-Image and MiniMax in one process (measured 2026-12-03, about 58 GB of
+    files; the 9B images are byte-identical to the one-model runs). Both open together and generate (`perl` smoke, 512 px, seed 0): the
     BF16 image is right (a red minifigure with a sign reading "HELLLO"); the NVFP4 image is a dark texture. Its DiT matches its
     diffusers reference at full depth with the real prompt's text (512 px, 1024 image tokens: output RMS 1.3e-3), and its
     linears match at 1054 rows, so the open question is the NVFP4 checkpoint's own sampling (diffusers' sampler on that file

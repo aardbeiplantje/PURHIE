@@ -360,14 +360,13 @@ my $FLUX2 = $o{flux2} ? eval { ROCm::Inference::Flux2->new($o{flux2}) } : undef;
 die "--flux2 $o{flux2}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{flux2} && !$FLUX2;
 # FLUX.2 klein 9B (--flux2-9b-nvfp4 FILE, --flux2-9b FILE: the BFL transformers, NVFP4 and BF16; --flux2-9b-text DIR: Qwen3-8B, its
 # model.safetensors.index.json and tokenizer.json; --flux2-vae FILE: flux2-vae.safetensors). Their names are "flux2-klein-9b-nvfp4" and
-# "flux2-klein-9b". One text encoder serves both, and the process's registration limit (about 29 GiB) is the budget: the BF16 transformer
-# is registered block by block (window). Not with --flux2: the 4B's and the 9B's weights together exceed the budget.
+# "flux2-klein-9b". One text encoder serves both; the BF16 transformer is registered block by block (window). It runs with --flux2 and
+# Z-Image in one process too: measured on gfx1151, those open and generate together (about 58 GB of files), the images the same as alone.
 my ($K9N, $K9B);
 my @k9 = grep { defined $o{$_} } qw(flux2-9b-nvfp4 flux2-9b flux2-9b-text flux2-vae);
 if (@k9) {
     die "--flux2-9b-nvfp4 or --flux2-9b (or both), with --flux2-9b-text DIR and --flux2-vae FILE\n"
         unless ($o{'flux2-9b-nvfp4'} || $o{'flux2-9b'}) && $o{'flux2-9b-text'} && $o{'flux2-vae'};
-    die "--flux2 and the klein 9B flags: their weights exceed one process's registration limit\n" if $o{flux2};
     for my $f ($o{'flux2-9b-nvfp4'}, $o{'flux2-9b'}, $o{'flux2-vae'}) { die "$f: no such file\n" if defined $f && !-f $f }
     die "--flux2-9b-text $o{'flux2-9b-text'}: not a directory\n" unless -d $o{'flux2-9b-text'};
     my $text = eval { ROCm::Inference::Flux2::Text->new("$o{'flux2-9b-text'}/model.safetensors.index.json") };
@@ -3711,9 +3710,10 @@ C</v1/images/generations>. The weights are read in place: about 16 GB resident w
 
 FLUX.2 klein 9B, text to image (four steps, no guidance, 1024 x 1024 by default), the BFL layout: C<--flux2-9b-nvfp4> is the NVFP4
 checkpoint (served as C<flux2-klein-9b-nvfp4>), C<--flux2-9b> the BF16 one (served as C<flux2-klein-9b>, its transformer registered
-block by block, as the registration limit needs). Both take C<--flux2-9b-text DIR> (Qwen3-8B: its C<model.safetensors.index.json> and
-C<tokenizer.json>; one text encoder for both) and C<--flux2-vae FILE> (flux2-vae.safetensors). Not together with C<--flux2>: the
-weights of both exceed one process's registration limit. Either flux2 name, or both, may be given.
+block by block). Both take C<--flux2-9b-text DIR> (Qwen3-8B: its C<model.safetensors.index.json> and C<tokenizer.json>; one text
+encoder for both) and C<--flux2-vae FILE> (flux2-vae.safetensors). Either flux2 name, or both, may be given; they may run with C<--flux2>
+and C<--zimage> in one process. run.sh gives them their flags from the models directory (FLUX.2-klein-9b-nvfp4/, FLUX.2-klein-9b/,
+Qwen3-8B/, and the ComfyUI tree's VAE) when those are there.
 
 =item --qwen-image F<dir>
 
