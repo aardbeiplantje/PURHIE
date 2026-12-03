@@ -22,9 +22,8 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
    JSON booleans in native calls) and `c6510a3` (the tool text, t/142's checks). This host has no curl binding for the suite. The
    real-model check of the tool text is done by the user (2026-12-03). Item 18's aicli tests are part of this.
 3. **FLUX.2 klein 4B and 9B (item 18):** the 4B's open part is the aicli tests in item 2. The 9B NVFP4's decode was wrong in the
-   oracle and the engine (high-first codes, blocked scales: fixed and committed); open: the 8 + 24 block reference's check (regenerated,
-   not yet run), the server's NVFP4 image (blocked by the container's pinned-memory budget: a restart clears it), and the image build
-   (`.build-trigger` on request only).
+   oracle and the engine (high-first codes, blocked scales: fixed and committed); open: the server's NVFP4 image with the text encoder (blocked earlier
+   by the container's pinned-memory budget: a restart may clear it), and the image build (`.build-trigger` on request only).
 4. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
 5. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
    Both carried from 2026-11-30; not touched since.
@@ -394,7 +393,8 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     --bf16-linear-inputs` (`/data/flux2-klein9b-ref/text-a`): RMS relative 4.7e-5, 8.4e-5, 2.8e-4 after layers 9, 18, 27; the
     4B regression is unchanged. Done: the 9B DiT at full depth (8 double, 24 single; NVFP4 linears, no guidance):
     `tests/flux2_dit_verify /data/flux2-klein9b-ref/dit-full` against `tools/flux2_bfl_transformer_oracle.py --variant klein9b
-    --bf16-linear-inputs`; every tap RMS relative at most 2.4e-3, 1.1 s on the device. The BF16 file (`/models/FLUX.2-klein-9b`,
+    --bf16-linear-inputs`; every tap RMS relative at most 1.1e-3 at 64 image tokens (1.1 s on the device) and 1.6e-3 at 1024 (9.4 s), after the decode fix
+    (`882aca1`). The BF16 file (`/models/FLUX.2-klein-9b`,
     18.16 GB, complete) at full depth: the taps to the last double block pass (at most 4e-3), the last single block is 3.1e-2
     and the output 2.1e-2 against the float64 reference (`--float64`). The engine's `linear_bf16` at these shapes (K up to
     16384) matches a float64 product of the same BF16 values to RMS 3e-5 (`tests/flux2_bf16_linear_verify`). The bar is below
@@ -413,9 +413,9 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     confirmed by a per-block least-squares scale fit and the to_blocked permutation (99.9% within 10%). Fixed in
     `tools/flux2_nvfp4_decode.py` (the oracle) and `sd_gpu.hip` (`qi_linear_fp4`, `flux2_dit.cpp` `rows()`). Checked after the fix:
     the engine's linear against the fixed oracle at RMS 1e-6 (`flux2_nvfp4_verify`, 1054 rows, ALL PASS); the 2 + 2 block DiT at 256
-    px (`dit-blocked2`, every tap PASS); a 512 px sampler with the DiT and VAE only (a correct picture). Open: the 8 + 24 block
-    reference (regenerated at 8 x 8) and the server's end-to-end NVFP4 image, which the container's pinned-memory budget blocked
-    (leftover allocations; a restart clears it). The tokenizer folder of klein 9B is not local (the oracle used Qwen3-8B's own).
+    px (`dit-blocked2`, every tap PASS); a 512 px sampler with the DiT and VAE only (a correct picture). The 8 + 24 block DiT
+    passes every tap at 8 x 8 and at 512 px (1024 tokens). Open: the server's end-to-end NVFP4 image with the text encoder, which
+    the container's pinned-memory budget blocked earlier (leftover allocations; a restart may clear it). The tokenizer folder of klein 9B is not local (the oracle used Qwen3-8B's own).
 19. **CAD and PCB design (investigated 2026-11-26, not started; the user's question after the whistle case).** A working
     object (a whistle: a windway, a chamber, an edge) is CAD, not a generated mesh. The field's 2026 answer: a model writes
     CAD code (CadQuery or build123d Python, OpenSCAD) that a CAD kernel (OpenCascade) runs into an exact, editable B-rep, then
