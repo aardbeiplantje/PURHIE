@@ -1,11 +1,13 @@
-// FLUX.2 klein 4B's text conditioning on the engine (zimage::dev_text_encode_stack: the Qwen3-4B stack, the hidden states after
-// layers 9, 18 and 27, per token) against diffusers' Flux2KleinPipeline in transformers (tools/flux2_klein_text_oracle.py, the same
-// weights). The reference is the oracle with --bf16-linear-inputs (default REF below): the engine's products take BF16 activations
+// FLUX.2 klein's text conditioning on the engine (zimage::dev_text_encode_stack: the Qwen3 stack, the hidden states after layers 9,
+// 18 and 27, per token) against diffusers' Flux2KleinPipeline in transformers (tools/flux2_klein_text_oracle.py, the same weights).
+// The reference is the oracle with --bf16-linear-inputs (default REF below): the engine's products take BF16 activations
 // (linear_bf16's tensor-core tile), so the fp32 oracle differs by that rounding alone (RMS relative 3.7e-3 at each layer, measured:
 // /data/flux2-klein-ref/text-a); with the rounding in the oracle the difference is 1e-5 to 2e-4.
+// The width is the oracle's (meta.txt's hidden): 2560 for klein 4B's Qwen3-4B, 4096 for klein 9B's Qwen3-8B.
 // Usage: flux2_text_verify [REF] [WEIGHTS]
-//   REF      the oracle's directory (ids.i32, stack.f32; default /data/flux2-klein-ref/text-b)
-//   WEIGHTS  the Qwen3-4B safetensors (default /comfyui/text_encoders/qwen_3_4b.safetensors)
+//   REF      the oracle's directory (ids.i32, stack.f32, meta.txt; default /data/flux2-klein-ref/text-b)
+//   WEIGHTS  the Qwen3 safetensors: one file, or an index (model.safetensors.index.json) of shards (default
+//            /comfyui/text_encoders/qwen_3_4b.safetensors; klein 9B: /models/Qwen3-8B/model.safetensors.index.json)
 // Run from build/co (the kernels), as the other device checks.
 #include "zimage_text.h"
 
@@ -32,8 +34,15 @@ static bool read_all(const std::string& path, std::vector<T>& v) {
 int main(int argc, char** argv) {
     const std::string ref = argc > 1 ? argv[1] : "/data/flux2-klein-ref/text-b";
     const std::string weights = argc > 2 ? argv[2] : "/comfyui/text_encoders/qwen_3_4b.safetensors";
-    const int NL = 3, D = 2560;
+    const int NL = 3;
     const int layers[NL] = {9, 18, 27};
+    int D = 2560;  /* the oracle's hidden width (its meta.txt) */
+    {
+        std::ifstream meta(ref + "/meta.txt");
+        std::string line;
+        while (std::getline(meta, line))
+            if (line.rfind("hidden ", 0) == 0) D = std::stoi(line.substr(7));
+    }
     std::vector<int32_t> ids;
     std::vector<float> want;
     if (!read_all(ref + "/ids.i32", ids) || !read_all(ref + "/stack.f32", want) || ids.empty()) {

@@ -77,28 +77,33 @@ inline float bf16_to_f32(uint16_t v) {
 
 }  // namespace
 
-SafeTensors::SafeTensors(const std::string& path) {
+/* maps one safetensors file and adds its tensors to `into`, each tagged with its mapping's index in maps_ (so a sharded set's tensors
+ * are all named). False, with error_ set, if the file cannot be read; nothing is added then */
+bool SafeTensors::map_file(const std::string& path, std::map<std::string, Entry>& into) {
     const int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) { error_ = path + ": cannot open"; return; }
+    if (fd < 0) { error_ = path + ": cannot open"; return false; }
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 8) { close(fd); error_ = path + ": too short"; return; }
-    size_ = (size_t)st.st_size;
-    void* m = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
+    if (fstat(fd, &st) != 0 || st.st_size < 8) { close(fd); error_ = path + ": too short"; return false; }
+    const size_t size = (size_t)st.st_size;
+    void* m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
-    if (m == MAP_FAILED) { error_ = path + ": cannot map"; return; }
-    base_ = (const uint8_t*)m;
+    if (m == MAP_FAILED) { error_ = path + ": cannot map"; return false; }
+    const uint8_t* base = (const uint8_t*)m;
     uint64_t n = 0;
-    memcpy(&n, base_, 8);
-    if (n == 0 || n > size_ - 8) { error_ = path + ": bad header length"; return; }
-    data_ = 8 + (size_t)n;
-    Json j{(const char*)base_ + 8, (const char*)base_ + data_};
-    if (!j.eat('{')) { error_ = path + ": header is not an object"; return; }
+    memcpy(&n, base, 8);
+    if (n == 0 || n > size - 8) { munmap(m, size); error_ = path + ": bad header length"; return false; }
+    const size_t data = 8 + (size_t)n;
+    const size_t file = maps_.size();
+    std::map<std::string, Entry> entries;
+    Json j{(const char*)base + 8, (const char*)base + data};
+    if (!j.eat('{')) { munmap(m, size); error_ = path + ": header is not an object"; return false; }
     while (j.ok && !j.eat('}')) {
         const std::string name = j.str();
         j.eat(':');
         if (name == "__metadata__") { j.skip(); }
         else {
             Entry e;
+            e.file = file;
             if (!j.eat('{')) { j.ok = false; break; }
             while (j.ok && !j.eat('}')) {
                 const std::string key = j.str();
@@ -115,19 +120,73 @@ SafeTensors::SafeTensors(const std::string& path) {
                 } else j.skip();
                 j.eat(',');
             }
-            t_[name] = e;
+            entries[name] = e;
         }
         j.eat(',');
     }
-    if (!j.ok) { error_ = path + ": bad header"; munmap(m, size_); base_ = nullptr; t_.clear(); }
+    if (!j.ok) { munmap(m, size); error_ = path + ": bad header"; return false; }
+    maps_.push_back({base, size, data});
+    for (const auto& kv : entries) into[kv.first] = kv.second;
+    return true;
+}
+
+SafeTensors::SafeTensors(const std::string& path) {
+    const std::string suffix = ".index.json";
+    if (path.size() < suffix.size() || path.compare(path.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        map_file(path, t_);  /* one file */
+        return;
+    }
+    /* a sharded set: the index's weight_map names each tensor's shard (a file in the index's directory) */
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) { error_ = path + ": cannot open"; return; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > (1 << 26)) { close(fd); error_ = path + ": bad index size"; return; }
+    std::string text((size_t)st.st_size, '\0');
+    const ssize_t got = read(fd, &text[0], text.size());
+    close(fd);
+    if (got != (ssize_t)text.size()) { error_ = path + ": cannot read the index"; return; }
+    std::vector<std::pair<std::string, std::string>> weight_map;  /* (tensor name, shard file name) */
+    Json j{text.data(), text.data() + text.size()};
+    if (!j.eat('{')) { error_ = path + ": index is not an object"; return; }
+    while (j.ok && !j.eat('}')) {
+        const std::string key = j.str();
+        j.eat(':');
+        if (key == "weight_map") {
+            if (!j.eat('{')) { j.ok = false; break; }
+            while (j.ok && !j.eat('}')) {
+                const std::string name = j.str();
+                j.eat(':');
+                const std::string file = j.str();
+                weight_map.push_back({name, file});
+                j.eat(',');
+            }
+        } else j.skip();
+        j.eat(',');
+    }
+    if (!j.ok || weight_map.empty()) { error_ = path + ": bad index"; return; }
+    const size_t slash = path.find_last_of('/');
+    const std::string dir = slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
+    std::map<std::string, bool> mapped;
+    for (const auto& nf : weight_map) {
+        if (mapped.count(nf.second)) continue;
+        mapped[nf.second] = true;
+        if (!map_file(dir + nf.second, t_)) { for (const Map& m : maps_) munmap((void*)m.base, m.size); maps_.clear(); t_.clear(); return; }
+    }
+    for (const auto& nf : weight_map)
+        if (!t_.count(nf.first)) {
+            error_ = nf.first + ": not in its shard " + nf.second;
+            for (const Map& m : maps_) munmap((void*)m.base, m.size);
+            maps_.clear();
+            t_.clear();
+            return;
+        }
 }
 
 SafeTensors::~SafeTensors() {
-    if (base_) {
-        if (registered_) sddev::unregister_weights(base_);  // before the unmap: the registration's bytes are given back
-        for (const void* r : runs_) sddev::unregister_weights(r);
-        munmap((void*)base_, size_);
-    }
+    if (registered_)  // before the unmap: the registration's bytes are given back
+        for (const Map& m : maps_) sddev::unregister_weights(m.base);
+    for (const void* r : runs_) sddev::unregister_weights(r);
+    for (const Map& m : maps_) munmap((void*)m.base, m.size);
 }
 
 bool SafeTensors::get(const std::string& name, std::vector<float>& out, std::vector<size_t>& shape) const {
@@ -135,7 +194,7 @@ bool SafeTensors::get(const std::string& name, std::vector<float>& out, std::vec
     if (it == t_.end()) return false;
     const Entry& e = it->second;
     const size_t n = e.end - e.begin;
-    const uint8_t* src = base_ + data_ + e.begin;
+    const uint8_t* src = at(e);
     if (e.dtype == "BF16") {
         out.resize(n / 2);
         for (size_t i = 0; i < n / 2; ++i) { uint16_t v; memcpy(&v, src + 2 * i, 2); out[i] = bf16_to_f32(v); }
@@ -150,22 +209,29 @@ bool SafeTensors::get(const std::string& name, std::vector<float>& out, std::vec
 }
 
 bool SafeTensors::register_device() const {
-    if (base_ == nullptr || !sddev::register_weights(base_, size_)) return false;
+    if (maps_.empty()) return false;
+    for (size_t i = 0; i < maps_.size(); ++i)
+        if (!sddev::register_weights(maps_[i].base, maps_[i].size)) {
+            for (size_t k = 0; k < i; ++k) sddev::unregister_weights(maps_[k].base);
+            return false;
+        }
     registered_ = true;
     return true;
 }
 
 bool SafeTensors::register_tensors(const std::vector<std::string>& names) const {
-    if (base_ == nullptr) return false;
-    /* the mapping is whole pages, so the runs are page-aligned: each tensor's bytes widened to its pages, the overlapping ones merged */
+    if (maps_.empty()) return false;
+    /* the mappings are whole pages, so the runs are page-aligned: each tensor's bytes widened to its pages, the overlapping ones merged
+     * (within a file: the files' mappings do not overlap) */
     const uintptr_t page = 4096;
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(base_);
-    const uintptr_t hi = lo + ((size_ + page - 1) & ~(page - 1));
     std::vector<std::pair<uintptr_t, uintptr_t>> spans;
     for (const std::string& name : names) {
         auto it = t_.find(name);
         if (it == t_.end()) return false;
-        const uintptr_t a = lo + data_ + it->second.begin, b = lo + data_ + it->second.end;
+        const Map& m = maps_[it->second.file];
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(m.base);
+        const uintptr_t hi = lo + ((m.size + page - 1) & ~(page - 1));
+        const uintptr_t a = lo + m.data + it->second.begin, b = lo + m.data + it->second.end;
         if (b <= a) continue;
         spans.push_back({a & ~(page - 1), std::min(hi, (b + page - 1) & ~(page - 1))});
     }
@@ -196,7 +262,7 @@ void SafeTensors::release_registered() const {
 bool SafeTensors::bf16_in_place(const std::string& name, const uint16_t*& ptr, std::vector<size_t>& shape) const {
     auto it = t_.find(name);
     if (it == t_.end() || it->second.dtype != "BF16") return false;
-    ptr = reinterpret_cast<const uint16_t*>(base_ + data_ + it->second.begin);
+    ptr = reinterpret_cast<const uint16_t*>(at(it->second));
     shape = it->second.shape;
     return true;
 }
@@ -204,7 +270,7 @@ bool SafeTensors::bf16_in_place(const std::string& name, const uint16_t*& ptr, s
 bool SafeTensors::f16_in_place(const std::string& name, const uint16_t*& ptr, std::vector<size_t>& shape) const {
     auto it = t_.find(name);
     if (it == t_.end() || it->second.dtype != "F16") return false;
-    ptr = reinterpret_cast<const uint16_t*>(base_ + data_ + it->second.begin);
+    ptr = reinterpret_cast<const uint16_t*>(at(it->second));
     shape = it->second.shape;
     return true;
 }
@@ -212,7 +278,7 @@ bool SafeTensors::f16_in_place(const std::string& name, const uint16_t*& ptr, st
 bool SafeTensors::i8_in_place(const std::string& name, const int8_t*& ptr, std::vector<size_t>& shape) const {
     auto it = t_.find(name);
     if (it == t_.end() || it->second.dtype != "I8") return false;
-    ptr = reinterpret_cast<const int8_t*>(base_ + data_ + it->second.begin);
+    ptr = reinterpret_cast<const int8_t*>(at(it->second));
     shape = it->second.shape;
     return true;
 }
@@ -220,7 +286,7 @@ bool SafeTensors::i8_in_place(const std::string& name, const int8_t*& ptr, std::
 bool SafeTensors::fp8_in_place(const std::string& name, const uint8_t*& ptr, std::vector<size_t>& shape) const {
     auto it = t_.find(name);
     if (it == t_.end() || it->second.dtype != "F8_E4M3") return false;
-    ptr = reinterpret_cast<const uint8_t*>(base_ + data_ + it->second.begin);
+    ptr = reinterpret_cast<const uint8_t*>(at(it->second));
     shape = it->second.shape;
     return true;
 }
@@ -228,7 +294,7 @@ bool SafeTensors::fp8_in_place(const std::string& name, const uint8_t*& ptr, std
 bool SafeTensors::u8_in_place(const std::string& name, const uint8_t*& ptr, std::vector<size_t>& shape) const {
     auto it = t_.find(name);
     if (it == t_.end() || it->second.dtype != "U8") return false;
-    ptr = reinterpret_cast<const uint8_t*>(base_ + data_ + it->second.begin);
+    ptr = reinterpret_cast<const uint8_t*>(at(it->second));
     shape = it->second.shape;
     return true;
 }
@@ -236,7 +302,7 @@ bool SafeTensors::u8_in_place(const std::string& name, const uint8_t*& ptr, std:
 bool SafeTensors::f32_in_place(const std::string& name, const float*& ptr, std::vector<size_t>& shape) const {
     auto it = t_.find(name);
     if (it == t_.end() || it->second.dtype != "F32") return false;
-    ptr = reinterpret_cast<const float*>(base_ + data_ + it->second.begin);
+    ptr = reinterpret_cast<const float*>(at(it->second));
     shape = it->second.shape;
     return true;
 }

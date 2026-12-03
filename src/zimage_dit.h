@@ -14,14 +14,15 @@
 
 namespace zimage {
 
-/* A safetensors file, mapped: the tensors by name (BF16 or F32, read as float). */
+/* A safetensors file, mapped: the tensors by name (BF16 or F32, read as float). A path ending in .index.json is a sharded set (the
+ * Hugging Face index of model-0000N-of-0000M.safetensors): each shard is mapped, the tensors of all of them by name. */
 class SafeTensors {
 public:
     explicit SafeTensors(const std::string& path);
     ~SafeTensors();
     SafeTensors(const SafeTensors&) = delete;
     SafeTensors& operator=(const SafeTensors&) = delete;
-    bool ok() const { return base_ != nullptr; }
+    bool ok() const { return !maps_.empty(); }
     const std::string& error() const { return error_; }
     bool has(const std::string& name) const { return t_.count(name) != 0; }
     /* the tensor as float (BF16 converted), its shape; false if absent (host path) */
@@ -52,11 +53,14 @@ public:
     bool f32_in_place(const std::string& name, const float*& ptr, std::vector<size_t>& shape) const;
 
 private:
-    struct Entry { std::string dtype; std::vector<size_t> shape; size_t begin, end; };
+    /* one mapped file: its base and size, and the offset of its data (after the header) */
+    struct Map { const uint8_t* base; size_t size; size_t data; };
+    struct Entry { std::string dtype; std::vector<size_t> shape; size_t begin, end; size_t file; };  /* file: the index into maps_ */
+    bool map_file(const std::string& path, std::map<std::string, Entry>& into);
+    /* the tensor's first byte in its mapping */
+    const uint8_t* at(const Entry& e) const { const Map& m = maps_[e.file]; return m.base + m.data + e.begin; }
+    std::vector<Map> maps_;
     std::map<std::string, Entry> t_;
-    const uint8_t* base_ = nullptr;
-    size_t size_ = 0;
-    size_t data_ = 0;
     mutable bool registered_ = false;
     mutable std::vector<const void*> runs_;  /* the register_tensors runs' starts (released in the destructor) */
     std::string error_;

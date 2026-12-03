@@ -384,9 +384,13 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
     scale per 16-element block, F32 per-tensor `weight_scale_2`, F32 `input_scale`; some layers BF16). Done: the NVFP4 linear
     (`sddev::linear_fp4`, sd_gpu.hip `qi_linear_fp4`; `tests/flux2_nvfp4_verify` against diffusers' BFL dequantisation,
     `tools/flux2_nvfp4_linear_oracle.py`: RMS relative 1.1e-6 on `single_blocks.0.linear1` and 2.2e-6 on `linear2`; 510 ms for
-    `linear1` at 4608 tokens in 18 launches of 256 rows). Not on the engine: the 9B text encoder (Qwen3-8B, the config checked
-    against the files: 36 layers, width 4096, 32/8 heads of 128, MLP 12288, theta 1e6; `/models/Qwen3-8B` holds only shard 5 of
-    5), and the 9B DiT check.
+    `linear1` at 4608 tokens in 18 launches of 256 rows). Done: the 9B text encoder, Qwen3-8B (`/models/Qwen3-8B`, the five BF16
+    shards, 16.38 GB, all 399 tensors in the index's files): `zimage::SafeTensors` maps a sharded set from its
+    `model.safetensors.index.json`; `dev_text_encode(_stack)` reads the width, heads, MLP and layer count from the tensors (the 4B
+    and 8B both run). `tests/flux2_text_verify` against `tools/flux2_klein_text_oracle.py --hf /models/Qwen3-8B
+    --bf16-linear-inputs` (`/data/flux2-klein9b-ref/text-a`): RMS relative 4.7e-5, 8.4e-5, 2.8e-4 after layers 9, 18, 27; the
+    4B regression is unchanged. Not on the engine: the 9B DiT check (NVFP4 linears, no guidance), the server entry, and the
+    tokenizer folder of klein 9B (the oracle used Qwen3-8B's own tokenizer; the 9B repo's copy is not local).
 19. **CAD and PCB design (investigated 2026-11-26, not started; the user's question after the whistle case).** A working
     object (a whistle: a windway, a chamber, an edge) is CAD, not a generated mesh. The field's 2026 answer: a model writes
     CAD code (CadQuery or build123d Python, OpenSCAD) that a CAD kernel (OpenCascade) runs into an exact, editable B-rep, then
