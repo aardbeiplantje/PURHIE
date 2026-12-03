@@ -1,6 +1,6 @@
 # Project Plan: rocm-hip (Strix Halo, gfx1151)
 
-State as of 2026-11-30. This file holds open work only: the next steps, the open items with what is known about them, the leads, the
+State as of 2026-12-03. This file holds open work only: the next steps, the open items with what is known about them, the leads, the
 decisions that still matter, and the measured dead ends. Finished work is in git: the PLAN before this pruning is at `bf8f737`, and the
 commits name what was checked. Design: ARCHITECTURE.md.
 
@@ -9,21 +9,27 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
 
 ## ▶ Next
 
-1. **Waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3). The store resume
-   works on the CPU pass (item 2), so the deployment can measure a resumed conversation too.
-2. **The image build of `7240ba4`** finished with exit 0 (`build-watch.log`, 2026-11-30 16:31), so the image carries the FLUX.2 route.
-   The build at 16:21 had failed on the missing `flux2_api.h` in the installed headers; `7240ba4` added it to the install lists. The
-   container's serve check is item 1 (the user's host).
-3. **FLUX.2 klein 4B** (item 18): on the engine, the server and the aicli listing. Open: the aicli tool's own tests with the Debian packages
-   (`aicli.git/t/142_generate_image.t` ran here with stub modules for `JSON::XS` and `Net::Curl`, which this host lacks; not committed),
-   and a live run through the aicli tool.
-4. **GLM-5.3 on the GPU pass:** the divergence fix is not verified (no GPU test here; item 2).
-5. **Open, not scheduled:** `convert_verify` (item 4); `regress-full` (item 5); OCR decode speed left at 77 ms a token (item 20: the
-   user's decision, 2026-11-30).
-6. **Image jobs and the disconnect fix (item 16).** The asynchronous image API is in `4761095`, which the rebuilt service runs (checked
-   through `/rocm/v1/version`). The fix that lets a job start after a synchronous image's client left is `47da7bc`; its build was
-   triggered 2026-12-01 21:25 (check `build-watch.log`). Waiting on the user: a decision on serving a vision model (the aicli's picture
-   input needs one; the vision row in the table below).
+Refreshed 2026-12-03. Each item names its open part only; finished work is in git (the commits named here) and in Status in brief.
+
+1. **Decisions for the user:**
+   - **MiniMax-H3-Image fast default (item 7).** The fast linears are the default (`0034690`): 1024 x 1024, seed 42, the sampler
+     159 s to 82 s, the synchronous image 218 s to 143 s. The fast image differs from the exact one (PSNR 26.8 dB on raw PNGs,
+     2026-12-02), and a same-seed comparison of the user's images showed one visible artifact (the lower-left rock's shape).
+     Open: keep fast as the default, or return to the exact path. Not run yet: the exact and fast PNGs at one seed, to see where the
+     difference starts (about 5 minutes of GPU).
+   - **Vision (see Audio, vision and image below).** Which chat model answers picture chats (the 27B and 35B towers cost about 5x
+     the 4B's: 84 s against 443 s on a 12.6 MP photo), and whether the picture size cap moves from the processor's 16 MP default.
+2. **aicli suite, not run on this host.** `aicli.git`: `prove -I. t` in the user's environment for `5f348aa` (the fast argument,
+   JSON booleans in native calls) and `c6510a3` (the tool text, t/142's checks). This host has no curl binding for the suite. The
+   real-model check of the tool text is done by the user (2026-12-03). Item 18's aicli tests are part of this.
+3. **FLUX.2 klein 4B (item 18):** the open part is the aicli tests in item 2. The rest is done.
+4. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
+5. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
+   Both carried from 2026-11-30; not touched since.
+6. **Image jobs and the disconnect fix (item 16):** the builds triggered since 2026-12-01 finished with exit 0 (`build-watch.log`). Open:
+   the user's serve check of the image, and the vision decision in item 1.
+7. **Open, not scheduled:** `convert_verify` (item 4); `regress-full` (item 5); OCR decode speed at 77 ms a token (item 20: the user's
+   decision, 2026-11-30).
 
 ## Status in brief
 
