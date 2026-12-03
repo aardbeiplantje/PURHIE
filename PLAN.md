@@ -12,11 +12,10 @@ commits, pushes, and (AGENTS.md) touches `.build-trigger` when the image needs a
 Refreshed 2026-12-03. Each item names its open part only; finished work is in git (the commits named here) and in Status in brief.
 
 1. **Decisions for the user:**
-   - **MiniMax-H3-Image fast default (item 7).** The fast linears are the default (`0034690`): 1024 x 1024, seed 42, the sampler
-     159 s to 82 s, the synchronous image 218 s to 143 s. The fast image differs from the exact one (PSNR 26.8 dB on raw PNGs,
-     2026-12-02), and a same-seed comparison of the user's images showed one visible artifact (the lower-left rock's shape).
-     Open: keep fast as the default, or return to the exact path. Not run yet: the exact and fast PNGs at one seed, to see where the
-     difference starts (about 5 minutes of GPU).
+   - **MiniMax-H3-Image default: decided 2026-12-03, the exact path.** The fast linears stay an option (`--minimax-fast`, a
+     request's `"fast"`): 1024 x 1024, seed 42, the sampler 159 s to 82 s, the synchronous image 218 s to 143 s. The fast image
+     differs from the exact one (PSNR 26.8 dB on raw PNGs, 2026-12-02): the artifact the user saw (the lower-left rock's shape) is
+     that difference. Not run: the exact and fast PNGs at one seed, to see where the difference starts (about 5 minutes of GPU).
    - **Vision (see Audio, vision and image below).** Which chat model answers picture chats (the 27B and 35B towers cost about 5x
      the 4B's: 84 s against 443 s on a 12.6 MP photo), and whether the picture size cap moves from the processor's 16 MP default.
 2. **aicli suite, not run on this host.** `aicli.git`: `prove -I. t` in the user's environment for `5f348aa` (the fast argument,
@@ -117,9 +116,10 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
      storage the open is about 20 s, so the saving is that much per image of the same prompt. Memory: 66 GB pinned while it is open,
      which the chat models' memory check does not count (the 300 s release limits it).
      The GEMMs: the DiT's linears ran in 256-row launches (`MMDIT_UBATCH`), which keeps the large-token GEMM paths (T >= 1024) off,
-     so they run at 5.5 TFLOPS. The fast linears (hipBLASLt, `linear_bf16_via16`, output in BF16) are the default from 2026-12-02:
-     the server's `--minimax-fast` is on, `--no-minimax-fast` gives the exact path, and a request's `"fast": true|false` chooses per
-     image (aicli's generate_image has no such argument yet). Their launches are capped at 2^38 multiply-adds (about 2300 rows on
+     so they run at 5.5 TFLOPS. The fast linears (hipBLASLt, `linear_bf16_via16`, output in BF16) are an option from 2026-12-02 (the
+     server's `--minimax-fast` makes them the default; a request's `"fast": true|false` chooses per image; aicli's generate_image
+     has the argument, `5f348aa`). The exact path is the default again from 2026-12-03 (the user's decision: the checked numbers).
+     Their launches are capped at 2^38 multiply-adds (about 2300 rows on
      the QKV, 3000 on the FF): one launch over all 9216 rows took 64 ms on the QKV, over AGENTS.md's 50 ms. Measured on 1024 x 1024,
      seed 42: the sampler 159 s (exact) to 82 s, the sync image 218 s to 143 s, the job 102 s with the prompt cached; the job's PNG
      equals the sync one on both paths; a cancelled job ends at -2. (A first cut with 1152-row launches gave a 110 s sampler.)

@@ -38,8 +38,8 @@ int main(int argc, char** argv) {
     }
     const int H = std::atoi(argv[5]), W = std::atoi(argv[6]);
     const unsigned long long seed = std::strtoull(argv[7], nullptr, 10);
-    // MM_FAST: 1 (the default, the fast linears) or 0 (the exact path)
-    const int fast = std::getenv("MM_FAST") ? std::atoi(std::getenv("MM_FAST")) : 1;
+    // MM_FAST: 0 (the default, the exact path) or 1 (the fast linears)
+    const int fast = std::getenv("MM_FAST") ? std::atoi(std::getenv("MM_FAST")) : 0;
     const char* prompt = argc == 9 ? argv[8] : "a photo of a red fox in the snow";
     mm_pipe_t* p = mm_open(argv[1], argv[2], argv[3], argv[4]);
     if (!p) {

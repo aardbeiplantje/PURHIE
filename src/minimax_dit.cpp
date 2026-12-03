@@ -196,7 +196,7 @@ int ubatch() {
 // y = x W^T + b for the linear L, T token rows: its weight in place (BF16 or F32), or a quantized one decoded to BF16 once
 // for the call, then the BF16 kernels with the activations rounded on load as always (so a run differs from the BF16 one
 // by the weights' decoded values alone). The rows go in ubatch-row launches; the rows are independent
-// The fast linears (mmdit_sample_stop's fast argument; the server's default, and its request's "fast"): the linears in
+// The fast linears (mmdit_sample_stop's fast argument; the server's --minimax-fast, and its request's "fast"): the linears in
 // fast_rows-row launches, their output in BF16 through hipBLASLt: about twice as fast, the image a little different (PSNR
 // about 27 dB against the exact path). Per thread: a job's sample runs on its own thread, and the exact path's numbers are
 // the checked ones.

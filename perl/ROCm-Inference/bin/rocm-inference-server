@@ -346,9 +346,9 @@ audio_rescan() if $o{'models-dir'};  # (the models found at the start; the flags
 die "--minimax $o{minimax}: not a directory\n" if $o{minimax} && !-d $o{minimax};
 my $MINIMAX = $o{minimax} ? eval { ROCm::Inference::MiniMaxImage->new($o{minimax}) } : undef;
 die "--minimax $o{minimax}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{minimax} && !$MINIMAX;
-# the fast linears of MiniMax-H3-Image (hipBLASLt, BF16 output): the default; --no-minimax-fast makes the exact path the default, and
-# a request's "fast" (true or false) chooses either for that image
-our $MM_FAST = $o{'minimax-fast'} // 1;
+# MiniMax-H3-Image's linears: the exact path by default; --minimax-fast makes the fast linears (hipBLASLt, BF16 output) the default,
+# and a request's "fast" (true or false) chooses either for that image
+our $MM_FAST = $o{'minimax-fast'} // 0;
 ROCm::Inference::_mm_set_log(sub { $LOG->info('model', model => 'minimax-h3-image', event => $_[0], msg => $_[1]) }) if $MINIMAX;  # its phases, prompt and steps, as they happen
 # the Z-Image-Turbo pipeline (--zimage DIR: the ComfyUI files of ROCm::Inference::ZImage); its name is "z-image-turbo".
 die "--zimage $o{zimage}: not a directory\n" if $o{zimage} && !-d $o{zimage};
@@ -902,7 +902,7 @@ my %IMAGE_INFO = (
         parameters => { %IMAGE_COMMON,
             size => { type => 'string', default => '1024x1024', note => 'WIDTHxHEIGHT' },
             seed => { type => 'integer', default => 0, min => 0 },
-            fast => { type => 'boolean', default => 'true (--no-minimax-fast: false)', note => 'the fast linears (hipBLASLt, about twice as fast, the image a little different) or the exact path' } },
+            fast => { type => 'boolean', default => 'false (--minimax-fast: true)', note => 'the fast linears (hipBLASLt, about twice as fast, the image a little different) or the exact path' } },
     },
 );
 sub with_image_info {  # an image model's entry with its purpose, usage and parameters
@@ -3627,9 +3627,9 @@ holds the device). Greedy decoding; a picture with more than 8192 patches of 14 
 =item --minimax-fast, --no-minimax-fast
 
 The MiniMax DiT's linears through hipBLASLt, their output in BF16: the sampler about twice as fast (a 1024 image took 143 s
-against 218 s, on 2026-12-02), the image a little different (PSNR about 27 dB against the exact path). On by default; the
-C<--no-minimax-fast> makes the exact path the default. A C<minimax-h3-image> request takes C<"fast": true> or C<"fast": false>
-for its own image, whatever the default.
+against 218 s, on 2026-12-02), the image a little different (PSNR about 27 dB against the exact path). Off by default: the exact
+path is the default, the one the checks use. C<--minimax-fast> makes the fast linears the default. A C<minimax-h3-image> request
+takes C<"fast": true> or C<"fast": false> for its own image, whatever the default.
 
 =item --expander I<name>
 
