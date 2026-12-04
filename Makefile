@@ -76,6 +76,8 @@ ACTFP4_VERIFY    = $(BINDIR)/actfp4_verify
 TOKENIZER_VERIFY = $(BINDIR)/tokenizer_verify
 # GGUF tokenizer vs llama.cpp token ids (tests/data/*_tokenizer.tsv from tools/gen_tokenizer_ref.py)
 TOKENIZER_GGUF_VERIFY = $(BINDIR)/tokenizer_gguf_verify
+# tokenizer.json (Hugging Face) against the tokenizers library's ids (tests/data/mistral_small31_tokenizer.tsv from tools/gen_tokenizer_hf_ref.py)
+TOKENIZER_HF_VERIFY = $(BINDIR)/tokenizer_hf_verify
 SAMPLER_VERIFY = $(BINDIR)/sampler_verify
 # Engine generation API on a real model; run from build/co
 GENERATE_VERIFY = $(BINDIR)/generate_verify
@@ -336,6 +338,9 @@ $(TOKENIZER_VERIFY): $(TESTSDIR)/tokenizer_verify.cpp $(SRCDIR)/tokenizer.cpp $(
 $(TOKENIZER_GGUF_VERIFY): $(TESTSDIR)/tokenizer_gguf_verify.cpp $(SRCDIR)/tokenizer.cpp $(SRCDIR)/gguf_mmap.cpp $(SRCDIR)/tokenizer.h $(SRCDIR)/unicode_flags.inc
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/tokenizer_gguf_verify.cpp $(SRCDIR)/tokenizer.cpp $(SRCDIR)/gguf_mmap.cpp $(SRCDIR)/quant_types.cpp $(LDFLAGS) -o $@
 
+$(TOKENIZER_HF_VERIFY): $(TESTSDIR)/tokenizer_hf_verify.cpp $(SRCDIR)/tokenizer.cpp $(SRCDIR)/tokenizer_hf.cpp $(SRCDIR)/tokenizer.h $(SRCDIR)/unicode_flags.inc
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/tokenizer_hf_verify.cpp $(SRCDIR)/tokenizer.cpp $(SRCDIR)/tokenizer_hf.cpp $(SRCDIR)/gguf_mmap.cpp $(SRCDIR)/quant_types.cpp $(LDFLAGS) -o $@
+
 $(SAMPLER_VERIFY): $(TESTSDIR)/sampler_verify.cpp $(SRCDIR)/sampler.cpp $(SRCDIR)/sampler.h
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/sampler_verify.cpp $(SRCDIR)/sampler.cpp -o $@
 
@@ -344,7 +349,7 @@ $(ATTN_VERIFY): $(TESTSDIR)/attn_verify.cpp $(SRCDIR)/kv_cache.cpp $(SRCDIR)/kv_
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/attn_verify.cpp $(SRCDIR)/kv_cache.cpp $(LDFLAGS) -o $@
 
 # Phase 4: Inference engine static library
-$(INFERENCE_LIB): $(SRCDIR)/inference.cpp $(SRCDIR)/inference.h $(SRCDIR)/gguf_mmap.cpp $(SRCDIR)/gguf_mmap.h $(SRCDIR)/quant_types.cpp $(SRCDIR)/quant_types.h $(SRCDIR)/quantize.cpp $(SRCDIR)/quantize.h $(SRCDIR)/quantize_iq.cpp $(SRCDIR)/quantize_iq.h $(SRCDIR)/iq_grids.h $(SRCDIR)/iq_kgrids.h $(SRCDIR)/kv_cache.cpp $(SRCDIR)/kv_cache.h $(SRCDIR)/tokenizer.cpp $(SRCDIR)/tokenizer.h $(SRCDIR)/unicode_flags.inc $(SRCDIR)/sampler.cpp $(SRCDIR)/sampler.h $(SRCDIR)/qwen_model.h $(SRCDIR)/sha256.cpp $(SRCDIR)/sha256.h $(SRCDIR)/inference_internal.h $(SRCDIR)/model_stage.cpp $(SRCDIR)/model_stage.h $(SRCDIR)/expert_pager.cpp $(SRCDIR)/expert_pager.h
+$(INFERENCE_LIB): $(SRCDIR)/inference.cpp $(SRCDIR)/inference.h $(SRCDIR)/gguf_mmap.cpp $(SRCDIR)/gguf_mmap.h $(SRCDIR)/quant_types.cpp $(SRCDIR)/quant_types.h $(SRCDIR)/quantize.cpp $(SRCDIR)/quantize.h $(SRCDIR)/quantize_iq.cpp $(SRCDIR)/quantize_iq.h $(SRCDIR)/iq_grids.h $(SRCDIR)/iq_kgrids.h $(SRCDIR)/kv_cache.cpp $(SRCDIR)/kv_cache.h $(SRCDIR)/tokenizer.cpp $(SRCDIR)/tokenizer.h $(SRCDIR)/tokenizer_hf.cpp $(SRCDIR)/unicode_flags.inc $(SRCDIR)/sampler.cpp $(SRCDIR)/sampler.h $(SRCDIR)/qwen_model.h $(SRCDIR)/sha256.cpp $(SRCDIR)/sha256.h $(SRCDIR)/inference_internal.h $(SRCDIR)/model_stage.cpp $(SRCDIR)/model_stage.h $(SRCDIR)/expert_pager.cpp $(SRCDIR)/expert_pager.h
 	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/inference.cpp -o $(OBJDIR)/inference.o
 	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/expert_pager.cpp -o $(OBJDIR)/expert_pager.o
 	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/gguf_mmap.cpp -o $(OBJDIR)/gguf_mmap.o
@@ -353,11 +358,12 @@ $(INFERENCE_LIB): $(SRCDIR)/inference.cpp $(SRCDIR)/inference.h $(SRCDIR)/gguf_m
 	$(CLANG) $(CXXFLAGS) -ffp-contract=off -I. -fPIC -c $(SRCDIR)/quantize_iq.cpp -o $(OBJDIR)/quantize_iq.o
 	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/kv_cache.cpp -o $(OBJDIR)/kv_cache.o
 	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/tokenizer.cpp -o $(OBJDIR)/tokenizer.o
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/tokenizer_hf.cpp -o $(OBJDIR)/tokenizer_hf.o
 	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/sampler.cpp -o $(OBJDIR)/sampler.o
 	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/sha256.cpp -o $(OBJDIR)/sha256.o
 	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/model_stage.cpp -o $(OBJDIR)/model_stage.o
 	rm -f $@
-	ar rcs $@ $(OBJDIR)/inference.o $(OBJDIR)/gguf_mmap.o $(OBJDIR)/quant_types.o $(OBJDIR)/quantize.o $(OBJDIR)/quantize_iq.o $(OBJDIR)/kv_cache.o $(OBJDIR)/tokenizer.o $(OBJDIR)/sampler.o $(OBJDIR)/sha256.o $(OBJDIR)/model_stage.o $(OBJDIR)/expert_pager.o
+	ar rcs $@ $(OBJDIR)/inference.o $(OBJDIR)/gguf_mmap.o $(OBJDIR)/quant_types.o $(OBJDIR)/quantize.o $(OBJDIR)/quantize_iq.o $(OBJDIR)/kv_cache.o $(OBJDIR)/tokenizer.o $(OBJDIR)/tokenizer_hf.o $(OBJDIR)/sampler.o $(OBJDIR)/sha256.o $(OBJDIR)/model_stage.o $(OBJDIR)/expert_pager.o
 
 # Inference engine shared library (versioned): the whole engine (both archives, kernels embedded), exporting only
 # the public C API (src/libinference.map: inference_*, tokenizer_*, sampler_*)
@@ -803,7 +809,7 @@ verify_minimal: $(TEST_TARGET)
 	./$(TEST_TARGET) 2>&1 || echo "Test exited with code $?"
 
 # Last, so that every variable above is defined when its prerequisites are expanded
-all: $(WMMA_TARGET) $(OCR_VISION_VERIFY) $(QWENIMAGE_VERIFY) $(ZIMAGE_1024_VERIFY) $(KV_VERIFY) $(GEMM_VERIFY) $(LAYERNORM_VERIFY) $(ROPE_VERIFY) $(SOFTMAX_VERIFY) $(ACTFP4_VERIFY) $(TOKENIZER_VERIFY) $(TOKENIZER_GGUF_VERIFY) $(SAMPLER_VERIFY) $(DEQUANT_VERIFY) $(EXPERT_CPU_BENCH) $(VISION_VERIFY) $(MROPE_VERIFY) $(MM_VERIFY) $(IMAGE_VERIFY) $(IMAGE_ORIENT_VERIFY) $(STL_VERIFY) $(SOLID_VERIFY) $(MEL_VERIFY) $(WHISPER_VERIFY) $(WHISPER_FALLBACK_VERIFY) $(AUDIO_VERIFY) $(AUDIO_FLAC_VERIFY) $(CODEC_AFTER_VERIFY) $(TALKER_SAMPLE_VERIFY) $(QWEN3TTS_VERIFY) $(QWEN3TTS_CODEC_VERIFY) $(QWEN3TTS_SPEECH_VERIFY) $(SPEAKER_VERIFY) $(SD_TEXT_VERIFY) $(SD_VAE_VERIFY) $(SD_UNET_VERIFY) $(SD_IMAGE_VERIFY) $(MM_TE_VERIFY) $(MM_VAE_VERIFY) $(MM_DIT_VERIFY) $(CODEC_ENCODE_VERIFY) $(HEAD_Q8_VERIFY) $(MATVEC_VERIFY) $(ATTN_VERIFY) $(ATTN_DECODE_VERIFY) $(INFERENCE_LIB) $(INFERENCE_SO) $(PKGCONFIG) $(QWEN_MODEL_LIB) $(QWEN_DEMO) $(FORWARD_VERIFY) $(PERPLEXITY) $(PASSKEY) $(GENERATE_VERIFY) $(EVENTS_TEST) $(GEMMA4_VERIFY) $(SEQ_VERIFY) $(EMBED_VERIFY) $(QWEN4EXP_VERIFY) $(GLM5NEXT_VERIFY) $(MTP_VERIFY) $(MTP_OWN_VERIFY) $(E2E_TEST) $(MATVEC_BENCH) $(WMMA_LAYOUT_VERIFY) $(CAPI_SMOKE) $(STORE_VERIFY) $(SPLIT_VERIFY) $(ATTN_SPLIT_VERIFY) $(ATTN_BENCH) $(ZIMAGE_PIPE_VERIFY) $(QWENIMAGE21_PIPE_VERIFY) $(QWENIMAGE21_EDIT_VERIFY) $(QWENIMAGE_E2E_VERIFY) $(ALP_EXPERT_VERIFY) $(ALP_VISION_VERIFY) $(ALP_LM_VERIFY)
+all: $(WMMA_TARGET) $(OCR_VISION_VERIFY) $(QWENIMAGE_VERIFY) $(ZIMAGE_1024_VERIFY) $(KV_VERIFY) $(GEMM_VERIFY) $(LAYERNORM_VERIFY) $(ROPE_VERIFY) $(SOFTMAX_VERIFY) $(ACTFP4_VERIFY) $(TOKENIZER_VERIFY) $(TOKENIZER_GGUF_VERIFY) $(TOKENIZER_HF_VERIFY) $(SAMPLER_VERIFY) $(DEQUANT_VERIFY) $(EXPERT_CPU_BENCH) $(VISION_VERIFY) $(MROPE_VERIFY) $(MM_VERIFY) $(IMAGE_VERIFY) $(IMAGE_ORIENT_VERIFY) $(STL_VERIFY) $(SOLID_VERIFY) $(MEL_VERIFY) $(WHISPER_VERIFY) $(WHISPER_FALLBACK_VERIFY) $(AUDIO_VERIFY) $(AUDIO_FLAC_VERIFY) $(CODEC_AFTER_VERIFY) $(TALKER_SAMPLE_VERIFY) $(QWEN3TTS_VERIFY) $(QWEN3TTS_CODEC_VERIFY) $(QWEN3TTS_SPEECH_VERIFY) $(SPEAKER_VERIFY) $(SD_TEXT_VERIFY) $(SD_VAE_VERIFY) $(SD_UNET_VERIFY) $(SD_IMAGE_VERIFY) $(MM_TE_VERIFY) $(MM_VAE_VERIFY) $(MM_DIT_VERIFY) $(CODEC_ENCODE_VERIFY) $(HEAD_Q8_VERIFY) $(MATVEC_VERIFY) $(ATTN_VERIFY) $(ATTN_DECODE_VERIFY) $(INFERENCE_LIB) $(INFERENCE_SO) $(PKGCONFIG) $(QWEN_MODEL_LIB) $(QWEN_DEMO) $(FORWARD_VERIFY) $(PERPLEXITY) $(PASSKEY) $(GENERATE_VERIFY) $(EVENTS_TEST) $(GEMMA4_VERIFY) $(SEQ_VERIFY) $(EMBED_VERIFY) $(QWEN4EXP_VERIFY) $(GLM5NEXT_VERIFY) $(MTP_VERIFY) $(MTP_OWN_VERIFY) $(E2E_TEST) $(MATVEC_BENCH) $(WMMA_LAYOUT_VERIFY) $(CAPI_SMOKE) $(STORE_VERIFY) $(SPLIT_VERIFY) $(ATTN_SPLIT_VERIFY) $(ATTN_BENCH) $(ZIMAGE_PIPE_VERIFY) $(QWENIMAGE21_PIPE_VERIFY) $(QWENIMAGE21_EDIT_VERIFY) $(QWENIMAGE_E2E_VERIFY) $(ALP_EXPERT_VERIFY) $(ALP_VISION_VERIFY) $(ALP_LM_VERIFY)
 
 $(SPARSE_CONV_VERIFY): $(TESTSDIR)/sparse_conv_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/sparse_conv_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@

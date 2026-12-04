@@ -25,6 +25,18 @@ tokenizer_t* tokenizer_load_from_gguf(void* gguf_model);
 // The GPT-2 / RoBERTa byte-level BPE (its regex; no BOS or EOS added: the caller adds them) from a vocabulary and merges
 tokenizer_t* tokenizer_create_gpt2(const char** vocab, size_t vocab_size, const char** merges, size_t merges_size);
 
+// The llama3 pre-tokenizer (ignore_merges: a word that is a token is that token, unmerged) from a vocabulary and merges,
+// with the added tokens split out of the text first, as Hugging Face does: added_ids[i] is a token, special when
+// added_special[i] is nonzero. No BOS or EOS added: the caller adds them. NULL on failure (an added id out of range).
+tokenizer_t* tokenizer_create_llama3(const char** vocab, size_t vocab_size, const char** merges, size_t merges_size,
+                                     const int* added_ids, const uint8_t* added_special, size_t n_added);
+
+// Load a Hugging Face tokenizer.json. Accepted: a BPE with ignore_merges, no normalizer, a Split with the llama3 regex
+// followed by a ByteLevel without its own regex (Mistral-Small-3.1's file, the text encoder of FLUX.2 dev). Other files
+// are refused, with the reason on stderr. The added tokens are split out of the text, as HF does. No BOS or EOS
+// added (the post-processor's <s> is not). NULL on failure.
+tokenizer_t* tokenizer_load_hf_json(const char* path);
+
 // Free tokenizer
 void tokenizer_free(tokenizer_t* tok);
 

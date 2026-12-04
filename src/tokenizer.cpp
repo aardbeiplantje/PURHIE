@@ -599,6 +599,25 @@ tokenizer_t* tokenizer_create_gpt2(const char** vocab, size_t vocab_size, const 
     return t;
 }
 
+tokenizer_t* tokenizer_create_llama3(const char** vocab, size_t vocab_size, const char** merges, size_t merges_size,
+                                     const int* added_ids, const uint8_t* added_special, size_t n_added) {
+    tokenizer* t = static_cast<tokenizer*>(tokenizer_create(vocab, vocab_size, merges, merges_size));
+    if (!t) return nullptr;
+    for (size_t i = 0; i < n_added; ++i) {
+        const int id = added_ids[i];
+        if (id < 0 || (size_t)id >= vocab_size) {
+            tokenizer_free(t);
+            return nullptr;
+        }
+        t->type[id] = added_special[i] ? TT_CONTROL : TT_USER_DEFINED;
+    }
+    t->pre = PRE_LLAMA3;
+    t->add_bos = false;
+    t->add_eos = false;
+    t->build_specials();
+    return t;
+}
+
 void tokenizer_free(tokenizer_t* tok) {
     delete tok;
 }

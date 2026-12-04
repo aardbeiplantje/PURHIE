@@ -328,8 +328,14 @@ Refreshed 2026-12-04. Each item names its open part only.
       process's registration limit, so the full 8 + 48 run registers each block's tensors as it runs (`Options::window`); it completes
       (15.9 s a call at 64 tokens, mostly the registration, not optimised). The text encoder is on the engine: `flux2::dev_mistral_stack`
       (`src/flux2_text.cpp`; Mistral-Small-3.1's 30 layers, each registered as it runs); `tests/flux2_mistral_verify` ALL PASS within the
-      oracle's own noise. Open for dev: the tokenizer on the engine (the tekken vocabulary is the one embedded in the file; the stage check
-      takes the oracle's ids); FLUX.2's own tokenizer folder (gated, not read: the chat template and the right padding are the public
+      oracle's own noise. Tokenizer on the engine (2026-12-04): `tokenizer_load_hf_json` (`src/tokenizer_hf.cpp`) reads the
+      folder's `tokenizer.json` (byte-level BPE with llama3's pre-tokenizer; the added tokens are split out of the text first;
+      `tokenizer_create_llama3` in `src/tokenizer.cpp`). The reference is that file, not `tekken.json` (its regex differs).
+      `tests/tokenizer_hf_verify`: 331 of 331 prompts (`tests/data/mistral_small31_tokenizer.tsv` from `tools/gen_tokenizer_hf_ref.py`;
+      the tokenizers and transformers libraries agree on every one) encode to the same ids and decode back; load and all 331 take
+      0.37 s. Refused with the reason: a normalizer, ignore_merges off, byte fallback, another regex, normalized added tokens (mutated
+      copies checked). The GGUF tokenizer still passes its Qwen3 reference (21 of 21). Open for dev: FLUX.2's own tokenizer folder
+      (gated, not read: the chat template and the right padding are the public
       Mistral-Small-3.1 files', to confirm against that folder); the sampler with guidance; a server route; the registration kept across
       steps; the sampler's steps and the LoRA's role (`Flux_2-Turbo-LoRA`).
 
