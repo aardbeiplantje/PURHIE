@@ -14,7 +14,8 @@ Refreshed 2026-12-04. Each item names its open part only.
 
 1. **Decisions for the user:**
    - **MiniMax-H3-Image fast path.** The exact path is the default (decided 2026-12-03). The exact and fast PNGs at one seed were
-     compared on 2026-12-04 (the user's yes): the fox matches and the background differs (item 7). The default is unchanged.
+     compared on 2026-12-04 (the user's yes): the fox matches and the background differs (item 7). The user's view: the fast image is
+     "pretty good", not the same. The default is unchanged; whether fast becomes the default is open.
    - **Vision (see Audio, vision and image below).** Which chat model answers picture chats (the 27B and 35B towers cost about 5x the
      4B's: 84 s against 443 s on a 12.6 MP photo). The picture cap is lifted (2026-12-04, the user's decision; Status in brief).
 2. **FLUX.2 klein (item 18).** The three klein models are found in `--models-dir` and loaded on their first request; run.sh passes no
