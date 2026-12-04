@@ -65,6 +65,10 @@ has given permission to delete the agent's scratch and experiment outputs there 
 checked that nothing refers to them: grep the repository, `PLAN.md` and this file for the name, and confirm no process
 has the files open. Delete named paths (`rm -rf /data/<dir>`), never patterns, and look at a directory before removing it.
 
+`/tmp` is the agent's workspace too: the agent may delete its own scratch there under the same checks (the test runs' `aicli_t_*`
+folders a killed run leaves behind, its scratchpad outputs and snippets). Stop a test or other process that writes into a folder
+before deleting it, and leave the tool's own folders alone (`/tmp/claude-1000/…/tasks` and the tool-results files).
+
 Ask before deleting anything large or referenced: the model files (`/data/q4_0`, `/data/hf`), the reference dumps the tests
 read (`/data/conv`, `/data/trellis2`, `/data/zimage-ref`, `/data/vision-ref`, `/data/birefnet-ref`, `/data/ocr-ref`,
 `/data/audio-ref`, `/data/audioldm2`, `/data/image-ref`), and anything the user made. The agent's Bash tool may deny `rm -rf`
