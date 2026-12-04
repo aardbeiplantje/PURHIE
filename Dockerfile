@@ -58,14 +58,14 @@ RUN cd perl-minijinja-xs \
     && bash scripts/setup-minijinja.sh \
     && cp minijinja/target/release/libminijinja_cabi.so /opt/rocm-hip/lib/ \
     && MINIJINJA_RPATH=/opt/rocm-hip/lib perl Makefile.PL INSTALL_BASE=/opt/rocm-hip/perl5 \
-    && make && make install
+    && make -j32 && make install
 RUN make -j32 install PREFIX=/opt/rocm-hip
 RUN cd perl/ROCm-Inference \
     && ROCM_INFERENCE_PREFIX=/opt/rocm-hip perl Makefile.PL INSTALL_BASE=/opt/rocm-hip/perl5 \
-    && make && make install
+    && make -j32 && make install
 RUN cd perl/Web-Route \
     && perl Makefile.PL INSTALL_BASE=/opt/rocm-hip/perl5 \
-    && make && make install
+    && make -j32 && make install
 
 # The ROCm runtime libraries only: the runtime image gets these, not the tarball (a lower layer keeps a
 # file even when a later one deletes it) or the build tools of base
