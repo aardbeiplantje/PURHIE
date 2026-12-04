@@ -28,8 +28,8 @@ Refreshed 2026-12-04. Each item names its open part only.
 5. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
    Both carried from 2026-11-30.
 6. **Image build and image jobs (item 16):** the build for the pruning commit is done (`build-watch.log`: 2026-12-04 07:56, exit 0). A
-   build is triggered for the picture-cap change (`.build-trigger`; done when `build-watch.log` has `done, exit N`). Open: the user's
-   serve check of the image.
+   build is triggered for the picture-cap and GELU-split commits (`.build-trigger`; done when `build-watch.log` has `done, exit N`).
+   Open: the user's serve check of the image.
 7. **Open, not scheduled:** `regress-full` (item 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30).
 
 ## Status in brief
@@ -386,10 +386,12 @@ Not re-tested for this summary. A blank means no open item is recorded.
 - **Qwen3.5 (0.8B, 4B, 122B):** vision on the GPU (2026-12-02; its attention is FP16 on the tensor cores, see the Vision row); the 4B's
   vision is not yet checked against transformers. The picture is not capped (2026-12-04, the user's decision): `pixels` has no maximum
   unless `max_pixels` is given, so the processor's 16 MP default is not applied. A 24 MP picture gives 94k patches and about 577 MB of
-  pixel rows on the host. Open: the attention is one call per layer over all patches (`vision_gpu.cpp`), so its launch grows with the
-  square of the patch count, and the 50 ms launch rule (AGENTS.md) is not checked for it. Splitting the query rows is the fix
-  (`attention_wmma_f32` takes a query count and a pointer); it needs GPU timing. The attention alone was estimated at about 2 minutes
-  at 16 MP, from the 12 MP measurement.
+  pixel rows on the host. Launches (the 50 ms rule, AGENTS.md), measured 2026-12-04 with rocprofv3 on the 4B's mmproj: the attention's
+  query rows and the linears' rows are already split (`attention_wmma_f32`: rows x keys x heads at most 2^27, at least 128 rows). The
+  MLP's GELU was one launch over N x FF values (17 ms at 24 MP), so it is now in 16M-value launches (0.75 ms each; the output's hash is
+  unchanged at 200 x 200). At 24 MP, before that split, the longest launches were the GELU at 17 ms, attention at 14 ms and the GEMM at
+  12 ms; the encode took 241 s under the profiler, 216 s of it attention. Open: the attention's 128-row floor makes its launch grow with
+  the patch count (about 14 ms x N / 94k), so it passes 50 ms near 85 MP (an estimate, not measured).
 - **Qwen3.6-35B:** the full regression's perplexity baselines are not recorded (item 5). The MoE decode streams its experts at about
   125 GB/s against about 200 for dense layers (latency-bound launches). Its Q4_0 forward_verify drifts to cos 0.989 at layer 21 (smooth; the
   next token equals llama.cpp's); the suite's row uses min cos 0.985.

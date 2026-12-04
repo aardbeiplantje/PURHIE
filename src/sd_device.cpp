@@ -662,12 +662,17 @@ void affine(float* x, int T, int C, const float* s, const float* b) {
     sync();
 }
 
-// GELU (tanh approximation), in place
+// GELU (tanh approximation), in place. The values in launches of about 16M (AGENTS.md: a launch under about 50 ms; one launch
+// over a vision tower's N x FF values took 17 ms at 24 MP, and grows with N). Each value is its own, so the chunks give the same bits.
 void gelu_tanh(float* x, size_t n) {
-    long nn = (long)n;
-    void* a[] = {(void*)&x, (void*)&nn};
-    launch(f_qi_gelu, dim3((unsigned)((nn + kThreads - 1) / kThreads)), a);
-    sync();
+    const size_t chunk = (size_t)16 << 20;
+    for (size_t i0 = 0; i0 < n; i0 += chunk) {
+        long nn = (long)std::min(chunk, n - i0);
+        float* xc = x + i0;
+        void* a[] = {(void*)&xc, (void*)&nn};
+        launch(f_qi_gelu, dim3((unsigned)((nn + kThreads - 1) / kThreads)), a);
+        sync();
+    }
 }
 
 // Qwen-Image's VAE decoder ops (token-major x[h][w][c]): the channel RMS norm (gamma BF16); the convolution patches (mode 1: 2D 3 x 3,
