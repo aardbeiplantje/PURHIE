@@ -17,20 +17,13 @@ Refreshed 2026-12-04. Each item names its open part only.
      to see where their difference starts (about 5 minutes of GPU). Item 7.
    - **Vision (see Audio, vision and image below).** Which chat model answers picture chats (the 27B and 35B towers cost about 5x the
      4B's: 84 s against 443 s on a 12.6 MP photo). The picture cap is lifted (2026-12-04, the user's decision; Status in brief).
-2. **aicli suite, not run on this host.** `aicli.git` at `3b86155` (the FLUX.2 klein 9B names in `generate_image`, and t/142's checks of
-   them): `prove -I. t` in the user's environment. This host has no `JSON::XS` and no curl binding. On 2026-12-04, t/142 passed here with
-   test-only stand-ins (119 checks); nothing else was run. The real-model check of the tool text was done by the user (2026-12-03).
-3. **FLUX.2 klein (item 18).** The three klein models are found in `--models-dir` and loaded on their first request; run.sh passes no
-   FLUX.2 flags (`ba05dc4`, `e9429e0`). The image for `e9429e0` is built (`build-watch.log`: exit 0, 2026-12-03 21:53). Open: the serve
-   check of the three in `/v1/models` with no flags, after the user's `./serve.sh`; the BF16 9B on the server (not measured); all three
-   wanted at once against the memory budget (not measured).
-4. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
-5. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
+2. **FLUX.2 klein (item 18).** The three klein models are found in `--models-dir` and loaded on their first request; run.sh passes no
+   FLUX.2 flags (`ba05dc4`, `e9429e0`). The serve check passed on 2026-12-04 (the user's `./serve.sh`: the models, and a picture chat).
+   Open: the BF16 9B on the server (not measured); all three wanted at once against the memory budget (not measured).
+3. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
+4. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
    Both carried from 2026-11-30.
-6. **Image build and image jobs (item 16):** the build for the pruning commit is done (`build-watch.log`: 2026-12-04 07:56, exit 0). A
-   build is triggered for the picture-cap and GELU-split commits (`.build-trigger`; done when `build-watch.log` has `done, exit N`).
-   Open: the user's serve check of the image.
-7. **Open, not scheduled:** `regress-full` (item 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30).
+5. **Open, not scheduled:** `regress-full` (item 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30).
 
 ## Status in brief
 
@@ -47,8 +40,9 @@ Refreshed 2026-12-04. Each item names its open part only.
   The AI harness (`./aicli.git`, its own repository) has a tool for each generator: `generate_image` takes a `model` argument, and the
   FLUX.2 klein 4B and 9B names are listed in its description by hand (`3b86155`). `run.sh` passes the host's time zone to the container (`TZ`).
 - **Deployment:** the image is built from this repository (`docker-bake.hcl`) from GitHub `main`; the user's watcher restarts the
-  container from each new image; a build starts when `.build-trigger` is touched. Last completed build: 2026-12-04 07:56 (exit 0), the
-  pruning commit `b64cbee`. Before it: 2026-12-03 21:53 (exit 0) from `e9429e0`, and 2026-11-30 16:31 (exit 0) from `7240ba4`.
+  container from each new image; a build starts when `.build-trigger` is touched. Last completed build: 2026-12-04 09:13 (exit 0), from
+  the picture-cap and GELU-split commits (the served image's serve check passed). Before it: 2026-12-04 08:37 (exit 0, the GELU commit),
+  07:56 (exit 0, the pruning commit `b64cbee`), 2026-12-03 21:53 (exit 0, `e9429e0`), and 2026-11-30 16:31 (exit 0, `7240ba4`).
 - **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since); `make regress-full` has not been run.
   `tests/convert_verify.sh` passed 2026-12-03 (27 comparisons, exit 0). The 3D server test `t/72-trellis2.t`: 53 of 53 (2026-11-26). The
   OCR server test `t/76-ocr.t` (`ROCM_INFERENCE_TEST_OCR`): 20 of 20 (2026-11-29). The FLUX.2 server test `t/78-flux2.t`: 8 checks
@@ -285,7 +279,7 @@ Refreshed 2026-12-04. Each item names its open part only.
       `--flux2-9b-nvfp4 FILE`, `--flux2-9b FILE`, `--flux2-9b-text DIR`, `--flux2-vae FILE`) give the same models at other paths.
       With `--models-max 1` the 9B's load unloads the 4B.
     - Open, klein: the BF16 9B on the server (not measured); all three wanted at once against the memory budget (not measured); the
-      serve check after `./serve.sh` (▶ Next 3); the aicli tool's tests and a live run through the tool (▶ Next 2). The stage bar for the
+      serve check (passed 2026-12-04); the aicli suite (run 2026-12-04 by another session; a live run through the tool is not recorded here). The stage bar for the
       BF16 file must be the measured floor, not 1e-2: the engine's image attention at the first double block is 6.3e-4 from float64 (the
       float32 oracle 4.6e-5). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's own). The float path for bit-level
       parity is tabled (see Tabled).
@@ -367,7 +361,7 @@ Refreshed 2026-12-04. Each item names its open part only.
 | **MiniMax-H3-Image** | Item 7 |
 | **Z-Image-Turbo, Qwen-Image, TRELLIS.2** | Items 17, 16, 15 |
 | **OCR** (`POST /v1/ocr`, Nanonets-OCR2-3B) | Decode 77 ms a token (item 20); the pixels within one 8-bit level of torch's; a cap of 8192 patches |
-| **FLUX.2 klein 4B and 9B** (`/v1/images/generations`, `flux2-klein-4b`, `flux2-klein-9b-nvfp4`, `flux2-klein-9b`) | Both served; open: the 9B BF16 and the three at once on the server, the serve check, and the aicli suite (item 18, ▶ Next 2 and 3) |
+| **FLUX.2 klein 4B and 9B** (`/v1/images/generations`, `flux2-klein-4b`, `flux2-klein-9b-nvfp4`, `flux2-klein-9b`) | Both served; open: the 9B BF16 and the three at once on the server (item 18, ▶ Next 2). The serve check (2026-12-04) and the aicli suite (another session, 2026-12-04) are done |
 
 Not on this host, or not checked: the 4B vision tower; the Whisper GPU path (only whisper-tiny is here); ffmpeg's encoders on any host
 other than the image.
