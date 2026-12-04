@@ -16,8 +16,12 @@ Refreshed 2026-12-04. Each item names its open part only.
    - **MiniMax-H3-Image fast path.** The exact path is the default (decided 2026-12-03). The exact and fast PNGs at one seed were
      compared on 2026-12-04 (the user's yes): the fox matches and the background differs (item 7). The user's view: the fast image is
      "pretty good", not the same. The user's decision (2026-12-04): the default stays exact; fast is not the default.
-   - **Vision (see Audio, vision and image below).** Which chat model answers picture chats (the 27B and 35B towers cost about 5x the
-     4B's: 84 s against 443 s on a 12.6 MP photo). The picture cap is lifted (2026-12-04, the user's decision; Status in brief).
+   - **Vision (see Audio, vision and image below).** A picture attached to a chat goes to the chat model when the server lists it with
+     the `vision` capability (its tower is loaded). Otherwise aicli sends the picture to the vision model `AI_VISION_MODEL` names, or
+     else the first one in sorted order (`ai.pm`, `vision_label`), and the chat keeps its own model. The user's decision (2026-12-04):
+     Qwen3.5-4B for that fallback (the 27B and 35B towers cost about 5x the 4B's: 84 s against 443 s on a 12.6 MP photo). Open: aicli's
+     default is still the sorted-first, not 4B; changing it is an edit in `./aicli.git`, which needs the user's go-ahead. The picture cap
+     is lifted (2026-12-04, the user's decision; Status in brief).
 2. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
 3. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
    Both carried from 2026-11-30.
