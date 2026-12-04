@@ -42,8 +42,7 @@ Refreshed 2026-12-04. Each item names its open part only.
   FLUX.2 klein 4B and 9B names are listed in its description by hand (`3b86155`). `run.sh` passes the host's time zone to the container (`TZ`).
 - **Deployment:** the image is built from this repository (`docker-bake.hcl`) from GitHub `main`; the user's watcher restarts the
   container from each new image; a build starts when `.build-trigger` is touched. Last completed build: 2026-12-04 09:13 (exit 0), from
-  the picture-cap and GELU-split commits (the served image's serve check passed). Before it: 2026-12-04 08:37 (exit 0, the GELU commit),
-  07:56 (exit 0, the pruning commit `b64cbee`), 2026-12-03 21:53 (exit 0, `e9429e0`), and 2026-11-30 16:31 (exit 0, `7240ba4`).
+  the picture-cap and GELU-split commits; the served image's check passed the same day. Older builds: `build-watch.log`.
 - **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since); `make regress-full` has not been run.
   `tests/convert_verify.sh` passed 2026-12-03 (27 comparisons, exit 0). The 3D server test `t/72-trellis2.t`: 53 of 53 (2026-11-26). The
   OCR server test `t/76-ocr.t` (`ROCM_INFERENCE_TEST_OCR`): 20 of 20 (2026-11-29). The FLUX.2 server test `t/78-flux2.t`: 8 checks
@@ -71,8 +70,7 @@ Refreshed 2026-12-04. Each item names its open part only.
    conversation (with the store, a container restart no longer resets the prefill). Measured here on 2026-11-30 at 1.3k tokens: prefill
    1.5 tok/s, decode 1.0 to 1.2 tok/s. Earlier, 2.9 tok/s CPU-only (not reconciled with this).
 
-4. **Retired 2026-12-04.** `tests/convert_verify.sh` passed in full (27 comparisons, exit 0; `4779d8a` fixed the shadowed `$tc`
-   warnings). Nothing open.
+4. **Retired 2026-12-04:** `tests/convert_verify.sh` passes in full (`4779d8a`). Nothing open.
 
 5. **The full regression tier (`make regress-full`).** It has perplexity rows for models not run here (Flash, the 122B and 120B files)
    that need `tests/regress.sh --update` on those rows.
@@ -80,17 +78,15 @@ Refreshed 2026-12-04. Each item names its open part only.
 6. **ComfyUI backend: the component API and the node package.** On hold until the engine supports the models; see "ComfyUI".
 
 7. **MiniMax-H3-Image.** Served as `minimax-h3-image`. The exact path is the default (the user's decision, 2026-12-03). The fast
-   linears (`--minimax-fast`, a request's `"fast": true`) differ from the exact image: PSNR 26.8 dB on raw PNGs, max difference 248
-   levels (the 2026-12-04 pair below, at seed 42 with the default prompt, gives 26.09 dB: the earlier pair's prompt and build are not
-   recorded). That difference is the artifact the user saw (the lower-left rock's shape). Measured at 1024 x 1024, seed 42: sampler 159 s
-   exact, 82 s fast; the synchronous image 218 s and 143 s. Open:
+   linears (`--minimax-fast`, a request's `"fast": true`) differ from the exact image. The 2026-12-04 pair (1024 x 1024, seed 42, the
+   default prompt): PSNR 26.09 dB, largest difference 248 levels; the fox matches and the background differs (the user: "pretty good").
+   The earlier pair, in which the user saw the artifact (the lower-left rock's shape), gave PSNR 26.8 dB; its prompt and build are not
+   recorded. Speed, earlier and warm at 1024 x 1024: sampler 159 s exact, 82 s fast; the synchronous image 218 s and 143 s. Open:
    - Fidelity against the released pipeline: the timestep convention (t = 1 - sigma) and the PDD heads' role. The engine's arithmetic is
-     checked (the reference chain matches); whether the released model is reproduced is not. The exact and fast PNGs at one seed
-     (1024 x 1024, seed 42, the default prompt; `build/mm_pipe_verify` with `MM_FAST` 0 and 1; 2026-12-04): PSNR 26.09 dB, the
-     largest difference 248 levels, 95.8% of pixels differ and 20% by more than 8 levels. The mean difference is largest in the
-     upper-left and left-middle 128-pixel tiles (20 to 56 levels) and 1 to 9 levels elsewhere; the fox matches, and the background's
-     trunks and vegetation differ. Times: exact 1393 s, fast 148 s, for the whole render (the load not separated). Not measured: the
-     denoising step where the two start to differ (it needs per-step latents).
+     checked (the reference chain matches); whether the released model is reproduced is not. In the 2026-12-04 pair, 95.8% of pixels
+     differ, and the mean difference is largest in the upper-left and left-middle tiles (20 to 56 levels). Its render times (exact 1393 s,
+     fast 148 s) include the load and are not a ratio. Not measured: the denoising step where the two start to differ (it needs per-step
+     latents). `build/mm_pipe_verify` with `MM_FAST` 0 or 1 renders one.
    - FP8 as a weight type: not measured (the engine has no FP8 weight type to write; it needs an encoder and its operand path).
    - DiT drift from block 30 (the engine's error grows against the fp32 chain). Not chased.
    - Prompt expansion (the card's step): `serve.sh` passes `--expander Qwen3.5-4B-ROCMFP4` (thinking off by default:
@@ -129,18 +125,9 @@ Refreshed 2026-12-04. Each item names its open part only.
      vision and text code is reused with the dimensions read from the headers.
    - Edge: the weight headers are read (language model 28 layers, hidden 2048; vision 27 layers, hidden 1152; action expert 28 layers,
      hidden 512). Nothing further.
-   - Done (2026-12-01):
-     - Stage 1: `tools/alpamayo2/expert_ref.py`, the expert as an fp32 reference on the GPU, from shards 14 and 15 (717 tensors, 8.2 GB in
-       `/data/alpamayo2-super`). A hand-written layer loop matches the transformers path exactly on the first step.
-     - Stage 2: the expert on the device (`src/alpamayo_expert.{h,cpp}`; the attention is `alp_attn_full` in `src/sd_gpu.hip`), checked by
-       `tests/alpamayo_expert_verify.cpp` against `tools/alpamayo2/ref_raw.py`: PASS on the 256-row prefix (embeddings 4.8e-4 relative;
-       each step at most 4.6e-3) and on the 1024-row prefix with seed 2 (8.3e-4). A step takes 174 ms, 66 ms of it the 64 attention calls.
-     - Stage 3a: the vision tower (`qwenimage21_vision.cpp`, `dev_vision_encode_as`) on the checkpoint's 351 `vlm.model.visual.*` tensors:
-       relative 9e-6 on the merged tokens, 3e-6 to 6e-6 on the deepstack features (`tests/alpamayo_vision_verify.cpp`,
-       `tools/alpamayo2/vision_ref.py`).
-     - Stage 3b: layer 0 with the final norm (`src/alpamayo_lm.{h,cpp}`, `tests/alpamayo_lm_verify.cpp` against
-       `tools/alpamayo2/lm_layer_ref.py`): 300 tokens, relative 2.5e-4 on the output. The M-RoPE positions equal transformers'
-       `get_rope_index` on all 72 values; the expert with an image prompt (delta -12) passes, per step 3.9e-3.
+   - Done (2026-12-01; the checks are in `tests/alpamayo_*_verify.cpp`): the expert as an fp32 reference and on the device (per step at
+     most 4.6e-3 on the 256-row prefix; a step takes 174 ms, 66 ms of it the 64 attention calls); the vision tower (9e-6 relative on the
+     merged tokens); layer 0 with the final norm (2.5e-4); the M-RoPE positions equal transformers' on all 72 values.
    - Open:
      - The other 63 backbone layers: about 60 GB of weights, and `/data` has about 27 GB free (the checkpoint is 71.6 GB). So the
        expert's real cache, the reasoning's rows in it, and the decode of the reasoning before a trajectory (about 4 tok/s at the
@@ -264,28 +251,19 @@ Refreshed 2026-12-04. Each item names its open part only.
 
 18. **FLUX.2 klein 4B and 9B (served); FLUX.2 dev (not served).**
     - Klein: text to image, Apache-2.0, four steps, no guidance, 1024 x 1024 by default. The 4B's files are in `/data/flux2-klein-4b`
-      (the transformer verified by SHA-256; the VAE and the Qwen3-4B text encoder are links into ComfyUI). Its checks and commits: the text
-      conditioning (`783a8a9`), the VAE decoder (`901fe9e`, relative 6e-6), the transformer (`007ab8e`, the output at the bf16 noise
-      floor), the sampler (`85930e1`), the server and the C API (`91279ab`: `tests/flux2_api_verify`, `t/78-flux2.t`); a live run at
-      1024 x 1024 took 37.4 s.
-    - Klein 9B: the NVFP4 file `/models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors` (the user's download; 8 double and 24
-      single blocks, width 4096) and the BF16 `/models/FLUX.2-klein-9b` (18.16 GB, complete). Its text encoder is Qwen3-8B
-      (`/models/Qwen3-8B`). Its VAE is ComfyUI's, under `--zimage`. Checks done: the NVFP4 linear (`tests/flux2_nvfp4_verify`, RMS 1e-6
-      against the fixed oracle, 1054 rows, ALL PASS); the 8 + 24 DiT at full depth on NVFP4 (every tap at most 1.1e-3 at 64 image tokens
-      and 1.6e-3 at 1024, `tests/flux2_dit_verify`); the 9B text encoder (`tests/flux2_text_verify`: RMS 4.7e-5, 8.4e-5, 2.8e-4 after
-      layers 9, 18, 27); the BF16 file at full depth (the taps to the last double block at most 4e-3; the last single block 3.1e-2 and the
-      output 2.1e-2 against the float64 reference, which is this model's rounding floor: the float32 oracle is 3.5e-2 from float64). The
-      NVFP4 decode fix (`882aca1`): the checkpoint stores each code pair high nibble first and the block scales in cuBLAS's blocked 128 x 4
-      tile order; `tools/flux2_nvfp4_decode.py` and `sd_gpu.hip` (`qi_linear_fp4`) now read them that way. At 512 px through the server
-      the NVFP4 image reads "HELLO", the 4B's "HELCO"; the NVFP4 9B generates at 512 px in 31.6 s including its load. With Z-Image and
-      MiniMax open in one process (about 58 GB of files), the 9B images are byte-identical to the one-model runs.
+      (the VAE and the Qwen3-4B text encoder are links into ComfyUI); its checks and commits are in git (`783a8a9`, `901fe9e`, `007ab8e`,
+      `85930e1`, `91279ab`).
+    - Klein 9B: the NVFP4 file `/models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors` (8 double and 24 single blocks, width
+      4096) and the BF16 `/models/FLUX.2-klein-9b` (complete). Its text encoder is Qwen3-8B (`/models/Qwen3-8B`); its VAE is ComfyUI's,
+      under `--zimage`. The stage checks are `tests/flux2_nvfp4_verify`, `tests/flux2_dit_verify` and `tests/flux2_text_verify`, all
+      passing. The NVFP4 decode reads each code pair high nibble first and the block scales in cuBLAS's blocked 128 x 4 tile order
+      (`882aca1`). At 512 px through the server the NVFP4 image reads "HELLO", the 4B's "HELCO".
     - Served (2026-12-03): the three klein models are aux records found in `--models-dir` (`flux2-klein-4b/`, `FLUX.2-klein-9b-nvfp4/`,
       `FLUX.2-klein-9b/`; the 9B pair also needs `Qwen3-8B/`). Each is listed as usable, loaded by its first request, and unloaded (LRU,
       `make_room`) when another model needs the room; the scan runs at each listing and image request. The flags (`--flux2 DIR`,
       `--flux2-9b-nvfp4 FILE`, `--flux2-9b FILE`, `--flux2-9b-text DIR`, `--flux2-vae FILE`) give the same models at other paths.
       With `--models-max 1` the 9B's load unloads the 4B.
-    - Open, klein: the BF16 9B on the server (not measured); all three wanted at once against the memory budget (not measured); the
-      serve check (passed 2026-12-04); the aicli suite (run 2026-12-04 by another session; a live run through the tool is not recorded here). The stage bar for the
+    - Open, klein: the BF16 9B on the server (not measured); all three wanted at once against the memory budget (not measured). The stage bar for the
       BF16 file must be the measured floor, not 1e-2: the engine's image attention at the first double block is 6.3e-4 from float64 (the
       float32 oracle 4.6e-5). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's own). The float path for bit-level
       parity is tabled (see Tabled).
@@ -362,7 +340,7 @@ Refreshed 2026-12-04. Each item names its open part only.
 | **Speech output** (`/v1/audio/speech`, Qwen3-TTS 0.6B) | Pieces do not share prosody (decided: kept); a streamed WAV's header is not a finished file; the sampled frames are not torch's (its generator); one request at a time per talker |
 | **Speech input** (`/v1/audio/transcriptions`, Whisper tiny) | The cut between windows is a pause, not a timestamp; languages other than English are checked only on the token table (plus one French clip); the GPU path (the host runs it: about 0.4 s for the encoder per window) |
 | **Text to audio, AudioLDM 2** | One clip at a time (about 48 s for 5 s at 100 steps); only that setting is checked against diffusers; the T5 tokenizer is the engine's own unigram Viterbi, not SentencePiece |
-| **Vision** (`image_url` in chat) | The tower runs on the GPU (`vision_encode_device`, `src/vision_gpu.cpp`); the host reference is kept for checks (`build/vision_gpu_verify`). The full attention is the tensor-core kernel `attn_wmma_d64`: relative error 1e-3 on the output (32 x 48), against 5e-5 with the FP32 attention (`SD_ATTN_WMMA=0`); threshold 2e-3. Warm, one image: 4096 patches 1.2 s (host 40 s); 16384 patches 8.5 s; 47524 patches (a 12 MP photo at native size) 81 s, of which the attention is 70 s. The attention is the lever (about 3 TFLOPS effective); the linears are FP32 (about 1.3 TFLOPS). The 4B is not checked against transformers, only against the host reference; the store does not share image sequences. On the deployed service (2026-12-01) no served model lists `vision`; an image part to a text-only model gets HTTP 400; the data-URL form and a vision answer are not checked on the service |
+| **Vision** (`image_url` in chat) | The tower runs on the GPU (`vision_encode_device`, `src/vision_gpu.cpp`); the host reference is kept for checks (`build/vision_gpu_verify`). Attention is the tensor-core kernel `attn_wmma_d64` (relative error 1e-3 on the output; threshold 2e-3). Warm: 4096 patches 1.2 s; 47524 patches (a 12 MP photo at native size) 81 s, 70 s of it attention; the linears are FP32 (about 1.3 TFLOPS). The 4B is checked only against the host reference, not transformers; the store does not share image sequences. On the deployed service (2026-12-01) no served model lists `vision`, and the data-URL form and a vision answer are not checked there |
 | **sd-turbo** | One image at a time; the seeded noise is not torch's; only the one-step sampler |
 | **MiniMax-H3-Image** | Item 7 |
 | **Z-Image-Turbo, Qwen-Image, TRELLIS.2** | Items 17, 16, 15 |
@@ -385,13 +363,10 @@ Not re-tested for this summary. A blank means no open item is recorded.
 - **Qwen3.8-Flash-Next (qwen4exp):** item 11. Its `--parallel` and store checks are on the deployment (item 9).
 - **Qwen3.5 (0.8B, 4B, 122B):** vision on the GPU (2026-12-02; its attention is FP16 on the tensor cores, see the Vision row); the 4B's
   vision is not yet checked against transformers. The picture is not capped (2026-12-04, the user's decision): `pixels` has no maximum
-  unless `max_pixels` is given, so the processor's 16 MP default is not applied. A 24 MP picture gives 94k patches and about 577 MB of
-  pixel rows on the host. Launches (the 50 ms rule, AGENTS.md), measured 2026-12-04 with rocprofv3 on the 4B's mmproj: the attention's
-  query rows and the linears' rows are already split (`attention_wmma_f32`: rows x keys x heads at most 2^27, at least 128 rows). The
-  MLP's GELU was one launch over N x FF values (17 ms at 24 MP), so it is now in 16M-value launches (0.75 ms each; the output's hash is
-  unchanged at 200 x 200). At 24 MP, before that split, the longest launches were the GELU at 17 ms, attention at 14 ms and the GEMM at
-  12 ms; the encode took 241 s under the profiler, 216 s of it attention. Open: the attention's 128-row floor makes its launch grow with
-  the patch count (about 14 ms x N / 94k), so it passes 50 ms near 85 MP (an estimate, not measured).
+  unless `max_pixels` is given, so a 24 MP picture gives 94k patches and about 577 MB of host pixel rows. Launches (AGENTS.md's 50 ms
+  rule, rocprofv3, 2026-12-04): at 24 MP the longest were the GELU at 17 ms (one launch per layer, now in 16M-value launches: 0.75 ms,
+  `f976d9e`), attention at 14 ms and the GEMM at 12 ms. Open: attention's 128-row floor makes its launch grow with the patch count
+  (about 14 ms x N / 94k), so it passes 50 ms near 85 MP (an estimate, not measured).
 - **Qwen3.6-35B:** the full regression's perplexity baselines are not recorded (item 5). The MoE decode streams its experts at about
   125 GB/s against about 200 for dense layers (latency-bound launches). Its Q4_0 forward_verify drifts to cos 0.989 at layer 21 (smooth; the
   next token equals llama.cpp's); the suite's row uses min cos 0.985.
