@@ -35,7 +35,7 @@ Refreshed 2026-12-04. Each item names its open part only.
   Qwen-Image 2.1 (RGBA, 1024 x 1024 at 40 steps in about 127 s; item 16); FLUX.2 klein 4B (1024 x 1024, four steps, about 37 s) and
   klein 9B (NVFP4 and BF16; item 18); MiniMax-H3-Image (item 7); AudioLDM 2; Qwen3-TTS (speech) and Whisper tiny (transcription); vision
   towers for chat models; TRELLIS.2 image to 3D (item 15) with BiRefNet for background removal. On the engine but not served: Qwen-Image 1
-  (item 16) and FLUX.2 dev (item 18).
+  (end to end at 256 x 256, item 16) and FLUX.2 dev (item 18).
 - **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
   (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs; `--models-dir`, `--parallel`), and `bin/rocm-convert`.
@@ -234,7 +234,12 @@ Refreshed 2026-12-04. Each item names its open part only.
     - Open, server: a Perl test for the job endpoints (the live checks were in `/tmp`, not the repo); the jobs are in memory (a restart
       drops them); a limit on the wait of a queued job. A chat completion during a 40-step image took 54 s (against 0.1 s without one):
       the image takes the device, not a queue.
-    - Qwen-Image 1 (not served): its server path, and true CFG 4 (it needs a negative prompt). Facts: "ComfyUI" below.
+    - Qwen-Image 1 (not served; end to end on the engine, 2026-12-04): `tests/qwenimage_e2e_verify` runs the prompt to a 256 x 256
+      image with true CFG 4 (negative prompt " ") and 8 steps: the tokens match diffusers (46 ids, 34 dropped), the seeded noise matches
+      (4.8e-7), and the image is 32.9 dB PSNR against diffusers' FP32 pipeline (`tools/qwenimage_e2e_ref.py`; the pass mark, 30 dB, was set
+      before the first run; mean 3.7 levels, the large differences along the red square's edge). 36 s. A second run gives the same bytes.
+      Open: the server path (`/v1/images/generations` answers "not served" for `qwen-image-1`), and sizes above 256 (the VAE decoder is
+      fixed at a 32 x 32 latent). Facts: "ComfyUI" below.
 
 17. **Z-Image-Turbo: what is open.** Served (`--zimage DIR`, `z-image-turbo` on `/v1/images/generations`; 9 steps by default; sizes in
     multiples of 16 from 64 to 1024; 1024 x 1024 by default). The 1024 run: 24.25 s of DiT and VAE for nine steps, about 41 s end to end
@@ -460,7 +465,8 @@ Quality and correctness:
   device passes `tests/qwenimage_verify` (the oracle `/data/zimage-ref/qwenimage/`). Facts for the server path: true CFG 4 by default (two
   DiT passes); the sigmas linspace(1, 1/n, n) with the exponential dynamic shift (base 256 -> 0.5, max 8192 -> 0.9, shift_terminal 0.02);
   RoPE axes (16, 56, 56), theta 10000, scale_rope on (the text positions start at max(h/2, w/2)); the timestep is t/1000 with a 1000x
-  sinusoid. `ref_pipeline.py` differs from the stage checks by 6 to 15% over 8 steps: it is not the reference for the engine.
+  sinusoid. `ref_pipeline.py` differs from the stage checks by 6 to 15% over 8 steps: it is not the reference for the engine. The end-to-end
+  check (item 16) uses `tools/qwenimage_e2e_ref.py` in FP32, with the math SDPA backend (the flash and memory-efficient kernels fail here).
 - **Qwen-Image 2.1** (ComfyUI int8 ConvRot files): the DiT (32 blocks), the Qwen3-VL 8B text encoder and the residual VAE (64 latent
   channels) on the device match their FP32 oracles (`/data/zimage-ref/qwenimage2`, `/data/zimage-ref/qwen3vl`). Open: item 16.
 - **FLUX.2** (`diffusion_models/flux2_dev_fp8mixed`, the dev DiT; `text_encoders/mistral_3_small_flux2_bf16`; `vae/flux2-vae`; LoRA
@@ -469,6 +475,12 @@ Quality and correctness:
   output), `loras/nlc_pink`. The engine's sd is SD2.x: a config-driven UNet and an LDM key converter are needed. Not planned.
 - **Utility models:** BiRefNet and DINOv3 are on the engine (item 15). MoGe-2 (`geometry_estimation/moge_2_vitl_normal`) and Pixal3D
   (`diffusion_models`) are not planned.
+- **Qwen-Image InstantX ControlNet Union** (`controlnet/Qwen-Image-InstantX-ControlNet-Union`, BF16, 181 tensors): a ControlNet for
+  Qwen-Image 1 (dim 3072: five `controlnet_blocks`, `controlnet_x_embedder`, and five transformer blocks). The engine has no ControlNet code.
+  It applies only to Qwen-Image 1, which is not served (item 16), so it is not started.
+- **full_encoder_small_decoder** (`vae/full_encoder_small_decoder`, F32, 251 tensors): its encoder has the same shapes as `vae/flux2-vae`
+  (`encoder.conv_out` 64x512x3x3), and its decoder is narrower (`decoder.conv_in` 384 channels against 512). It is probably a faster decoder
+  for FLUX.2 latents; that is not checked against `flux2-vae`'s output. The engine does not use it.
 
 Decisions (2026-11-20): the component API and the node package are on hold until the engine supports the models. The node API is ComfyUI's
 (a node is a Python class: `INPUT_TYPES`, `RETURN_TYPES`, `FUNCTION`, `CATEGORY`, registered through `NODE_CLASS_MAPPINGS` or
