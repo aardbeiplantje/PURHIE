@@ -252,7 +252,11 @@ Refreshed 2026-12-04. Each item names its open part only.
       the VAE change), and a 512 x 512 image at 8 steps, which looks right (a red square on blue). Measured: about 11 s a step at 512 x 512
       and 51 s a step at 1024 x 1024. The 1024 x 1024 image at 8 steps (417 s end to end) is a clean rounded red square on blue, with a dark halo along its
       edge (the edge the 256 check measures; not checked against a reference at 1024). Its jobs (`/v1/images/jobs` with `model`
-      `qwen-image-1`, `cfg` and `negative_prompt`) share the one-image queue and the busy state with 2.1's (2026-12-04). Open: the
+      `qwen-image-1`, `cfg` and `negative_prompt`) share the one-image queue and the busy state with 2.1's (2026-12-04). The text
+      encoder took at most 64 tokens (the template's 34 included), so a prompt of about 25 words or more failed in 2 s with "the image
+      failed" (2026-12-04); it takes 1024 now (`kTextMaxTokens`), and the failure names the length. The e2e test checks a 140-token
+      prompt (runs, not flat; no reference) and a 2040-token refusal. The synchronous route still answers 200 and sends a failure
+      as the body, since its status goes out first. Open: the
       C API's job code repeats `qwenimage21_pipe.cpp`'s (a shared helper would remove the copy); the VAE's middle attention (head width
       384) takes the GEMM path, chunked by rows, at 1024 (its time per launch is not measured). Facts: "ComfyUI" below.
 

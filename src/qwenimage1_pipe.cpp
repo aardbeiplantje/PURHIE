@@ -80,9 +80,10 @@ void generate_rgb(qi1_pipe_t* pipe, const char* prompt, const char* negative, in
     std::vector<float> noise((size_t)gh * gw * 64);
     qwenimage::packed_noise(seed, gh, gw, noise.data());
     auto on_step = [&](int i) { sampler_hook(pipe, steps, progress, user, i); };
+    std::string why;  /* the reason, when the pipeline says one (a prompt too long for the text encoder) */
     if (!qwenimage::generate(pipe->te, pipe->dit, pipe->vae, pipe->tok, prompt, neg, noise.data(), height, width, steps, cfg, rgb,
-                             on_step))
-        throw std::runtime_error("the image failed");
+                             on_step, &why))
+        throw std::runtime_error(why.empty() ? "the image failed" : why);
 }
 
 /* the background job: make(rgb, progress, user) fills the RGB image (or throws); the PNG is kept for qi1_take */

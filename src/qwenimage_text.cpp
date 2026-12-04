@@ -86,7 +86,7 @@ bool bf16(const zimage::SafeTensors& st, const std::string& name, std::vector<si
 
 bool dev_text_encode(const zimage::SafeTensors& st, const int* ids, int T, float* out) {
     if (!sddev::enabled()) { fprintf(stderr, "qwenimage text: no device\n"); return false; }
-    if (T < 1 || T > 64) { fprintf(stderr, "qwenimage text: %d tokens (1 to 64)\n", T); return false; }
+    if (T < 1 || T > kTextMaxTokens) { fprintf(stderr, "qwenimage text: %d tokens (1 to %d)\n", T, kTextMaxTokens); return false; }
     const uint16_t* emb = nullptr;
     if (!bf16(st, "model.embed_tokens.weight", {(size_t)VOCAB, (size_t)D}, emb)) return false;
     DevBuf X((size_t)T * D);

@@ -4,6 +4,7 @@
  * out/te_ids.i32 (the same template, 34 dropped), and the seeded noise against out/dit_lat.f32 (seed 0).
  * Writes DIR/engine.png (the engine's image) when DIR is given, so the picture can be looked at. Run from build/co (the kernels). */
 #include "qwenimage_pipe.h"
+#include "qwenimage_text.h"
 
 #include "tokenizer.h"
 #include "trellis_bake.h"
@@ -148,6 +149,46 @@ int main(int argc, char** argv) {
     }
     printf("range of the image: %d to %d\n", lo, hi);
     if (hi - lo < 64) fails++;
+
+    /* 4. a prompt longer than the old 64-token text limit: the text encoder takes it and the picture is not flat; a prompt over the
+     * limit is refused with its reason (the job's error) */
+    static const char* kLong = "a red square on a blue background, with soft even light and sharp straight edges, shot straight on from above "
+                               "against a plain studio backdrop that fades from a deep blue at the top to a paler blue at the bottom, the square "
+                               "sitting exactly in the middle of the frame and filling about a third of its width, no text, no border, no shadow, "
+                               "no reflections, a clean minimal composition with nothing else in the picture, rendered as a flat digital "
+                               "illustration with crisp colours and no grain or texture";
+    std::vector<int> long_ids;
+    int long_drop = 0;
+    if (!qwenimage::prompt_ids(tok, kLong, long_ids, long_drop) || long_ids.size() <= 64 ||
+        long_ids.size() > (size_t)qwenimage::kTextMaxTokens) {
+        printf("long prompt: %zu tokens (expected more than 64 and at most %d)\n", long_ids.size(), qwenimage::kTextMaxTokens);
+        fails++;
+    }
+    std::vector<unsigned char> long_rgb((size_t)kSize * kSize * 3);
+    std::string why;
+    if (!qwenimage::generate(te, dit, vae, tok, kLong, kNegative, noise.data(), kSize, kSize, kSteps, kCfg, long_rgb.data(), nullptr, &why)) {
+        printf("long prompt: generate failed: %s\n", why.c_str());
+        fails++;
+    } else {
+        int llo = 255, lhi = 0;
+        for (unsigned char v : long_rgb) {
+            llo = std::min(llo, (int)v);
+            lhi = std::max(lhi, (int)v);
+        }
+        printf("long prompt (%zu tokens): generate ok, range %d to %d\n", long_ids.size(), llo, lhi);
+        if (lhi - llo < 64) fails++;
+    }
+    std::string huge;
+    for (int i = 0; i < 1000; ++i) huge += "red square ";
+    std::string why_huge;
+    if (qwenimage::generate(te, dit, vae, tok, huge, kNegative, noise.data(), kSize, kSize, kSteps, kCfg, long_rgb.data(), nullptr,
+                            &why_huge) ||
+        why_huge.find("at most") == std::string::npos) {
+        printf("too long prompt: not refused with its reason (%s)\n", why_huge.c_str());
+        fails++;
+    } else {
+        printf("too long prompt: refused: %s\n", why_huge.c_str());
+    }
 
     if (!dir.empty()) {
         const std::vector<uint8_t> png = trellis::encode_png(std::vector<uint8_t>(rgb.begin(), rgb.end()), kSize, kSize, 3);

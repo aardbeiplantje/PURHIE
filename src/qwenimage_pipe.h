@@ -42,7 +42,7 @@ bool prompt_ids(tokenizer_t* tok, const std::string& prompt, std::vector<int>& i
 bool dev_sample_cfg(const zimage::SafeTensors& dit, const float* noise, int gh, int gw, const float* enc, int L, const float* neg,
                     int Ln, int steps, float cfg, float* out, const std::function<void(int)>& on_step = nullptr);
 
-/* prompt to image, on the device: the prompt through the text encoder (at most 64 tokens, the template included), and the negative
+/* prompt to image, on the device: the prompt through the text encoder (at most kTextMaxTokens tokens, the template included), and the negative
  * prompt too when cfg > 1 (true classifier-free guidance, two DiT passes per step; an empty negative prompt is the pipeline's empty
  * one); then the sampler, the unpacking and the VAE decoder. te, dit, vae: opened and registered on the device
  * (SafeTensors::register_device, as qwenimage21_pipe's open does). noise: the packed noise [h / 16 * w / 16][64] (packed_noise).
@@ -50,7 +50,7 @@ bool dev_sample_cfg(const zimage::SafeTensors& dit, const float* noise, int gh, 
  * clamped). on_step (may be empty): as dev_sample_cfg's, a throw from it propagates. Returns false on an error. */
 bool generate(const zimage::SafeTensors& te, const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, tokenizer_t* tok,
               const std::string& prompt, const std::string& negative, const float* noise, int height, int width, int steps, float cfg,
-              unsigned char* rgb, const std::function<void(int)>& on_step = nullptr);
+              unsigned char* rgb, const std::function<void(int)>& on_step = nullptr, std::string* why = nullptr);
 
 }  // namespace qwenimage
 

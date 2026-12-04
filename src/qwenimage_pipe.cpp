@@ -154,13 +154,18 @@ bool dev_sample_cfg(const zimage::SafeTensors& dit, const float* noise, int gh, 
 
 namespace {
 
-/* the prompt's embeddings [L][3584] (the template's first 34 tokens dropped) on the device */
-bool text_embeddings(const zimage::SafeTensors& te, tokenizer_t* tok, const std::string& text, std::vector<float>& emb, int& L) {
+/* the prompt's embeddings [L][3584] (the template's first 34 tokens dropped) on the device; why: the reason of a too long prompt */
+bool text_embeddings(const zimage::SafeTensors& te, tokenizer_t* tok, const std::string& text, std::vector<float>& emb, int& L,
+                     std::string* why) {
     std::vector<int> ids;
     int drop = 0;
     if (!prompt_ids(tok, text, ids, drop)) return false;
     const int T = (int)ids.size();
-    if (drop != 34 || T < 1 || T > 64) return false;
+    if (drop != 34 || T < 1) return false;
+    if (T > kTextMaxTokens) {
+        if (why) *why = "the prompt is " + std::to_string(T) + " tokens with its template: " + std::to_string(kTextMaxTokens) + " at most";
+        return false;
+    }
     std::vector<float> all((size_t)T * 3584);
     if (!dev_text_encode(te, ids.data(), T, all.data())) return false;
     L = T - drop;
@@ -172,15 +177,15 @@ bool text_embeddings(const zimage::SafeTensors& te, tokenizer_t* tok, const std:
 
 bool generate(const zimage::SafeTensors& te, const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, tokenizer_t* tok,
               const std::string& prompt, const std::string& negative, const float* noise, int height, int width, int steps, float cfg,
-              unsigned char* rgb, const std::function<void(int)>& on_step) {
+              unsigned char* rgb, const std::function<void(int)>& on_step, std::string* why) {
     if (height < 256 || height > 2048 || width < 256 || width > 2048 || height % 16 || width % 16 || steps < 1 || !noise || !rgb)
         return false;
     const bool cfg_on = cfg > 1.0f;  /* the pipeline's true CFG: the negative pass only when the scale takes effect */
     const int gh = height / 16, gw = width / 16;
     std::vector<float> enc, neg_enc, packed((size_t)gh * gw * 64), chw((size_t)16 * (2 * gh) * (2 * gw)), pix((size_t)3 * height * width);
     int L = 0, Ln = 0;
-    if (!text_embeddings(te, tok, prompt, enc, L)) return false;
-    if (cfg_on && !text_embeddings(te, tok, negative, neg_enc, Ln)) return false;
+    if (!text_embeddings(te, tok, prompt, enc, L, why)) return false;
+    if (cfg_on && !text_embeddings(te, tok, negative, neg_enc, Ln, why)) return false;
     if (!dev_sample_cfg(dit, noise, gh, gw, enc.data(), L, cfg_on ? neg_enc.data() : nullptr, cfg_on ? Ln : 0, steps, cfg, packed.data(),
                         on_step))
         return false;
