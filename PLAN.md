@@ -181,8 +181,17 @@ Refreshed 2026-12-04. Each item names its open part only.
       `--rope-factor` option, a quality check). The 16 GB KV budget caps it at about 600k positions at F16.
     - The fork's qwen4exp is behind upstream's (`recurrent_layers` as indices, not bool flags): the user's to port.
 
-12. **Watch or table:** Qwen4 (not on Hugging Face yet); Qwen3.8-2.4T-A95B (tabled); the memory measurement of the deployment's GPU pins
-    (tabled: GLM runs on the CPU).
+12. **Watch or table:** Qwen3.8-2.4T-A95B (tabled); the memory measurement of the deployment's GPU pins (tabled: GLM runs on the CPU).
+    - **Qwen4-35B-A3B (out, 2026-12; not scheduled).** The Hugging Face card (`Qwen/Qwen4-35B-A3B`) and its `config.json` were read on
+      2026-12-04. Apache-2.0; `Qwen4MoeForConditionalGeneration`; 40 layers, hidden 2048. The layers are hybrid: 30 Gated DeltaNet
+      (32 V heads, 16 QK heads, head dim 128) and 10 full attention (16 Q heads, 2 KV heads, head dim 256, partial RoPE 0.25) with a
+      sparse indexer (budget 2048 tokens). 256 experts, 8 routed and 1 shared (512 each); vocab 248320; context 1,048,576; MTP with one
+      layer; hyper-connections (4 streams, rank 256); a vision encoder (`qwen4_moe_vision`, 27 layers, hidden 1152); a 10M-row n-gram
+      embedding at layer 2. The card says 35B total, 3B active, plus 20B n-gram embedding and 2B MTP; the Hub shows 57B parameters
+      (about 114 GB in BF16). None of it is in the engine. The nearest is `qwen4exp` (hyper-connections, the n-gram hash table as PLE,
+      DeltaNet, MTP), but it has 512 experts top-10 and no indexer. `rocm-convert` has no class for this name (`Qwen4Exp` in
+      `Convert.pm` is for `qwen4exp`). The card names no GGUF in its repo. Not checked: the vision encoder against `src/vision.cpp`,
+      the indexer's rule, and the table's size in a quantized file.
 
 13. **The Perl suite on the 122B.** `t/10` and `t/15` fail with `hipHostRegister failed (-3)` on an in-process load of the 122B (the
     server's load of the same file works); `t/65-models-dir` hung once (killed); `t/70-stage` ran for hours (killed). Cause (2026-11-27,
