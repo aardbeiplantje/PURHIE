@@ -60,11 +60,15 @@ std::vector<std::string> layer_names(int l) {
  * next; the destructor releases the last */
 class Window {
 public:
-    explicit Window(const zimage::SafeTensors& st) : st_(st) {}
-    ~Window() { release(); }
+    /* on: false when the whole file is registered already (open then registers nothing) */
+    Window(const zimage::SafeTensors& st, bool on) : st_(st), on_(on) {}
+    ~Window() {
+        if (on_) release();
+    }
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
     bool open(const std::vector<std::string>& names) {
+        if (!on_) return true;
         release();
         return st_.register_tensors(names);
     }
@@ -75,17 +79,22 @@ private:
         st_.release_registered();
     }
     const zimage::SafeTensors& st_;
+    bool on_;
 };
 
 }  // namespace
 
-bool dev_mistral_stack(const zimage::SafeTensors& st, const int* ids, int T, int n_real, float* out) {
+bool dev_mistral_stack(const zimage::SafeTensors& st, const int* ids, int T, int n_real, float* out, bool windowed) {
     if (!ids || !out || T < 1 || T > 1024 || n_real < 1 || n_real > T) {
         fprintf(stderr, "flux2 text: %d tokens, %d real (1 to 1024 tokens, the real ones first)\n", T, n_real);
         return false;
     }
     if (!sddev::enabled()) {
         fprintf(stderr, "flux2 text: no device\n");
+        return false;
+    }
+    if (!windowed && !st.device_registered()) {
+        fprintf(stderr, "flux2 text: the file is not registered (windowed false)\n");
         return false;
     }
     if (!st.has("model.layers." + std::to_string(LAYERS - 1) + ".mlp.gate_proj.weight") ||
@@ -123,7 +132,7 @@ bool dev_mistral_stack(const zimage::SafeTensors& st, const int* ids, int T, int
     DevBuf h((size_t)T * D), q((size_t)T * HEADS * HEAD), k((size_t)T * KVH * HEAD), v((size_t)T * KVH * HEAD);
     DevBuf att((size_t)T * HEADS * HEAD), o((size_t)T * D), h2((size_t)T * D), g((size_t)T * MLP), u((size_t)T * MLP), dn((size_t)T * D);
 
-    Window window(st);
+    Window window(st, windowed);
     for (int l = 0; l < LAYERS; ++l) {
         if (!window.open(layer_names(l))) {
             fprintf(stderr, "flux2 text: layer %d does not register\n", l);

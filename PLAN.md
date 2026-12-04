@@ -38,6 +38,9 @@ Refreshed 2026-12-04. Each item names its open part only.
    full-attention layers' sparse indexer; the DeltaNet and MoE layers on the `qwen4exp` path; the layer-2 n-gram table and the MTP head;
    the vision encoder against `src/vision.cpp`; and a PyTorch reference from transformers, if the installed version has the model (not
    checked).
+6. **FLUX.2 dev (item 18): the sampler works; the speed is the open part.** A 256 x 256 image from the real files, four steps with
+   guidance, looks right; the server route is next. A step costs 27 s at 256 because the FP8 linears are the scalar kernel (about 2
+   TFLOPS). A matrix-unit FP8 linear is the lever for dev and for Qwen-Image's FP8 linears. Not scheduled: the user's call.
 
 ## Status in brief
 
@@ -324,9 +327,10 @@ Refreshed 2026-12-04. Each item names its open part only.
       parity is tabled (see Tabled).
     - FLUX.2 dev: the DiT is on the engine (2026-12-03): the same `dev_dit` as klein, with the FP8 E4M3 feed-forwards and single linears
       (`sddev::linear_f8`), the guidance embedding, and the output AdaLN in (shift, scale) order; `tests/flux2_dit_verify` ALL PASS at 1 + 1
-      and 2 + 2 blocks (RMS 1e-3 to 3e-3). Its file is `diffusion_models/flux2_dev_fp8mixed.safetensors`. The 35 GB file is above the
-      process's registration limit, so the full 8 + 48 run registers each block's tensors as it runs (`Options::window`); it completes
-      (15.9 s a call at 64 tokens, mostly the registration, not optimised). The text encoder is on the engine: `flux2::dev_mistral_stack`
+      and 2 + 2 blocks (RMS 1e-3 to 3e-3). Its file is `diffusion_models/flux2_dev_fp8mixed.safetensors`. The 8 + 48 run, when the
+      35 GB file was above the registration limit, registered each block's tensors as it ran (`Options::window`; 15.9 s a call at 64
+      tokens, mostly the registration). Measured 2026-12-05: the transformer and the text encoder register whole, together, in one
+      process (15.3 s), so the dev API registers the files whole and runs no window. The text encoder is on the engine: `flux2::dev_mistral_stack`
       (`src/flux2_text.cpp`; Mistral-Small-3.1's 30 layers, each registered as it runs); `tests/flux2_mistral_verify` ALL PASS within the
       oracle's own noise. Tokenizer on the engine (2026-12-04): `tokenizer_load_hf_json` (`src/tokenizer_hf.cpp`) reads the
       folder's `tokenizer.json` (byte-level BPE with llama3's pre-tokenizer; the added tokens are split out of the text first;
@@ -352,6 +356,20 @@ Refreshed 2026-12-04. Each item names its open part only.
       against the FLUX.2 folder. Its `tokenizer.json`, `tokenizer_config.json` and `special_tokens_map.json` have the sizes of the local
       copies (17.1 MB, 198 kB, 21.4 kB). Open for dev: the sampler with guidance; a server route; the registration kept across steps;
       the sampler's steps and the LoRA's role (`Flux_2-Turbo-LoRA`).
+    - Sampler and C API (2026-12-05): `flux2::dev_generate` takes the guidance (dev's guidance embedding, one pass; klein's file has none
+      and ignores it) and refuses an unwindowed transformer that is not registered whole (the GPU would read unregistered memory);
+      `dev_mistral_stack(..., windowed)` does the same for the text file. `src/flux2_dev_api.{h,cpp}` (`f2dev_open`, `f2dev_generate`,
+      `f2dev_generate_noise`) takes the prompt through the 512-token Mistral prompt, the text stage, the sampler and the decode, and
+      registers the three files whole at open. `tests/flux2_dev_run` writes one prompt's PNG (`make build/flux2_dev_run`). With the real
+      files, 256 x 256, four steps, guidance 4.0, seed 0, and the stage check's prompt: a red fox in snow facing left (looked at, not
+      compared with a reference: the full-size reference is not run; a CPU oracle of the 32B FP8 model does not fit here). Timing on the
+      same files: open 3 s, the text stage 3.6 s (512 tokens), the decode 0.9 s, one DiT step 27 s at 256 (768 tokens with the text).
+      That is about 2 TFLOPS: the FP8 linears are `sd_gpu.hip`'s scalar `qi_linear_f8` (its own comment measures 2.4 TFLOPS), not the
+      matrix units. At 1024 the tokens are 4608 (six times the 256 case's linears), so the current kernel is the lever: an FP8 linear on
+      the WMMA tiles that decodes E4M3 to BF16 in LDS, as `sd_gemm_wmma` does for BF16 weights. Not started; the user's call (the same
+      kernel serves Qwen-Image's FP8 linears, item 1 and item 4).
+    - Regressions 2026-12-05: `tests/flux2_mistral_verify` ALL PASS (the windowed default); `tests/flux2_generate_verify` (klein's
+      sampler, 4 steps, tolerance 0.15 by its own noise floor) ALL PASS; the klein path has no guidance and no unwindowed call changed.
 
 19. **CAD and PCB design (investigated 2026-11-26, not started).** A working object (a whistle: a windway, a chamber, an edge) is CAD, not
     a generated mesh. The field's answer: a model writes CAD code (CadQuery, build123d or OpenSCAD) that a kernel runs into an exact

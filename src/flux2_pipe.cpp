@@ -40,13 +40,19 @@ void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<fl
 }
 
 bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,
-                  int w, int steps, float* latents_out, float* image_out, bool window) {
+                  int w, int steps, float* latents_out, float* image_out, bool window, float guidance) {
     if (!text || !noise || !image_out || T < 1 || h < 1 || w < 1 || steps < 1) return false;
+    /* a transformer that is not windowed must be registered whole already: a kernel reading an unregistered mapping hangs the GPU */
+    if (!window && !dit.device_registered()) {
+        fprintf(stderr, "flux2 sampler: the transformer is not registered (window false)\n");
+        return false;
+    }
     const int N = h * w, C = 128;
     std::vector<float> sigmas, timesteps;
     klein_schedule(N, steps, sigmas, timesteps);
     Options opt;
     opt.window = window;
+    opt.guidance = guidance;  /* the guidance embedding (dev's file only; klein has none, and ignores it) */
     std::vector<float> x(noise, noise + (size_t)C * N), v((size_t)C * N);
     for (int i = 0; i < steps; ++i) {
         /* the transformer gets the pipeline's timestep / 1000, which is the sigma (it multiplies by 1000 itself) */

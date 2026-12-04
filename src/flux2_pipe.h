@@ -19,9 +19,10 @@ void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<fl
  * transformer's text input: 3 x the text encoder's width) -> latents_out [128][h][w] (after the last step, host) and image_out
  * [3][16h][16w] (the decoder's raw output, host). Returns false on an error. dit: the transformer's weights, vae: the VAE's. window:
  * the transformer's tensors are registered block by block (dev_dit's windowed residency; the caller registers nothing of the
- * transformer), else they must be registered already. */
+ * transformer), else the whole transformer must be registered already (SafeTensors::register_device; refused otherwise). guidance:
+ * FLUX.2 dev's guidance scale (the pipeline's guidance tensor, one pass with the guidance embedding; klein ignores it). */
 bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,
-                  int w, int steps, float* latents_out, float* image_out, bool window = false);
+                  int w, int steps, float* latents_out, float* image_out, bool window = false, float guidance = 0.0f);
 
 }  // namespace flux2
 

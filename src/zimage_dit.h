@@ -23,6 +23,8 @@ public:
     SafeTensors(const SafeTensors&) = delete;
     SafeTensors& operator=(const SafeTensors&) = delete;
     bool ok() const { return !maps_.empty(); }
+    /* whether the whole mapping is registered (register_device): a device kernel may then read any of its tensors in place */
+    bool device_registered() const { return registered_; }
     const std::string& error() const { return error_; }
     bool has(const std::string& name) const { return t_.count(name) != 0; }
     /* a tensor's dtype (its safetensors name: BF16, F32, F8_E4M3, U8, ...) and shape; false if absent */
