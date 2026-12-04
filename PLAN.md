@@ -15,7 +15,7 @@ Refreshed 2026-12-04. Each item names its open part only.
 1. **Decisions for the user:**
    - **MiniMax-H3-Image fast path.** The exact path is the default (decided 2026-12-03). The exact and fast PNGs at one seed were
      compared on 2026-12-04 (the user's yes): the fox matches and the background differs (item 7). The user's view: the fast image is
-     "pretty good", not the same. The default is unchanged; whether fast becomes the default is open.
+     "pretty good", not the same. The user's decision (2026-12-04): the default stays exact; fast is not the default.
    - **Vision (see Audio, vision and image below).** Which chat model answers picture chats (the 27B and 35B towers cost about 5x the
      4B's: 84 s against 443 s on a 12.6 MP photo). The picture cap is lifted (2026-12-04, the user's decision; Status in brief).
 2. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
@@ -475,6 +475,7 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 ## Decisions by the user
 
 - 2026-12-03: MiniMax-H3-Image's default is the exact path; the fast linears stay an option (item 7).
+- 2026-12-04: confirmed again: MiniMax-H3-Image's fast path is not the default; the exact path stays the default.
 - 2026-12-03: models are found in `--models-dir` and loaded on their first request, never all at start; each can be unloaded (LRU); run.sh
   passes no FLUX.2 flags (the server scans the directory).
 - 2026-12-02: new download, conversion and check scripts are Perl, to limit the dependencies: the server and `rocm-convert` are Perl
