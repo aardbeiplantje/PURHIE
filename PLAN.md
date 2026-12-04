@@ -13,8 +13,8 @@ How the work runs: each open item is a package with its check. The main session 
 Refreshed 2026-12-04. Each item names its open part only.
 
 1. **Decisions for the user:**
-   - **MiniMax-H3-Image fast path.** The exact path is the default (decided 2026-12-03). Not run: the exact and fast PNGs at one seed,
-     to see where their difference starts (about 5 minutes of GPU). Item 7.
+   - **MiniMax-H3-Image fast path.** The exact path is the default (decided 2026-12-03). The exact and fast PNGs at one seed were
+     compared on 2026-12-04 (the user's yes): the fox matches and the background differs (item 7). The default is unchanged.
    - **Vision (see Audio, vision and image below).** Which chat model answers picture chats (the 27B and 35B towers cost about 5x the
      4B's: 84 s against 443 s on a 12.6 MP photo). The picture cap is lifted (2026-12-04, the user's decision; Status in brief).
 2. **FLUX.2 klein (item 18).** The three klein models are found in `--models-dir` and loaded on their first request; run.sh passes no
@@ -80,11 +80,16 @@ Refreshed 2026-12-04. Each item names its open part only.
 
 7. **MiniMax-H3-Image.** Served as `minimax-h3-image`. The exact path is the default (the user's decision, 2026-12-03). The fast
    linears (`--minimax-fast`, a request's `"fast": true`) differ from the exact image: PSNR 26.8 dB on raw PNGs, max difference 248
-   levels. That difference is the artifact the user saw (the lower-left rock's shape). Measured at 1024 x 1024, seed 42: sampler 159 s
+   levels (the 2026-12-04 pair below, at seed 42 with the default prompt, gives 26.09 dB: the earlier pair's prompt and build are not
+   recorded). That difference is the artifact the user saw (the lower-left rock's shape). Measured at 1024 x 1024, seed 42: sampler 159 s
    exact, 82 s fast; the synchronous image 218 s and 143 s. Open:
    - Fidelity against the released pipeline: the timestep convention (t = 1 - sigma) and the PDD heads' role. The engine's arithmetic is
-     checked (the reference chain matches); whether the released model is reproduced is not. Not run: the exact and fast PNGs at one
-     seed, to see where their difference starts (about 5 minutes of GPU).
+     checked (the reference chain matches); whether the released model is reproduced is not. The exact and fast PNGs at one seed
+     (1024 x 1024, seed 42, the default prompt; `build/mm_pipe_verify` with `MM_FAST` 0 and 1; 2026-12-04): PSNR 26.09 dB, the
+     largest difference 248 levels, 95.8% of pixels differ and 20% by more than 8 levels. The mean difference is largest in the
+     upper-left and left-middle 128-pixel tiles (20 to 56 levels) and 1 to 9 levels elsewhere; the fox matches, and the background's
+     trunks and vegetation differ. Times: exact 1393 s, fast 148 s, for the whole render (the load not separated). Not measured: the
+     denoising step where the two start to differ (it needs per-step latents).
    - FP8 as a weight type: not measured (the engine has no FP8 weight type to write; it needs an encoder and its operand path).
    - DiT drift from block 30 (the engine's error grows against the fp32 chain). Not chased.
    - Prompt expansion (the card's step): `serve.sh` passes `--expander Qwen3.5-4B-ROCMFP4` (thinking off by default:
