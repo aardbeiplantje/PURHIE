@@ -32,8 +32,8 @@ Refreshed 2026-12-04. Each item names its open part only.
    runs: 0.1 to 0.2 tok/s during a qwen-image-1 job on 2026-12-04, with `linear_f8`'s pieces (`d0ac1d5`) built. That breaks the rule
    that the chat stays responsive (AGENTS.md), so it stays open until someone schedules it.
 5. **Qwen4-35B-A3B: scheduled 2026-12-04 (the user's go-ahead; details under Open items 12).** The user downloads the weights to
-   `/data/hf/Qwen4-35B-A3B` (the other Hugging Face downloads are there). The BF16 files are about 114 GB, and `/data` had 86 GB free
-   on 2026-12-04, so room is needed first, or a quantized copy. Steps, each checked: the converter class for
+   `/workspace1/Qwen4-35B-A3B` (in progress at 19:42 on 2026-12-04: shard 1 of 33, about 3.6 MB/s over 20 s, so roughly nine hours for the BF16 set). The BF16 files are about 114 GB, and `/workspace1` had 195 GB free
+   on 2026-12-04, which holds that set. Steps, each checked: the converter class for
    `Qwen4MoeForConditionalGeneration` (against the tensor names and shapes of `config.json` and the safetensors headers); the
    full-attention layers' sparse indexer; the DeltaNet and MoE layers on the `qwen4exp` path; the layer-2 n-gram table and the MTP head;
    the vision encoder against `src/vision.cpp`; and a PyTorch reference from transformers, if the installed version has the model (not
