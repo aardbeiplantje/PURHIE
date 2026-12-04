@@ -621,11 +621,21 @@ void linear_f32_tiled(const float* x, int T, const float* W, int in, int out, co
 void linear_f8(const float* x, int T, const uint8_t* W, float wscale, int in, int out, const void* b, int bias_kind, float* y) {
     if (out <= 0 || T <= 0) return;
     if (in % 16 != 0) throw std::runtime_error("linear_f8: the input width must be a multiple of 16");
-    void* a[] = {(void*)&x, (void*)&T, (void*)&W, (void*)&wscale, (void*)&in, (void*)&out, (void*)&b, (void*)&bias_kind, (void*)&y};
-    check(hip_launch(f_qi_linear_f8, (unsigned)((out + 63) / 64), (unsigned)((T + 63) / 64), 1, 256, 1, 1, 0, nullptr, a,
-                                nullptr),
-          "qi_linear_f8");
-    sync();
+    /* the rows in pieces of at most about 40 ms of the kernel's work (AGENTS.md: a launch under about 50 ms on the GPU the desktop
+     * shares; measured at 1024 x 1024 the 12288-wide MLP took 100 to 200 ms in one launch, about 2.4 TFLOPS): 3e10 multiply-adds a
+     * piece, split evenly. Each row is its own, so the pieces give the same bits as one launch */
+    const int most = std::max(64, (int)(3e10 / ((double)out * in)) / 64 * 64);
+    const int pieces = (T + most - 1) / most;
+    const int rows = (T + pieces - 1) / pieces;
+    for (int t0 = 0; t0 < T; t0 += rows) {
+        const int n = std::min(rows, T - t0);
+        const float* xs = x + (size_t)t0 * in;
+        float* ys = y + (size_t)t0 * out;
+        void* a[] = {(void*)&xs, (void*)&n, (void*)&W, (void*)&wscale, (void*)&in, (void*)&out, (void*)&b, (void*)&bias_kind, (void*)&ys};
+        check(hip_launch(f_qi_linear_f8, (unsigned)((out + 63) / 64), (unsigned)((n + 63) / 64), 1, 256, 1, 1, 0, nullptr, a, nullptr),
+              "qi_linear_f8");
+        sync();
+    }
 }
 
 // NVFP4 linear (sd_gpu.hip qi_linear_fp4): W [out][in / 2] the packed E2M1 codes (the even input in the high nibble) and S the E4M3 block
