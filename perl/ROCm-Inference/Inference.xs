@@ -30,6 +30,7 @@
 #include "audioldm2_api.h"
 #include "trellis2_api.h"
 #include "qwenimage21_pipe.h"
+#include "qwenimage1_pipe.h"
 #include "qwen25vl_ocr.h"
 #include <stdlib.h>
 #include <string.h>
@@ -1978,6 +1979,102 @@ _qi21_close(h)
     IV h
   CODE:
     qi21_close(INT2PTR(qi21_pipe_t*, h));
+
+IV
+_qi1_open(dit, vae, te, vocab, merges)
+    const char* dit
+    const char* vae
+    const char* te
+    SV* vocab
+    SV* merges
+  CODE:
+    /* the Qwen-Image 1 pipeline (qwenimage1_pipe.h): the vocabulary and the merges are arrays of strings (the Qwen2.5-VL tokenizer.json) */
+    AV* va;
+    AV* ma;
+    SSize_t nv, nm, i;
+    const char** vp;
+    const char** mp;
+    qi1_pipe_t* p;
+    if (!SvROK(vocab) || SvTYPE(SvRV(vocab)) != SVt_PVAV || !SvROK(merges) || SvTYPE(SvRV(merges)) != SVt_PVAV)
+        croak("ROCm::Inference: _qi1_open: the vocabulary and the merges are array references");
+    va = (AV*)SvRV(vocab);
+    ma = (AV*)SvRV(merges);
+    nv = av_len(va) + 1;
+    nm = av_len(ma) + 1;
+    vp = (const char**)malloc(sizeof(char*) * (size_t)(nv ? nv : 1));
+    mp = (const char**)malloc(sizeof(char*) * (size_t)(nm ? nm : 1));
+    if (!vp || !mp) croak("ROCm::Inference: out of memory");
+    for (i = 0; i < nv; ++i) vp[i] = SvPV_nolen(*av_fetch(va, i, 0));
+    for (i = 0; i < nm; ++i) mp[i] = SvPV_nolen(*av_fetch(ma, i, 0));
+    p = qi1_open(dit, vae, te, vp, (size_t)nv, mp, (size_t)nm);
+    free(vp);
+    free(mp);
+    if (!p) croak("ROCm::Inference: qi1_open: %s", qi1_last_error());
+    RETVAL = PTR2IV(p);
+  OUTPUT:
+    RETVAL
+
+void
+_qi1_close(h)
+    IV h
+  CODE:
+    qi1_close(INT2PTR(qi1_pipe_t*, h));
+
+int
+_qi1_start(h, prompt, negative, height, width, steps, cfg, seed)
+    IV h
+    SV* prompt
+    SV* negative
+    int height
+    int width
+    int steps
+    NV cfg
+    UV seed
+  CODE:
+    /* an image on a background thread: 0 started, 1 an image is being made; an error croaks (an option). negative: undef for " " */
+    const char* neg = SvOK(negative) ? SvPV_nolen(negative) : NULL;
+    int r = qi1_start(INT2PTR(qi1_pipe_t*, h), SvPV_nolen(prompt), neg, height, width, steps, (float)cfg, (unsigned long long)seed);
+    if (r < 0) croak("ROCm::Inference: qi1_start: %s", qi1_last_error());
+    RETVAL = r;
+  OUTPUT:
+    RETVAL
+
+int
+_qi1_cancel(h)
+    IV h
+  CODE:
+    /* 1 when an image was being made (its cancel requested: it ends as failed, "cancelled"), else 0 */
+    RETVAL = qi1_cancel(INT2PTR(qi1_pipe_t*, h));
+  OUTPUT:
+    RETVAL
+
+void
+_qi1_poll(h)
+    IV h
+  PPCODE:
+    /* (status, step, steps, seconds): status 0 running, 1 done, -1 failed, 2 no job */
+    int step = 0, steps = 0;
+    double seconds = 0;
+    int st = qi1_poll(INT2PTR(qi1_pipe_t*, h), &step, &steps, &seconds);
+    EXTEND(SP, 4);
+    mPUSHi(st);
+    mPUSHi(step);
+    mPUSHi(steps);
+    mPUSHn(seconds);
+
+SV*
+_qi1_take(h)
+    IV h
+  CODE:
+    /* the finished image as RGB PNG bytes (the job is cleared); a failed job croaks with its error */
+    unsigned char* png = NULL;
+    size_t n = 0;
+    if (qi1_take(INT2PTR(qi1_pipe_t*, h), &png, &n) != 0) croak("ROCm::Inference: %s", qi1_last_error());
+    RETVAL = newSVpvn((const char*)png, (STRLEN)n);
+    qi1_free(png);
+  OUTPUT:
+    RETVAL
+
 
 IV
 _ocr_open(shard1, shard2, vocab, merges, rows)

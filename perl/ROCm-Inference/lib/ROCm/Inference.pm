@@ -1145,6 +1145,86 @@ sub DESTROY {
     $q->{h} = 0;
 }
 
+package ROCm::Inference::QwenImage1;
+
+# Qwen-Image (version 1), text to image (qwenimage1_pipe.h): the files of DIR, a ComfyUI models directory: diffusion_models/
+# qwen_image_fp8_e4m3fn.safetensors, text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors (with text_encoders/tokenizer_qwen25vl.json,
+# the Qwen2.5-VL tokenizer) and vae/qwen_image_vae.safetensors. Read in place; dies when one is missing.
+sub files {
+    my ($class, $dir, %o) = @_;
+    my %f = (dit => $o{dit} // "$dir/diffusion_models/qwen_image_fp8_e4m3fn.safetensors",
+             te => "$dir/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+             vae => "$dir/vae/qwen_image_vae.safetensors",
+             tokenizer => $o{tokenizer} // "$dir/text_encoders/tokenizer_qwen25vl.json");
+    for my $k (qw(dit te vae tokenizer)) { die "qwen-image 1: no file $f{$k}\n" unless -f $f{$k} }
+    $f{bytes} = 0;
+    $f{bytes} += -s $f{$_} for qw(dit te vae);
+    return \%f;
+}
+
+sub new {
+    my ($class, $dir, %o) = @_;
+    my $f = $class->files($dir, %o);
+    my ($vocab, $merges) = ROCm::Inference::ZImage::_tokenizer($f->{tokenizer});
+    my $h = ROCm::Inference::_qi1_open(@$f{qw(dit vae te)}, $vocab, $merges);
+    return bless { h => $h, dir => $dir, files => $f }, $class;
+}
+
+# the size WIDTHxHEIGHT (multiples of 16 from 256 to 2048; 1024x1024 by default) as (width, height); dies on another
+sub size {
+    my ($class, $size) = @_;
+    my ($w, $h) = (1024, 1024);
+    if (defined $size) {
+        ($w, $h) = $size =~ /\A(\d+)x(\d+)\z/ or die "size: WIDTHxHEIGHT, not '$size'\n";
+    }
+    die "size: multiples of 16 from 256 to 2048, not ${w}x$h\n"
+        unless $w >= 256 && $h >= 256 && $w <= 2048 && $h <= 2048 && $w % 16 == 0 && $h % 16 == 0;
+    return ($w, $h);
+}
+
+# $q->start($prompt, size => 'WIDTHxHEIGHT', steps => N, cfg => X, negative => TEXT, seed => N): 1 when the image is started, 0 when
+# one is being made already. steps: 1 to 100 (the default 20); cfg: the true CFG scale, 1 to 20 (4.0); negative: the negative prompt
+# (undef: " "); the seed draws torch's randn (diffusers' noise for the seed). Dies on a bad option.
+sub start {
+    my ($q, $prompt, %o) = @_;
+    my ($w, $h) = ROCm::Inference::QwenImage1->size($o{size});
+    my $steps = $o{steps} // 20;
+    die "steps: 1 to 100, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 100;
+    my $cfg = $o{cfg} // 4.0;
+    die "cfg: 1 to 20, not '$cfg'\n" unless $cfg =~ /\A\d+(?:\.\d+)?\z/ && $cfg >= 1 && $cfg <= 20;
+    my $seed = $o{seed} // 0;
+    die "seed: a whole number, not '$seed'\n" unless $seed =~ /\A\d+\z/;
+    return ROCm::Inference::_qi1_start($q->{h}, $prompt, $o{negative}, $h, $w, $steps, $cfg + 0, $seed) == 0 ? 1 : 0;
+}
+
+# the image: { status => running | done | failed | none, step, steps, seconds }
+sub poll {
+    my ($q) = @_;
+    my ($st, $step, $steps, $secs) = ROCm::Inference::_qi1_poll($q->{h});
+    my %name = (0 => 'running', 1 => 'done', -1 => 'failed', 2 => 'none');
+    return { status => $name{$st} // 'none', step => $step, steps => $steps, seconds => $secs };
+}
+
+# the finished image's PNG bytes (the job is cleared); dies with the error of a failed one
+sub take { my ($q) = @_; ROCm::Inference::_qi1_take($q->{h}) }
+
+# asks the image being made to stop (it ends as failed with the error "cancelled", after its current step); 1 when one was being made
+sub cancel { my ($q) = @_; ROCm::Inference::_qi1_cancel($q->{h}) }
+
+# the whole image, waiting for it (scripts and tests; the server polls instead): PNG bytes
+sub generate {
+    my ($q, $prompt, %o) = @_;
+    $q->start($prompt, %o) or die "qwen-image 1: an image is being made\n";
+    select undef, undef, undef, 0.2 while $q->poll->{status} eq 'running';
+    return $q->take;
+}
+
+sub DESTROY {
+    my ($q) = @_;
+    ROCm::Inference::_qi1_close($q->{h}) if $q->{h};
+    $q->{h} = 0;
+}
+
 # TRELLIS.2 (an image to a textured 3D model, binary glTF): the files of a directory, read in place: the TRELLIS.2-4B checkpoints
 # (DIR/TRELLIS.2-4B/ or DIR itself: pipeline.json and ckpts/), TRELLIS-image-large's sparse-structure decoder
 # (DIR/TRELLIS-image-large/ckpts/, DIR/ckpts/ or DIR: ss_dec_conv3d_16l8_fp16.safetensors), DINOv3 (DIR or DIR/clip_vision:

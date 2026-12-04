@@ -120,7 +120,7 @@ bool prompt_ids(tokenizer_t* tok, const std::string& prompt, std::vector<int>& i
 }
 
 bool dev_sample_cfg(const zimage::SafeTensors& dit, const float* noise, int gh, int gw, const float* enc, int L, const float* neg,
-                    int Ln, int steps, float cfg, float* out) {
+                    int Ln, int steps, float cfg, float* out, const std::function<void(int)>& on_step) {
     const int N = gh * gw;
     std::vector<float> sig, x((size_t)N * 64), vp((size_t)N * 64), vn((size_t)N * 64);
     sigmas_for(steps, N, sig);
@@ -128,22 +128,25 @@ bool dev_sample_cfg(const zimage::SafeTensors& dit, const float* noise, int gh, 
     for (int i = 0; i < steps; ++i) {
         const float t = sig[i];  /* the model's timestep: sigma (the pipeline's timestep / 1000) */
         if (!dev_dit_forward(dit, x.data(), gh, gw, enc, L, t, vp.data())) return false;
-        if (!dev_dit_forward(dit, x.data(), gh, gw, neg, Ln, t, vn.data())) return false;
-        /* comb = neg + cfg (pos - neg); per token, rescaled to the positive prediction's norm (the pipeline's cond_norm / noise_norm) */
-        for (int p = 0; p < N; ++p) {
-            float comb[64];
-            double cond2 = 0.0, comb2 = 0.0;
-            for (int c = 0; c < 64; ++c) {
-                const size_t k = (size_t)p * 64 + c;
-                comb[c] = vn[k] + cfg * (vp[k] - vn[k]);
-                cond2 += (double)vp[k] * vp[k];
-                comb2 += (double)comb[c] * comb[c];
+        if (Ln > 0) {
+            if (!dev_dit_forward(dit, x.data(), gh, gw, neg, Ln, t, vn.data())) return false;
+            /* comb = neg + cfg (pos - neg); per token, rescaled to the positive prediction's norm (the pipeline's cond_norm / noise_norm) */
+            for (int p = 0; p < N; ++p) {
+                float comb[64];
+                double cond2 = 0.0, comb2 = 0.0;
+                for (int c = 0; c < 64; ++c) {
+                    const size_t k = (size_t)p * 64 + c;
+                    comb[c] = vn[k] + cfg * (vp[k] - vn[k]);
+                    cond2 += (double)vp[k] * vp[k];
+                    comb2 += (double)comb[c] * comb[c];
+                }
+                const float s = (float)(std::sqrt(cond2) / std::sqrt(comb2));
+                for (int c = 0; c < 64; ++c) vp[(size_t)p * 64 + c] = comb[c] * s;
             }
-            const float s = (float)(std::sqrt(cond2) / std::sqrt(comb2));
-            for (int c = 0; c < 64; ++c) vp[(size_t)p * 64 + c] = comb[c] * s;
         }
         const float dt = sig[i + 1] - sig[i];
         for (size_t k = 0; k < x.size(); ++k) x[k] += dt * vp[k];
+        if (on_step) on_step(i);
     }
     for (size_t k = 0; k < x.size(); ++k) out[k] = x[k];
     return true;
@@ -169,15 +172,20 @@ bool text_embeddings(const zimage::SafeTensors& te, tokenizer_t* tok, const std:
 
 bool generate(const zimage::SafeTensors& te, const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, tokenizer_t* tok,
               const std::string& prompt, const std::string& negative, const float* noise, int height, int width, int steps, float cfg,
-              unsigned char* rgb) {
-    if (height != 256 || width != 256 || steps < 1 || !noise || !rgb) return false;
+              unsigned char* rgb, const std::function<void(int)>& on_step) {
+    if (height < 256 || height > 2048 || width < 256 || width > 2048 || height % 16 || width % 16 || steps < 1 || !noise || !rgb)
+        return false;
+    const bool cfg_on = cfg > 1.0f;  /* the pipeline's true CFG: the negative pass only when the scale takes effect */
     const int gh = height / 16, gw = width / 16;
     std::vector<float> enc, neg_enc, packed((size_t)gh * gw * 64), chw((size_t)16 * (2 * gh) * (2 * gw)), pix((size_t)3 * height * width);
     int L = 0, Ln = 0;
-    if (!text_embeddings(te, tok, prompt, enc, L) || !text_embeddings(te, tok, negative, neg_enc, Ln)) return false;
-    if (!dev_sample_cfg(dit, noise, gh, gw, enc.data(), L, neg_enc.data(), Ln, steps, cfg, packed.data())) return false;
+    if (!text_embeddings(te, tok, prompt, enc, L)) return false;
+    if (cfg_on && !text_embeddings(te, tok, negative, neg_enc, Ln)) return false;
+    if (!dev_sample_cfg(dit, noise, gh, gw, enc.data(), L, cfg_on ? neg_enc.data() : nullptr, cfg_on ? Ln : 0, steps, cfg, packed.data(),
+                        on_step))
+        return false;
     unpack(packed.data(), gh, gw, chw.data());
-    if (!dev_vae_decode(vae, chw.data(), pix.data())) return false;
+    if (!dev_vae_decode(vae, chw.data(), pix.data(), 2 * gh, 2 * gw)) return false;
     /* the pipeline's postprocess: (x / 2 + 1 / 2) clamped to [0, 1], then 8 bits (the same as (x + 1) * 127.5 rounded) */
     for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x)

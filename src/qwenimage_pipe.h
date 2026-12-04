@@ -6,6 +6,7 @@
 #include "tokenizer.h"
 #include "zimage_dit.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -35,18 +36,21 @@ bool prompt_ids(tokenizer_t* tok, const std::string& prompt, std::vector<int>& i
 
 /* the sampler with true classifier-free guidance (the pipeline's true_cfg_scale): two DiT passes per step, the positive with enc
  * [L][3584] and the negative with neg [Ln][3584]: comb = neg + cfg (pos - neg), then each token rescaled to the positive's norm (the
- * pipeline's cond_norm / noise_norm). out: the final packed latent [gh * gw][64]. Returns false on an error. */
+ * pipeline's cond_norm / noise_norm). Ln 0: no negative pass (the positive prediction alone; neg is not read). on_step (may be empty):
+ * called after each step with its index; it may throw to stop the sampling. out: the final packed latent [gh * gw][64]. Returns false
+ * on an error. */
 bool dev_sample_cfg(const zimage::SafeTensors& dit, const float* noise, int gh, int gw, const float* enc, int L, const float* neg,
-                    int Ln, int steps, float cfg, float* out);
+                    int Ln, int steps, float cfg, float* out, const std::function<void(int)>& on_step = nullptr);
 
-/* prompt to image, on the device: the prompt and the negative prompt through the text encoder (each at most 64 tokens, the template
- * included), the sampler with cfg, the unpacking and the VAE decoder. te, dit, vae: opened and registered on the device
+/* prompt to image, on the device: the prompt through the text encoder (at most 64 tokens, the template included), and the negative
+ * prompt too when cfg > 1 (true classifier-free guidance, two DiT passes per step; an empty negative prompt is the pipeline's empty
+ * one); then the sampler, the unpacking and the VAE decoder. te, dit, vae: opened and registered on the device
  * (SafeTensors::register_device, as qwenimage21_pipe's open does). noise: the packed noise [h / 16 * w / 16][64] (packed_noise).
- * rgb: height * width * 3 bytes, the pipeline's postprocess (round((x / 2 + 1/2) * 255), clamped). Only 256 x 256 for now: the VAE
- * decoder is fixed at a 32 x 32 latent (qwenimage_vae.cpp). Returns false on an error. */
+ * height, width: multiples of 16 from 256 to 2048. rgb: height * width * 3 bytes, the pipeline's postprocess (round((x / 2 + 1/2) * 255),
+ * clamped). on_step (may be empty): as dev_sample_cfg's, a throw from it propagates. Returns false on an error. */
 bool generate(const zimage::SafeTensors& te, const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, tokenizer_t* tok,
               const std::string& prompt, const std::string& negative, const float* noise, int height, int width, int steps, float cfg,
-              unsigned char* rgb);
+              unsigned char* rgb, const std::function<void(int)>& on_step = nullptr);
 
 }  // namespace qwenimage
 

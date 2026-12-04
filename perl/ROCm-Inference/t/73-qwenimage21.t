@@ -31,12 +31,24 @@ sub send_req {  # the connection, the request sent
     print $c "$method $target HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " . length($body) . "\r\n\r\n$body";
     return $c;
 }
-sub read_res {  # (status, body, head)
+sub dechunk {  # the body of a chunked answer (its size lines and CRLFs taken out); the body as it is otherwise
+    my ($head, $body) = @_;
+    return $body // '' unless ($head // '') =~ /^Transfer-Encoding:\s*chunked/mi;
+    my ($out, $rest) = ('', $body // '');
+    while ($rest =~ /\A([0-9a-fA-F]+)\r\n/) {
+        my ($size, $line) = (hex $1, length $&);
+        last if $size == 0;
+        $out .= substr($rest, $line, $size);
+        $rest = substr($rest, $line + $size + 2);
+    }
+    return $out;
+}
+sub read_res {  # (status, body, head): the body de-chunked
     my ($c) = @_;
     local $/;
     my ($head, $rest) = split /\r\n\r\n/, <$c>, 2;
     my ($status) = ($head // '') =~ m{^HTTP/1\.1 (\d+)};
-    return ($status, $rest, $head);
+    return ($status, dechunk($head, $rest), $head);
 }
 sub http { read_res(send_req(@_)) }
 sub png_info {  # (width, height, colour type) of a PNG's IHDR, or ()

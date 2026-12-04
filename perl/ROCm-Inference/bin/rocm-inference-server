@@ -77,7 +77,7 @@ die "--tts-codec: no file $o{'tts-codec'}\n" if $o{'tts-codec'} && !-f $o{'tts-c
 die "--voices: no directory $o{voices}\n" if $o{voices} && !-d $o{voices};
 die "--sd: no file $o{sd}\n" if $o{sd} && !-f $o{sd};
 my (%AUX, %AUX_FLAG);  # kind (whisper, tts, sd) -> its record; the kinds given by flags
-my %QI21;  # the image of qwen-image-2.1 being made (see qi21_request)
+my %QI21;  # the image of qwen-image-2.1 or qwen-image-1 being made (see qi21_request): model (its name), aux (its kind), running, gone, t0
 my %MM;    # the minimax-h3-image being made (see mm_image_pull): its job and its start; the text generations wait while it is set
 my %OCR;   # the transcription being made (see ocr_request)
 # The kinds of the models in GET /v1/models and the endpoints each one is served at (the client routes by these)
@@ -85,7 +85,7 @@ my %ENDPOINTS = (chat => ["/v1/chat/completions", "/v1/completions"], embedding 
                  transcription => ["/v1/audio/transcriptions"], speech => ["/v1/audio/speech", "/v1/audio/voices"],
                  image => ["/v1/images/generations"], audio => ["/v1/audio/generations"], '3d' => ["/v1/3d/generations"], ocr => ["/v1/ocr"]);
 my %AUX_KIND = (whisper => "transcription", tts => "speech", sd => "image", trellis2 => "3d", qwenimage21 => "image", ocr => "ocr",
-                'flux2-4b' => "image", 'flux2-9b-nvfp4' => "image", 'flux2-9b' => "image");
+                'flux2-4b' => "image", 'flux2-9b-nvfp4' => "image", 'flux2-9b' => "image", qwenimage1 => "image");
 # the limits the requests are checked against: GET /v1/models lists each model's (model_limits), GET /v1/version the server's
 my $API_VERSION     = 1;      # the API's version: a client checks it before it relies on a field of a newer one
 my $LOGPROBS_MAX    = 5;      # a raw completion's logprobs: the most probable alternatives per token, 0 to 5
@@ -127,6 +127,7 @@ sub aux_load {
           : $kind eq 'tts'     ? speech_load($a->{path}, $a->{codec})
           : $kind eq 'trellis2' ? ROCm::Inference::Trellis2->new($a->{path}, comfyui => $o{zimage})
           : $kind eq 'qwenimage21' ? ROCm::Inference::QwenImage21->new($a->{path})
+          : $kind eq 'qwenimage1' ? ROCm::Inference::QwenImage1->new($a->{path})
           : $kind eq 'ocr' ? ROCm::Inference::OCR->new($a->{path})
           : $kind eq 'flux2-4b' ? ROCm::Inference::Flux2->new($a->{path})
           : $kind =~ /\Aflux2-9b/ ? flux2_9b($a, $kind eq 'flux2-9b')
@@ -231,6 +232,21 @@ sub scan_flux2 {
         }
         elsif ($cur && !$cur->{m} && !$FLUX2_FLAG{$kind}) { delete $AUX{$kind} }
     }
+}
+# Qwen-Image 1 (text to image, ROCm::Inference::QwenImage1): the ComfyUI files in --models-dir/qwen-image-1 (its diffusion_models/,
+# text_encoders/ and vae/ folders, as the ComfyUI tree has them; symlinks are fine). An aux record, a unit of the memory policy, loaded
+# by its first request (aux_get). Found each time the models are scanned, as scan_flux2 does; dropped when its files go unless loaded.
+sub scan_qwenimage1 {
+    my $dir = $o{'models-dir'} ? "$o{'models-dir'}/qwen-image-1" : undef;
+    my $f = defined $dir && -d $dir ? eval { ROCm::Inference::QwenImage1->files($dir) } : undef;
+    my $cur = $AUX{qwenimage1};
+    if ($f) {
+        return if $cur && ($cur->{m} || $cur->{path} eq $dir);
+        $AUX{qwenimage1} = { id => 'qwen-image-1', aux => 'qwenimage1', path => $dir, info => { bytes => $f->{bytes} }, dir => 1, m => undef,
+                             used => 0, queue => [], running => [] };
+        $LOG->info('model', model => 'qwen-image-1', event => 'available', msg => "from $dir; loaded on its first request");
+    }
+    elsif ($cur && !$cur->{m}) { delete $AUX{qwenimage1} }
 }
 # a FLUX.2 klein 9B pipeline of record $a: the NVFP4 transformer whole, or (window) the BF16 one registered block by block. The
 # Qwen3-8B encoder is shared while a pipeline holds it (the weak copy here reuses it, and the last pipeline frees it).
@@ -456,6 +472,7 @@ for my $kind (sort keys %FLUX2_OPT) {
     $FLUX2_FLAG{$kind} = 1;
 }
 scan_flux2();
+scan_qwenimage1();
 # the image backends given by flags are announced at the start (their loads are otherwise silent): one line each
 for my $b ([ 'minimax-h3-image', $MINIMAX, $o{minimax} ], [ 'z-image-turbo', $ZIMAGE, $o{zimage} ]) {
     $LOG->info('model', model => $b->[0], event => 'load', msg => "loaded from $b->[2]") if $b->[1];
@@ -535,6 +552,7 @@ sub add_model {
 my (%scanned, %dir_drafts);
 sub scan {
     scan_flux2();
+    scan_qwenimage1();
     my $dir = $o{'models-dir'} or return;
     opendir my $dh, $dir or return;
     my (%seen, @drafts);
@@ -1003,6 +1021,20 @@ my %IMAGE_INFO = (
             size => { type => 'string', default => '1024x1024', note => 'WIDTHxHEIGHT, multiples of 32 from 256 to 2048' },
             steps => { type => 'integer', default => 40, min => 1, max => 100 },
             seed => { type => 'integer', default => 0, min => 0, note => "torch's randn for the seed: the same prompt, size, steps and seed give the same image" } },
+    },
+    'qwen-image-1' => {
+        description => 'Text to image with Qwen-Image (version 1; --models-dir/qwen-image-1: the ComfyUI files), an RGB PNG. 20 steps by default, '
+                     . 'true classifier-free guidance (cfg 4; the negative_prompt, " " by default); up to 2048 x 2048. Slow: about 50 seconds a step at '
+                     . '1024 x 1024 (two passes a step while cfg is above 1); the answer waits for the image while the server serves the other '
+                     . 'requests; one image at a time (429 while one is made). A client that leaves before the image is done cancels it (after its '
+                     . 'current step).',
+        usage => 'POST /v1/images/generations {"model":"qwen-image-1","prompt":"a red square on a blue background","size":"1024x1024","steps":20,"seed":0}',
+        parameters => { %IMAGE_COMMON,
+            size => { type => 'string', default => '1024x1024', note => 'WIDTHxHEIGHT, multiples of 16 from 256 to 2048' },
+            steps => { type => 'integer', default => 20, min => 1, max => 100 },
+            cfg => { type => 'number', default => 4, min => 1, max => 20, note => 'the true classifier-free guidance scale (1: no negative pass)' },
+            negative_prompt => { type => 'string', default => ' ', note => 'the negative prompt, used when cfg is above 1' },
+            seed => { type => 'integer', default => 0, min => 0, note => "torch's randn for the seed: the same prompt, size, steps, cfg and seed give the same image" } },
     },
     'sd' => {
         description => 'Text to image with sd-turbo (--sd, or a file in --models-dir): one step, quick drafts at 512 x 512.',
@@ -1966,11 +1998,13 @@ route::post '/v1/images/generations' => sub {
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
     scan_flux2();  # (a FLUX.2 model that appeared in --models-dir is served without a restart)
+    scan_qwenimage1();
     my $sd_name = $AUX{sd} ? $AUX{sd}{id} : undef;
     # the model: minimax-h3-image (--minimax) or the sd-turbo file's name (--sd, or in --models-dir); with no model given, the first one started
-    my $model = $p->{model} // ($MINIMAX ? 'minimax-h3-image' : $sd_name // ($ZIMAGE ? 'z-image-turbo' : $AUX{qwenimage21} ? 'qwen-image-2.1' : undef));
-    # (qwen-image-2.1 has its own busy answers: 429 while it makes an image, 503 while a 3D job runs)
+    my $model = $p->{model} // ($MINIMAX ? 'minimax-h3-image' : $sd_name // ($ZIMAGE ? 'z-image-turbo' : $AUX{qwenimage21} ? 'qwen-image-2.1' : $AUX{qwenimage1} ? 'qwen-image-1' : undef));
+    # (the Qwen-Image models have their own busy answers: 429 while one makes an image, 503 while a 3D job runs)
     return qi21_request($req, $p) if $AUX{qwenimage21} && defined $model && $model eq 'qwen-image-2.1';
+    return qi21_request($req, $p, undef, 'qwenimage1') if $AUX{qwenimage1} && defined $model && $model eq 'qwen-image-1';
     job3d_busy($req);
     my ($backend, $flux_model);
     my @flux = sort { $a->{id} cmp $b->{id} } grep { $_->{aux} =~ /\Aflux2-/ } values %AUX;  # the FLUX.2 models (scan_flux2)
@@ -1983,9 +2017,9 @@ route::post '/v1/images/generations' => sub {
     }
     elsif ($AUX{sd} && $model eq $sd_name)     { $backend = eval { aux_get('sd') } or error(500, 'image model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) }
     else {
-        error(503, 'no image model: start the server with --sd FILE.gguf, --minimax DIR, --zimage DIR, --qwen-image DIR, or FLUX.2 klein files in --models-dir', 'server_error')
-            unless $AUX{sd} || $MINIMAX || $ZIMAGE || $AUX{qwenimage21} || @flux;
-        my $have = join(' and ', grep { defined } ($sd_name, $MINIMAX ? 'minimax-h3-image' : undef, $ZIMAGE ? 'z-image-turbo' : undef, (map { $_->{id} } @flux), $AUX{qwenimage21} ? 'qwen-image-2.1' : undef));
+        error(503, 'no image model: start the server with --sd FILE.gguf, --minimax DIR, --zimage DIR, --qwen-image DIR, or FLUX.2 klein files or Qwen-Image 1 files (qwen-image-1) in --models-dir', 'server_error')
+            unless $AUX{sd} || $MINIMAX || $ZIMAGE || $AUX{qwenimage21} || $AUX{qwenimage1} || @flux;
+        my $have = join(' and ', grep { defined } ($sd_name, $MINIMAX ? 'minimax-h3-image' : undef, $ZIMAGE ? 'z-image-turbo' : undef, (map { $_->{id} } @flux), $AUX{qwenimage21} ? 'qwen-image-2.1' : undef, $AUX{qwenimage1} ? 'qwen-image-1' : undef));
         $LOG->warn_(model => $model, event => 'refused', msg => "not served (this server has $have)");
         error(400, "model: '$model' is not served (this server has $have)");
     }
@@ -2086,7 +2120,7 @@ sub mm_idle_release {
 sub mm_image_pull {
     my ($model, $backend, $prompt, $size, $seed, $fmt, $revised, $fast) = @_;
     error(429, 'an image of minimax-h3-image is being made: try again when it is done', 'rate_limit_error') if mm_busy();
-    error(429, 'the device is busy with an image of qwen-image-2.1: try again when it is done', 'rate_limit_error') if $QI21{running};
+    error(429, qi_busy_text(), 'rate_limit_error') if $QI21{running};
     my $job = eval { $backend->start($prompt, size => $size, seed => $seed, fast => $fast) };
     error(500, 'minimax-h3-image: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error') unless $job;
     my ($w, $h) = split /x/, $size;
@@ -2381,7 +2415,7 @@ sub job3d_busy {  # a running 3D job, or an image of qwen-image-2.1, holds the d
     error(503, 'the device is busy with a 3D generation' . job3d_running_note($req) . ': try again when it completes', 'server_error')
         if defined $JOB3D_RUN;
     qi21_reap();
-    error(503, 'the device is busy with an image of qwen-image-2.1: try again when it is done', 'server_error') if $QI21{running};
+    error(503, qi_busy_text(), 'server_error') if $QI21{running};
     ocr_reap();
     error(503, 'the device is busy with a transcription: try again when it is done', 'server_error') if $OCR{running};
 }
@@ -2391,23 +2425,40 @@ sub job3d_busy {  # a running 3D job, or an image of qwen-image-2.1, holds the d
 # image is dropped when it is done), t0.
 sub qi21_reap {  # an image whose client left: taken and dropped when it is done, so the next one can start
     return unless $QI21{running} && $QI21{gone};
-    my $Q = $AUX{qwenimage21} && $AUX{qwenimage21}{m} or return;
+    my $a = $AUX{ $QI21{aux} // 'qwenimage21' } or return;
+    my $Q = $a->{m} or return;
     return if $Q->poll->{status} eq 'running';
     eval { $Q->take };
     %QI21 = ();
-    $AUX{qwenimage21}{busy} = 0;
+    $a->{busy} = 0;
+}
+
+# the busy answers of the Qwen-Image models, and the options of a qwen-image-1 request beyond qi21_options' (cfg: the true CFG scale,
+# 1 to 20, 4 by default; negative_prompt: the text, absent: " "), checked as the answers check them
+sub qi_busy_text { "the device is busy with an image of $QI21{model}: try again when it is done" }
+sub qi_being_made { my ($name) = @_; "an image of $name is being made: try again when it is done" }
+sub qi1_extra {
+    my ($p) = @_;
+    my $cfg = $p->{cfg} // 4.0;
+    error(400, 'cfg: a number from 1 to 20') unless $cfg =~ /\A\d+(?:\.\d+)?\z/ && $cfg >= 1 && $cfg <= 20;
+    my $neg = $p->{negative_prompt};
+    error(400, 'negative_prompt: a string') if defined $neg && ref $neg;
+    error(400, 'negative_prompt: at most 1000 characters') if defined $neg && length $neg > 1000;
+    return (cfg => $cfg + 0, negative => $neg);
 }
 # The options of a qwen-image-2.1 request, checked as its answers check them: (prompt, size, steps, seed, response_format)
-sub qi21_options {
-    my ($p) = @_;
+sub qi21_options {  # ($p, $kind): the Qwen-Image model's kind (qwenimage21 by default; qwenimage1's size and steps differ)
+    my ($p, $kind) = @_;
+    $kind //= 'qwenimage21';
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
     error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
     my $n = $p->{n} // 1;
     error(400, 'n: 1 (one image per request)') unless $n =~ /\A1\z/;
     my $size = $p->{size} // '1024x1024';
-    eval { ROCm::Inference::QwenImage21->size($size); 1 } or error(400, $@ =~ s/\n\z//r);
-    my $steps = $p->{steps} // 40;
+    my $sizer = $kind eq 'qwenimage1' ? 'ROCm::Inference::QwenImage1' : 'ROCm::Inference::QwenImage21';
+    eval { $sizer->size($size); 1 } or error(400, $@ =~ s/\n\z//r);
+    my $steps = $p->{steps} // ($kind eq 'qwenimage1' ? 20 : 40);
     error(400, 'steps: a whole number from 1 to 100') unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 100;
     my $seed = $p->{seed} // 0;
     error(400, 'seed: a whole number') unless $seed =~ /\A\d+\z/;
@@ -2428,29 +2479,32 @@ sub qi21_picture {
         unless $image =~ /\A(?:\x89PNG\r\n\x1a\n|\xff\xd8\xff|GIF8[79]a|RIFF[\s\S]{4}WEBP)/;
     return $image;
 }
-sub qi21_request {  # an image from the prompt, or with $image (the picture's bytes) an edit of it
-    my ($req, $p, $image) = @_;
-    my ($prompt, $size, $steps, $seed, $fmt) = qi21_options($p);
+sub qi21_request {  # an image from the prompt, or with $image (the picture's bytes) an edit of it; $kind: qwenimage21 (default) or qwenimage1
+    my ($req, $p, $image, $kind) = @_;
+    $kind //= 'qwenimage21';
+    my $name = $kind eq 'qwenimage1' ? 'qwen-image-1' : 'qwen-image-2.1';
+    my ($prompt, $size, $steps, $seed, $fmt) = qi21_options($p, $kind);
+    my %x = $kind eq 'qwenimage1' ? qi1_extra($p) : ();
     job3d_reap();
     error(503, 'the device is busy with a 3D generation' . job3d_running_note($req) . ': try again when it completes', 'server_error')
         if defined $JOB3D_RUN;
     qi21_reap();
-    error(429, 'an image of qwen-image-2.1 is being made: try again when it is done', 'rate_limit_error') if $QI21{running};
+    error(429, qi_being_made($QI21{model}), 'rate_limit_error') if $QI21{running};
     ocr_reap();
     error(503, 'the device is busy with a transcription: try again when it is done', 'server_error') if $OCR{running};
-    my $a = $AUX{qwenimage21};
-    my $Q = eval { aux_get('qwenimage21') } or error(500, 'qwen-image-2.1: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
+    my $a = $AUX{$kind};
+    my $Q = eval { aux_get($kind) } or error(500, "$name: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
     # an edit: the size is the pixel budget (its square root is the side the pipeline works at); the output keeps the picture's shape
-    my ($w, $h) = ROCm::Inference::QwenImage21->size($size);
+    my ($w, $h) = $kind eq 'qwenimage1' ? ROCm::Inference::QwenImage1->size($size) : ROCm::Inference::QwenImage21->size($size);
     my $res = int(sqrt($w * $h) + 0.5);
     my $started = eval { $image ? $Q->start_edit($prompt, $image, resolution => $res, steps => $steps, seed => $seed)
-                                : $Q->start($prompt, size => $size, steps => $steps, seed => $seed) };
-    error(400, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) =~ s/\AROCm::Inference: qi21_start(?:_edit)?: //r) unless defined $started;
-    error(429, 'an image of qwen-image-2.1 is being made: try again when it is done', 'rate_limit_error') unless $started;
-    %QI21 = (running => 1, t0 => Time::HiRes::time());
+                                : $Q->start($prompt, size => $size, steps => $steps, seed => $seed, %x) };
+    error(400, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) =~ s/\AROCm::Inference: qi(?:21|1)_start(?:_edit)?: //r) unless defined $started;
+    error(429, qi_being_made($name), 'rate_limit_error') unless $started;
+    %QI21 = (running => 1, t0 => Time::HiRes::time(), model => $name, aux => $kind);
     $a->{busy} = 1;
     $a->{used} = ++$stamp;
-    $LOG->info('request', event => 'image', msg => sprintf('qwen-image-2.1: %s, %s, %d steps, seed %d', $image ? 'edit started' : 'started',
+    $LOG->info('request', event => 'image', msg => sprintf('%s: %s, %s, %d steps, seed %d', $name, $image ? 'edit started' : 'started',
         $size, $steps, $seed));
     # the answer is a chunked pull: the status goes out at once, the body once the image is made, in 256 KB slices
     # (body_send; a body over 1 MB whole would close the response). The client sees a body cut short as incomplete.
@@ -2468,11 +2522,11 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
         $a->{used} = ++$stamp;
         if (!defined $png) {  # (the status was sent: the error comes as the body)
             $why =~ s/ at \S+ line \d+\.?\n?\z//;
-            $LOG->error(event => 'image', msg => "qwen-image-2.1: $why");
+            $LOG->error(event => 'image', msg => "$name: $why");
             $answer = { body => $J->encode({ error => { message => $why, type => 'server_error' } }), off => 0 };
             return body_send($answer);
         }
-        $LOG->info('request', event => 'image', msg => sprintf('qwen-image-2.1: %s, %d steps, seed %d, %.1f s, %d bytes of PNG', $size, $steps, $seed,
+        $LOG->info('request', event => 'image', msg => sprintf('%s: %s, %d steps, seed %d, %.1f s, %d bytes of PNG', $name, $size, $steps, $seed,
                                                                $secs, length $png));
         require MIME::Base64;
         my $body = $fmt eq 'png' ? $png : $J->encode({ created => time, data => [{ b64_json => MIME::Base64::encode_base64($png, '') }] });
@@ -2482,7 +2536,7 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
         return unless $QI21{running};
         $QI21{gone} = 1;
         $Q->cancel;
-        $LOG->info('request', event => 'image', msg => 'qwen-image-2.1: the client left: cancelled');
+        $LOG->info('request', event => 'image', msg => "$name: the client left: cancelled");
     });
 }
 # ---- The image jobs (qwen-image-2.1, asynchronous): POST /v1/images/jobs queues an image (a generation, or an edit when the
@@ -2534,7 +2588,7 @@ sub img_start {
     return 0 unless $started;  # (an image is being made: the job waits)
     @$j{qw(status t0 step steps_total)} = ('in_progress', Time::HiRes::time(), 0, $o->{steps});
     delete $j->{image};
-    %QI21 = (running => 1, t0 => $j->{t0}, job => $j->{id});
+    %QI21 = (running => 1, t0 => $j->{t0}, job => $j->{id}, model => 'qwen-image-2.1', aux => 'qwenimage21');
     $AUX{qwenimage21}{busy} = 1;
     $AUX{qwenimage21}{used} = ++$stamp;
     $LOG->info('request', event => 'image', msg => sprintf('%s: qwen-image-2.1 %s started, %s, %d steps', $j->{id},
@@ -2711,7 +2765,7 @@ route::post '/v1/ocr' => sub {
     error(503, 'the device is busy with a 3D generation' . job3d_running_note($req) . ': try again when it completes', 'server_error')
         if defined $JOB3D_RUN;
     qi21_reap();
-    error(503, 'the device is busy with an image of qwen-image-2.1: try again when it is done', 'server_error') if $QI21{running};
+    error(503, qi_busy_text(), 'server_error') if $QI21{running};
     ocr_reap();
     error(429, 'a transcription is being made: try again when it is done', 'rate_limit_error') if $OCR{running};
     my $O = eval { aux_get('ocr') } or error(500, 'nanonets-ocr2-3b: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
@@ -2776,7 +2830,7 @@ route::post '/v1/3d/generations' => sub {
     my $a = $AUX{trellis2} or error(503, 'no 3D model: start the server with --trellis2 DIR', 'server_error');
     job3d_reap();
     qi21_reap();
-    error(503, 'the device is busy with an image of qwen-image-2.1: try again when it is done', 'server_error') if $QI21{running};
+    error(503, qi_busy_text(), 'server_error') if $QI21{running};
     error(429, 'a 3D generation is running' . job3d_running_note($req) . ': try again when it completes', 'rate_limit_error')
         if defined $JOB3D_RUN;
     my $ct = $req->{headers}{'content-type'} // '';
@@ -2866,7 +2920,7 @@ route::post '/v1/3d/generations/:id/resume' => sub {
     error(409, "the 3D generation is $j->{status}: only an interrupted one resumes") unless $j->{status} eq 'interrupted';
     error(429, 'a 3D generation is running' . job3d_running_note($req) . ': try again when it completes', 'rate_limit_error')
         if defined $JOB3D_RUN;
-    error(503, 'the device is busy with an image of qwen-image-2.1: try again when it is done', 'server_error') if $QI21{running};
+    error(503, qi_busy_text(), 'server_error') if $QI21{running};
     error(409, 'it cannot be resumed: its start options or its files are not kept (--jobs)') unless $JOBS3D && ref $j->{start} eq 'HASH';
     my $image = job3d_read_image($j->{id});
     error(409, 'its input image is gone: submit the job again') unless defined $image && length $image;
@@ -3559,7 +3613,7 @@ run(listen => $o{listen}, log => $LOG->enabled('info') ? \&access_line : 0, defi
     (tick => \&tick, max_body => 64 << 20));  # (a tick is a no-op for a model with no queued job; max_body: a chat with pictures)
 # the server stops: an image being made is cancelled (its model closes after its current step, not after the whole image; its
 # image job ends as cancelled, and a queued one stays queued, lost with the process)
-if ($QI21{running} && $AUX{qwenimage21} && $AUX{qwenimage21}{m}) { $AUX{qwenimage21}{m}->cancel }
+if ($QI21{running} && $QI21{aux} && $AUX{$QI21{aux}} && $AUX{$QI21{aux}}{m}) { $AUX{$QI21{aux}}{m}->cancel }
 
 # SIGINT / SIGTERM: the stores closed before the exit, so that the snapshots held in memory (--store-snapshots lazy)
 # are written (the exit's own clean-up runs in no set order)
@@ -3787,6 +3841,14 @@ encoder for both) and C<--flux2-vae FILE> (flux2-vae.safetensors). Either flux2 
 and C<--zimage> in one process. Without the flags they are found in the models directory (F<FLUX.2-klein-9b-nvfp4/>, F<FLUX.2-klein-9b/>,
 F<Qwen3-8B/>, and the VAE of the C<--zimage> tree) as they appear; each loads on its first request and unloads when another model needs
 the room.
+
+=item Qwen-Image 1 (F<--models-dir>/qwen-image-1)
+
+A directory F<qwen-image-1> in F<--models-dir> with the ComfyUI files of Qwen-Image 1 (F<diffusion_models/qwen_image_fp8_e4m3fn.safetensors>,
+F<text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors> with F<text_encoders/tokenizer_qwen25vl.json>, and F<vae/qwen_image_vae.safetensors>;
+symlinks are fine) serves C<qwen-image-1> at C<POST /v1/images/generations>: text to image with true classifier-free guidance (C<cfg>,
+C<negative_prompt>), 20 steps by default, sizes multiples of 16 from 256 to 2048. It is loaded by its first request and unloaded when
+another model needs the room, as the FLUX.2 models are. One image at a time, as qwen-image-2.1 (429 while one is made).
 
 =item --qwen-image F<dir>
 

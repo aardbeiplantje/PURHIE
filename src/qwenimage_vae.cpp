@@ -164,9 +164,10 @@ bool attention_block(const zimage::SafeTensors& st, const std::string& p, const 
 
 }  // namespace
 
-bool dev_vae_decode(const zimage::SafeTensors& st, const float* latent, float* out) {
+bool dev_vae_decode(const zimage::SafeTensors& st, const float* latent, float* out, int H0, int W0) {
     if (!sddev::enabled()) { fprintf(stderr, "qwenimage vae: no device\n"); return false; }
-    const int C0 = 16, H0 = 32, W0 = 32;
+    if (H0 < 1 || W0 < 1) return false;
+    const int C0 = 16;
     DevBuf zeros(384, true);
 
     /* the input: the latent (channel-major) normalised and written token-major (the small host step: 16 x 1024 values) */
@@ -182,7 +183,7 @@ bool dev_vae_decode(const zimage::SafeTensors& st, const float* latent, float* o
     DevBuf x((size_t)H0 * W0 * 384);
     conv(y.get(), H0, W0, cin, zeros, x.get());
 
-    /* the middle: resnet, attention, resnet (32 x 32, 384 channels) */
+    /* the middle: resnet, attention, resnet (H0 x W0, 384 channels) */
     int H = H0, W = W0;
     DevBuf r1, a1, r2;
     if (!resnet(st, "decoder.middle.0", x.get(), H, W, 384, 384, zeros, r1)) return false;
@@ -230,7 +231,7 @@ bool dev_vae_decode(const zimage::SafeTensors& st, const float* latent, float* o
     std::memcpy(tok.data(), o.get(), sizeof(float) * tok.size());
     for (int c = 0; c < 3; ++c)
         for (int p = 0; p < H * W; ++p) out[(size_t)c * H * W + p] = std::min(1.0f, std::max(-1.0f, tok[(size_t)p * 3 + c]));
-    return H == 256 && W == 256;
+    return H == 8 * H0 && W == 8 * W0;
 }
 
 }  // namespace qwenimage
