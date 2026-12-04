@@ -520,6 +520,17 @@ Quality and correctness:
 - **full_encoder_small_decoder** (`vae/full_encoder_small_decoder`, F32, 251 tensors): its encoder has the same shapes as `vae/flux2-vae`
   (`encoder.conv_out` 64x512x3x3), and its decoder is narrower (`decoder.conv_in` 384 channels against 512). It is probably a faster decoder
   for FLUX.2 latents; that is not checked against `flux2-vae`'s output. The engine does not use it.
+- **Verified 2026-12-04 (references in the repo, links from `/models`; not a run of each model).** Served through the links or the
+  `/comfyui` mount: Z-Image-Turbo (its DiT, `ae`, `qwen_3_4b`), Qwen-Image 2.1 (BF16 and int8 ConvRot DiTs, `qwen3vl_8b_int8_convrot`,
+  its VAE), Qwen-Image 1 (`qwen_image_fp8_e4m3fn`, `qwen_2.5_vl_7b_fp8_scaled` with its tokenizer, `qwen_image_vae`), FLUX.2 klein 4B
+  (`flux2-vae`, `qwen_3_4b`), TRELLIS.2 (`birefnet`, `dino_v3_L_naf_fp32`; the TRELLIS.2 weights come from `/data/trellis2`). All the
+  links into this tree resolve. On the engine but not served: `flux2_dev_fp8mixed` with `mistral_3_small_flux2_bf16` (item 18). Not read by
+  the engine, no code or test names them: `qwen_image_edit_2509_fp8_e4m3fn` (the Qwen-Image 1 edit; the edit is 2.1's), the Lightning
+  LoRAs for Qwen-Image 4 and 8 steps and the Qwen-Image edit Lightning LoRA, `Flux_2-Turbo-LoRA`, `trellis_2_int8_convrot` with the two
+  TRELLIS VAEs `trellis_2_shape_vae_bf16` and `trellis_2_texture_vae_bf16`, the Pixal3D pair, `moge_2_vitl_normal_fp16`, and the SD1.5 files
+  (`DreamShaper_8_pruned`, `vae-ft-mse-840000-ema-pruned`, `nlc_pink`, `lotus-depth-d-v1-1`, the `configs/*.yaml`). Not started:
+  `Qwen-Image-InstantX-ControlNet-Union`. `text_encoders/.cache/huggingface` holds about 0.6 GB of `.incomplete` downloads and a lock for
+  `mistral_3_small_flux2_bf16`: leftovers, not deleted (the user's library).
 
 Decisions (2026-11-20): the component API and the node package are on hold until the engine supports the models. The node API is ComfyUI's
 (a node is a Python class: `INPUT_TYPES`, `RETURN_TYPES`, `FUNCTION`, `CATEGORY`, registered through `NODE_CLASS_MAPPINGS` or
