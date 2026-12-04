@@ -18,6 +18,7 @@ LIBINFERENCE_1 {
         minimax_*;
         zi_*;
         f2_*;
+        f2dev_*;
         aud_*;
         t2_*;
         qi21_*;

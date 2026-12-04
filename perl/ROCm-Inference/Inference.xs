@@ -27,6 +27,7 @@
 #include "minimax_pipe.h"
 #include "zimage_pipe.h"
 #include "flux2_api.h"
+#include "flux2_dev_api.h"
 #include "audioldm2_api.h"
 #include "trellis2_api.h"
 #include "qwenimage21_pipe.h"
@@ -2363,6 +2364,55 @@ _t2_take(h)
     if (t2_take(INT2PTR(t2_pipe_t*, h), &glb, &n) != 0) croak("ROCm::Inference: t2_take: %s", t2_last_error());
     RETVAL = newSVpvn((const char*)glb, (STRLEN)n);
     t2_free(glb);
+  OUTPUT:
+    RETVAL
+
+IV
+_f2dev_open(dit, vae, text, tokenizer)
+    const char* dit
+    const char* vae
+    const char* text
+    const char* tokenizer
+  CODE:
+    /* FLUX.2 dev (flux2_dev_api.h): the transformer, the VAE, the Mistral text encoder and its tokenizer.json, each registered whole */
+    f2dev_t* d = f2dev_open(dit, vae, text, tokenizer);
+    if (!d) croak("ROCm::Inference: f2dev_open: %s", f2dev_last_error());
+    RETVAL = PTR2IV(d);
+  OUTPUT:
+    RETVAL
+
+void
+_f2dev_close(h)
+    IV h
+  CODE:
+    f2dev_close(INT2PTR(f2dev_t*, h));
+
+SV*
+_f2dev_generate_png(h, prompt, seed, width, height, steps, guidance)
+    IV h
+    SV* prompt
+    UV seed
+    int width
+    int height
+    int steps
+    NV guidance
+  CODE:
+    /* one image of the FLUX.2 dev pipeline, as PNG bytes */
+    unsigned char* rgb = (unsigned char*)malloc((size_t)3 * width * height);
+    uint8_t* png = NULL;
+    size_t n = 0;
+    if (!rgb) croak("ROCm::Inference: out of memory");
+    if (f2dev_generate(INT2PTR(f2dev_t*, h), SvPV_nolen(prompt), height, width, steps, (float)guidance, (unsigned long long)seed, rgb) != 0) {
+        free(rgb);
+        croak("ROCm::Inference: f2dev_generate: %s", f2dev_last_error());
+    }
+    if (sd_encode_png(rgb, width, height, &png, &n) != 0) {
+        free(rgb);
+        croak("ROCm::Inference: sd_encode_png: %s", sd_last_error());
+    }
+    free(rgb);
+    RETVAL = newSVpvn((const char*)png, (STRLEN)n);
+    sd_free_png(png);
   OUTPUT:
     RETVAL
 

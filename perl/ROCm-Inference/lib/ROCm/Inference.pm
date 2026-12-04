@@ -1054,6 +1054,42 @@ sub DESTROY {
     $img->{h} = 0;
 }
 
+# FLUX.2 dev (text to image; FP8 transformer with its guidance embedding; 50 steps and guidance 4 by default): transformer => FILE
+# (flux2_dev_fp8mixed.safetensors), vae => FILE (flux2-vae.safetensors), text => FILE (Mistral-Small-3.1's safetensors, BF16) and
+# tokenizer => FILE (its tokenizer.json). The three files are registered whole when the pipeline opens (src/flux2_dev_api.h).
+package ROCm::Inference::Flux2::Dev;
+
+sub new {
+    my ($class, %o) = @_;
+    for my $k (qw(transformer vae text tokenizer)) { die "flux2 dev: no $k\n" unless $o{$k} }
+    for my $file (@o{qw(transformer vae text tokenizer)}) { die "flux2 dev: no file $file\n" unless -f $file }
+    my $h = ROCm::Inference::_f2dev_open(@o{qw(transformer vae text tokenizer)});
+    return bless { h => $h, transformer => $o{transformer} }, $class;
+}
+
+# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X): PNG bytes (1024 x 1024, 50 steps and guidance
+# 4 by default; the sizes are multiples of 16 from 64 to 1024 here, the engine takes up to 2048)
+sub generate {
+    my ($img, $prompt, %o) = @_;
+    my ($w, $h) = (1024, 1024);
+    if (defined $o{size}) {
+        ($w, $h) = $o{size} =~ /\A(\d+)x(\d+)\z/ or die "size: WIDTHxHEIGHT, not '$o{size}'\n";
+    }
+    die "size: multiples of 16 from 64 to 1024, not ${w}x$h\n"
+        unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % 16 == 0 && $h % 16 == 0;
+    my $steps = $o{steps} // 50;
+    die "steps: 1 to 50, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
+    my $guidance = $o{guidance} // 4;
+    die "guidance: a number from 0 to 20, not '$guidance'\n" unless $guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20;
+    return ROCm::Inference::_f2dev_generate_png($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps, $guidance + 0);
+}
+
+sub DESTROY {
+    my ($img) = @_;
+    ROCm::Inference::_f2dev_close($img->{h}) if $img->{h};
+    $img->{h} = 0;
+}
+
 package ROCm::Inference::QwenImage21;
 
 # the files of DIR: { dit, te, vae, tokenizer, bytes (the three models' sizes) }; dies when one is missing

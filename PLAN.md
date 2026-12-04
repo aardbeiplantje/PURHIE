@@ -39,7 +39,7 @@ Refreshed 2026-12-04. Each item names its open part only.
    the vision encoder against `src/vision.cpp`; and a PyTorch reference from transformers, if the installed version has the model (not
    checked).
 6. **FLUX.2 dev (item 18): the sampler works; the speed is the open part.** A 256 x 256 image from the real files, four steps with
-   guidance, looks right; the server route is next. A step costs 27 s at 256 because the FP8 linears are the scalar kernel (about 2
+   guidance, looks right, and the server serves it as `flux2-dev`. A step costs 27 s at 256 because the FP8 linears are the scalar kernel (about 2
    TFLOPS). A matrix-unit FP8 linear is the lever for dev and for Qwen-Image's FP8 linears. Not scheduled: the user's call.
 
 ## Status in brief
@@ -50,7 +50,7 @@ Refreshed 2026-12-04. Each item names its open part only.
   Qwen-Image 2.1 (RGBA, 1024 x 1024 at 40 steps in about 127 s; item 16); FLUX.2 klein 4B (1024 x 1024, four steps, about 37 s) and
   klein 9B (NVFP4 and BF16; item 18); MiniMax-H3-Image (item 7); AudioLDM 2; Qwen3-TTS (speech) and Whisper tiny (transcription); vision
   towers for chat models; TRELLIS.2 image to 3D (item 15) with BiRefNet for background removal. Qwen-Image 1 (`qwen-image-1`, RGB, item 16).
-  On the engine but not served: FLUX.2 dev (item 18).
+  FLUX.2 dev is served as `flux2-dev` (item 18; slow: 27 s a step at 256 x 256).
 - **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
   (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs; `--models-dir`, `--parallel`), and `bin/rocm-convert`.
@@ -354,8 +354,9 @@ Refreshed 2026-12-04. Each item names its open part only.
       no ids; on the 331-prompt stress corpus it changes 29 prompts (333 of 6564 tokens). (b) the chat template: the FLUX.2 folder's
       `chat_template.jinja` is 2.67 kB and the public Mistral one is 14.8 kB; the rendering of a system and a user turn is not checked
       against the FLUX.2 folder. Its `tokenizer.json`, `tokenizer_config.json` and `special_tokens_map.json` have the sizes of the local
-      copies (17.1 MB, 198 kB, 21.4 kB). Open for dev: the sampler with guidance; a server route; the registration kept across steps;
-      the sampler's steps and the LoRA's role (`Flux_2-Turbo-LoRA`).
+      copies (17.1 MB, 198 kB, 21.4 kB).
+    - Open for dev: the scheduler config (dev's is gated; klein's is assumed); the sampler's steps at size (the 50 default is not run); the
+      LoRA's role; the FP8 linear's speed (the sampler bullet below).
     - Sampler and C API (2026-12-05): `flux2::dev_generate` takes the guidance (dev's guidance embedding, one pass; klein's file has none
       and ignores it) and refuses an unwindowed transformer that is not registered whole (the GPU would read unregistered memory);
       `dev_mistral_stack(..., windowed)` does the same for the text file. `src/flux2_dev_api.{h,cpp}` (`f2dev_open`, `f2dev_generate`,
@@ -368,6 +369,16 @@ Refreshed 2026-12-04. Each item names its open part only.
       matrix units. At 1024 the tokens are 4608 (six times the 256 case's linears), so the current kernel is the lever: an FP8 linear on
       the WMMA tiles that decodes E4M3 to BF16 in LDS, as `sd_gemm_wmma` does for BF16 weights. Not started; the user's call (the same
       kernel serves Qwen-Image's FP8 linears, item 1 and item 4).
+    - Server (2026-12-05): `flux2-dev` is an aux record, a unit of the memory policy (71.4 GB), loaded by its first request. Its files:
+      the transformer (`--flux2-dev`, else `--zimage`'s `diffusion_models/flux2_dev_fp8mixed.safetensors`), the text encoder
+      (`--flux2-dev-text`, else `text_encoders/mistral_3_small_flux2_bf16.safetensors`), the tokenizer (`--flux2-dev-tokenizer`, else
+      `--models-dir`'s `Mistral-Small-3.1/tokenizer.json`) and the VAE (`--flux2-vae`, else `--zimage`'s). Bindings: `ROCm::Inference::Flux2::Dev`
+      and `_f2dev_*` in `Inference.xs` (`src/libinference.map` exports `f2dev_*`). The route takes `guidance` (0 to 20, 4 by default; refused
+      for klein) and `steps` (50 by default). Checked on a local server (port 8099, not the deployed one): `/v1/models` lists it; a 256 x 256,
+      four-step request is byte-identical to `flux2_dev_run`'s PNG (md5 61383db1...); a repeat is identical; guidance 25 gives 400; klein 4B
+      still makes its image (256 x 256, four steps) and refuses guidance. Not run: the 50-step default (about 23 minutes at 256 x 256 at
+      this speed) and 1024 x 1024. `./aicli.git`'s `generate_image` description does not list `flux2-dev` (that repository: the user's
+      go-ahead first).
     - Regressions 2026-12-05: `tests/flux2_mistral_verify` ALL PASS (the windowed default); `tests/flux2_generate_verify` (klein's
       sampler, 4 steps, tolerance 0.15 by its own noise floor) ALL PASS; the klein path has no guidance and no unwindowed call changed.
 
