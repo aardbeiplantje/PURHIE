@@ -234,8 +234,9 @@ Refreshed 2026-12-04. Each item names its open part only.
     - Open: the decoder's convolutions (1.36 s at 1024: the BF16 patches 0.38 s, the products 0.6 s; an implicit-GEMM convolution would
       save most of the patches); the flash attention's registers (see the leads below); the ComfyUI workflow's 25 steps with `simple` and
       CFG 1 (its own sigmas: not checked).
-    - Open, server: a Perl test for the job endpoints (the live checks were in `/tmp`, not the repo); the jobs are in memory (a restart
-      drops them); a limit on the wait of a queued job. A chat completion during a 40-step image took 54 s (against 0.1 s without one):
+    - Open, server: the job endpoints' tests cover a generation, its content (JSON and PNG), the list and the refusals for both
+      models, and a cancel for qwen-image-1 (`t/77`, `t/73`); a 2.1 edit job and a 2.1 cancel are not tested. The jobs are in memory
+      (a restart drops them); a limit on the wait of a queued job. A chat completion during a 40-step image took 54 s (against 0.1 s without one):
       the image takes the device, not a queue.
     - Qwen-Image 1 (served as `qwen-image-1`; end to end on the engine, 2026-12-04): `tests/qwenimage_e2e_verify` runs the prompt to a 256 x 256
       image with true CFG 4 (negative prompt " ") and 8 steps: the tokens match diffusers (46 ids, 34 dropped), the seeded noise matches
@@ -245,10 +246,11 @@ Refreshed 2026-12-04. Each item names its open part only.
       `/v1/images/generations`: an RGB PNG, sizes multiples of 16 from 256 to 2048, 20 steps by default, `cfg` 4 (true CFG; cfg 1 takes
       one pass) and `negative_prompt` (" " by default). The layers: `src/qwenimage1_pipe.h` (`qi1_*`, the background job as 2.1's) and
       `ROCm::Inference::QwenImage1`. The VAE decoder takes the latent's size (`dev_vae_decode`'s H0 and W0; 32 for 256). Checks:
-      `t/77-qwenimage1.t` (20 checks, `ROCM_INFERENCE_TEST_QWENIMAGE1=/models`), the 256 end-to-end check above (its 32.9 dB, unchanged by
+      `t/77-qwenimage1.t` (44 checks, with the jobs; `ROCM_INFERENCE_TEST_QWENIMAGE1=/models`), the 256 end-to-end check above (its 32.9 dB, unchanged by
       the VAE change), and a 512 x 512 image at 8 steps, which looks right (a red square on blue). Measured: about 11 s a step at 512 x 512
       and 51 s a step at 1024 x 1024. The 1024 x 1024 image at 8 steps (417 s end to end) is a clean rounded red square on blue, with a dark halo along its
-      edge (the edge the 256 check measures; not checked against a reference at 1024). Open: no job endpoint (`/v1/images/jobs`) for it; the
+      edge (the edge the 256 check measures; not checked against a reference at 1024). Its jobs (`/v1/images/jobs` with `model`
+      `qwen-image-1`, `cfg` and `negative_prompt`) share the one-image queue and the busy state with 2.1's (2026-12-04). Open: the
       C API's job code repeats `qwenimage21_pipe.cpp`'s (a shared helper would remove the copy); the VAE's middle attention (head width
       384) takes the GEMM path, chunked by rows, at 1024 (its time per launch is not measured). Facts: "ComfyUI" below.
 

@@ -14,7 +14,9 @@ use Time::HiRes qw(sleep time);
 # listing (kind image, unloaded until its first request), the refusals (no prompt, a size that is not a multiple of 16, cfg and steps out
 # of range), an image made while the server answers other requests (the answer waits in a pull response; /health answers meanwhile; a
 # second image is refused with 429), the PNG (RGB, the size asked), the b64_json answer at 256 x 256 and at 512 x 512 (cfg 1: no negative
-# pass), the model loaded afterwards. ROCM_INFERENCE_TEST_QWENIMAGE1=DIR (the models directory; /models in the container) runs it: about
+# pass), the model loaded afterwards, the image jobs (queued behind a synchronous image, completed with the b64 JSON and with the PNG,
+# listed, one cancelled while it runs, the refusals: an edit, another model, qwen-image-2.1 not served, an unknown id).
+# ROCM_INFERENCE_TEST_QWENIMAGE1=DIR (the models directory; /models in the container) runs it: about
 # a minute (the model's registration and a few steps; a step at 512 x 512 takes about 11 s with cfg above 1).
 my $dirq = $ENV{ROCM_INFERENCE_TEST_QWENIMAGE1};
 plan skip_all => 'set ROCM_INFERENCE_TEST_QWENIMAGE1 (a models directory with qwen-image-1/) to run'
@@ -56,6 +58,21 @@ sub png_info {  # (width, height, colour type) of a PNG's IHDR, or ()
     my ($png) = @_;
     return () unless defined $png && length $png > 33 && substr($png, 0, 8) eq "\x89PNG\r\n\x1a\n" && substr($png, 12, 4) eq 'IHDR';
     return (unpack('N', substr($png, 16, 4)), unpack('N', substr($png, 20, 4)), ord substr($png, 25, 1));
+}
+sub job_state {  # (status, the job's JSON) of the image job ID
+    my ($id) = @_;
+    my ($st, $body) = http(GET => "/v1/images/jobs/$id");
+    return ($st, eval { $J->decode($body) } // {});
+}
+sub wait_job {  # the job's JSON once it is neither queued nor running (or $secs have passed)
+    my ($id, $secs) = @_;
+    my $until = time + $secs;
+    my (undef, $j) = job_state($id);
+    while (($j->{status} // '') =~ /\A(?:queued|in_progress)\z/ && time < $until) {
+        sleep 0.5;
+        (undef, $j) = job_state($id);
+    }
+    return $j;
 }
 
 my $pid = open my $srv, '-|', $^X, (map { "-I$_" } @INC), 'bin/rocm-inference-server', '--models-dir', $dirq, '--listen', $sock, '--nolog';
@@ -112,6 +129,67 @@ is_deeply([$w2, $h2, $c2], [512, 512, 2], 'b64_json: the PNG in data[0].b64_json
 # the model loaded afterwards
 ($st, $body) = http(GET => '/v1/models/qwen-image-1');
 is(eval { $J->decode($body)->{status}{value} }, 'loaded', 'the model is loaded now');
+
+# the image jobs: a job queued behind a synchronous image (the device is shared), run once it is free; its answer as b64 JSON
+my $sync = send_req(POST => '/v1/images/generations', { model => 'qwen-image-1', prompt => 'a yellow star', size => '256x256',
+                                                       steps => 4, seed => 3, response_format => 'png' });
+sleep 1;
+($st, $body) = http(POST => '/v1/images/jobs', { model => 'qwen-image-1', prompt => 'a green cube', size => '256x256', steps => 2,
+                                                 seed => 4, cfg => 2, negative_prompt => 'dark' });
+is($st, 202, 'a job: 202 at once') or diag $body;
+my $job = eval { $J->decode($body) } // {};
+is($job->{status}, 'queued', 'behind the synchronous image: queued') or diag $body;
+is($job->{position}, 1, '  at position 1');
+is($job->{model}, 'qwen-image-1', '  its model is qwen-image-1');
+is($job->{options}{cfg}, 2, '  its cfg');
+is($job->{options}{negative_prompt}, 'dark', '  its negative prompt');
+my ($sst, $simg) = read_res($sync);
+is($sst, 200, 'the synchronous image is done') or diag substr($simg // '', 0, 300);
+my $done = wait_job($job->{id}, 120);
+is($done->{status}, 'completed', 'the job runs once the device is free, and completes') or diag $J->encode($done);
+($st, $body) = http(GET => "/v1/images/jobs/$job->{id}/content");
+is($st, 200, '  its content') or diag substr($body // '', 0, 300);
+my $cb64 = eval { $J->decode($body)->{data}[0]{b64_json} };
+is_deeply([png_info(defined $cb64 ? decode_base64($cb64) : undef)], [256, 256, 2], '  b64_json: a PNG of 256 x 256, RGB');
+
+# a PNG job, its content as image/png; the list has it first (the newest first), and the first job after it
+($st, $body) = http(POST => '/v1/images/jobs', { model => 'qwen-image-1', prompt => 'a violet cone', size => '256x256', steps => 1,
+                                                 seed => 5, cfg => 1, response_format => 'png' });
+is($st, 202, 'a PNG job: 202') or diag $body;
+my $pjob = eval { $J->decode($body)->{id} };
+is(wait_job($pjob, 120)->{status}, 'completed', '  completed');
+my $phead;
+($st, $body, $phead) = http(GET => "/v1/images/jobs/$pjob/content");
+like($phead // '', qr{^Content-Type: image/png}mi, '  its content as image/png');
+is_deeply([png_info($body)], [256, 256, 2], '  a PNG of 256 x 256, RGB');
+($st, $body) = http(GET => '/v1/images/jobs');
+my @ids = eval { map { $_->{id} } @{ $J->decode($body)->{data} } };
+is($ids[0], $pjob, 'the list: the newest job first');
+ok((grep { $_ eq $job->{id} } @ids), '  and the first job');
+
+# a job cancelled while it runs: it ends cancelled after its current step, and its content is refused
+($st, $body) = http(POST => '/v1/images/jobs', { model => 'qwen-image-1', prompt => 'a long road', size => '256x256', steps => 100,
+                                                 seed => 6 });
+my $cjob = eval { $J->decode($body)->{id} };
+sleep 1;
+($st, $body) = http(DELETE => "/v1/images/jobs/$cjob");
+is($st, 200, 'a running job: DELETE asks it to stop') or diag $body;
+my $cdone = wait_job($cjob, 120);
+is($cdone->{status}, 'cancelled', 'it ends cancelled, after its current step') or diag $J->encode($cdone);
+($st, $body) = http(GET => "/v1/images/jobs/$cjob/content");
+is($st, 409, '  its content is refused: 409') or diag $body;
+
+# the refusals: an edit (qwen-image-1 makes none), another model, qwen-image-2.1 not served here, an unknown job; the version's feature
+($st, $body) = http(POST => '/v1/images/jobs', { model => 'qwen-image-1', prompt => 'x', image => 'aGk=' });
+is($st, 400, 'an edit with qwen-image-1: 400') or diag $body;
+($st, $body) = http(POST => '/v1/images/jobs', { model => 'qwen-image-9', prompt => 'x' });
+is($st, 400, 'another model: 400') or diag $body;
+($st, $body) = http(POST => '/v1/images/jobs', { model => 'qwen-image-2.1', prompt => 'x' });
+is($st, 503, 'qwen-image-2.1 is not served here: 503') or diag $body;
+($st, $body) = http(GET => '/v1/images/jobs/img_0_0');
+is($st, 404, 'an unknown job: 404');
+($st, $body) = http(GET => '/v1/version');
+ok(eval { $J->decode($body)->{features}{image_jobs} }, 'the version lists image_jobs');
 
 kill TERM => $pid;
 close $srv;

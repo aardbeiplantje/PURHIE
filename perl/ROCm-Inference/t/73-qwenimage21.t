@@ -125,10 +125,39 @@ my $e64 = eval { $J->decode($body)->{data}[0]{b64_json} };
 my ($ew, $eh, $ect) = png_info(defined $e64 ? decode_base64($e64) : undef);
 is_deeply([$ew, $eh, $ect], [256, 256, 6], 'the edit: a PNG of 256 x 256, RGBA');
 
+# an image job (POST /v1/images/jobs): the model is qwen-image-2.1 by default; it runs once the device is free, and its answer is
+# the b64 JSON; qwen-image-1 is not served here (503)
+($st, $body) = http(POST => '/v1/images/jobs', { prompt => 'a blue ball', size => '256x256', steps => 1, seed => 7 });
+is($st, 202, 'a job: 202 at once') or diag $body;
+my $job = eval { $J->decode($body) } // {};
+is($job->{model}, 'qwen-image-2.1', '  its model (the default)');
+my $jdone = wait_job($job->{id}, 120);
+is($jdone->{status}, 'completed', '  it completes') or diag $J->encode($jdone);
+($st, $body) = http(GET => "/v1/images/jobs/$job->{id}/content");
+my $jb64 = eval { $J->decode($body)->{data}[0]{b64_json} };
+is_deeply([png_info(defined $jb64 ? decode_base64($jb64) : undef)], [256, 256, 6], '  its content: a PNG of 256 x 256, RGBA');
+($st, $body) = http(POST => '/v1/images/jobs', { model => 'qwen-image-1', prompt => 'x' });
+is($st, 503, 'qwen-image-1 is not served here: 503') or diag $body;
+
 kill TERM => $pid;
 close $srv;
 done_testing;
 
+sub job_state {  # (status, the job's JSON) of the image job ID
+    my ($id) = @_;
+    my ($st, $body) = http(GET => "/v1/images/jobs/$id");
+    return ($st, eval { $J->decode($body) } // {});
+}
+sub wait_job {  # the job's JSON once it is neither queued nor running (or $secs have passed)
+    my ($id, $secs) = @_;
+    my $until = time + $secs;
+    my (undef, $j) = job_state($id);
+    while (($j->{status} // '') =~ /\A(?:queued|in_progress)\z/ && time < $until) {
+        sleep 0.5;
+        (undef, $j) = job_state($id);
+    }
+    return $j;
+}
 sub png_square {  # an RGBA PNG of $n x $n: a red square on white (the picture of the edit)
     my ($n) = @_;
     require Compress::Zlib;
