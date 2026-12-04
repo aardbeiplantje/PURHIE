@@ -22,9 +22,11 @@ Refreshed 2026-12-04. Each item names its open part only.
      Qwen3.5-4B for that fallback (the 27B and 35B towers cost about 5x the 4B's: 84 s against 443 s on a 12.6 MP photo). Open: aicli's
      default is still the sorted-first, not 4B; changing it is an edit in `./aicli.git`, which needs the user's go-ahead. The picture cap
      is lifted (2026-12-04, the user's decision; Status in brief).
-   - **Qwen-Image 1's default size and steps.** The server's defaults are the pipeline's: 1024 x 1024, 20 steps, cfg 4. On this GPU a
-     step at 1024 x 1024 takes about 51 s (two DiT passes; about 11 s a step at 512 x 512), so the default is about 17 minutes an image.
-     A smaller default (512 x 512, or fewer steps) is the user's call; the default stays as it is until then.
+   - **Qwen-Image 1's default size and steps: decided (the user's, 2026-12-04): 1024 x 1024, 20 steps, cfg 4, as they are.** The
+     diffusers references default to 1024 x 1024 and 50 steps; 1328 x 1328 (the model card's 1:1, unconfirmed in full) costs about
+     1.7 times the pixels and stays a request. A step at 1024 x 1024 takes about 51 s (two DiT passes), so the default is about 17
+     minutes an image. Open, not decided: why v1's DiT pass takes about 25 s at 1024 while 2.1's takes about 3 s, with similar
+     per-token compute (not profiled).
 2. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
 3. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
    Both carried from 2026-11-30.
