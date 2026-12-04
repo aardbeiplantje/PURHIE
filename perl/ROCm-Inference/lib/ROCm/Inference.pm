@@ -523,13 +523,14 @@ sub new {
 sub info { @{ $_[0]{info} } }
 sub n_out { $_[0]{info}[0] }
 
-# the image processor: ($rows, $grid_h, $grid_w) for an image file's bytes (the pixel bounds are the processor's
-# defaults: 65536 .. 16777216 pixels)
+# the image processor: ($rows, $grid_h, $grid_w) for an image file's bytes. The pixel bounds: at least 65536 pixels (a smaller
+# picture is enlarged); no maximum unless max_pixels is given, so a bigger picture keeps its size (the processor's 16 MP
+# default is not applied: 2026-12-04). 1e18 is the C side's "no maximum".
 sub pixels {
     my ($v, $bytes, %o) = @_;
     my ($n_out, $merge, $patch, $temporal, $mean, $sd) = @{ $v->{info} };
     return ROCm::Inference::_image_pixels($bytes, $patch, $merge, $temporal, $mean, $sd, $o{min_pixels} // 65536,
-                                          $o{max_pixels} // 16777216);
+                                          $o{max_pixels} // 1e18);
 }
 
 sub encode {
