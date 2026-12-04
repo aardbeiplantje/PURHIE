@@ -18,13 +18,10 @@ Refreshed 2026-12-04. Each item names its open part only.
      "pretty good", not the same. The default is unchanged; whether fast becomes the default is open.
    - **Vision (see Audio, vision and image below).** Which chat model answers picture chats (the 27B and 35B towers cost about 5x the
      4B's: 84 s against 443 s on a 12.6 MP photo). The picture cap is lifted (2026-12-04, the user's decision; Status in brief).
-2. **FLUX.2 klein (item 18).** The three klein models are found in `--models-dir` and loaded on their first request; run.sh passes no
-   FLUX.2 flags (`ba05dc4`, `e9429e0`). The serve check passed on 2026-12-04 (the user's `./serve.sh`: the models, and a picture chat).
-   Open: the BF16 9B on the server (not measured); all three wanted at once against the memory budget (not measured).
-3. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
-4. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
+2. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
+3. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
    Both carried from 2026-11-30.
-5. **Open, not scheduled:** `regress-full` (item 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30).
+4. **Open, not scheduled:** `regress-full` (item 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30).
 
 ## Status in brief
 
@@ -263,7 +260,17 @@ Refreshed 2026-12-04. Each item names its open part only.
       `make_room`) when another model needs the room; the scan runs at each listing and image request. The flags (`--flux2 DIR`,
       `--flux2-9b-nvfp4 FILE`, `--flux2-9b FILE`, `--flux2-9b-text DIR`, `--flux2-vae FILE`) give the same models at other paths.
       With `--models-max 1` the 9B's load unloads the 4B.
-    - Open, klein: the BF16 9B on the server (not measured); all three wanted at once against the memory budget (not measured). The stage bar for the
+    - Measured on the server 2026-12-04 (`--models-dir /models --zimage /comfyui`, the 9B BF16 included; the serve check passed too).
+      Under the default memory policy the three klein models stay loaded together (about 116 GB available, no unloads); the 9B
+      repeated, the 9B after the others, and the three at once give the same bytes as each alone. With `--models-max 1` the 4B's
+      load unloads the 9B, and the reloaded 9B (66.7 s; the first load took 72.3 s with a cold read) and the NVFP4 after an
+      unload give the same bytes as their first images. With `--models-margin 90` a load unloads an idle model the new one does not
+      fit beside: the 4B's load unloads the 9B, and the 9B reloads byte-identical. The same unload reaches a chat model: with
+      `--models-margin 90` the 9B's load unloads Qwen3-0.6B (its reload takes 0.4 s; its three replies are the same as without the
+      unload). With `--store` the reload reuses the stored KV blocks (512 of the 755 prompt tokens, 29.8 MB, mapped from
+      `/dev/shm`; the rest prefilled); without the store all 755 are prefilled again. The store works in 256-token blocks, so a
+      conversation under 256 tokens publishes and reuses nothing (the first chat test showed none for that reason). Not measured:
+      the default margin with a chat model loaded beside the three klein models. The stage bar for the
       BF16 file must be the measured floor, not 1e-2: the engine's image attention at the first double block is 6.3e-4 from float64 (the
       float32 oracle 4.6e-5). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's own). The float path for bit-level
       parity is tabled (see Tabled).
@@ -345,7 +352,7 @@ Refreshed 2026-12-04. Each item names its open part only.
 | **MiniMax-H3-Image** | Item 7 |
 | **Z-Image-Turbo, Qwen-Image, TRELLIS.2** | Items 17, 16, 15 |
 | **OCR** (`POST /v1/ocr`, Nanonets-OCR2-3B) | Decode 77 ms a token (item 20); the pixels within one 8-bit level of torch's; a cap of 8192 patches |
-| **FLUX.2 klein 4B and 9B** (`/v1/images/generations`, `flux2-klein-4b`, `flux2-klein-9b-nvfp4`, `flux2-klein-9b`) | Both served; open: the 9B BF16 and the three at once on the server (item 18, ▶ Next 2). The serve check (2026-12-04) and the aicli suite (another session, 2026-12-04) are done |
+| **FLUX.2 klein 4B and 9B** (`/v1/images/generations`, `flux2-klein-4b`, `flux2-klein-9b-nvfp4`, `flux2-klein-9b`) | All three served and measured on the server, the 9B BF16 included (item 18). The serve check (2026-12-04) and the aicli suite (another session, 2026-12-04) are done |
 
 Not on this host, or not checked: the 4B vision tower; the Whisper GPU path (only whisper-tiny is here); ffmpeg's encoders on any host
 other than the image.
