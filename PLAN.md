@@ -25,12 +25,15 @@ Refreshed 2026-12-04. Each item names its open part only.
    - **Qwen-Image 1's default size and steps: decided (the user's, 2026-12-04): 1024 x 1024, 20 steps, cfg 4, as they are.** The
      diffusers references default to 1024 x 1024 and 50 steps; 1328 x 1328 (the model card's 1:1, unconfirmed in full) costs about
      1.7 times the pixels and stays a request. A step at 1024 x 1024 takes about 51 s (two DiT passes), so the default is about 17
-     minutes an image. Open, not decided: why v1's DiT pass takes about 25 s at 1024 while 2.1's takes about 3 s, with similar
-     per-token compute (not profiled).
+     minutes an image. Not scheduled (the user, 2026-12-04: leave qwen-image-1 as it is): why v1's DiT pass takes about 25 s at 1024 while 2.1's takes about 3 s, with similar
+     per-token compute (not profiled; item 4).
 2. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
 3. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
    Both carried from 2026-11-30.
-4. **Open, not scheduled:** `regress-full` (item 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30).
+4. **Open, not scheduled:** `regress-full` (item 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30);
+   qwen-image-1's DiT pass (item 1 and item 16: the user's decision of 2026-12-04, leave it as it is). The chat stalls while an image
+   runs: 0.1 to 0.2 tok/s during a qwen-image-1 job on 2026-12-04, with `linear_f8`'s pieces (`d0ac1d5`) built. That breaks the rule
+   that the chat stays responsive (AGENTS.md), so it stays open until someone schedules it.
 
 ## Status in brief
 
@@ -47,8 +50,8 @@ Refreshed 2026-12-04. Each item names its open part only.
   The AI harness (`./aicli.git`, its own repository) has a tool for each generator: `generate_image` takes a `model` argument, and the
   FLUX.2 klein 4B and 9B names are listed in its description by hand (`3b86155`). `run.sh` passes the host's time zone to the container (`TZ`).
 - **Deployment:** the image is built from this repository (`docker-bake.hcl`) from GitHub `main`; the user's watcher restarts the
-  container from each new image; a build starts when `.build-trigger` is touched. Last completed build: 2026-12-04 09:13 (exit 0), from
-  the picture-cap and GELU-split commits; the served image's check passed the same day. Older builds: `build-watch.log`.
+  container from each new image; a build starts when `.build-trigger` is touched. Last completed build: 2026-12-04 17:37 (exit 0), from
+  the commits `af31e32` (the nginx hour) and `d0ac1d5` (the `linear_f8` pieces). Older builds: `build-watch.log`.
 - **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since); `make regress-full` has not been run.
   `tests/convert_verify.sh` passed 2026-12-03 (27 comparisons, exit 0). The 3D server test `t/72-trellis2.t`: 53 of 53 (2026-11-26). The
   OCR server test `t/76-ocr.t` (`ROCM_INFERENCE_TEST_OCR`): 20 of 20 (2026-11-29). The FLUX.2 server test `t/78-flux2.t`: 8 checks
@@ -106,7 +109,7 @@ Refreshed 2026-12-04. Each item names its open part only.
      `qi21_*`), the request held as qwen's (`mm_image_pull`: the status at once, the body when made, cancelled when the client leaves),
      and the text generations wait (`Web::Route::defer`) until it is done. To check on the GPU: the thread's PNG equals the synchronous one
      for the same seed, chat and the image's log lines flow meanwhile, and a client that leaves stops the image before its next step.
-     The first 504 (2026-12-02, 10:13Z) is still unexplained: `nginx.conf`'s `/rocm/` has `proxy_read_timeout 900s`; the `sum=` suffix is
+     The first 504 (2026-12-02, 10:13Z) is still unexplained: `nginx.conf`'s `/rocm/` had `proxy_read_timeout 900s` (3600 s since `af31e32`, 2026-12-04); the `sum=` suffix is
      aicli's (ai.pm).
    - Cost: a 1024 request is rendered on the 2048 x 2048 canvas (the released pipeline's `canvas_size`), so it costs about what a 2048
      request does; the canvas stays as the release has it. A new prompt loads the text encoder (about 18 s) and opens the DiT (about 20 s;
@@ -259,6 +262,10 @@ Refreshed 2026-12-04. Each item names its open part only.
       as the body, since its status goes out first. Open: the
       C API's job code repeats `qwenimage21_pipe.cpp`'s (a shared helper would remove the copy); the VAE's middle attention (head width
       384) takes the GEMM path, chunked by rows, at 1024 (its time per launch is not measured). Facts: "ComfyUI" below.
+    - Through aicli (2026-12-04): `generate_image` with `qwen-image-1` is a job of this service (`bacc780`). aicli read the job's 202
+      as an error until `e81a137`, so the attempts before it failed with "HTTP status 202" while the image was not polled. The first
+      picture took 539 s to reach step 10 of 20 at its first poll, so about 17 minutes or more in all. The user found it weak and slow
+      and left it as it is.
 
 17. **Z-Image-Turbo: what is open.** Served (`--zimage DIR`, `z-image-turbo` on `/v1/images/generations`; 9 steps by default; sizes in
     multiples of 16 from 64 to 1024; 1024 x 1024 by default). The 1024 run: 24.25 s of DiT and VAE for nine steps, about 41 s end to end
