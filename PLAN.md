@@ -24,8 +24,9 @@ Refreshed 2026-12-03. Each item names its open part only; finished work is in gi
 3. **FLUX.2 klein 4B and 9B (item 18):** the 4B's open part is the aicli tests in item 2. The 9B NVFP4's decode was wrong in the
    oracle and the engine (high-first codes, blocked scales: fixed and committed). The server finds the three klein models in
    `--models-dir` and loads each on its first request (measured: the 4B and the NVFP4 9B); run.sh passes no FLUX.2 flags. Open: the
-   BF16 9B on the server, all three wanted at once against the memory budget, and the image rebuild for the server change
-   (`ba05dc4`: the running image does not find the models yet, and run.sh no longer gives them flags).
+   BF16 9B on the server, all three wanted at once against the memory budget. The image rebuild for `e9429e0` is done
+   (`build-watch.log`: exit 0, 2026-12-03 21:53). Open: the serve check of the three klein models in `/v1/models` with no flags,
+   after the user's `./serve.sh`.
 4. **GLM-5.3 on the GPU pass (item 2):** the divergence fix is not verified (no GPU test here).
 5. **Deployment, waiting on the user:** the deployed service check (item 1); the GLM-5.3 CPU measurement in the deployment (item 3).
    Both carried from 2026-11-30; not touched since.
