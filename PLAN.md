@@ -31,6 +31,13 @@ Refreshed 2026-12-04. Each item names its open part only.
    qwen-image-1's DiT pass (item 1 and item 16: the user's decision of 2026-12-04, leave it as it is). The chat stalls while an image
    runs: 0.1 to 0.2 tok/s during a qwen-image-1 job on 2026-12-04, with `linear_f8`'s pieces (`d0ac1d5`) built. That breaks the rule
    that the chat stays responsive (AGENTS.md), so it stays open until someone schedules it.
+5. **Qwen4-35B-A3B: scheduled 2026-12-04 (the user's go-ahead; details under Open items 12).** The user downloads the weights to
+   `/data/hf/Qwen4-35B-A3B` (the other Hugging Face downloads are there). The BF16 files are about 114 GB, and `/data` had 86 GB free
+   on 2026-12-04, so room is needed first, or a quantized copy. Steps, each checked: the converter class for
+   `Qwen4MoeForConditionalGeneration` (against the tensor names and shapes of `config.json` and the safetensors headers); the
+   full-attention layers' sparse indexer; the DeltaNet and MoE layers on the `qwen4exp` path; the layer-2 n-gram table and the MTP head;
+   the vision encoder against `src/vision.cpp`; and a PyTorch reference from transformers, if the installed version has the model (not
+   checked).
 
 ## Status in brief
 
@@ -182,7 +189,7 @@ Refreshed 2026-12-04. Each item names its open part only.
     - The fork's qwen4exp is behind upstream's (`recurrent_layers` as indices, not bool flags): the user's to port.
 
 12. **Watch or table:** Qwen3.8-2.4T-A95B (tabled); the memory measurement of the deployment's GPU pins (tabled: GLM runs on the CPU).
-    - **Qwen4-35B-A3B (out, 2026-12; not scheduled).** The Hugging Face card (`Qwen/Qwen4-35B-A3B`) and its `config.json` were read on
+    - **Qwen4-35B-A3B (out, 2026-12; scheduled as Next item 5).** The Hugging Face card (`Qwen/Qwen4-35B-A3B`) and its `config.json` were read on
       2026-12-04. Apache-2.0; `Qwen4MoeForConditionalGeneration`; 40 layers, hidden 2048. The layers are hybrid: 30 Gated DeltaNet
       (32 V heads, 16 QK heads, head dim 128) and 10 full attention (16 Q heads, 2 KV heads, head dim 256, partial RoPE 0.25) with a
       sparse indexer (budget 2048 tokens). 256 experts, 8 routed and 1 shared (512 each); vocab 248320; context 1,048,576; MTP with one
