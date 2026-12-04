@@ -330,14 +330,28 @@ Refreshed 2026-12-04. Each item names its open part only.
       (`src/flux2_text.cpp`; Mistral-Small-3.1's 30 layers, each registered as it runs); `tests/flux2_mistral_verify` ALL PASS within the
       oracle's own noise. Tokenizer on the engine (2026-12-04): `tokenizer_load_hf_json` (`src/tokenizer_hf.cpp`) reads the
       folder's `tokenizer.json` (byte-level BPE with llama3's pre-tokenizer; the added tokens are split out of the text first;
-      `tokenizer_create_llama3` in `src/tokenizer.cpp`). The reference is that file, not `tekken.json` (its regex differs).
+      `tokenizer_create_llama3` in `src/tokenizer.cpp`). The reference is that file as transformers reads it by default
+      (`tekken.json` has another regex; see the regex note under the prompt bullet below).
       `tests/tokenizer_hf_verify`: 331 of 331 prompts (`tests/data/mistral_small31_tokenizer.tsv` from `tools/gen_tokenizer_hf_ref.py`;
       the tokenizers and transformers libraries agree on every one) encode to the same ids and decode back; load and all 331 take
       0.37 s. Refused with the reason: a normalizer, ignore_merges off, byte fallback, another regex, normalized added tokens (mutated
-      copies checked). The GGUF tokenizer still passes its Qwen3 reference (21 of 21). Open for dev: FLUX.2's own tokenizer folder
-      (gated, not read: the chat template and the right padding are the public
-      Mistral-Small-3.1 files', to confirm against that folder); the sampler with guidance; a server route; the registration kept across
-      steps; the sampler's steps and the LoRA's role (`Flux_2-Turbo-LoRA`).
+      copies checked). The GGUF tokenizer still passes its Qwen3 reference (21 of 21).
+    - Prompt (2026-12-04): `flux2::dev_prompt_ids` (`src/flux2_prompt.cpp`) builds diffusers' text (the system message, then the
+      prompt as the user turn with every "[IMG]" removed) as `<s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][INST]...[/INST]`, tokenizes it,
+      cuts it to 512 and pads on the right with `<pad>` (11). `tests/flux2_prompt_verify` checks the text and the real ids of 12
+      prompts (`tests/data/flux2_dev_prompt.tsv` from `tools/flux2_dev_prompt_ref.py`: diffusers' `format_input` and transformers'
+      `apply_chat_template` with padding, truncation and 512) and the stage check's 512 ids (`/data/flux2-dev-ref/text-b/ids.i32`):
+      all pass; a corrupted line fails.
+    - Not settled, FLUX.2's own tokenizer folder is gated (its file list is visible, its contents are not read): (a) the regex.
+      The file's pre-tokenizer regex is the one Mistral's Hub discussion #84 calls wrong; the correct one is `tekken.json`'s, which
+      transformers applies with `fix_mistral_regex=True` (the discussion's fix is open, not merged). BFL's pinned reference
+      (black-forest-labs/flux2 `text_encoder.py`) loads the public Mistral repo with `AutoProcessor(..., use_fast=False)` and no flag,
+      which is what this file gives (the slow and fast tokenizers agree on 17 prompts). On the 12 FLUX prompts the Tekken regex changes
+      no ids; on the 331-prompt stress corpus it changes 29 prompts (333 of 6564 tokens). (b) the chat template: the FLUX.2 folder's
+      `chat_template.jinja` is 2.67 kB and the public Mistral one is 14.8 kB; the rendering of a system and a user turn is not checked
+      against the FLUX.2 folder. Its `tokenizer.json`, `tokenizer_config.json` and `special_tokens_map.json` have the sizes of the local
+      copies (17.1 MB, 198 kB, 21.4 kB). Open for dev: the sampler with guidance; a server route; the registration kept across steps;
+      the sampler's steps and the LoRA's role (`Flux_2-Turbo-LoRA`).
 
 19. **CAD and PCB design (investigated 2026-11-26, not started).** A working object (a whistle: a windway, a chamber, an edge) is CAD, not
     a generated mesh. The field's answer: a model writes CAD code (CadQuery, build123d or OpenSCAD) that a kernel runs into an exact
