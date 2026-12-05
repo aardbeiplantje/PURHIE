@@ -63,14 +63,15 @@ Refreshed 2026-12-05. Each item names its open part only.
      first run of that prompt failed in prefill ("attention kernels: invalid argument"): the partial-result slots gave QSA 8 per row,
      and the sparse path needs `qsa_nch(top)` = 9 (`Scratch` in `qwen_model.cpp` now sizes them from it). The tiny verifiers still pass.
      Prompts longer than the context return 0 tokens with no error (`inference_generate_ex`).
-   - **The fork's oracle for the 35B (2026-12-05, local, git-ignored `llama.cpp/`): not yet dumped.** The converter fuses four
-     tensor pairs that the fork loads separately; the fork's qwen4exp now takes them as row views (`attn_qkv_gate` into `attn_qkv` and
-     `attn_gate`, `ssm_beta_alpha` into `ssm_beta` and `ssm_alpha`, `hc_*_down_inject` into `hc_*_down` and `hc_*_inject`; new enums
-     and layer fields in `llama-arch` and `llama-model.h`). The last blocker is the MTP block `blk.40`: its six `nextn.*` tensors
-     (`enorm`, `hnorm`, `eh_proj`, and `hc_head_norm`/`hc_head_up`/`hc_head_down`) are not created, so the loader's count check fails
-     (906 of 912). The fix is `TENSOR_SKIP` for them, which needs three enums for the `hc_head_*` names (the fork has only
-     `nextn.hc_head_base`) and the shapes, which come from the file. The alternative, the converter dropping or unfusing the MTP
-     tensors, is the user's call. Batched decode (several sequences at once) returns an error on QSA layers. The MTP draft head stays dense.
+   - **The 35B against the fork's oracle (2026-12-05; local, git-ignored `llama.cpp/`, patches listed in the oracle memory).** The
+     fork's qwen4exp reads the converter's fused tensors as row views (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), skips
+     the MTP block's six `nextn.*` tensors (`TENSOR_SKIP`), reads `nextn_predict_layers`, and runs the 40 main layers only. The dump
+     of "The capital of France is" (5 tokens) gives top-1 11751 ` Paris`, the engine's first token. `qwen4exp_verify`: PASS. Residual
+     streams worst cosine 0.994174 (layer 24); each layer alone 194 of 195 updates at 0.999 or more, worst 0.993259 (layer 15);
+     logits cosine 0.996216, argmax 11751; token by token 0.99928. At 5 tokens every layer selects densely (V <= K), so the
+     **selection on the real model is still unchecked against the fork**: it needs a prompt of 2052 tokens or more, and a full dump
+     at that length is about 240 GB (5 tokens are 569 MB). The fix would be a dump option that keeps only the QSA layers' selection
+     tensors. The MTP draft head stays dense, and batched decode (several sequences at once) returns an error on QSA layers.
    - No PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`. The fork's qwen4exp graph is the
      oracle; its numbers for the 35B depend on the same reading of the config.
    - Not checked numerically: the MoE gating (the fork's qwen4exp uses softmax; the config does not say), the DeltaNet sigmoid gate
