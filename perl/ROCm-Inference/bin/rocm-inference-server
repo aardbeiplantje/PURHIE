@@ -2064,9 +2064,8 @@ route::post '/v1/images/generations' => sub {
     if ($MINIMAX && $model eq 'minimax-h3-image') { $backend = $MINIMAX; $model = 'minimax-h3-image' }
     elsif ($ZIMAGE && $model eq 'z-image-turbo') { $backend = $ZIMAGE }
     elsif (defined $model && (my ($f) = grep { $_->{id} eq $model } @flux)) {
-        # (loaded now when it is not: its first request; the other models make room for it)
-        $backend = eval { aux_get($f->{aux}) } or error(500, "image model $model: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r || 'no model'));
-        $flux_model = 1;
+        # (a job of its own, flux_request: its model is loaded by it when it is not, and the other models make room)
+        $backend = $flux_model = $f;
     }
     elsif ($AUX{sd} && $model eq $sd_name)     { $backend = eval { aux_get('sd') } or error(500, 'image model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) }
     else {
@@ -2111,6 +2110,7 @@ route::post '/v1/images/generations' => sub {
     my $guidance = $p->{guidance};
     error(400, 'guidance: a number from 0 to 20') if defined $guidance && !($guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20);
     error(400, 'guidance: FLUX.2 dev only') if defined $guidance && $flux_model && $model ne 'flux2-dev';
+    return flux_request($req, $flux_model, $prompt, $size, $seed, $steps, $guidance, $fmt) if $flux_model;
     $LOG->info('request', model => $model, event => 'image', msg => "started: $size, seed $seed" . (defined $steps ? ", $steps steps" : ''));
     if (defined $MINIMAX && $backend == $MINIMAX) {
         my $f = $p->{fast};  # JSON true or false (or 1 or 0); null or absent: the server's default
@@ -2118,9 +2118,8 @@ route::post '/v1/images/generations' => sub {
         my $fast = defined $f ? ($f ? 1 : 0) : $MM_FAST;
         return mm_image_pull($model, $backend, $prompt, $size, $seed, $fmt, $revised, $fast);
     }
-    my $png = eval { (defined $ZIMAGE && $backend == $ZIMAGE) || $flux_model
-                                         ? $backend->generate($prompt, size => $size, seed => $seed, steps => $steps,
-                                                              (($flux_model && defined $guidance) ? (guidance => $guidance) : ()))
+    my $png = eval { (defined $ZIMAGE && $backend == $ZIMAGE)
+                                         ? $backend->generate($prompt, size => $size, seed => $seed, steps => $steps)
                                          : $backend->generate($prompt, size => $size, seed => $seed) };
     if ($@) {
         my $why = $@ =~ s/ at \S+ line \d+\.?\n?\z//r;
@@ -2621,7 +2620,8 @@ sub img_entry {
     return { id => $j->{id}, object => 'image.job', model => $j->{model}, created => $j->{created}, status => $j->{status},
              options => $j->{options}, seconds => 0 + sprintf('%.1f', $secs),
              ($j->{status} eq 'queued' && defined $at ? (position => $at + 1) : ()),
-             ($j->{status} eq 'in_progress' ? (progress => { step => $j->{step}, steps => $j->{steps_total} }) : ()),
+             ($j->{status} eq 'in_progress' ? (progress => { step => $j->{step}, steps => $j->{steps_total},
+                 ($j->{flux} ? (stage => $j->{stage}, percent => 0 + sprintf('%.1f', $j->{percent})) : ()) }) : ()),
              ($j->{status} eq 'completed' ? (bytes => $j->{bytes}, content => "/v1/images/jobs/$j->{id}/content") : ()),
              ($j->{status} =~ /\A(?:failed|cancelled)\z/ ? (error => $j->{error}) : ()) };
 }
@@ -2636,6 +2636,7 @@ sub img_fail {  # the job ends with $why (its picture goes)
 # failed (its status says)
 sub img_start {
     my ($j) = @_;
+    return flux_start($j) if $j->{flux};
     my $kind = $j->{kind};
     my $Q = eval { aux_get($kind) };
     return img_fail($j, "$j->{model}: " . (($@ // 'not loaded') =~ s/ at \S+ line \d+\.?\n?\z//r)) unless $Q;
@@ -2658,11 +2659,17 @@ sub img_start {
         $edit ? 'edit' : 'generation', $o->{size}, $o->{steps}));
     return 1;
 }
-# The job's answer, taken from the model when it is over: its file (or its bytes), or its failure (cancelled when it was)
+# The job's answer, taken from the model when it is over (a qwen-image job): see img_store
 sub img_finish {
     my ($j, $Q) = @_;
     my $png = eval { $Q->take };
-    my $why = (($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r);
+    img_store($j, $png, (($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r));
+    return;
+}
+# The job's answer: its PNG as its response_format asks (a file of the files directory, else the bytes in memory; a synchronous
+# request's job keeps them in memory), or its failure (cancelled when it was): $png undef and $why its message
+sub img_store {
+    my ($j, $png, $why) = @_;
     @$j{qw(ended)} = (Time::HiRes::time());
     delete $j->{image};
     if (!defined $png) {
@@ -2670,8 +2677,8 @@ sub img_finish {
             @$j{qw(status error)} = ('cancelled', 'cancelled');
             $LOG->info('request', event => 'image', msg => "$j->{id}: cancelled");
         } else {
-            @$j{qw(status error)} = ('failed', $why);
-            $LOG->error(event => 'image', msg => "$j->{id}: $why");
+            @$j{qw(status error)} = ('failed', $why // 'failed');
+            $LOG->error(event => 'image', msg => "$j->{id}: $j->{error}");
         }
         return;
     }
@@ -2679,7 +2686,7 @@ sub img_finish {
     my $as_png = $j->{options}{response_format} eq 'png';
     my $body = $as_png ? $png : $J->encode({ created => time, data => [{ b64_json => MIME::Base64::encode_base64($png, '') }] });
     @$j{qw(ctype bytes)} = ($as_png ? 'image/png' : 'application/json', length $body);
-    $j->{file} = file_put($j->{id} . ($as_png ? '.png' : '.json'), $body);
+    $j->{file} = $j->{sync} ? undef : file_put($j->{id} . ($as_png ? '.png' : '.json'), $body);
     $j->{body} = $body unless defined $j->{file};
     $j->{status} = 'completed';
     $LOG->info('request', event => 'image', msg => sprintf('%s: %s done, %.1f s, %d bytes%s', $j->{id}, $j->{model},
@@ -2691,7 +2698,11 @@ sub img_finish {
 # transcription)
 sub img_drive {
     qi21_reap();  # (a synchronous image whose client left: cancelled, and taken here when it has ended)
-    if (defined $QI21{job}) {  # (the running job's model: %QI21's aux)
+    my $run_j = defined $QI21{job} ? $IMG_JOB{ $QI21{job} } : undef;
+    if ($run_j && $run_j->{flux}) {  # a FLUX.2 run: one stage a round (flux_drive); once it has ended, the next job may start
+        return if flux_drive($run_j);
+    }
+    elsif (defined $QI21{job}) {  # (the running job's model: %QI21's aux)
         my $j = $IMG_JOB{ $QI21{job} };
         my $a = $AUX{ $QI21{aux} };
         my $Q = $a && $a->{m};
@@ -2726,6 +2737,129 @@ sub img_prune {
     }
 }
 
+# ---- FLUX.2 (klein and dev) as image jobs: a run by stages (ROCm::Inference::Flux2::Job): its text stage when it starts (5% of the
+# run), one sampler step a round (90%), its decode after the last step (5%). The job takes the device as the qwen-image jobs do (one
+# image at a time, img_drive starts and drives it). A synchronous request for a FLUX.2 model is a job of its own, not queued: it
+# needs the device free (429 else), and its answer is a pull that waits for the job, so the loop serves the others meanwhile.
+# flux_options($p, $f): the options of a request for the FLUX.2 model $f (size 1024 x 1024; steps 4 for klein, 50 for dev; seed;
+# guidance for dev only; response_format), checked as the answers check them.
+sub flux_options {
+    my ($p, $f) = @_;
+    my $dev = $f->{id} eq 'flux2-dev';
+    my $size = $p->{size} // '1024x1024';
+    error(400, "size: WIDTHxHEIGHT, not '$size'") unless $size =~ /\A\d+x\d+\z/;
+    my $steps = $p->{steps} // ($dev ? 50 : 4);
+    error(400, 'steps: a whole number from 1 to 50') unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
+    my $seed = $p->{seed} // 0;
+    error(400, 'seed: a whole number') unless $seed =~ /\A\d+\z/;
+    my $guidance = $p->{guidance};
+    error(400, 'guidance: a number from 0 to 20') if defined $guidance && !($guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20);
+    error(400, 'guidance: FLUX.2 dev only') if defined $guidance && !$dev;
+    my $fmt = $p->{response_format} // 'b64_json';
+    error(400, "response_format: b64_json or png, not '$fmt'") unless $fmt =~ /\A(?:b64_json|png)\z/;
+    return { size => $size, steps => 0 + $steps, seed => 0 + $seed, response_format => $fmt,
+             (defined $guidance ? (guidance => 0 + $guidance) : ()) };
+}
+# flux_start($j): the job's model (loaded now when it is not) and its run, the text stage here; 1 when it runs, 0 when it failed (its
+# status says). The device is busy from here until flux_end.
+sub flux_start {
+    my ($j) = @_;
+    my $F = eval { aux_get($j->{kind}) } or return img_fail($j, "$j->{model}: " . (($@ // 'not loaded') =~ s/ at \S+ line \d+\.?\n?\z//r));
+    my $o = $j->{options};
+    my %g = map { $_ => $o->{$_} } grep { defined $o->{$_} } qw(size seed steps guidance);  # (the model's defaults for the rest)
+    my $run = eval { $F->job($j->{prompt}, %g) } or return img_fail($j, "$j->{model}: " . (($@ // 'no run') =~ s/ at \S+ line \d+\.?\n?\z//r));
+    @$j{qw(status t0 run step steps_total stage percent)} = ('in_progress', Time::HiRes::time(), $run, 0, $run->steps, 'sampling', $run->percent);
+    delete $j->{image};
+    %QI21 = (running => 1, t0 => $j->{t0}, job => $j->{id}, model => $j->{model}, aux => $j->{kind});
+    $AUX{ $j->{kind} }{busy} = 1;
+    $AUX{ $j->{kind} }{used} = ++$stamp;
+    $LOG->info('request', event => 'image', msg => sprintf('%s: %s started, %s, %d steps', $j->{id}, $j->{model}, $o->{size} // '1024x1024',
+        $run->steps));
+    return 1;
+}
+# flux_drive($j): one round of the running job: a cancelled one ends; else its next sampler step; once every step has run, its decode
+# (the answer). Returns 1 while it runs, 0 when it has ended.
+sub flux_drive {
+    my ($j) = @_;
+    return flux_end($j, undef, undef) if $j->{cancel};
+    my $run = $j->{run};
+    if ($run->done < $run->steps) {
+        eval { $run->step; 1 } or return flux_end($j, undef, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
+        @$j{qw(step percent stage)} = ($run->done, $run->percent, $run->done < $run->steps ? 'sampling' : 'decode');
+        return 1;
+    }
+    my $png = eval { $run->png };
+    return flux_end($j, $png, defined $png ? undef : ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
+}
+# flux_end($j, $png, $why): the job's end: the device is free again, its answer stored (img_store). Returns 0.
+sub flux_end {
+    my ($j, $png, $why) = @_;
+    delete $j->{run};  # (the run's device job is freed with it)
+    my $a = $AUX{ $j->{kind} };
+    if ($a) {
+        $a->{busy} = 0;
+        $a->{used} = ++$stamp;
+    }
+    %QI21 = () if defined $QI21{job} && $QI21{job} eq $j->{id};
+    img_store($j, $png, $why);
+    delete $IMG_JOB{ $j->{id} } if $j->{sync} && $j->{gone};  # (a synchronous request that left: nobody takes its answer)
+    return 0;
+}
+# a FLUX.2 image for a synchronous request (see above): its answer is the job's, as the queued job's would be
+sub flux_request {
+    my ($req, $f, $prompt, $size, $seed, $steps, $guidance, $fmt) = @_;
+    qi21_reap();
+    error(429, qi_being_made($QI21{model}), 'rate_limit_error') if $QI21{running};
+    ocr_reap();
+    error(503, 'the device is busy with a transcription: try again when it is done', 'server_error') if $OCR{running};
+    my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
+    my %options = (size => $size, seed => 0 + $seed, response_format => $fmt, (defined $steps ? (steps => 0 + $steps) : ()),
+                   (defined $guidance ? (guidance => 0 + $guidance) : ()));
+    my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $f->{id}, kind => $f->{aux},
+                              flux => 1, sync => 1, prompt => $prompt, options => \%options };
+    if (!flux_start($j)) {
+        my $why = $j->{error};
+        delete $IMG_JOB{$id};
+        error(500, $why, 'server_error');
+    }
+    my ($done, $answer) = (0, undef);
+    return pull(200, ['Content-Type' => $fmt eq 'png' ? 'image/png' : 'application/json'], sub {
+        return body_send($answer) if $answer;
+        return undef if $done;
+        return '' if $j->{status} eq 'in_progress';
+        $done = 1;
+        delete $IMG_JOB{$id};
+        $answer = { body => $j->{status} eq 'completed' ? $j->{body} : $J->encode({ error => { message => $j->{error}, type => 'server_error' } }),
+                    off => 0 };
+        return body_send($answer);
+    }, chunked => 1, on_close => sub {  # the client left: the image is cancelled (its job ends at its next round)
+        return unless $j->{status} eq 'in_progress';
+        $j->{cancel} = 1;
+        $j->{gone} = 1;
+        $LOG->info('request', event => 'image', msg => "$id: the client left: cancelled");
+    });
+}
+# POST /v1/images/jobs for a FLUX.2 model: queued as the qwen-image jobs are, img_drive runs it when the device is free
+sub flux_job {
+    my ($req, $p, $f) = @_;
+    my $prompt = $p->{prompt};
+    error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
+    error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
+    my $options = flux_options($p, $f);
+    img_drive();
+    my $open = grep { $IMG_JOB{$_}{status} =~ /\A(?:queued|in_progress)\z/ } @IMG_ORDER;
+    error(429, "$open image jobs are queued or running (at most $IMG_OPEN_MAX): try again when one is done", 'rate_limit_error')
+        if $open >= $IMG_OPEN_MAX;
+    my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
+    my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $f->{id}, kind => $f->{aux},
+                              flux => 1, prompt => $prompt, options => $options };
+    push @IMG_ORDER, $id;
+    $LOG->info('request', event => 'image', msg => "$id: $f->{id} queued ($options->{size}, $options->{steps} steps)");
+    img_drive();
+    img_prune();
+    return json(img_entry($j), 202);
+}
+
 # POST /v1/images/jobs: the body of /v1/images/generations (or /v1/images/edits with an "image", qwen-image-2.1 only): 202 with the
 # job's state at once; its answer is GET /v1/images/jobs/ID/content when its state is completed. model: qwen-image-2.1 (by default,
 # when it is served, else qwen-image-1) or qwen-image-1.
@@ -2733,6 +2867,10 @@ route::post '/v1/images/jobs' => sub {
     my ($req) = @_;
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
+    scan_flux2();  # (a FLUX.2 model that appeared in --models-dir is served without a restart)
+    scan_flux2_dev();
+    my ($flux) = defined $p->{model} && !ref $p->{model} ? grep { $_->{aux} =~ /\Aflux2-/ && $_->{id} eq $p->{model} } values %AUX : ();
+    return flux_job($req, $p, $flux) if $flux;
     my $model = $p->{model} // ($AUX{qwenimage21} || !$AUX{qwenimage1} ? 'qwen-image-2.1' : 'qwen-image-1');
     my $kind = $model eq 'qwen-image-2.1' ? 'qwenimage21' : $model eq 'qwen-image-1' ? 'qwenimage1' : undef;
     error(400, "jobs: the model is qwen-image-2.1 or qwen-image-1, not '$model'") unless defined $kind;
@@ -2789,7 +2927,7 @@ route::delete '/v1/images/jobs/:id' => sub {
     $j->{cancel} = 1;
     my $a = $AUX{ $j->{kind} };
     my $Q = $a && $a->{m};
-    $Q->cancel if $Q && defined $QI21{job} && $QI21{job} eq $j->{id};
+    $Q->cancel if $Q && !$j->{flux} && defined $QI21{job} && $QI21{job} eq $j->{id};  # (a FLUX.2 run ends at its next round)
     $LOG->info('request', event => 'image', msg => "$j->{id}: cancel requested");
     return img_entry($j);
 };

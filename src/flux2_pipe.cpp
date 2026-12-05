@@ -40,37 +40,67 @@ void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<fl
     sigmas[(size_t)steps] = 0.0f;  /* the terminal sigma */
 }
 
-bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,
-                  int w, int steps, float* latents_out, float* image_out, bool window, float guidance) {
-    if (!text || !noise || !image_out || T < 1 || h < 1 || w < 1 || steps < 1) return false;
+std::unique_ptr<DevGen> DevGen::begin(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T,
+                                      const float* noise, int h, int w, int steps, bool window, float guidance) {
+    if (!text || !noise || T < 1 || h < 1 || w < 1 || steps < 1) return nullptr;
     /* a transformer that is not windowed must be registered whole already: a kernel reading an unregistered mapping hangs the GPU */
     if (!window && !dit.device_registered()) {
         fprintf(stderr, "flux2 sampler: the transformer is not registered (window false)\n");
+        return nullptr;
+    }
+    std::unique_ptr<DevGen> g(new DevGen());
+    g->dit_ = &dit;
+    g->vae_ = &vae;
+    g->text_ = text;
+    g->T_ = T;
+    g->h_ = h;
+    g->w_ = w;
+    g->steps_ = steps;
+    g->window_ = window;
+    g->guidance_ = guidance;
+    const int N = h * w, C = 128;
+    klein_schedule(N, steps, g->sigmas_, g->timesteps_);
+    g->x_.assign(noise, noise + (size_t)C * N);
+    g->v_.assign((size_t)C * N, 0.0f);
+    return g;
+}
+
+bool DevGen::step() {
+    if (done_ >= steps_) return false;
+    Options opt;
+    opt.window = window_;
+    opt.guidance = guidance_;  /* the guidance embedding (dev's file only; klein has none, and ignores it) */
+    /* the transformer gets the pipeline's timestep / 1000, which is the sigma (it multiplies by 1000 itself) */
+    if (!dev_dit(*dit_, text_, T_, x_.data(), h_, w_, sigmas_[(size_t)done_], v_.data(), nullptr, opt)) {
+        fprintf(stderr, "flux2 sampler: step %d failed\n", done_);
         return false;
     }
-    const int N = h * w, C = 128;
-    std::vector<float> sigmas, timesteps;
-    klein_schedule(N, steps, sigmas, timesteps);
-    Options opt;
-    opt.window = window;
-    opt.guidance = guidance;  /* the guidance embedding (dev's file only; klein has none, and ignores it) */
-    std::vector<float> x(noise, noise + (size_t)C * N), v((size_t)C * N);
+    const float dt = sigmas_[(size_t)done_ + 1] - sigmas_[(size_t)done_];
+    for (size_t k = 0; k < x_.size(); ++k) x_[k] += dt * v_[k];
+    ++done_;
+    return true;
+}
+
+bool DevGen::decode(float* image_out) {
+    if (!image_out || done_ < steps_) return false;
+    return zimage::dev_vae2_decode(*vae_, x_.data(), h_, w_, image_out);
+}
+
+bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,
+                  int w, int steps, float* latents_out, float* image_out, bool window, float guidance) {
+    if (!text || !noise || !image_out || T < 1 || h < 1 || w < 1 || steps < 1) return false;
+    std::unique_ptr<DevGen> g = DevGen::begin(dit, vae, text, T, noise, h, w, steps, window, guidance);
+    if (!g) return false;
     const auto t0 = std::chrono::steady_clock::now();
     auto elapsed = [&t0]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     for (int i = 0; i < steps; ++i) {
-        /* the transformer gets the pipeline's timestep / 1000, which is the sigma (it multiplies by 1000 itself) */
-        if (!dev_dit(dit, text, T, x.data(), h, w, sigmas[(size_t)i], v.data(), nullptr, opt)) {
-            fprintf(stderr, "flux2 sampler: step %d failed\n", i);
-            return false;
-        }
-        const float dt = sigmas[(size_t)i + 1] - sigmas[(size_t)i];
-        for (size_t k = 0; k < x.size(); ++k) x[k] += dt * v[k];
+        if (!g->step()) return false;
         /* the progress: one line a step on stderr (the server's log), with the time since the sampler started */
         fprintf(stderr, "flux2: step %d/%d, %.1f s\n", i + 1, steps, elapsed());
     }
     const double sampled = elapsed();
-    if (latents_out) std::memcpy(latents_out, x.data(), sizeof(float) * x.size());
-    const bool ok = zimage::dev_vae2_decode(vae, x.data(), h, w, image_out);
+    if (latents_out) std::memcpy(latents_out, g->latents().data(), sizeof(float) * g->latents().size());
+    const bool ok = g->decode(image_out);
     fprintf(stderr, "flux2: %d steps sampled in %.1f s, decoded in %.1f s\n", steps, sampled, elapsed() - sampled);
     return ok;
 }

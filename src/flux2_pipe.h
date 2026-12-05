@@ -6,6 +6,7 @@
 
 #include "zimage_dit.h"
 
+#include <memory>
 #include <vector>
 
 namespace flux2 {
@@ -23,6 +24,35 @@ void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<fl
  * FLUX.2 dev's guidance scale (the pipeline's guidance tensor, one pass with the guidance embedding; klein ignores it). */
 bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,
                   int w, int steps, float* latents_out, float* image_out, bool window = false, float guidance = 0.0f);
+
+/* the same sampler by steps, for the server's progress: begin takes the text conditioning and the start noise, step runs the next Euler
+ * step (one transformer pass), decode runs the VAE on the latents once every step has run. dev_generate is begin, the steps, decode.
+ * The generator keeps references: dit, vae and the text [T][CTX] must outlive it (the caller keeps the text's buffer). */
+class DevGen {
+public:
+    /* the arguments as dev_generate's (the noise is copied: [128][h][w]); null when the transformer is refused (not windowed and not
+     * registered) or an argument is wrong */
+    static std::unique_ptr<DevGen> begin(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T,
+                                         const float* noise, int h, int w, int steps, bool window, float guidance);
+    int steps() const { return steps_; }
+    int done() const { return done_; }
+    /* runs the next step (the sigma of step done()); false on an error, and the generator is then not used further */
+    bool step();
+    /* the VAE's output [3][16h][16w] (host): needs every step run; false on an error */
+    bool decode(float* image_out);
+    /* the latents [128][h][w] (host), after the steps run so far */
+    const std::vector<float>& latents() const { return x_; }
+
+private:
+    DevGen() = default;
+    const zimage::SafeTensors* dit_ = nullptr;
+    const zimage::SafeTensors* vae_ = nullptr;
+    const float* text_ = nullptr;
+    int T_ = 0, h_ = 0, w_ = 0, steps_ = 0, done_ = 0;
+    bool window_ = false;
+    float guidance_ = 0.0f;
+    std::vector<float> sigmas_, timesteps_, x_, v_;
+};
 
 }  // namespace flux2
 

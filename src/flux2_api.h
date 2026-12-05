@@ -38,6 +38,18 @@ int f2_generate_steps(f2_pipe_t* pipe, const char* prompt, int height, int width
 /* the same with the initial noise given: [128][height / 16][width / 16] floats (channel-major). Returns 0, or -1. */
 int f2_generate_noise_steps(f2_pipe_t* pipe, const char* prompt, int height, int width, int steps, const float* noise, unsigned char* rgb);
 
+/* the same run by stages, for the server's progress (see flux2_dev_api.h's f2dev_job_*): f2_job_begin runs the text stage and takes the
+ * noise (the given one, or, when noise is NULL, the one drawn from seed); f2_job_step runs the next sampler step; f2_job_finish decodes
+ * once every step has run and writes the 8-bit pixels. The job keeps the text and the latents: free it before the pipeline is closed.
+ * Returns NULL (or -1) on error, with f2_last_error. */
+typedef struct f2_job f2_job_t;
+f2_job_t* f2_job_begin(f2_pipe_t* pipe, const char* prompt, int height, int width, int steps, unsigned long long seed, const float* noise);
+int f2_job_steps(const f2_job_t* job);
+int f2_job_done(const f2_job_t* job);
+int f2_job_step(f2_job_t* job);
+int f2_job_finish(f2_job_t* job, unsigned char* rgb);
+void f2_job_free(f2_job_t* job);
+
 #ifdef __cplusplus
 }
 #endif

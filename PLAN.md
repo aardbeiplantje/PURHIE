@@ -46,6 +46,13 @@ Refreshed 2026-12-04. Each item names its open part only.
    (estimate). The linears run at 15 to 28 TFLOPS at 4608 tokens (the BF16 hipBLASLt path reaches 11 to 21 on the same shapes). Qwen-Image's
    FP8 linears still take the scalar kernel and its attention stays FP32 (item 1 and item 4): switching them changes their numbers and
    needs their own check.
+   **Image jobs (2026-12-05):** `flux2-klein-4b`, `flux2-klein-9b*` and `flux2-dev` run as image jobs by stage: the text stage (5% of a
+   run), one sampler step a round (90%), the decode (5%). The server answers between the rounds, with no callback
+   (`f2_job_*` in `flux2_api.h`, `f2dev_job_*` in `flux2_dev_api.h`, `ROCm::Inference::Flux2::Job`). A synchronous request for a FLUX.2
+   model is a job of its own (503 while the device is busy). Checked on the GPU at 256 px with klein 4B: the job's PNG and the
+   synchronous one are identical, the progress runs 5, 27.5, 50, 72.5, 95, 100, and a cancel ends the job at its next round. Not yet
+   done: z-image-turbo, minimax-h3-image and sd as jobs; the aicli progress bar (the job's `progress`: `stage`, `percent`, `step`,
+   `steps`); the klein 9B slowdown (442 s for 5 steps at 1024 px, not diagnosed).
 
 ## Status in brief
 

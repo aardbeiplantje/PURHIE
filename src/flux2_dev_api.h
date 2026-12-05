@@ -28,6 +28,21 @@ int f2dev_generate(f2dev_t* dev, const char* prompt, int height, int width, int 
 int f2dev_generate_noise(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance, const float* noise,
                          unsigned char* rgb);
 
+/* the same run by stages, for the server's progress (its job driver runs one stage per tick, so the server answers between them):
+ * f2dev_job_begin runs the text stage and takes the noise (the given one, [128][height / 16][width / 16] floats, or, when noise is NULL,
+ * the one drawn from seed as f2dev_generate draws it); f2dev_job_step runs the next sampler step (one transformer pass) and
+ * f2dev_job_finish decodes the latents once every step has run and writes the 8-bit pixels. The job keeps the text and the latents:
+ * free it before the pipeline is closed. The weights of a run: the text stage 5%, the steps 90%, the decode 5%. Returns NULL (or -1) on
+ * error, with f2dev_last_error. */
+typedef struct f2dev_job f2dev_job_t;
+f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance,
+                             unsigned long long seed, const float* noise);
+int f2dev_job_steps(const f2dev_job_t* job);
+int f2dev_job_done(const f2dev_job_t* job);
+int f2dev_job_step(f2dev_job_t* job);
+int f2dev_job_finish(f2dev_job_t* job, unsigned char* rgb);
+void f2dev_job_free(f2dev_job_t* job);
+
 #ifdef __cplusplus
 }
 #endif

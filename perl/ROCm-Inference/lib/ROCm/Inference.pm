@@ -1034,8 +1034,8 @@ sub klein9b {
     return bless { h => $h, dir => $o{transformer}, text => $o{text} }, $class;
 }
 
-# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N): PNG bytes (1024 x 1024 and four steps by default)
-sub generate {
+# $img->job($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N): a ROCm::Inference::Flux2::Job (the text stage has run; see Job)
+sub job {
     my ($img, $prompt, %o) = @_;
     my ($w, $h) = (1024, 1024);
     if (defined $o{size}) {
@@ -1045,7 +1045,16 @@ sub generate {
         unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % 16 == 0 && $h % 16 == 0;
     my $steps = $o{steps} // 4;
     die "steps: 1 to 50, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
-    return ROCm::Inference::_f2_generate_png($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps);
+    my $handle = ROCm::Inference::_f2_job_begin($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps);
+    return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 0, width => $w, height => $h);
+}
+
+# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N): PNG bytes (1024 x 1024 and four steps by default)
+sub generate {
+    my ($img, $prompt, %o) = @_;
+    my $job = $img->job($prompt, %o);
+    $job->step while $job->done < $job->steps;
+    return $job->png;
 }
 
 sub DESTROY {
@@ -1067,9 +1076,8 @@ sub new {
     return bless { h => $h, transformer => $o{transformer} }, $class;
 }
 
-# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X): PNG bytes (1024 x 1024, 50 steps and guidance
-# 4 by default; the sizes are multiples of 16 from 64 to 1024 here, the engine takes up to 2048)
-sub generate {
+# $img->job($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X): a ROCm::Inference::Flux2::Job (the text stage has run)
+sub job {
     my ($img, $prompt, %o) = @_;
     my ($w, $h) = (1024, 1024);
     if (defined $o{size}) {
@@ -1081,13 +1089,77 @@ sub generate {
     die "steps: 1 to 50, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
     my $guidance = $o{guidance} // 4;
     die "guidance: a number from 0 to 20, not '$guidance'\n" unless $guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20;
-    return ROCm::Inference::_f2dev_generate_png($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps, $guidance + 0);
+    my $handle = ROCm::Inference::_f2dev_job_begin($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps, $guidance + 0);
+    return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 1, width => $w, height => $h);
+}
+
+# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X): PNG bytes (1024 x 1024, 50 steps and guidance
+# 4 by default; the sizes are multiples of 16 from 64 to 1024 here, the engine takes up to 2048)
+sub generate {
+    my ($img, $prompt, %o) = @_;
+    my $job = $img->job($prompt, %o);
+    $job->step while $job->done < $job->steps;
+    return $job->png;
 }
 
 sub DESTROY {
     my ($img) = @_;
     ROCm::Inference::_f2dev_close($img->{h}) if $img->{h};
     $img->{h} = 0;
+}
+
+# a FLUX.2 run by stages (the job of either pipeline), for a caller that reports progress between the steps (the server's job driver):
+# job() runs the text stage (5% of a run), each step() is one sampler step (the steps share 90%), png() decodes once every step has run
+# (5%). The job holds its pipeline, so the pipeline stays open while the job lives.
+package ROCm::Inference::Flux2::Job;
+
+sub new {
+    my ($class, %o) = @_;
+    return bless { finished => 0, %o }, $class;
+}
+
+sub steps {
+    my ($job) = @_;
+    return $job->{dev} ? ROCm::Inference::_f2dev_job_steps($job->{handle}) : ROCm::Inference::_f2_job_steps($job->{handle});
+}
+
+sub done {
+    my ($job) = @_;
+    return $job->{dev} ? ROCm::Inference::_f2dev_job_done($job->{handle}) : ROCm::Inference::_f2_job_done($job->{handle});
+}
+
+# runs the next sampler step; returns the steps run so far
+sub step {
+    my ($job) = @_;
+    die "flux2 job: every step has run\n" if $job->done >= $job->steps;
+    if ($job->{dev}) { ROCm::Inference::_f2dev_job_step($job->{handle}) } else { ROCm::Inference::_f2_job_step($job->{handle}) }
+    return $job->done;
+}
+
+# the image as PNG bytes, once every step has run
+sub png {
+    my ($job) = @_;
+    die "flux2 job: the steps have not all run\n" if $job->done < $job->steps;
+    die "flux2 job: the image is taken already\n" if $job->{finished};
+    my $png = $job->{dev}
+        ? ROCm::Inference::_f2dev_job_finish_png($job->{handle}, $job->{width}, $job->{height})
+        : ROCm::Inference::_f2_job_finish_png($job->{handle}, $job->{width}, $job->{height});
+    $job->{finished} = 1;
+    return $png;
+}
+
+# the run's percent for a progress display: the text stage is done when the job exists (5), the steps take 5 to 95, the decode 95 to 100
+sub percent {
+    my ($job) = @_;
+    return 100 if $job->{finished};
+    return 5 + 90 * $job->done / $job->steps;
+}
+
+sub DESTROY {
+    my ($job) = @_;
+    return unless $job->{handle};
+    if ($job->{dev}) { ROCm::Inference::_f2dev_job_free($job->{handle}) } else { ROCm::Inference::_f2_job_free($job->{handle}) }
+    $job->{handle} = 0;
 }
 
 package ROCm::Inference::QwenImage21;

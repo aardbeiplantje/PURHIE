@@ -25,6 +25,17 @@ bool size_ok(int height, int width) {
     return height >= 64 && width >= 64 && height <= 2048 && width <= 2048 && height % 16 == 0 && width % 16 == 0;
 }
 
+/* [-1, 1] floats (channel-major) to 8-bit HWC, rounded and clamped */
+void to_rgb(const float* pix, int height, int width, unsigned char* rgb) {
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            for (int c = 0; c < 3; ++c) {
+                const float v = (pix[((size_t)c * height + y) * width + x] + 1.0f) * 127.5f;
+                const long q = std::lrint(v);
+                rgb[((size_t)y * width + x) * 3 + c] = (unsigned char)(q < 0 ? 0 : q > 255 ? 255 : q);
+            }
+}
+
 }  // namespace
 
 struct f2dev {
@@ -37,6 +48,17 @@ struct f2dev {
     }
     f2dev(const f2dev&) = delete;
     f2dev& operator=(const f2dev&) = delete;
+};
+
+/* a run by stages (f2dev_job_begin and on): the text rows and the sampler's state; the sampler reads the text while it runs */
+struct f2dev_job {
+    f2dev* dev = nullptr;
+    int height = 0, width = 0, steps = 0;
+    std::vector<float> text;
+    std::unique_ptr<flux2::DevGen> gen;
+    std::chrono::steady_clock::time_point t_sample;  /* the sampler's start */
+    double sampled = 0.0;  /* the seconds of the sampler, once its last step has run */
+    bool finished = false;
 };
 
 extern "C" {
@@ -128,14 +150,7 @@ int run(f2dev_t* dev, const char* prompt, int height, int width, int steps, floa
         std::vector<float> pix((size_t)3 * height * width);
         if (!flux2::dev_generate(dev->dit, dev->vae, text.data(), T, noise, gh, gw, steps, nullptr, pix.data(), false, guidance))
             throw std::runtime_error("the sampler or the decoder failed");
-        /* [-1, 1] floats (channel-major) to 8-bit HWC, rounded and clamped */
-        for (int y = 0; y < height; ++y)
-            for (int x = 0; x < width; ++x)
-                for (int c = 0; c < 3; ++c) {
-                    const float v = (pix[((size_t)c * height + y) * width + x] + 1.0f) * 127.5f;
-                    const long q = std::lrint(v);
-                    rgb[((size_t)y * width + x) * 3 + c] = (unsigned char)(q < 0 ? 0 : q > 255 ? 255 : q);
-                }
+        to_rgb(pix.data(), height, width, rgb);
     } catch (const std::exception& e) {
         g_error = std::string("flux2 dev: ") + e.what();
         return -1;
@@ -167,5 +182,90 @@ int f2dev_generate_noise(f2dev_t* dev, const char* prompt, int height, int width
     }
     return run(dev, prompt, height, width, steps, guidance, noise, rgb);
 }
+
+f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance,
+                             unsigned long long seed, const float* noise) {
+    try {
+        if (!dev || !prompt) throw std::runtime_error("a pipeline and a prompt are needed");
+        if (!size_ok(height, width) || steps < 1)
+            throw std::runtime_error("the size must be multiples of 16 from 64 to 2048, and the steps at least 1");
+        if (!std::isfinite(guidance)) throw std::runtime_error("the guidance must be a finite number");
+        const int T = flux2::kDevMaxTokens;
+        std::unique_ptr<f2dev_job> job(new f2dev_job());
+        job->dev = dev;
+        job->height = height;
+        job->width = width;
+        job->steps = steps;
+        std::vector<int> ids(T);
+        const int n_real = flux2::dev_prompt_ids(dev->tok, prompt, T, ids.data());
+        if (n_real < 0) throw std::runtime_error("the prompt does not tokenize");
+        job->text.resize((size_t)T * dev->text_dim);
+        const auto t_text = std::chrono::steady_clock::now();
+        if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, job->text.data(), false))
+            throw std::runtime_error("the text encoder failed");
+        fprintf(stderr, "flux2: text stage, %d tokens, %.1f s\n", n_real,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count());
+        const int gh = height / 16, gw = width / 16;
+        std::vector<float> drawn;
+        if (!noise) {
+            drawn.resize((size_t)128 * gh * gw);
+            torch_randn(seed, drawn.data(), drawn.size());  /* torch.randn after manual_seed(seed): the CPU generator */
+            noise = drawn.data();
+        }
+        job->gen = flux2::DevGen::begin(dev->dit, dev->vae, job->text.data(), T, noise, gh, gw, steps, false, guidance);
+        if (!job->gen) throw std::runtime_error("the sampler refuses the transformer");
+        job->t_sample = std::chrono::steady_clock::now();
+        return job.release();
+    } catch (const std::exception& e) {
+        g_error = std::string("flux2 dev: ") + e.what();
+        return nullptr;
+    }
+}
+
+int f2dev_job_steps(const f2dev_job_t* job) { return job ? job->steps : 0; }
+
+int f2dev_job_done(const f2dev_job_t* job) { return job && job->gen ? job->gen->done() : 0; }
+
+int f2dev_job_step(f2dev_job_t* job) {
+    if (!job || !job->gen) {
+        g_error = "flux2 dev: a job is needed";
+        return -1;
+    }
+    if (job->gen->done() >= job->steps) {
+        g_error = "flux2 dev: every step has run";
+        return -1;
+    }
+    if (!job->gen->step()) {
+        g_error = "flux2 dev: the sampler failed";
+        return -1;
+    }
+    const int i = job->gen->done();
+    const double at = std::chrono::duration<double>(std::chrono::steady_clock::now() - job->t_sample).count();
+    /* the progress: one line a step on stderr (the server's log), with the time since the sampler started */
+    fprintf(stderr, "flux2: step %d/%d, %.1f s\n", i, job->steps, at);
+    if (i == job->steps) job->sampled = at;
+    return 0;
+}
+
+int f2dev_job_finish(f2dev_job_t* job, unsigned char* rgb) {
+    try {
+        if (!job || !job->gen || !rgb) throw std::runtime_error("a job and an output are needed");
+        if (job->finished) throw std::runtime_error("the job is finished");
+        if (job->gen->done() < job->steps) throw std::runtime_error("the steps have not all run");
+        const auto t_dec = std::chrono::steady_clock::now();
+        std::vector<float> pix((size_t)3 * job->height * job->width);
+        if (!job->gen->decode(pix.data())) throw std::runtime_error("the decoder failed");
+        fprintf(stderr, "flux2: %d steps sampled in %.1f s, decoded in %.1f s\n", job->steps, job->sampled,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec).count());
+        to_rgb(pix.data(), job->height, job->width, rgb);
+        job->finished = true;
+    } catch (const std::exception& e) {
+        g_error = std::string("flux2 dev: ") + e.what();
+        return -1;
+    }
+    return 0;
+}
+
+void f2dev_job_free(f2dev_job_t* job) { delete job; }
 
 }  // extern "C"

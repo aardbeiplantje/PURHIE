@@ -2417,6 +2417,145 @@ _f2dev_generate_png(h, prompt, seed, width, height, steps, guidance)
     RETVAL
 
 IV
+_f2dev_job_begin(h, prompt, seed, width, height, steps, guidance)
+    IV h
+    SV* prompt
+    UV seed
+    int width
+    int height
+    int steps
+    NV guidance
+  CODE:
+    /* a FLUX.2 dev run by stages (flux2_dev_api.h's f2dev_job_*): the text stage now, the steps and the decode after, one by one */
+    f2dev_job_t* j = f2dev_job_begin(INT2PTR(f2dev_t*, h), SvPV_nolen(prompt), height, width, steps, (float)guidance,
+                                     (unsigned long long)seed, NULL);
+    if (!j) croak("ROCm::Inference: f2dev_job_begin: %s", f2dev_last_error());
+    RETVAL = PTR2IV(j);
+  OUTPUT:
+    RETVAL
+
+int
+_f2dev_job_steps(j)
+    IV j
+  CODE:
+    RETVAL = f2dev_job_steps(INT2PTR(const f2dev_job_t*, j));
+  OUTPUT:
+    RETVAL
+
+int
+_f2dev_job_done(j)
+    IV j
+  CODE:
+    RETVAL = f2dev_job_done(INT2PTR(const f2dev_job_t*, j));
+  OUTPUT:
+    RETVAL
+
+void
+_f2dev_job_step(j)
+    IV j
+  CODE:
+    if (f2dev_job_step(INT2PTR(f2dev_job_t*, j)) != 0) croak("ROCm::Inference: f2dev_job_step: %s", f2dev_last_error());
+
+SV*
+_f2dev_job_finish_png(j, width, height)
+    IV j
+    int width
+    int height
+  CODE:
+    /* the decode of a finished run (every step run) as PNG bytes */
+    unsigned char* rgb = (unsigned char*)malloc((size_t)3 * width * height);
+    uint8_t* png = NULL;
+    size_t n = 0;
+    if (!rgb) croak("ROCm::Inference: out of memory");
+    if (f2dev_job_finish(INT2PTR(f2dev_job_t*, j), rgb) != 0) {
+        free(rgb);
+        croak("ROCm::Inference: f2dev_job_finish: %s", f2dev_last_error());
+    }
+    if (sd_encode_png(rgb, width, height, &png, &n) != 0) {
+        free(rgb);
+        croak("ROCm::Inference: sd_encode_png: %s", sd_last_error());
+    }
+    free(rgb);
+    RETVAL = newSVpvn((const char*)png, (STRLEN)n);
+    sd_free_png(png);
+  OUTPUT:
+    RETVAL
+
+void
+_f2dev_job_free(j)
+    IV j
+  CODE:
+    f2dev_job_free(INT2PTR(f2dev_job_t*, j));
+
+IV
+_f2_job_begin(h, prompt, seed, width, height, steps)
+    IV h
+    SV* prompt
+    UV seed
+    int width
+    int height
+    int steps
+  CODE:
+    /* a FLUX.2 klein run by stages (flux2_api.h's f2_job_*) */
+    f2_job_t* j = f2_job_begin(INT2PTR(f2_pipe_t*, h), SvPV_nolen(prompt), height, width, steps, (unsigned long long)seed, NULL);
+    if (!j) croak("ROCm::Inference: f2_job_begin: %s", f2_last_error());
+    RETVAL = PTR2IV(j);
+  OUTPUT:
+    RETVAL
+
+int
+_f2_job_steps(j)
+    IV j
+  CODE:
+    RETVAL = f2_job_steps(INT2PTR(const f2_job_t*, j));
+  OUTPUT:
+    RETVAL
+
+int
+_f2_job_done(j)
+    IV j
+  CODE:
+    RETVAL = f2_job_done(INT2PTR(const f2_job_t*, j));
+  OUTPUT:
+    RETVAL
+
+void
+_f2_job_step(j)
+    IV j
+  CODE:
+    if (f2_job_step(INT2PTR(f2_job_t*, j)) != 0) croak("ROCm::Inference: f2_job_step: %s", f2_last_error());
+
+SV*
+_f2_job_finish_png(j, width, height)
+    IV j
+    int width
+    int height
+  CODE:
+    unsigned char* rgb = (unsigned char*)malloc((size_t)3 * width * height);
+    uint8_t* png = NULL;
+    size_t n = 0;
+    if (!rgb) croak("ROCm::Inference: out of memory");
+    if (f2_job_finish(INT2PTR(f2_job_t*, j), rgb) != 0) {
+        free(rgb);
+        croak("ROCm::Inference: f2_job_finish: %s", f2_last_error());
+    }
+    if (sd_encode_png(rgb, width, height, &png, &n) != 0) {
+        free(rgb);
+        croak("ROCm::Inference: sd_encode_png: %s", sd_last_error());
+    }
+    free(rgb);
+    RETVAL = newSVpvn((const char*)png, (STRLEN)n);
+    sd_free_png(png);
+  OUTPUT:
+    RETVAL
+
+void
+_f2_job_free(j)
+    IV j
+  CODE:
+    f2_job_free(INT2PTR(f2_job_t*, j));
+
+IV
 _f2_text_open(te)
     const char* te
   CODE:
