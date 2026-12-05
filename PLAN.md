@@ -73,8 +73,13 @@ Refreshed 2026-12-05. Each item names its open part only.
      tensors only, so a dump is GB, not 240 GB): 224 tokens: residual worst 0.44 (layer 22), each layer alone 8646 of 8736 updates
      at 0.999 (worst 0.93, layer 13), logits 0.992; 953 tokens: residual 0.33, 98.8% of updates, worst 0.77; 2314 tokens: residual
      0.25, 98.9%, logits 0.965. The gap is already there below position 2051 (dense), so it is not the sparse selection; it grows
-     with the prompt and is not the matmul rounding (`QMATVEC_NO_WMMA=1` gives the same). Not yet located: attention or the
-     positions at longer contexts, or a fork-side difference. Until that is settled, the 35B's selection above 2051 cannot be read
+     with the prompt and is not the matmul rounding (`QMATVEC_NO_WMMA=1` gives the same). Located in part (2026-12-05, 224 tokens; dumps in
+     /data/qsa-test): the layer-3 query and key match the fork to about 1% per position, position 0 to 0.1%, so RoPE and the norms
+     agree; the outliers at positions 48, 87 and 128 come from the input. The first position to leave 0.999 is layer 2, position 48:
+     there the fork's 8th and 9th router experts (95, 248) are 0.0005 apart and the engine's router logits differ by up to 0.013,
+     so the top 8 differ. The engine's layer-2 MoE input is off by about 0.5% even at position 0; `QMATVEC_NO_WMMA=1` does not
+     change it, so the matmuls' int8 activations are not the source, and the same floor is in layer 0. Not yet located: which
+     operation adds that floor. Until that is settled, the 35B's selection above 2051 cannot be read
      off the verifier. The MTP draft head stays dense, and batched decode (several sequences at once) returns an error on QSA layers.
      The engine still answers the 9,103-token needle prompt correctly (" 7419."), so the drift is small enough to keep the answer.
    - No PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`. The fork's qwen4exp graph is the

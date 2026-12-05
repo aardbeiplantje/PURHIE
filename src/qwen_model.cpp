@@ -1037,6 +1037,37 @@ struct QwenModel {
                              "attention kernels");
             }))
             return false;
+        // QWEN_DUMP_QSA_LAYER=<layer>: once, on the first prefill (pos0 0) of that layer, write the rotated query s.q
+        // [T][HQ][HD] and the rotated keys of the cache [T][HKV][HD] as raw floats to $QWEN_DUMP_DIR (default .) as
+        // qsa_q.f32 and qsa_k.f32 (debugging against the fork's Qcur-N and Kcur-N ROPE tensors)
+        static const char* qdump = getenv("QWEN_DUMP_QSA_LAYER");
+        static bool qdumped = false;
+        if (qdump && !qdumped && pos0 == 0 && atoi(qdump) == (int)(&L - eng->layers.data())) {
+            qdumped = true;
+            if (!sync()) return false;
+            inference_kv_cache_t* dkvc = kvc_cur ? kvc_cur : eng->kvc;
+            const int dk = HKV * eng->head_dim;
+            std::vector<float> kf((size_t)T * dk, 0.0f);
+            if (kv_cache_row_halves(dkvc) != kv_cache_d_kv(dkvc)) {
+                fprintf(stderr, "QWEN_DUMP_QSA_LAYER: the KV cache rows are not F16; keys not written\n");
+            } else {
+                for (int p = 0; p < T; ++p) {
+                    const __half* row = kv_cache_k_row_const(dkvc, L.kv_slot, p);
+                    if (!row) break;
+                    for (int i = 0; i < dk; ++i) kf[(size_t)p * dk + i] = __half2float(row[i]);
+                }
+            }
+            const char* dir = getenv("QWEN_DUMP_DIR") ? getenv("QWEN_DUMP_DIR") : ".";
+            if (FILE* f = fopen((std::string(dir) + "/qsa_q.f32").c_str(), "wb")) {
+                fwrite(s.q, sizeof(float), (size_t)T * DQ, f);
+                fclose(f);
+            }
+            if (FILE* f = fopen((std::string(dir) + "/qsa_k.f32").c_str(), "wb")) {
+                fwrite(kf.data(), sizeof(float), kf.size(), f);
+                fclose(f);
+            }
+            fprintf(stderr, "QWEN_DUMP_QSA_LAYER: %d rows written to %s\n", T, dir);
+        }
         return matvec(L.Wo, s.attn, s.proj, T, P_ATTN);
     }
 
@@ -1216,6 +1247,24 @@ struct QwenModel {
             !matvec_id_gate_up(L.We_gate, L.We_up, s.xn, s.moe_g, s.moe_u, FE, T, grouped, P_FFN) ||
             (L.shexp && !matvec_pair(L.W_gate, L.W_up, s.xn, s.ffg, s.ffu, T, P_FFN)))
             return false;
+        // QWEN_DUMP_MOE_LAYER=<layer>: once (the first call of that layer: the prefill), the router logits [T][NE] as raw
+        // floats to $QWEN_DUMP_DIR/moe_logits.f32 (debugging against the fork's ffn_moe_logits-N)
+        static const char* mdump = getenv("QWEN_DUMP_MOE_LAYER");
+        static bool moe_dumped = false;
+        if (mdump && !moe_dumped && atoi(mdump) == (int)(&L - eng->layers.data())) {
+            moe_dumped = true;
+            if (!sync()) return false;
+            const char* dir = getenv("QWEN_DUMP_DIR") ? getenv("QWEN_DUMP_DIR") : ".";
+            if (FILE* f = fopen((std::string(dir) + "/moe_logits.f32").c_str(), "wb")) {
+                fwrite(s.r_logits, sizeof(float), (size_t)T * NE, f);
+                fclose(f);
+            }
+            if (FILE* f = fopen((std::string(dir) + "/moe_xn.f32").c_str(), "wb")) {  // the router's input (float)
+                fwrite(s.xn, sizeof(float), (size_t)T * E, f);
+                fclose(f);
+            }
+            fprintf(stderr, "QWEN_DUMP_MOE_LAYER: %d rows of %d router logits written to %s\n", T, NE, dir);
+        }
 
         const qmatvec_q8* qx = q8_for(FE, T * NU, true);
         if (!check(gpu_swiglu(s.moe_g, s.moe_u, s.moe_act, T * NU * FE, qx, 0), "swiglu (experts)")) return false;
