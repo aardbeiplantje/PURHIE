@@ -28,13 +28,23 @@ Refreshed 2026-12-05. Each item names its open part only.
    qwen-image-1's DiT pass (items 1 and 16: the user's decision of 2026-12-04, leave it as it is). The chat stalls while an image
    runs: 0.1 to 0.2 tok/s during a qwen-image-1 job on 2026-12-04, with `linear_f8`'s pieces (`d0ac1d5`) built. That breaks the rule
    that the chat stays responsive (AGENTS.md), so it stays open until someone schedules it.
-5. **Qwen4-35B-A3B: scheduled 2026-12-04 (the user's go-ahead; details under item 12).** The user downloads the weights to
-   `/workspace1/Qwen4-35B-A3B` (in progress at 19:42 on 2026-12-04: shard 1 of 33, about 3.6 MB/s over 20 s, so roughly nine hours for
-   the BF16 set). The BF16 files are about 114 GB, and `/workspace1` had 195 GB free on 2026-12-04, which holds that set. Steps, each
-   checked: the converter class for `Qwen4MoeForConditionalGeneration` (against the tensor names and shapes of `config.json` and the
-   safetensors headers); the full-attention layers' sparse indexer; the DeltaNet and MoE layers on the `qwen4exp` path; the layer-2
-   n-gram table and the MTP head; the vision encoder against `src/vision.cpp`; and a PyTorch reference from transformers, if the
-   installed version has the model (not checked).
+5. **Qwen4-35B-A3B: bring-up (started 2026-12-05; the weights are complete in `/workspace1/Qwen4-35B-A3B`: 33 shards, 1466
+   tensors, 114 GB BF16).** Done in `rocm-convert`: `ROCm::Inference::Convert::Qwen4Moe`, a `Qwen4Exp` subclass that writes
+   `qwen4exp` GGUFs; the tokenizer, built from `tiktoken.model` (vocabulary and merges from its ranks, pre-tokenizer `qwen35`, whose
+   regex is the card's `pretokenize_regex`); and the trunk's compress ratio, 4 on the ten indexed full-attention layers (3, 7, ..., 39)
+   and the MTP block, from the card's budget of 512 blocks of 4 tokens (2048 tokens). `--dry-run` passes: 912 GGUF tensors (the count
+   matches the checkpoint's per-layer tensors), 112.8 GB as BF16, 41.7 GB as `q4_0_rocmfp4_fast`; the mmproj is 333 tensors, 1.8 GB F32.
+   The real files are going to `/data/qwen4-35b-a3b/` (the BF16 file would not fit on `/data`, 83 GB free).
+   - **Blocked: QSA.** The engine refuses any layer with a compress ratio (`src/inference.cpp:499-506`), so the trunk does not load until
+     the indexer's sparse attention is in the engine. The reference is the fork's `build_qsa_top_k` in `llama.cpp/src/models/qwen4exp.cpp`
+     (a block-pooled indexer key per 4 tokens, top-2048 tokens, a dense fallback below that).
+   - No PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`. The fork's qwen4exp graph is the
+     oracle; its numbers for the 35B depend on the same reading of the config.
+   - Not checked numerically: the MoE gating (the fork's qwen4exp uses softmax; the config does not say), the DeltaNet sigmoid gate
+     (the engine's qwen4exp sets it), the layer-2 PLE table (the dry run's sizes match the 128 shards), and the vision tower (the
+     `qwen3_5_vision` mmproj layout matches `src/vision.cpp`'s reader; the outputs are not compared).
+   - No chat template: the checkpoint has none (`encoding_qwen4.py` renders messages in Python), so the GGUF carries no
+     `tokenizer.chat_template`. The chat path needs one written from that encoder.
 6. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**
    - The image jobs of z-image-turbo, minimax-h3-image and sd: all three are still synchronous.
    - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not diagnosed.
@@ -201,10 +211,9 @@ Refreshed 2026-12-05. Each item names its open part only.
       with a sparse indexer (budget 2048 tokens). 256 experts, 8 routed and 1 shared (512 each); vocab 248320; context 1,048,576; MTP
       with one layer; hyper-connections (4 streams, rank 256); a vision encoder (`qwen4_moe_vision`, 27 layers, hidden 1152); a 10M-row
       n-gram embedding at layer 2. The card says 35B total, 3B active, plus 20B n-gram embedding and 2B MTP; the Hub shows 57B
-      parameters (about 114 GB in BF16). None of it is in the engine. The nearest is `qwen4exp` (hyper-connections, the n-gram hash table
-      as PLE, DeltaNet, MTP), but it has 512 experts top-10 and no indexer. `rocm-convert` has no class for this name (`Qwen4Exp` in
-      `Convert.pm` is for `qwen4exp`). The card names no GGUF in its repo. Not checked: the vision encoder against `src/vision.cpp`, the
-      indexer's rule, and the table's size in a quantized file.
+      parameters (about 114 GB in BF16). The converter class and the first checks are item 5. The engine runs the layout as `qwen4exp`
+      (hyper-connections, the n-gram table as PLE, DeltaNet, MTP), but its trunk attention is dense only: QSA is not in the engine. The
+      card names no GGUF in its repo.
 
 13. **The Perl suite on the 122B.** `t/10` and `t/15` fail with `hipHostRegister failed (-3)` on an in-process load of the 122B (the
     server's load of the same file works); `t/65-models-dir` hung once (killed); `t/70-stage` ran for hours (killed). Cause (2026-11-27,

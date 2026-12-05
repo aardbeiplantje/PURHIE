@@ -2197,6 +2197,75 @@ sub mtp_extra {
     return (@s, @hc);
 }
 
+# Qwen4-MoE (Qwen4MoeForConditionalGeneration, the 35B-A3B): the Qwen4Exp layout (hyper-connections, the PLE n-gram
+# tables on layer 2, the indexer on the full-attention layers, the MTP block) with 256 routed experts, top 8. Its GGUF is
+# a qwen4exp file with the same keys and tensor names; what differs is the trunk's compress ratio (params below).
+package ROCm::Inference::Convert::Qwen4Moe;
+use Carp qw(croak);
+use MIME::Base64 qw(decode_base64);
+our @ISA = ('ROCm::Inference::Convert::Qwen4Exp');
+__PACKAGE__->register(qw(Qwen4MoeForConditionalGeneration Qwen4MoeForCausalLM));
+
+# No tokenizer.json: the checkpoint's tiktoken.model (a base64 token and its rank per line) stands for one. Its vocabulary
+# is the ranks, each token in GPT-2's byte alphabet (vocab_gpt2 and special_vocab read it as tokenizer.json). tiktoken's
+# BPE merges the pair whose joined token has the lowest rank; the merges derived here are every split of a token into two
+# tokens of lower rank, in rank order, which is that same priority for a merge-list BPE.
+sub init {
+    my ($self) = @_;
+    $self->{tokenizer} //= $self->tiktoken_json
+        unless -e File::Spec->catfile($self->{dir}, 'tokenizer.json');
+    return $self->SUPER::init;
+}
+
+# Unlike Qwen3.8-Flash-Next's trunk (ratio 0 as released), this model's full-attention layers are Qwen Sparse Attention:
+# the card's 512 blocks of 4 tokens (2048 tokens). The ratio goes on every layer that has an indexer, the MTP block
+# included; the linear-attention layers have none.
+sub params {
+    my ($self) = @_;
+    $self->SUPER::params;
+    my $T = $self->st->{tensors};
+    my $r = $self->hp->{indexer_compress_ratio};
+    my @ratios = map { $T->{"model.language_model.layers.$_.self_attn.indexer.index_qk_proj.weight"} ? $r : 0 }
+        0 .. $self->{n_main} - 1;
+    push @ratios, map { $T->{"mtp.layers.$_.self_attn.indexer.index_qk_proj.weight"} ? $r : 0 } 0 .. $self->{n_mtp} - 1;
+    $self->arr('attention.compress_ratios', \@ratios, ROCm::Inference::Convert::I32);
+}
+
+sub tiktoken_json {
+    my ($self) = @_;
+    my $file = File::Spec->catfile($self->{dir}, 'tiktoken.model');
+    open my $fh, '<:raw', $file or croak "$file: $!";
+    my (%rank, @tok);
+    while (my $line = <$fh>) {
+        my ($b64, $r) = split ' ', $line;
+        next unless defined $r;
+        my $raw = decode_base64($b64);
+        $rank{$raw} = 0 + $r;
+        push @tok, [$raw, 0 + $r];
+    }
+    close $fh;
+    croak "$file: no tokens" unless @tok;
+    # GPT-2's byte alphabet: the printable bytes as themselves, the others from U+0100 up
+    my @bs = (0x21 .. 0x7e, 0xa1 .. 0xac, 0xae .. 0xff);
+    my %alpha = map { $_ => chr $_ } @bs;
+    my $extra = 0;
+    for my $b (0 .. 255) { $alpha{$b} //= chr(256 + $extra++) }
+    my $gpt2 = sub { join '', map { $alpha{ord $_} } split //, $_[0] };
+    my %vocab = map { ($gpt2->($_->[0]) => $_->[1]) } @tok;
+    my @merges;
+    for my $t (@tok) {
+        my ($raw, $r) = @$t;
+        next if length $raw < 2;
+        for my $i (1 .. length($raw) - 1) {
+            my ($l, $rt) = (substr($raw, 0, $i), substr($raw, $i));
+            next unless exists $rank{$l} && exists $rank{$rt};
+            push @merges, [$r, $rank{$l}, $rank{$rt}, $gpt2->($l), $gpt2->($rt)];
+        }
+    }
+    @merges = sort { $a->[0] <=> $b->[0] || $a->[1] <=> $b->[1] || $a->[2] <=> $b->[2] } @merges;
+    return {model => {type => 'BPE', vocab => \%vocab, merges => [map { [@$_[3, 4]] } @merges]}, added_tokens => []};
+}
+
 package ROCm::Inference::Convert::Qwen35Moe;
 our @ISA = ('ROCm::Inference::Convert::Qwen35');
 __PACKAGE__->register(qw(Qwen3_5MoeForConditionalGeneration Qwen3_5MoeForCausalLM));
