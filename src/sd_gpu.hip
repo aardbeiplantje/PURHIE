@@ -1433,17 +1433,19 @@ __device__ __forceinline__ uint32_t e4m3_bf16_bits(uint32_t b) {
 }
 
 // One k-tile's operands of qi_linear_f8_wmma into registers: the 32 weight bytes of output row gm at k0 + h (4-byte loads), and the 32
-// BF16 activations of token gn at k0 + h (16-byte loads); zeros past the edges.
+// BF16 activations of token gn at k0 + h (16-byte loads); zeros past the edges. The activations are a native vector (u32x4), not
+// HIP's uint4 struct: an array of uint4 went to scratch memory (80 bytes a lane, a load and a store of it every k tile).
+typedef uint32_t u32x4_t __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ void fetch_f8_tile(const uint8_t* __restrict__ W, const uint16_t* __restrict__ xb, int T, int in, int out,
-                                              int gm, int gn, int h, int k0, uint32_t (&wv)[8], uint4 (&xv)[4]) {
+                                              int gm, int gn, int h, int k0, uint32_t (&wv)[8], u32x4_t (&xv)[4]) {
     for (int i = 0; i < 8; ++i) wv[i] = 0u;
     if (gm < out) {
         const uint32_t* p = reinterpret_cast<const uint32_t*>(W + (long)gm * in + k0 + h);
         for (int i = 0; i < 8; ++i) wv[i] = p[i];
     }
-    for (int j = 0; j < 4; ++j) xv[j] = {0u, 0u, 0u, 0u};
+    for (int j = 0; j < 4; ++j) xv[j] = u32x4_t{0u, 0u, 0u, 0u};
     if (gn < T)
-        for (int j = 0; j < 4; ++j) xv[j] = *reinterpret_cast<const uint4*>(xb + (long)gn * in + k0 + h + 8 * j);
+        for (int j = 0; j < 4; ++j) xv[j] = *reinterpret_cast<const u32x4_t*>(xb + (long)gn * in + k0 + h + 8 * j);
 }
 
 // The FP8 linear on the matrix units: the same 128 x 128 tile as sd_gemm_wmma128 (eight waves, 32 x 64 each, 16 x 16 x 16 BF16 WMMA,
@@ -1467,7 +1469,7 @@ qi_linear_f8_wmma(const uint8_t* __restrict__ W, const uint16_t* __restrict__ xb
     // the operands of the next k-tile are fetched into registers while this one's WMMA tiles run (the loads are issued before the
     // tiles, so their latency overlaps the matrix work)
     uint32_t wv[8];
-    uint4 xv[4];
+    u32x4_t xv[4];
     fetch_f8_tile(W, xb, T, in, out, gm, gn, h, 0, wv, xv);
     for (int k0 = 0; k0 < in; k0 += 64) {
         {  // the registers to LDS: the weights decoded to BF16, the activations as they are
@@ -1478,7 +1480,7 @@ qi_linear_f8_wmma(const uint8_t* __restrict__ W, const uint16_t* __restrict__ xb
                 uint4 v;
                 __builtin_memcpy(&v, &q[8 * j], sizeof v);
                 *reinterpret_cast<uint4*>(&As[r][h + 8 * j]) = v;
-                *reinterpret_cast<uint4*>(&Bs[r][h + 8 * j]) = xv[j];
+                *reinterpret_cast<u32x4_t*>(&Bs[r][h + 8 * j]) = xv[j];
             }
         }
         __syncthreads();
