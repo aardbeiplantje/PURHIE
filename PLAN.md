@@ -34,7 +34,9 @@ Refreshed 2026-12-05. Each item names its open part only.
    regex is the card's `pretokenize_regex`); and the trunk's compress ratio, 4 on the ten indexed full-attention layers (3, 7, ..., 39)
    and the MTP block, from the card's budget of 512 blocks of 4 tokens (2048 tokens). `--dry-run` passes: 912 GGUF tensors (the count
    matches the checkpoint's per-layer tensors), 112.8 GB as BF16, 41.7 GB as `q4_0_rocmfp4_fast`; the mmproj is 333 tensors, 1.8 GB F32.
-   The real files are going to `/data/qwen4-35b-a3b/` (the BF16 file would not fit on `/data`, 83 GB free).
+   Converted (2026-12-05): `/data/qwen4-35b-a3b/qwen4-35b-a3b.gguf`, 41.7 GB (383 `q4_0_rocmfp4_fast`, 193 `q8_0` for the token and
+   PLE tables, 335 F32, 1 F16 `blk.1.ple_conv1d`), and `qwen4-35b-a3b-mmproj.gguf`, 1.8 GB (333 F32). The BF16 file would not have fit
+   on `/data` (83 GB free).
    - **Blocked: QSA.** The engine refuses any layer with a compress ratio (`src/inference.cpp:499-506`), so the trunk does not load until
      the indexer's sparse attention is in the engine. The reference is the fork's `build_qsa_top_k` in `llama.cpp/src/models/qwen4exp.cpp`
      (a block-pooled indexer key per 4 tokens, top-2048 tokens, a dense fallback below that). Not the GLM-5 DSA indexer
