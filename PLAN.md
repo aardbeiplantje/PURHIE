@@ -38,8 +38,8 @@ Refreshed 2026-12-05. Each item names its open part only.
    PLE tables, 335 F32, 1 F16 `blk.1.ple_conv1d`), and `qwen4-35b-a3b-mmproj.gguf`, 1.8 GB (333 F32). The BF16 file would not have fit
    on `/data` (83 GB free). **That main file predates the tokenizer fix:** 2589 vocabulary strings were not UTF-8 (the GPT-2 byte
    alphabet written raw). `tiktoken_json` in `Convert.pm` encodes them now. The re-conversion (912 tensors, 248,320 valid
-   tokens) is swapped in: `/data/qwen4-35b-a3b/qwen4-35b-a3b.gguf` (2026-12-05). The old file is kept as
-   `qwen4-35b-a3b.bad-tokens.gguf` (41.7 GB, to delete when no longer needed). Its Unicode output checks clean (accents, CJK, emoji).
+   tokens) is swapped in: `/data/qwen4-35b-a3b/qwen4-35b-a3b.gguf` (2026-12-05). The old file (bad tokens) is deleted. The new
+   file's Unicode output checks clean (accents, CJK, emoji).
    - **QSA: in the engine (2026-12-05), checked on a tiny model; the 35B run is next.** `src/qsa.hip` is the indexer: the raw keys
      per position and their pools per block of 4 (a mean, RMSNorm, RoPE at the block's first position), the index queries, the scores
      (the sum over heads of relu(q . pool)) and the selection; `src/qsa.cpp` launches them. The KV cache keeps each QSA layer's raw
