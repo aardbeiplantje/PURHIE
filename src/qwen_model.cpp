@@ -2497,6 +2497,14 @@ struct QwenModel {
                 fwrite(s.hgate, sizeof(float), (size_t)T * U.N, f);
                 fclose(f);
             }
+            if (FILE* f = fopen((std::string(dir) + "/hc_pre.f32").c_str(), "wb")) {  // the down projection, before SiLU
+                fwrite(s.hlo, sizeof(float), (size_t)T * eng->hc_rank, f);
+                fclose(f);
+            }
+            if (FILE* f = fopen((std::string(dir) + "/hc_lo.f32").c_str(), "wb")) {  // SiLU(pre / HC), the up projection's input
+                fwrite(s.hlo_pad, sizeof(float), (size_t)T * U.K, f);
+                fclose(f);
+            }
         }
         const qmatvec_q8* q = q8_for(E, T);
         if (!check(gpu_hc_mix(s.hxn, s.hgate, s.xn, E, HC, T, q, 0), "hc_mix")) return false;
