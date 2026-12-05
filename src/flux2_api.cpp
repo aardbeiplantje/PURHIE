@@ -6,6 +6,7 @@
 #include "torch_randn.h"
 #include "zimage_text.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -160,8 +161,11 @@ int run(f2_pipe_t* pipe, const char* prompt, int height, int width, int steps, c
         const std::vector<int> ids = prompt_ids(pipe, prompt);
         const int L = (int)ids.size();
         std::vector<float> text((size_t)L * pipe->text_dim);
+        const auto t_text = std::chrono::steady_clock::now();
         if (!zimage::dev_text_encode_stack(*pipe->text, ids.data(), L, kLayers, 3, text.data()))
             throw std::runtime_error("the text encoder failed");
+        fprintf(stderr, "flux2: text stage, %d tokens, %.1f s\n", L,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count());
         const int gh = height / 16, gw = width / 16;
         std::vector<float> pix((size_t)3 * height * width);
         if (!flux2::dev_generate(pipe->dit, pipe->vae, text.data(), L, noise, gh, gw, steps, nullptr, pix.data(), pipe->window))

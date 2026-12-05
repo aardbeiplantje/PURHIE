@@ -8,6 +8,7 @@
 #include "torch_randn.h"
 #include "zimage_dit.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -118,8 +119,11 @@ int run(f2dev_t* dev, const char* prompt, int height, int width, int steps, floa
         const int n_real = flux2::dev_prompt_ids(dev->tok, prompt, T, ids.data());
         if (n_real < 0) throw std::runtime_error("the prompt does not tokenize");
         std::vector<float> text((size_t)T * dev->text_dim);
+        const auto t_text = std::chrono::steady_clock::now();
         if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, text.data(), false))
             throw std::runtime_error("the text encoder failed");
+        fprintf(stderr, "flux2: text stage, %d tokens, %.1f s\n", n_real,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count());
         const int gh = height / 16, gw = width / 16;
         std::vector<float> pix((size_t)3 * height * width);
         if (!flux2::dev_generate(dev->dit, dev->vae, text.data(), T, noise, gh, gw, steps, nullptr, pix.data(), false, guidance))

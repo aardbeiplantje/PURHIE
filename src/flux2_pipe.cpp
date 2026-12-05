@@ -6,6 +6,7 @@
 #include "flux2_dit.h"
 #include "zimage_vae.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -54,6 +55,8 @@ bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae
     opt.window = window;
     opt.guidance = guidance;  /* the guidance embedding (dev's file only; klein has none, and ignores it) */
     std::vector<float> x(noise, noise + (size_t)C * N), v((size_t)C * N);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed = [&t0]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     for (int i = 0; i < steps; ++i) {
         /* the transformer gets the pipeline's timestep / 1000, which is the sigma (it multiplies by 1000 itself) */
         if (!dev_dit(dit, text, T, x.data(), h, w, sigmas[(size_t)i], v.data(), nullptr, opt)) {
@@ -62,9 +65,14 @@ bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae
         }
         const float dt = sigmas[(size_t)i + 1] - sigmas[(size_t)i];
         for (size_t k = 0; k < x.size(); ++k) x[k] += dt * v[k];
+        /* the progress: one line a step on stderr (the server's log), with the time since the sampler started */
+        fprintf(stderr, "flux2: step %d/%d, %.1f s\n", i + 1, steps, elapsed());
     }
+    const double sampled = elapsed();
     if (latents_out) std::memcpy(latents_out, x.data(), sizeof(float) * x.size());
-    return zimage::dev_vae2_decode(vae, x.data(), h, w, image_out);
+    const bool ok = zimage::dev_vae2_decode(vae, x.data(), h, w, image_out);
+    fprintf(stderr, "flux2: %d steps sampled in %.1f s, decoded in %.1f s\n", steps, sampled, elapsed() - sampled);
+    return ok;
 }
 
 }  // namespace flux2
