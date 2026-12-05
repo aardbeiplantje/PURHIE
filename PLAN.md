@@ -40,8 +40,8 @@ Refreshed 2026-12-04. Each item names its open part only.
    checked).
 6. **FLUX.2 dev (item 18): the FP8 linears and the attention are on the matrix units (2026-12-05), and the matrix FP8 kernel no longer
    spills (2026-12-05); the FP8 launch cap is 1.5e11 and the narrow linears take the 256-token tile (2026-12-05).** A 1024 px generation
-   is 27.8 s a step with the text stage and the decode (two steps in 55.7 s, measured; the DiT step alone is about 19.5 s, `dev_time`;
-   was 47.7 s for one step before the attention
+   is 26.7 s a step with the text stage and the decode (two steps in 53.4 s, measured; the DiT step alone is about 19.5 s, `dev_time`;
+   the VAE decode is 2.6 s, was 3.8 s, see item 18; was 47.7 s for one step before the attention
    and the kernel changes). At 256 px a step is about 4.4 s
    (estimate). The linears run at 15 to 28 TFLOPS at 4608 tokens (the BF16 hipBLASLt path reaches 11 to 21 on the same shapes). Qwen-Image's
    FP8 linears still take the scalar kernel and its attention stays FP32 (item 1 and item 4): switching them changes their numbers and
@@ -55,7 +55,7 @@ Refreshed 2026-12-04. Each item names its open part only.
   Qwen-Image 2.1 (RGBA, 1024 x 1024 at 40 steps in about 127 s; item 16); FLUX.2 klein 4B (1024 x 1024, four steps, about 37 s) and
   klein 9B (NVFP4 and BF16; item 18); MiniMax-H3-Image (item 7); AudioLDM 2; Qwen3-TTS (speech) and Whisper tiny (transcription); vision
   towers for chat models; TRELLIS.2 image to 3D (item 15) with BiRefNet for background removal. Qwen-Image 1 (`qwen-image-1`, RGB, item 16).
-  FLUX.2 dev is served as `flux2-dev` (item 18; about 4.4 s a step at 256 x 256 (estimate); 27.8 s a step at 1024 with the text stage and the decode (measured, two steps in 55.7 s; the DiT step alone about 19.5 s)).
+  FLUX.2 dev is served as `flux2-dev` (item 18; about 4.4 s a step at 256 x 256 (estimate); 26.7 s a step at 1024 with the text stage and the decode (measured, two steps in 53.4 s; the DiT step alone about 19.5 s)).
 - **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
   (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs; `--models-dir`, `--parallel`), and `bin/rocm-convert`.
@@ -429,6 +429,16 @@ Refreshed 2026-12-04. Each item names its open part only.
       22.6 and 21.7 s with the 128-token tile (one build, a switch since removed). The stage check is identical, `linear_f8_verify`
       passes, and the 1024 px PNG is byte-identical to the 128-token run. The 6 s loss of the tile at 5e10 is gone with the larger
       launches; why the small launches hurt it is not established.
+    - FLUX.2 VAE decode (2026-12-05): 2.6 s warm at 1024 (3.6 to 3.8 s before; the first decode of a process takes 4.4 s). Two changes:
+      the FP32 convolution runs as an implicit GEMM (`sd_conv_af128`: the B tile is read from the input under each tap, so no im2col
+      matrix is written or read back; `sd_conv_taps` builds the per-tap table), and `sd_gemm_af128` prefetches the next k tile into
+      registers (the same tiles and order of products). Both are in the FP32 path that the other VAEs and the vision tower use, so
+      `sd_vae_verify` (cosine 1.0000000), `audioldm2_vae_verify` (rel L2 5.8e-7) and `vision_verify` (Qwen3.5-0.8B, all rows) pass, as do
+      `flux2_vae_verify` (ALL PASS, rel 5.7e-6) and `flux2_dit_verify` (2+2, identical to before). The 1024 px, 2-step PNG is
+      byte-identical to the one before, and the decoded image's checksum is unchanged. Both kernels use 151 to 152 VGPRs, no scratch, 9 waves
+      an SIMD. Tried and rejected: the BF16 convolution route for the FLUX.2 VAE (`conv2d_f32`'s non-exact path, the BF16 patches) fails the
+      oracle: max difference 0.0221 on an image range of 0.936 (rel 2.4e-2) against a 1e-3 tolerance; the FP32 route is kept.
+      The VAE's remaining costs are about 0.6 s of silu, groupnorm and add, not yet tuned.
     - Server (2026-12-05): `flux2-dev` is an aux record, a unit of the memory policy (71.4 GB), loaded by its first request. Its files:
       the transformer (`--flux2-dev`, else `--zimage`'s `diffusion_models/flux2_dev_fp8mixed.safetensors`), the text encoder
       (`--flux2-dev-text`, else `text_encoders/mistral_3_small_flux2_bf16.safetensors`), the tokenizer (`--flux2-dev-tokenizer`, else

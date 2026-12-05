@@ -117,31 +117,48 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS)
 sd_gemm_af128(const float* __restrict__ A, long lda, const float* __restrict__ B, long sbk, long sbn, float* __restrict__ C,
               long cs_m, long cs_n, const uint16_t* __restrict__ bias, const float* __restrict__ biasf, float alpha, float beta,
               int M, int N, int K) {
-    __shared__ float As[16][132];
-    __shared__ float Bs[16][132];
+    __shared__ __attribute__((aligned(16))) float As[16][132];
+    __shared__ __attribute__((aligned(16))) float Bs[16][132];
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
     const int bm = blockIdx.y * 128, bn = blockIdx.x * 128;
     float acc[8][8] = {};
-    for (int k0 = 0; k0 < K; k0 += 16) {
-        for (int e = tid; e < 128 * 16; e += SD_THREADS) {  // A: m = e / 16 (rows of A are contiguous in k)
+    // the next k tile is loaded into registers while this one is multiplied (the loads' latency is hidden); the same tiles in the
+    // same order, so the products and the sums are unchanged
+    float ra[8], rb[8];  // this thread's pieces: A at e = tid + 256 j (m = e / 16, k = e % 16); B at e (k = e / 128, n = e % 128)
+    auto load_tile = [&](int k0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int e = tid + SD_THREADS * j;
             const int m = e >> 4, k = e & 15;
             const int gm = bm + m, gk = k0 + k;
-            As[k][m] = (gm < M && gk < K) ? A[(long)gm * lda + gk] : 0.0f;
+            ra[j] = (gm < M && gk < K) ? A[(long)gm * lda + gk] : 0.0f;
         }
-        for (int e = tid; e < 16 * 128; e += SD_THREADS) {  // B: k = e / 128, n = e % 128
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int e = tid + SD_THREADS * j;
             const int k = e >> 7, n = e & 127;
             const int gk = k0 + k, gn = bn + n;
-            Bs[k][n] = (gk < K && gn < N) ? B[(long)gk * sbk + (long)gn * sbn] : 0.0f;
+            rb[j] = (gk < K && gn < N) ? B[(long)gk * sbk + (long)gn * sbn] : 0.0f;
+        }
+    };
+    if (K > 0) load_tile(0);
+    for (int k0 = 0; k0 < K; k0 += 16) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int e = tid + SD_THREADS * j;
+            As[e & 15][e >> 4] = ra[j];
+            Bs[e >> 7][e & 127] = rb[j];
         }
         __syncthreads();
+        if (k0 + 16 < K) load_tile(k0 + 16);
 #pragma unroll
         for (int kk = 0; kk < 16; ++kk) {
-            float a[8], b[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                a[i] = As[kk][ty * 8 + i];
-                b[i] = Bs[kk][tx * 8 + i];
-            }
+            // two float4 reads per operand (the rows are 16-byte aligned): the same values and the same order of products
+            const float4* ap = reinterpret_cast<const float4*>(&As[kk][ty * 8]);
+            const float4* bp = reinterpret_cast<const float4*>(&Bs[kk][tx * 8]);
+            const float4 a0 = ap[0], a1 = ap[1], b0 = bp[0], b1 = bp[1];
+            const float a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float b[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
 #pragma unroll
             for (int i = 0; i < 8; ++i)
 #pragma unroll
@@ -161,6 +178,91 @@ sd_gemm_af128(const float* __restrict__ A, long lda, const float* __restrict__ B
                 const long off = (long)m * cs_m + (long)n * cs_n;
                 if (beta != 0.0f) v += beta * C[off];
                 C[off] = v;
+            }
+        }
+}
+
+// The per-tap table of the implicit convolution: row r of the im2col matrix is (input channel c, kernel row ky, kernel column kx)
+extern "C" __global__ void __launch_bounds__(SD_THREADS)
+sd_conv_taps(int4* __restrict__ tap, int K, int k) {
+    const int r = blockIdx.x * SD_THREADS + threadIdx.x;
+    if (r >= K) return;
+    const int kk = k * k;
+    const int c = r / kk, rem = r % kk;
+    tap[r] = make_int4(c, rem / k, rem % k, 0);
+}
+
+// The FP32 convolution without the im2col matrix: sd_gemm_af128's tiles and order, with the B tile read from the input under each
+// tap (the values sd_im2col would have written, so the products and the sums are the same). Output position n of the chunk
+// starting at n0 is (yy, xx) = ((n0 + n) / Wo, (n0 + n) % Wo); its tap r reads x[c][yy * st - p + ky][xx * st - p + kx] (zero
+// outside the input). C[m][n] = biasf[m] + sum_r A[m][r] B[r][n] (alpha 1).
+extern "C" __global__ void __launch_bounds__(SD_THREADS)
+sd_conv_af128(const float* __restrict__ A, const float* __restrict__ x, const int4* __restrict__ tap, int H, int W, int Wo, int st,
+              int p, int n0, int nc, float* __restrict__ C, long cs_m, long cs_n, const float* __restrict__ biasf, int M, int K) {
+    __shared__ __attribute__((aligned(16))) float As[16][132];
+    __shared__ __attribute__((aligned(16))) float Bs[16][132];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int bm = blockIdx.y * 128, bn = blockIdx.x * 128;
+    // this thread's B column is fixed: n = tid & 127 within the block's 128 positions
+    const int gn = bn + (tid & 127);
+    const bool nvalid = gn < nc;
+    const int np = n0 + (nvalid ? gn : 0);
+    const int iy0 = (np / Wo) * st - p, ix0 = (np % Wo) * st - p;
+    float acc[8][8] = {};
+    float ra[8], rb[8];
+    auto load_tile = [&](int k0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int e = tid + SD_THREADS * j;
+            const int m = e >> 4, k = e & 15;
+            const int gm = bm + m, gk = k0 + k;
+            ra[j] = (gm < M && gk < K) ? A[(long)gm * K + gk] : 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int gk = k0 + (tid >> 7) + 2 * j;  // e = tid + 256 j: k = e / 128 = (tid / 128) + 2 j, n = tid % 128
+            float v = 0.0f;
+            if (nvalid && gk < K) {
+                const int4 t = tap[gk];
+                const int iy = iy0 + t.y, ix = ix0 + t.z;
+                if (iy >= 0 && iy < H && ix >= 0 && ix < W) v = x[((long)t.x * H + iy) * W + ix];
+            }
+            rb[j] = v;
+        }
+    };
+    if (K > 0) load_tile(0);
+    for (int k0 = 0; k0 < K; k0 += 16) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int e = tid + SD_THREADS * j;
+            As[e & 15][e >> 4] = ra[j];
+            Bs[e >> 7][e & 127] = rb[j];
+        }
+        __syncthreads();
+        if (k0 + 16 < K) load_tile(k0 + 16);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float4* ap = reinterpret_cast<const float4*>(&As[kk][ty * 8]);
+            const float4* bp = reinterpret_cast<const float4*>(&Bs[kk][tx * 8]);
+            const float4 a0 = ap[0], a1 = ap[1], b0 = bp[0], b1 = bp[1];
+            const float a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float b[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] += a[i] * b[j];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int m = bm + ty * 8 + i, n = bn + tx * 8 + j;
+            if (m < M && n < nc) {
+                float v = acc[i][j];
+                if (biasf) v += biasf[m];
+                C[(long)m * cs_m + (long)n * cs_n] = v;
             }
         }
 }
