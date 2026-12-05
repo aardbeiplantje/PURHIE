@@ -2482,6 +2482,22 @@ struct QwenModel {
             mark(s.hlo_pad, U.K, T, ql);
             if (!matvec(U, s.hlo_pad, s.hgate, T, c)) return false;
         }
+        // QWEN_DUMP_HC=1: the first hyper-connection mix of a prefill (layer 0's attention): the normed streams s.hxn and
+        // the gate s.hgate, [T][HCD] floats each, to $QWEN_DUMP_DIR as hc_hxn.f32 and hc_gate.f32
+        static bool hcdumped = false;
+        if (getenv("QWEN_DUMP_HC") && !hcdumped && T > 1 && !bat) {
+            hcdumped = true;
+            if (!sync()) return false;
+            const char* dir = getenv("QWEN_DUMP_DIR") ? getenv("QWEN_DUMP_DIR") : ".";
+            if (FILE* f = fopen((std::string(dir) + "/hc_hxn.f32").c_str(), "wb")) {
+                fwrite(s.hxn, sizeof(float), (size_t)T * U.N, f);
+                fclose(f);
+            }
+            if (FILE* f = fopen((std::string(dir) + "/hc_gate.f32").c_str(), "wb")) {
+                fwrite(s.hgate, sizeof(float), (size_t)T * U.N, f);
+                fclose(f);
+            }
+        }
         const qmatvec_q8* q = q8_for(E, T);
         if (!check(gpu_hc_mix(s.hxn, s.hgate, s.xn, E, HC, T, q, 0), "hc_mix")) return false;
         mark(s.xn, E, T, q);
@@ -2612,6 +2628,18 @@ struct QwenModel {
             for (int c = 1; c < HC; ++c) memcpy(r + (size_t)c * E, r, sizeof(float) * E);
         }
         if (dbg_res_in) memcpy(s.res, dbg_res_in, sizeof(float) * (size_t)T * HCD);
+        // QWEN_DUMP_EMB=1: on the first forward from position 0, write the residual streams right after the embedding
+        // (the fork's hc_init: [T][HC][E] floats) to $QWEN_DUMP_DIR/emb.f32
+        static bool edumped = false;
+        if (getenv("QWEN_DUMP_EMB") && !edumped && pos0 == 0 && !bat) {
+            edumped = true;
+            if (!sync()) return -1;
+            const char* dir = getenv("QWEN_DUMP_DIR") ? getenv("QWEN_DUMP_DIR") : ".";
+            if (FILE* f = fopen((std::string(dir) + "/emb.f32").c_str(), "wb")) {
+                fwrite(s.res, sizeof(float), (size_t)T * HCD, f);
+                fclose(f);
+            }
+        }
         // The reset (a GPU memset) also clears ple_hist, which the CPU writes next: wait for it
         if (pos0 == 0 && !bat && (!check(rs.reset(), "recurrent state reset") || (eng->ple_table.data && !sync())))
             return -1;
