@@ -2000,11 +2000,20 @@ void attention_flash(const float* q, int Tq, const float* k, const float* v, int
         launch(f_transpose_pad_bf16, dim3((unsigned)(((C + 31) / 32) * ((Tkp + 31) / 32))), a3);  // one block per 32 x 32 tile
     }
     {
+        // the query rows go in launches of at most kFlashLaunchPairs (rows x keys x heads), so each stays short on the shared GPU;
+        // the rows are independent, so the split does not change a result
         const float scale = 1.0f / std::sqrt((float)(C / heads));
-        int tq = Tq, tk = Tk, tkp = Tkp, c = C;
-        void* a4[] = {(void*)&qb, (void*)&kb, (void*)&vt, (void*)&out, (void*)&tq, (void*)&tk, (void*)&tkp, (void*)&c, (void*)&scale};
-        check(hip_launch(f_flash, (unsigned)((Tq + 127) / 128), (unsigned)heads, 1, 256, 1, 1, 0, nullptr, a4, nullptr),
-              "flash attention");
+        const long long pairs_per_row = (long long)Tk * heads;
+        const int rows_per_launch = (int)std::min<long long>(Tq, std::max<long long>(128, kFlashLaunchPairs / pairs_per_row / 128 * 128));
+        for (int r0 = 0; r0 < Tq; r0 += rows_per_launch) {
+            const int rows = std::min(rows_per_launch, Tq - r0);
+            const uint16_t* qp = qb + (size_t)r0 * C;
+            float* op = out + (size_t)r0 * C;
+            int tq = rows, tk = Tk, tkp = Tkp, c = C;
+            void* a4[] = {(void*)&qp, (void*)&kb, (void*)&vt, (void*)&op, (void*)&tq, (void*)&tk, (void*)&tkp, (void*)&c, (void*)&scale};
+            check(hip_launch(f_flash, (unsigned)((rows + 127) / 128), (unsigned)heads, 1, 256, 1, 1, 0, nullptr, a4, nullptr),
+                  "flash attention");
+        }
     }
     check(hipStreamSynchronize(nullptr), "stream");
     release(qb, sizeof(uint16_t) * (size_t)Tq * C);

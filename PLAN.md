@@ -38,10 +38,12 @@ Refreshed 2026-12-04. Each item names its open part only.
    full-attention layers' sparse indexer; the DeltaNet and MoE layers on the `qwen4exp` path; the layer-2 n-gram table and the MTP head;
    the vision encoder against `src/vision.cpp`; and a PyTorch reference from transformers, if the installed version has the model (not
    checked).
-6. **FLUX.2 dev (item 18): the FP8 linears are on the matrix units (2026-12-05); the open speed is the attention.** A step is 4.6 s at
-   256 (was 27 s) and about 40 s at 1024 (estimate; was about 150 s), so the 50-step default is about 33 minutes. The next term is the
-   flash attention (`attn_flash_d128`, about 2.8 TFLOPS: about 11 s a step at 1024). Qwen-Image's FP8 linears still take the scalar kernel
-   (item 1 and item 4): switching them changes their numbers and needs their own check.
+6. **FLUX.2 dev (item 18): the FP8 linears and the attention are on the matrix units (2026-12-05); the open speed is the linears.** Before
+   the attention change a step was 4.6 s at 256 (was 27 s) and about 40 s at 1024 (estimate; was about 150 s). The attention now takes
+   the BF16 flash kernel: about 4.4 s at 256 and about 31 s at 1024 (estimates from the bench), so the 50-step default is about 26
+   minutes. The next term is the FP8 linears (about 242 TFLOP a step at 1024: 20 to 35 s at the matrix kernel's 7 to 12 TFLOPS). Qwen-Image's
+   FP8 linears still take the scalar kernel and its attention stays FP32 (item 1 and item 4): switching them changes their numbers and
+   needs their own check.
 
 ## Status in brief
 
@@ -51,7 +53,7 @@ Refreshed 2026-12-04. Each item names its open part only.
   Qwen-Image 2.1 (RGBA, 1024 x 1024 at 40 steps in about 127 s; item 16); FLUX.2 klein 4B (1024 x 1024, four steps, about 37 s) and
   klein 9B (NVFP4 and BF16; item 18); MiniMax-H3-Image (item 7); AudioLDM 2; Qwen3-TTS (speech) and Whisper tiny (transcription); vision
   towers for chat models; TRELLIS.2 image to 3D (item 15) with BiRefNet for background removal. Qwen-Image 1 (`qwen-image-1`, RGB, item 16).
-  FLUX.2 dev is served as `flux2-dev` (item 18; 4.6 s a step at 256 x 256, about 40 s at 1024; the attention is the next term).
+  FLUX.2 dev is served as `flux2-dev` (item 18; about 4.4 s a step at 256 x 256, about 31 s at 1024, estimates; the FP8 linears are the next term).
 - **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
   (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs; `--models-dir`, `--parallel`), and `bin/rocm-convert`.
@@ -380,6 +382,15 @@ Refreshed 2026-12-04. Each item names its open part only.
       way; scalar 1.2 to 1.9 TFLOPS): the matrix kernel 6 to 13 TFLOPS at 768 tokens, 7 to 12 at 4608, where the BF16 path (hipBLASLt,
       the huge tile) gets 8 to 21. A prefetch of the next tile into registers made no measurable difference. The attention: `attn_flash_d128`
       at 285 ms a step at 768 tokens and 1192 ms at 1536 (quadratic), about 2.7 TFLOPS: the next term at 1024 (about 11 s a step).
+    - Attention on the BF16 flash kernel (2026-12-05): `attention` takes head width 128 to `attention_flash` (`sd_flash_attn`: BF16 Q
+      and K, transposed BF16 V, FP32 out), and `flux2_dit.cpp` calls it instead of `attention_f32`. Its query rows go in launches of at
+      most `kFlashLaunchPairs`, which leaves the result bit-identical to one launch (`attention_bf16`, max difference 0). Against the
+      FP32 flash on random data (48 heads of 128) the BF16 result is 2.8e-3 RMS relative at 768, 1536 and 4608 tokens. Times for one
+      call: 2.0, 6.4 and 46 ms against 4.8, 19.4 and 200 ms (FP32); one launch of `sd_flash_attn` takes 38 ms at 4608. The stage check
+      at 2 + 2 blocks ALL PASS, RMS up to 4.2e-3 (the output velocity 3.4e-3, against 2.9e-3 on FP32; gate 1e-2). A 256 px, 4-step
+      image (seed 1, guidance 4.0) is coherent (viewed; no same-seed pixel comparison with FP32). Qwen-Image's note says its BF16 flash
+      was 1 % off the FP32 reference, so it stays on `attention_f32`; the 2+2 stage check is at 90 tokens, so the longer sequences
+      rest on the bench's random-data error.
     - Server (2026-12-05): `flux2-dev` is an aux record, a unit of the memory policy (71.4 GB), loaded by its first request. Its files:
       the transformer (`--flux2-dev`, else `--zimage`'s `diffusion_models/flux2_dev_fp8mixed.safetensors`), the text encoder
       (`--flux2-dev-text`, else `text_encoders/mistral_3_small_flux2_bf16.safetensors`), the tokenizer (`--flux2-dev-tokenizer`, else

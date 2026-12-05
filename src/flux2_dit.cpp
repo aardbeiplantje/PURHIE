@@ -570,7 +570,7 @@ bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const floa
         sddev::rope(Q.get(), S, H, fr.get());
         sddev::rope(K.get(), S, H, fr.get());
         DevBuf A((size_t)S * D);
-        sddev::attention_f32(Q.get(), S, K.get(), V.get(), S, D, H, A.get());
+        sddev::attention(Q.get(), S, K.get(), V.get(), S, D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
         DevBuf ao((size_t)N * D), at((size_t)T * D);
         apply(A.get() + (size_t)T * D, N, b.wo, D, D, zeros.get(), ao.get());
         if (taps && l == 0) copy_out(ao.get(), (size_t)N * D, &taps->dbl0_attn);
@@ -613,7 +613,7 @@ bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const floa
         sddev::rope(Q.get(), S, H, fr.get());
         sddev::rope(K.get(), S, H, fr.get());
         DevBuf A((size_t)S * D);
-        sddev::attention_f32(Q.get(), S, K.get(), V.get(), S, D, H, A.get());
+        sddev::attention(Q.get(), S, K.get(), V.get(), S, D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
         DevBuf cat((size_t)S * (D + MLP)), o((size_t)S * D);
         sddev::concat2_rows(cat.get(), A.get(), D, g2.get(), MLP, S);
         apply(cat.get(), S, s.wo, D + MLP, D, zeros.get(), o.get());
