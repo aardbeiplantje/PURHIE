@@ -39,8 +39,9 @@ Refreshed 2026-12-04. Each item names its open part only.
    the vision encoder against `src/vision.cpp`; and a PyTorch reference from transformers, if the installed version has the model (not
    checked).
 6. **FLUX.2 dev (item 18): the FP8 linears and the attention are on the matrix units (2026-12-05), and the matrix FP8 kernel no longer
-   spills (2026-12-05); the open speed is the rest of the step.** A 1024 px step with the text stage and the decode is 31.5 s (two
-   steps in 63.0 s, measured; was 47.7 s for one step before the attention and the kernel changes). At 256 px a step is about 4.4 s
+   spills (2026-12-05); the open speed is the rest of the step.** A 1024 px generation is 31.5 s a step with the text stage and the
+   decode (two steps in 63.0 s, measured; the DiT step alone is about 24 s, `dev_time`; was 47.7 s for one step before the attention
+   and the kernel changes). At 256 px a step is about 4.4 s
    (estimate). The linears run at 15 to 20 TFLOPS at 4608 tokens (the BF16 hipBLASLt path reaches 11 to 21 on the same shapes). Qwen-Image's
    FP8 linears still take the scalar kernel and its attention stays FP32 (item 1 and item 4): switching them changes their numbers and
    needs their own check.
@@ -53,7 +54,7 @@ Refreshed 2026-12-04. Each item names its open part only.
   Qwen-Image 2.1 (RGBA, 1024 x 1024 at 40 steps in about 127 s; item 16); FLUX.2 klein 4B (1024 x 1024, four steps, about 37 s) and
   klein 9B (NVFP4 and BF16; item 18); MiniMax-H3-Image (item 7); AudioLDM 2; Qwen3-TTS (speech) and Whisper tiny (transcription); vision
   towers for chat models; TRELLIS.2 image to 3D (item 15) with BiRefNet for background removal. Qwen-Image 1 (`qwen-image-1`, RGB, item 16).
-  FLUX.2 dev is served as `flux2-dev` (item 18; about 4.4 s a step at 256 x 256 (estimate); 31.5 s a step at 1024 (measured, two steps in 63 s)).
+  FLUX.2 dev is served as `flux2-dev` (item 18; about 4.4 s a step at 256 x 256 (estimate); 31.5 s a step at 1024 with the text stage and the decode (measured, two steps in 63 s; the DiT step alone about 24 s)).
 - **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
   (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs; `--models-dir`, `--parallel`), and `bin/rocm-convert`.
@@ -398,6 +399,15 @@ Refreshed 2026-12-04. Each item names its open part only.
       (`dev_linear_bench`, the matrix kernel, 4608 tokens): 7 to 12 TFLOPS before, 15 to 20 now (linear1 20.0, linear2 15.4, img_mlp.0
       19.8, img_mlp.2 16.3); at 768 tokens 15 to 22 now (was 6 to 13). Tried and not used: a 256 x 128 block tile (251 VGPRs, spills) and a 128 x 256 block tile (256 VGPRs, 11 to 46 spills):
       both slower on every shape. The E4M3 decode is not the limit (no-decode ablation: the same speed).
+    - 256-token tile, not shipped (2026-12-05): `qi_linear_f8_wmma256` (512 threads, a 128 x 256 block tile, 178 VGPRs, no scratch,
+      256 tokens a block) is 1.4 to 1.5 times faster than the 128-token tile on the K = 6144 shapes in `dev_linear_bench` (single
+      linear1 at 4608 tokens 27.5 against 19.1 TFLOPS; img_mlp.0 24.7 against 16.4; `REG_W=1`, the registered weights, the same), and
+      the same on K = 18432 and 24576. In the DiT it is slower: `dev_time` (one step = the two-step run minus the one-step run, one
+      process, the switch alternated, two pairs) gives 28.4 and 30.9 s a step with the tile, 24.0 and 23.9 s without. The output PNG
+      is byte-identical either way, and the stage check passes. The cause is not known. The open question is whether a per-kernel
+      profile of one step (rocprofv3) shows the tile's kernels slower in the DiT than in the bench (clocks or power under a long run, or
+      a call the bench does not make). The patch is `/data/flux2-tile256/tile256-experiment.patch`. Judge a tile by the step time in
+      `dev_time`, not by the bench alone.
     - Server (2026-12-05): `flux2-dev` is an aux record, a unit of the memory policy (71.4 GB), loaded by its first request. Its files:
       the transformer (`--flux2-dev`, else `--zimage`'s `diffusion_models/flux2_dev_fp8mixed.safetensors`), the text encoder
       (`--flux2-dev-text`, else `text_encoders/mistral_3_small_flux2_bf16.safetensors`), the tokenizer (`--flux2-dev-tokenizer`, else
