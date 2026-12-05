@@ -7,6 +7,14 @@ only: it is git-ignored and not part of the repository.
 
 See `ARCHITECTURE.md` for how it is built. See `PLAN.md` for current status and roadmap. **On any request involving progress, next steps, or work planning, read `PLAN.md` first** to understand what is done and what remains. Do not read it for git maintenance or one-off code changes that don't affect the project trajectory.
 
+## State (2026-12-05)
+
+- **Image jobs:** FLUX.2 klein 4B, klein 9B (NVFP4 and BF16) and dev run as image jobs (`POST /v1/images/jobs`). The server drives
+  one sampler step per round and answers between rounds, with no callback. The job API is `f2_job_*` (klein, `src/flux2_api.h`),
+  `f2dev_job_*` (dev, `src/flux2_dev_api.h`) and `ROCm::Inference::Flux2::Job`. Qwen-Image 1 and 2.1 are jobs too.
+  z-image-turbo, minimax-h3-image and sd are still synchronous.
+- **Open work, decisions and measured dead ends** are in `PLAN.md`: start at `▶ Next`.
+
 ## Branches
 
 All work happens on **`main`**.
