@@ -37,8 +37,9 @@ Refreshed 2026-12-05. Each item names its open part only.
    Converted (2026-12-05): `/data/qwen4-35b-a3b/qwen4-35b-a3b.gguf`, 41.7 GB (383 `q4_0_rocmfp4_fast`, 193 `q8_0` for the token and
    PLE tables, 335 F32, 1 F16 `blk.1.ple_conv1d`), and `qwen4-35b-a3b-mmproj.gguf`, 1.8 GB (333 F32). The BF16 file would not have fit
    on `/data` (83 GB free). **That main file predates the tokenizer fix:** 2589 vocabulary strings were not UTF-8 (the GPT-2 byte
-   alphabet written raw). `tiktoken_json` in `Convert.pm` encodes them now; the re-conversion is
-   `/data/qwen4-35b-a3b/qwen4-35b-a3b.new.gguf` (912 tensors, 248,320 valid tokens), not yet swapped in.
+   alphabet written raw). `tiktoken_json` in `Convert.pm` encodes them now. The re-conversion (912 tensors, 248,320 valid
+   tokens) is swapped in: `/data/qwen4-35b-a3b/qwen4-35b-a3b.gguf` (2026-12-05). The old file is kept as
+   `qwen4-35b-a3b.bad-tokens.gguf` (41.7 GB, to delete when no longer needed). Its Unicode output checks clean (accents, CJK, emoji).
    - **QSA: in the engine (2026-12-05), checked on a tiny model; the 35B run is next.** `src/qsa.hip` is the indexer: the raw keys
      per position and their pools per block of 4 (a mean, RMSNorm, RoPE at the block's first position), the index queries, the scores
      (the sum over heads of relu(q . pool)) and the selection; `src/qsa.cpp` launches them. The KV cache keeps each QSA layer's raw
@@ -62,10 +63,14 @@ Refreshed 2026-12-05. Each item names its open part only.
      first run of that prompt failed in prefill ("attention kernels: invalid argument"): the partial-result slots gave QSA 8 per row,
      and the sparse path needs `qsa_nch(top)` = 9 (`Scratch` in `qwen_model.cpp` now sizes them from it). The tiny verifiers still pass.
      Prompts longer than the context return 0 tokens with no error (`inference_generate_ex`).
-   - **Not yet:** the fork's dump of the 35B (its loader rejects the fused `blk.N.hc_*_down_inject` tensors: the fix is either a view
-     split in the local fork's `src/models/qwen4exp.cpp`, or the converter writing the unfused tensors and a re-conversion, which the
-     user decides), and the tokenizer decode check beyond these outputs. Batched decode (several sequences at once) returns an error on QSA
-     layers. The MTP draft head stays dense.
+   - **The fork's oracle for the 35B (2026-12-05, local, git-ignored `llama.cpp/`): not yet dumped.** The converter fuses four
+     tensor pairs that the fork loads separately; the fork's qwen4exp now takes them as row views (`attn_qkv_gate` into `attn_qkv` and
+     `attn_gate`, `ssm_beta_alpha` into `ssm_beta` and `ssm_alpha`, `hc_*_down_inject` into `hc_*_down` and `hc_*_inject`; new enums
+     and layer fields in `llama-arch` and `llama-model.h`). The last blocker is the MTP block `blk.40`: its six `nextn.*` tensors
+     (`enorm`, `hnorm`, `eh_proj`, and `hc_head_norm`/`hc_head_up`/`hc_head_down`) are not created, so the loader's count check fails
+     (906 of 912). The fix is `TENSOR_SKIP` for them, which needs three enums for the `hc_head_*` names (the fork has only
+     `nextn.hc_head_base`) and the shapes, which come from the file. The alternative, the converter dropping or unfusing the MTP
+     tensors, is the user's call. Batched decode (several sequences at once) returns an error on QSA layers. The MTP draft head stays dense.
    - No PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`. The fork's qwen4exp graph is the
      oracle; its numbers for the 35B depend on the same reading of the config.
    - Not checked numerically: the MoE gating (the fork's qwen4exp uses softmax; the config does not say), the DeltaNet sigmoid gate
