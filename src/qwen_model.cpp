@@ -274,6 +274,9 @@ struct Scratch {
         const int LT = m->moe_latent, LU = m->moe_latent > 0 ? E : 0;
         B = rows;
         part_slots = (long long)attention_part_slots(n_ctx, rows);
+        // QSA's sparse partials take qsa_nch(top) slots per row (attention.cpp: T * sel_nch <= slots), more than
+        // attention_part_slots' 8 per row once top is 2048 or more
+        if (m->n_qsa_layers > 0) part_slots = std::max(part_slots, (long long)rows * qsa_nch(m->qsa_top));
         const size_t b = (size_t)rows;
         const int GLM = m->glm5 ? std::max({m->hc_mult * E, m->n_head * m->kda_head_dim, m->n_head * m->v_mla, m->q_lora,
                                             m->n_head * m->kv_lora})
@@ -291,7 +294,7 @@ struct Scratch {
                                 b * conv_dim, b * conv_dim, b * DI, b * NV, b * NV, b * DI,
                                 b * NE, b * NU, b * NU, b, b * NU * FE, b * NU * FE, b * NU * FE, b * NU * E, b * E,
                                 b * NU, b * NU, 1, b * NU, b * NU, b * NU,
-                                attention_part_ml_floats(HQ, n_ctx, rows), attention_part_acc_floats_d(HQ, n_ctx, rows, HD),
+                                2 * (size_t)part_slots * HQ, (size_t)part_slots * HQ * HD,
                                 b * HCD, b * HCD, b * HCD, b * R, b * RP, b * HCD, b * NHC,
                                 b * PE, b * PHCD, b * PE, b * PHCD, b * PHCD, b * NU * GU, b * ZX,
                                 b * LT, b * LT, b * LU, (qmatvec_q8_bytes(q8_max_k) + 3) / 4,

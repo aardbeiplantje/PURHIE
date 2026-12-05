@@ -55,8 +55,17 @@ Refreshed 2026-12-05. Each item names its open part only.
      0.980 at layer 3 position 2, a router near-tie (the fork's experts 7 and 12 at 0.178099 and 0.177842 swap on 1.5e-4 of attention
      noise); logits cosine 0.999917 with the argmax matching; token by token 0.99989. With dense selection (`QSA_TOP=2048`): 238 of
      238, worst 0.99997.
-   - **Not yet:** the 35B itself (the fork's dump and the engine's run on the real model; the tokenizer decode check). Batched decode
-     (several sequences at once) returns an error on QSA layers. The MTP draft head stays dense.
+   - **The 35B in the engine (2026-12-05, `qwen4-35b-a3b.new.gguf`, greedy, `scratchpad` program, not in the repo):** "The capital of
+     France is" gives " Paris. The capital of Italy is Rome". A 9,103-token prompt (context 16,384, real selection: K = 512 blocks,
+     2,048 positions) with "The secret code is 7419." 20 tokens in gives " 7419." (13.6 s for the prefill and 12 tokens); the same code
+     about halfway in gives " 7419."; the prompt without the code gives filler text, so the answer comes from the context. The
+     first run of that prompt failed in prefill ("attention kernels: invalid argument"): the partial-result slots gave QSA 8 per row,
+     and the sparse path needs `qsa_nch(top)` = 9 (`Scratch` in `qwen_model.cpp` now sizes them from it). The tiny verifiers still pass.
+     Prompts longer than the context return 0 tokens with no error (`inference_generate_ex`).
+   - **Not yet:** the fork's dump of the 35B (its loader rejects the fused `blk.N.hc_*_down_inject` tensors: the fix is either a view
+     split in the local fork's `src/models/qwen4exp.cpp`, or the converter writing the unfused tensors and a re-conversion, which the
+     user decides), and the tokenizer decode check beyond these outputs. Batched decode (several sequences at once) returns an error on QSA
+     layers. The MTP draft head stays dense.
    - No PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`. The fork's qwen4exp graph is the
      oracle; its numbers for the 35B depend on the same reading of the config.
    - Not checked numerically: the MoE gating (the fork's qwen4exp uses softmax; the config does not say), the DeltaNet sigmoid gate
