@@ -1114,6 +1114,24 @@ struct QwenModel {
         if (ldo && !(dln_write("dln_qkv.f32", s.qkv, (size_t)T * L.W_qkv.N) &&
                      dln_write("dln_z.f32", s.z, (size_t)T * L.W_z.N)))
             return false;
+        if (ldo && !dln_write("dln_xn.f32", s.xn, (size_t)T * eng->n_embd)) return false;  // the block's input (float)
+        if (ldo) {  // the int8 form of that input, as the matvecs read it (its producer quantizes it)
+            const qmatvec_q8* xq = q8_for(eng->n_embd, T);
+            if (q8_src == s.xn && xq && xq->q0 && xq->d0) {
+                if (!sync()) return false;
+                const char* dir = getenv("QWEN_DUMP_DIR") ? getenv("QWEN_DUMP_DIR") : ".";
+                if (FILE* f = fopen((std::string(dir) + "/dln_xn_q0.i8").c_str(), "wb")) {
+                    fwrite(xq->q0, 1, (size_t)T * eng->n_embd, f);
+                    fclose(f);
+                }
+                if (FILE* f = fopen((std::string(dir) + "/dln_xn_d0.f32").c_str(), "wb")) {
+                    fwrite(xq->d0, sizeof(float), (size_t)T * eng->n_embd / 32, f);
+                    fclose(f);
+                }
+            } else {
+                fprintf(stderr, "QWEN_DUMP_DLN: the block input has no int8 form here\n");
+            }
+        }
         // conv1d + SiLU + q/k L2 norm + gates, then the delta rule + gated norm; alpha/beta become
         // g / sigmoid(beta) in place
         // a verify pass (spec_mid) also keeps the states after its first T - 1 tokens in rs_mid
