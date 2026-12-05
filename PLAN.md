@@ -37,7 +37,9 @@ Refreshed 2026-12-05. Each item names its open part only.
    The real files are going to `/data/qwen4-35b-a3b/` (the BF16 file would not fit on `/data`, 83 GB free).
    - **Blocked: QSA.** The engine refuses any layer with a compress ratio (`src/inference.cpp:499-506`), so the trunk does not load until
      the indexer's sparse attention is in the engine. The reference is the fork's `build_qsa_top_k` in `llama.cpp/src/models/qwen4exp.cpp`
-     (a block-pooled indexer key per 4 tokens, top-2048 tokens, a dense fallback below that).
+     (a block-pooled indexer key per 4 tokens, top-2048 tokens, a dense fallback below that). Not the GLM-5 DSA indexer
+     (`src/inference_internal.h:170`): that one pools with a learned gate and a softmax, and this checkpoint has no gate tensor, so
+     QSA's pool is a mean of the block's keys. Only the top-k selection and the gather might be shared.
    - No PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`. The fork's qwen4exp graph is the
      oracle; its numbers for the 35B depend on the same reading of the config.
    - Not checked numerically: the MoE gating (the fork's qwen4exp uses softmax; the config does not say), the DeltaNet sigmoid gate
