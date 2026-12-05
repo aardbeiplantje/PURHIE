@@ -2871,6 +2871,8 @@ route::post '/v1/images/jobs' => sub {
     scan_flux2_dev();
     my ($flux) = defined $p->{model} && !ref $p->{model} ? grep { $_->{aux} =~ /\Aflux2-/ && $_->{id} eq $p->{model} } values %AUX : ();
     return flux_job($req, $p, $flux) if $flux;
+    error(400, "model: '$p->{model}' is not served (a FLUX.2 model is served when its files are in --models-dir or given by a flag)")
+        if defined $p->{model} && !ref $p->{model} && $p->{model} =~ /\Aflux2-/;
     my $model = $p->{model} // ($AUX{qwenimage21} || !$AUX{qwenimage1} ? 'qwen-image-2.1' : 'qwen-image-1');
     my $kind = $model eq 'qwen-image-2.1' ? 'qwenimage21' : $model eq 'qwen-image-1' ? 'qwenimage1' : undef;
     error(400, "jobs: the model is qwen-image-2.1 or qwen-image-1, not '$model'") unless defined $kind;
