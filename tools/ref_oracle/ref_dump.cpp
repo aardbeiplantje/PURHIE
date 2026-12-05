@@ -6,6 +6,7 @@
 //   ref_dump types   <model.gguf>                          -> name, type id, type name per tensor
 //   ref_dump tokens  <model.gguf> <prompt>                 -> token IDs on stdout
 //   ref_dump acts    <model.gguf> <prompt> <outdir> [nthr] -> every F32 graph tensor of one decode
+//                                                          (REF_DUMP_ONLY=prefix,... keeps only those names)
 //   ref_dump dequant <model.gguf> <outdir> <tensor>...     -> raw block bytes + dequantized F32
 //
 // Output layout (acts): <outdir>/tokens.txt, <outdir>/index.tsv and one <seq>_<name>.f32 per tensor.
@@ -69,6 +70,7 @@ struct dump_state {
     FILE * index = nullptr;
     int seq = 0;
     size_t bytes = 0;
+    std::vector<std::string> only;  // REF_DUMP_ONLY: the name prefixes to keep (empty: every tensor)
 };
 
 static bool dump_cb(struct ggml_tensor * t, bool ask, void * user_data) {
@@ -82,6 +84,15 @@ static bool dump_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     // KV/recurrent cache views are large and not per-token activations
     if (strncmp(t->name, "cache_", 6) == 0) {
         return true;
+    }
+    if (!st->only.empty()) {
+        bool keep = false;
+        for (const std::string & p : st->only) {
+            keep = keep || strncmp(t->name, p.c_str(), p.size()) == 0;
+        }
+        if (!keep) {
+            return true;
+        }
     }
     const size_t nb = ggml_nbytes(t);
     std::vector<uint8_t> buf(nb);
@@ -137,10 +148,24 @@ static int cmd_acts(const char * model_path, const char * prompt, const std::str
     st.outdir = outdir;
     st.index = xfopen(outdir + "/index.tsv", "w");
     fprintf(st.index, "seq\tname\top\tne0\tne1\tne2\tne3\tfile\n");
+    // REF_DUMP_ONLY=l_last-,result_output: keep only the tensors whose names start with one of these (a long prompt's
+    // full dump is too big: every tensor of every layer, per token)
+    if (const char * only = getenv("REF_DUMP_ONLY")) {
+        std::string s = only;
+        size_t from = 0;
+        while (from <= s.size()) {
+            const size_t to = std::min(s.find(',', from), s.size());
+            if (to > from) st.only.push_back(s.substr(from, to - from));
+            from = to + 1;
+        }
+    }
 
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = 512;
-    cp.n_batch = 512;
+    // One micro-batch for the whole prompt: a dump is per decode call, so a split would write each layer's tensors
+    // once per micro-batch (the same names again, with their rows of the batch)
+    cp.n_ctx = std::max(512, (int) toks.size());
+    cp.n_batch = cp.n_ctx;
+    cp.n_ubatch = cp.n_ctx;
     cp.n_threads = nthr;
     cp.n_threads_batch = nthr;
     // REF_DUMP_NO_FLASH=1: Flash Attention off. qwen4exp's QSA attention fills its KQ mask as F32 (ggml_fill), which the

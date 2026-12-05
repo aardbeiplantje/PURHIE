@@ -68,10 +68,15 @@ Refreshed 2026-12-05. Each item names its open part only.
      the MTP block's six `nextn.*` tensors (`TENSOR_SKIP`), reads `nextn_predict_layers`, and runs the 40 main layers only. The dump
      of "The capital of France is" (5 tokens) gives top-1 11751 ` Paris`, the engine's first token. `qwen4exp_verify`: PASS. Residual
      streams worst cosine 0.994174 (layer 24); each layer alone 194 of 195 updates at 0.999 or more, worst 0.993259 (layer 15);
-     logits cosine 0.996216, argmax 11751; token by token 0.99928. At 5 tokens every layer selects densely (V <= K), so the
-     **selection on the real model is still unchecked against the fork**: it needs a prompt of 2052 tokens or more, and a full dump
-     at that length is about 240 GB (5 tokens are 569 MB). The fix would be a dump option that keeps only the QSA layers' selection
-     tensors. The MTP draft head stays dense, and batched decode (several sequences at once) returns an error on QSA layers.
+     logits cosine 0.996216, argmax 11751; token by token 0.99928. At 5 tokens every layer selects densely (V <= K).
+     **Longer prompts do not agree** (2026-12-05; `ref_dump` with `REF_DUMP_ONLY=l_last-,result_output` keeps the verifier's
+     tensors only, so a dump is GB, not 240 GB): 224 tokens: residual worst 0.44 (layer 22), each layer alone 8646 of 8736 updates
+     at 0.999 (worst 0.93, layer 13), logits 0.992; 953 tokens: residual 0.33, 98.8% of updates, worst 0.77; 2314 tokens: residual
+     0.25, 98.9%, logits 0.965. The gap is already there below position 2051 (dense), so it is not the sparse selection; it grows
+     with the prompt and is not the matmul rounding (`QMATVEC_NO_WMMA=1` gives the same). Not yet located: attention or the
+     positions at longer contexts, or a fork-side difference. Until that is settled, the 35B's selection above 2051 cannot be read
+     off the verifier. The MTP draft head stays dense, and batched decode (several sequences at once) returns an error on QSA layers.
+     The engine still answers the 9,103-token needle prompt correctly (" 7419."), so the drift is small enough to keep the answer.
    - No PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`. The fork's qwen4exp graph is the
      oracle; its numbers for the 35B depend on the same reading of the config.
    - Not checked numerically: the MoE gating (the fork's qwen4exp uses softmax; the config does not say), the DeltaNet sigmoid gate

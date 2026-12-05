@@ -119,7 +119,9 @@ int main(int argc, char** argv) {
         f >> ref_next;
     }
     inference_model_t* m = inference_load_model(argv[1]);
-    if (!m || inference_kv_cache_init(m, 512) != 0) {
+    // the context holds the reference's prompt (512 for the short ones)
+    const int n_ctx = toks.size() > 512 ? (int)toks.size() : 512;
+    if (!m || inference_kv_cache_init(m, n_ctx) != 0) {
         fprintf(stderr, "setup failed: %s\n", inference_get_last_error());
         return 1;
     }
@@ -139,16 +141,22 @@ int main(int argc, char** argv) {
     qwen_model_set_layer_callback(q, nullptr, nullptr);
     double worst = 1.0;
     int worst_l = -1;
+    const int split = getenv("QWEN4EXP_VERIFY_SPLIT") ? atoi(getenv("QWEN4EXP_VERIFY_SPLIT")) : 0;
     for (size_t l = 0; l < cap.layer.size(); ++l) {
         std::vector<float> r;
         if (!ref("l_last-" + std::to_string(l), r) || r.size() != cap.layer[l].size()) {
             check(false, ("reference l_last-" + std::to_string(l) + " (size)").c_str());
             continue;
         }
-        double lw = 1.0;
-        for (int p = 0; p < n; ++p)
-            lw = fmin(lw, cosine(cap.layer[l].data() + (size_t)p * cap.hcd, r.data() + (size_t)p * cap.hcd, cap.hcd));
-        printf("    layer %2zu: worst cosine over %d positions %.6f\n", l, n, lw);
+        double lw = 1.0, lo = 1.0, hi = 1.0;  // QWEN4EXP_VERIFY_SPLIT=N: the worst below position N and from N on
+        for (int p = 0; p < n; ++p) {
+            const double c = cosine(cap.layer[l].data() + (size_t)p * cap.hcd, r.data() + (size_t)p * cap.hcd, cap.hcd);
+            lw = fmin(lw, c);
+            if (split > 0 && p >= split) hi = fmin(hi, c); else lo = fmin(lo, c);
+        }
+        printf("    layer %2zu: worst cosine over %d positions %.6f", l, n, lw);
+        if (split > 0) printf(" (below %d: %.6f, from %d: %.6f)", split, lo, split, hi);
+        printf("\n");
         if (getenv("QWEN4EXP_VERIFY_POS")) {  // per position, and the largest |value| (ours, reference)
             for (int p = 0; p < n; ++p) {
                 const float* a = cap.layer[l].data() + (size_t)p * cap.hcd;
