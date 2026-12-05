@@ -1421,6 +1421,98 @@ qi_linear_f8(const float* __restrict__ x, int T, const uint8_t* __restrict__ W, 
     }
 }
 
+// An E4M3 byte as BF16 bits, exact: the exponent field e and the mantissa m go to the F32 fields (the bias 7 becomes 127 by adding
+// 120), a subnormal (e = 0) is m * 2^-9, the NaN byte is the BF16 NaN
+__device__ __forceinline__ uint32_t e4m3_bf16_bits(uint32_t b) {
+    const uint32_t e = (b >> 3) & 15u, m = b & 7u;
+    const uint32_t normal = ((e + 120u) << 23) | (m << 20);
+    const uint32_t sub = __float_as_uint((float)m * 0.001953125f);  // 2^-9
+    uint32_t r = ((b & 0x80u) << 24) | (e == 0u ? sub : normal);
+    if ((b & 0x7Fu) == 0x7Fu) r = 0x7FC00000u;
+    return r >> 16;
+}
+
+// One k-tile's operands of qi_linear_f8_wmma into registers: the 32 weight bytes of output row gm at k0 + h (4-byte loads), and the 32
+// BF16 activations of token gn at k0 + h (16-byte loads); zeros past the edges.
+__device__ __forceinline__ void fetch_f8_tile(const uint8_t* __restrict__ W, const uint16_t* __restrict__ xb, int T, int in, int out,
+                                              int gm, int gn, int h, int k0, uint32_t (&wv)[8], uint4 (&xv)[4]) {
+    for (int i = 0; i < 8; ++i) wv[i] = 0u;
+    if (gm < out) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(W + (long)gm * in + k0 + h);
+        for (int i = 0; i < 8; ++i) wv[i] = p[i];
+    }
+    for (int j = 0; j < 4; ++j) xv[j] = {0u, 0u, 0u, 0u};
+    if (gn < T)
+        for (int j = 0; j < 4; ++j) xv[j] = *reinterpret_cast<const uint4*>(xb + (long)gn * in + k0 + h + 8 * j);
+}
+
+// The FP8 linear on the matrix units: the same 128 x 128 tile as sd_gemm_wmma128 (eight waves, 32 x 64 each, 16 x 16 x 16 BF16 WMMA,
+// F32 accumulation). The weights (E4M3 bytes, read in place) are decoded to BF16 in LDS, the activations come as BF16 (xb: T x in,
+// converted once per call); the output is wscale times the sum, plus the bias (bias_kind as qi_linear_f8). in % 64 == 0; W 16-byte
+// 4-byte aligned (the tensors' offsets in a checkpoint are: the F32 scalars between them are 4 bytes); blocks of 256 threads. A k-tile
+// of 64; LDS 2 x 18 KB.
+extern "C" __global__ void __launch_bounds__(256)
+qi_linear_f8_wmma(const uint8_t* __restrict__ W, const uint16_t* __restrict__ xb, int T, int in, int out, float wscale,
+                  const void* __restrict__ bias, int bias_kind, float* __restrict__ y) {
+    __shared__ __attribute__((aligned(16))) uint16_t As[128][72];
+    __shared__ __attribute__((aligned(16))) uint16_t Bs[128][72];
+    const int t = threadIdx.x, w = t >> 5, l = t & 31;
+    const int wm = w >> 1, wn = w & 1;  // wm 0..3 (32 output rows each), wn 0..1 (64 tokens each)
+    const int bm = blockIdx.y * 128, bn = blockIdx.x * 128;
+    f32x8_t acc[2][4];
+    for (int a = 0; a < 2; ++a)
+        for (int b = 0; b < 4; ++b)
+            for (int i = 0; i < 8; ++i) acc[a][b][i] = 0.0f;
+    const int r = t >> 1, h = (t & 1) * 32, gm = bm + r, gn = bn + r;
+    // the operands of the next k-tile are fetched into registers while this one's WMMA tiles run (the loads are issued before the
+    // tiles, so their latency overlaps the matrix work)
+    uint32_t wv[8];
+    uint4 xv[4];
+    fetch_f8_tile(W, xb, T, in, out, gm, gn, h, 0, wv, xv);
+    for (int k0 = 0; k0 < in; k0 += 64) {
+        {  // the registers to LDS: the weights decoded to BF16, the activations as they are
+            uint16_t q[32];
+            for (int i = 0; i < 8; ++i)
+                for (int j = 0; j < 4; ++j) q[4 * i + j] = (uint16_t)e4m3_bf16_bits((wv[i] >> (8 * j)) & 0xFFu);
+            for (int j = 0; j < 4; ++j) {
+                uint4 v;
+                __builtin_memcpy(&v, &q[8 * j], sizeof v);
+                *reinterpret_cast<uint4*>(&As[r][h + 8 * j]) = v;
+                *reinterpret_cast<uint4*>(&Bs[r][h + 8 * j]) = xv[j];
+            }
+        }
+        __syncthreads();
+        if (k0 + 64 < in) fetch_f8_tile(W, xb, T, in, out, gm, gn, h, k0 + 64, wv, xv);
+        for (int ks = 0; ks < 4; ++ks) {
+            bf16x16_t af[2], bfr[4];
+            for (int mt = 0; mt < 2; ++mt) {
+                const int row = wm * 32 + mt * 16 + (l & 15);
+                __builtin_memcpy(&af[mt], &As[row][ks * 16], sizeof(bf16x16_t));
+            }
+            for (int nt = 0; nt < 4; ++nt) {
+                const int col = wn * 64 + nt * 16 + (l & 15);
+                __builtin_memcpy(&bfr[nt], &Bs[col][ks * 16], sizeof(bf16x16_t));
+            }
+            for (int mt = 0; mt < 2; ++mt)
+                for (int nt = 0; nt < 4; ++nt)
+                    acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af[mt], bfr[nt], acc[mt][nt]);
+        }
+        __syncthreads();
+    }
+    for (int mt = 0; mt < 2; ++mt)
+        for (int nt = 0; nt < 4; ++nt)
+            for (int i = 0; i < 8; ++i) {
+                const int o = bm + wm * 32 + mt * 16 + 2 * i + (l >> 4);
+                const int tok = bn + wn * 64 + nt * 16 + (l & 15);
+                if (o >= out || tok >= T) continue;
+                float bv = 0.0f;
+                if (bias_kind == 1) bv = qi_e4m3(static_cast<const uint8_t*>(bias)[o]);
+                else if (bias_kind == 2) bv = __uint_as_float((uint32_t)static_cast<const uint16_t*>(bias)[o] << 16);
+                else if (bias_kind == 3) bv = static_cast<const float*>(bias)[o];
+                y[(long)tok * out + o] = wscale * acc[mt][nt][i] + bv;
+            }
+}
+
 // The NVFP4 value of a 4-bit E2M1 code (bit 3 the sign, bits 2-0 the magnitude: 0, 0.5, 1, 1.5, 2, 3, 4, 6), as ModelOpt and BFL's
 // checkpoints (diffusers' quantizers/bfl: E2M1_LUT); a code 8 (-0) is -0
 __device__ __forceinline__ float fp4_e2m1(uint32_t c) {

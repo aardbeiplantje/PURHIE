@@ -106,6 +106,9 @@ void conv2d_f32_exact(const float* x, int cin, int H, int W, const float* w, int
 // Qwen-Image's FP8 E4M3 linear (sd_gpu.hip qi_linear_f8): W [out][in] raw bytes read in place, times wscale; the bias is
 // bias_kind 0 none, 1 E4M3, 2 BF16 bits, 3 F32. y[t][o] = wscale sum_i x[t][i] W[o][i] + b[o]
 void linear_f8(const float* x, int T, const uint8_t* W, float wscale, int in, int out, const void* b, int bias_kind, float* y);
+// The same product on the matrix units (sd_gpu.hip qi_linear_f8_wmma): the input rounded to BF16 (as linear_bf16 does), F32 sums.
+// Shapes it does not take go to linear_f8.
+void linear_f8_mx(const float* x, int T, const uint8_t* W, float wscale, int in, int out, const void* b, int bias_kind, float* y);
 // NVFP4 linear (sd_gpu.hip qi_linear_fp4): W [out][in / 2] packed E2M1 codes (the even input in the high nibble), S the E4M3 block scales
 // of [out][in / 16] in the checkpoint's blocked (128 x 4 tile) order, s2 the fp32 per-tensor scale, read in place;
 // y[t][o] = sum_i x[t][i] fp4(W[o][i]) e4m3(S[o][i / 16]) s2 + b[o]

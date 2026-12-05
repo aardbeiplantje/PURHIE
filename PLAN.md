@@ -38,9 +38,10 @@ Refreshed 2026-12-04. Each item names its open part only.
    full-attention layers' sparse indexer; the DeltaNet and MoE layers on the `qwen4exp` path; the layer-2 n-gram table and the MTP head;
    the vision encoder against `src/vision.cpp`; and a PyTorch reference from transformers, if the installed version has the model (not
    checked).
-6. **FLUX.2 dev (item 18): the sampler works; the speed is the open part.** A 256 x 256 image from the real files, four steps with
-   guidance, looks right, and the server serves it as `flux2-dev`. A step costs 27 s at 256 because the FP8 linears are the scalar kernel (about 2
-   TFLOPS). A matrix-unit FP8 linear is the lever for dev and for Qwen-Image's FP8 linears. Not scheduled: the user's call.
+6. **FLUX.2 dev (item 18): the FP8 linears are on the matrix units (2026-12-05); the open speed is the attention.** A step is 4.6 s at
+   256 (was 27 s) and about 40 s at 1024 (estimate; was about 150 s), so the 50-step default is about 33 minutes. The next term is the
+   flash attention (`attn_flash_d128`, about 2.8 TFLOPS: about 11 s a step at 1024). Qwen-Image's FP8 linears still take the scalar kernel
+   (item 1 and item 4): switching them changes their numbers and needs their own check.
 
 ## Status in brief
 
@@ -50,7 +51,7 @@ Refreshed 2026-12-04. Each item names its open part only.
   Qwen-Image 2.1 (RGBA, 1024 x 1024 at 40 steps in about 127 s; item 16); FLUX.2 klein 4B (1024 x 1024, four steps, about 37 s) and
   klein 9B (NVFP4 and BF16; item 18); MiniMax-H3-Image (item 7); AudioLDM 2; Qwen3-TTS (speech) and Whisper tiny (transcription); vision
   towers for chat models; TRELLIS.2 image to 3D (item 15) with BiRefNet for background removal. Qwen-Image 1 (`qwen-image-1`, RGB, item 16).
-  FLUX.2 dev is served as `flux2-dev` (item 18; slow: 27 s a step at 256 x 256).
+  FLUX.2 dev is served as `flux2-dev` (item 18; 4.6 s a step at 256 x 256, about 40 s at 1024; the attention is the next term).
 - **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
   (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs; `--models-dir`, `--parallel`), and `bin/rocm-convert`.
@@ -326,7 +327,7 @@ Refreshed 2026-12-04. Each item names its open part only.
       float32 oracle 4.6e-5). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's own). The float path for bit-level
       parity is tabled (see Tabled).
     - FLUX.2 dev: the DiT is on the engine (2026-12-03): the same `dev_dit` as klein, with the FP8 E4M3 feed-forwards and single linears
-      (`sddev::linear_f8`), the guidance embedding, and the output AdaLN in (shift, scale) order; `tests/flux2_dit_verify` ALL PASS at 1 + 1
+      (`sddev::linear_f8_mx` since 2026-12-05; the scalar `linear_f8` before), the guidance embedding, and the output AdaLN in (shift, scale) order; `tests/flux2_dit_verify` ALL PASS at 1 + 1
       and 2 + 2 blocks (RMS 1e-3 to 3e-3). Its file is `diffusion_models/flux2_dev_fp8mixed.safetensors`. The 8 + 48 run, when the
       35 GB file was above the registration limit, registered each block's tensors as it ran (`Options::window`; 15.9 s a call at 64
       tokens, mostly the registration). Measured 2026-12-05: the transformer and the text encoder register whole, together, in one
@@ -365,10 +366,20 @@ Refreshed 2026-12-04. Each item names its open part only.
       files, 256 x 256, four steps, guidance 4.0, seed 0, and the stage check's prompt: a red fox in snow facing left (looked at, not
       compared with a reference: the full-size reference is not run; a CPU oracle of the 32B FP8 model does not fit here). Timing on the
       same files: open 3 s, the text stage 3.6 s (512 tokens), the decode 0.9 s, one DiT step 27 s at 256 (768 tokens with the text).
-      That is about 2 TFLOPS: the FP8 linears are `sd_gpu.hip`'s scalar `qi_linear_f8` (its own comment measures 2.4 TFLOPS), not the
-      matrix units. At 1024 the tokens are 4608 (six times the 256 case's linears), so the current kernel is the lever: an FP8 linear on
-      the WMMA tiles that decodes E4M3 to BF16 in LDS, as `sd_gemm_wmma` does for BF16 weights. Not started; the user's call (the same
-      kernel serves Qwen-Image's FP8 linears, item 1 and item 4).
+      That was about 2 TFLOPS on the scalar `qi_linear_f8` (its own comment measures 2.4). Replaced for dev on 2026-12-05 by
+      `linear_f8_mx` (next line).
+    - FP8 linears on the matrix units (2026-12-05): `sddev::linear_f8_mx` (`qi_linear_f8_wmma`, `src/sd_gpu.hip`): the input rounded
+      to BF16 once per call (as `linear_bf16` does), the weights read in place and decoded E4M3 to BF16 in LDS (exact), F32 accumulation
+      on the 128 x 128 tile of `sd_gemm_wmma128`, `wscale` and the bias in the epilogue. Launches of at most 5e10 multiply-adds. Its
+      4-byte loads: a checkpoint's tensor offsets are 4-byte aligned (the F32 scalars between them), and a 16-byte check had sent every
+      dev linear to the scalar path (found by the kernel trace). `tests/linear_f8_verify` against the scalar kernel: the largest error
+      1.5e-3 of the largest output, RMS 2e-4 to 5e-4, the misaligned cases included. The stage check at 2 + 2 blocks ALL PASS (RMS up to
+      3.4e-3 against the 1e-2 gate); klein's check unchanged (ALL PASS). Per DiT step at 256 (768 tokens): the FP8 linears 25.1 s to
+      3.4 s (rocprofv3), the step 27 s to 4.6 s; 50 steps 1306 s to 228 s, and the image looks the same as the scalar's (viewed, not
+      compared pixel by pixel). One step at 1024 with the text stage and the decode: 47.7 s. Bench (registered weights, the engine's
+      way; scalar 1.2 to 1.9 TFLOPS): the matrix kernel 6 to 13 TFLOPS at 768 tokens, 7 to 12 at 4608, where the BF16 path (hipBLASLt,
+      the huge tile) gets 8 to 21. A prefetch of the next tile into registers made no measurable difference. The attention: `attn_flash_d128`
+      at 285 ms a step at 768 tokens and 1192 ms at 1536 (quadratic), about 2.7 TFLOPS: the next term at 1024 (about 11 s a step).
     - Server (2026-12-05): `flux2-dev` is an aux record, a unit of the memory policy (71.4 GB), loaded by its first request. Its files:
       the transformer (`--flux2-dev`, else `--zimage`'s `diffusion_models/flux2_dev_fp8mixed.safetensors`), the text encoder
       (`--flux2-dev-text`, else `text_encoders/mistral_3_small_flux2_bf16.safetensors`), the tokenizer (`--flux2-dev-tokenizer`, else
