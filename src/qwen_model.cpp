@@ -1136,6 +1136,21 @@ struct QwenModel {
         if (bat) { if (!produced(s.lin, (int)DI, T)) return false; }
         else mark(s.lin, (int)DI, T, q8_for((int)DI, T));
         if (ldo && !dln_write("dln_final.f32", s.lin, (size_t)T * L.W_ssm_out.K)) return false;
+        if (ldo) {  // the int8 form ssm_out's matvec reads: Q8_0 values, and the FP16-rounded scales per 32 values
+            const qmatvec_q8* lq = q8_for((int)DI, T);
+            if (lq && lq->q0 && lq->d0) {
+                if (!sync()) return false;
+                const char* dir = getenv("QWEN_DUMP_DIR") ? getenv("QWEN_DUMP_DIR") : ".";
+                if (FILE* f = fopen((std::string(dir) + "/dln_q0.i8").c_str(), "wb")) {
+                    fwrite(lq->q0, 1, (size_t)T * (size_t)DI, f);
+                    fclose(f);
+                }
+                if (FILE* f = fopen((std::string(dir) + "/dln_d0.f32").c_str(), "wb")) {
+                    fwrite(lq->d0, sizeof(float), (size_t)T * (size_t)DI / 32, f);
+                    fclose(f);
+                }
+            }
+        }
         if (ldo) ldumped = true;
         return matvec(L.W_ssm_out, s.lin, s.proj, T, P_LIN);
     }
