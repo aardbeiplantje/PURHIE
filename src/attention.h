@@ -93,6 +93,13 @@ typedef struct {
     const int* mpos;
     int rope_delta;
     int mh_end, mw_end;
+    // QSA (qsa.h): the rows' selected positions, sel[row * sel_stride ..] with nsel[row] of them, and sel_nch chunks of
+    // partial results. Set: the attention is over those positions (head_dim 256, no quantized rows, no window), with
+    // the same prep and combine. NULL: dense.
+    const int* sel;
+    const int* nsel;
+    int sel_stride;
+    int sel_nch;
 } attention_opts;
 
 // Prefill mode (qwen_model's prefill sets it around its forward passes, n_ctx > 0; 0: off): the flash kernel for

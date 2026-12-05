@@ -42,6 +42,9 @@ typedef struct {
                           scale per 32 (d_kv a multiple of 256; attention_opts.kv_quant, the same numbers) */
     int register_on_use; /* 0: every block is registered (pinned) at creation. 1: a block is registered when
                           kv_cache_reserve() reaches it, so a context's unused positions take no memory */
+    int idx_layers;    /* QSA indexer segments (qsa.hip) after the K / V segments of each block: per layer, its raw
+                          keys (B rows of idx_dim halves) then its pools (B / 4 rows). F16 caches only; 0: none */
+    int idx_dim;       /* the indexer key width (indexer.key_length) */
 } kv_cache_config_t;
 
 #define KV_CACHE_F16 0
@@ -71,6 +74,12 @@ int    kv_cache_block_tokens(const inference_kv_cache_t *c);
 int    kv_cache_block_shift(const inference_kv_cache_t *c);
 size_t kv_cache_block_bytes(const inference_kv_cache_t *c);
 long long kv_cache_block_stride(const inference_kv_cache_t *c);
+/* The indexer segments (idx_layers): layer a's raw keys of block 0 and its pools of block 0 (group g of positions 4 g
+   ..: row g of the pools). Block b is kv_cache_block_stride halves after block 0. NULL when out of range. */
+int    kv_cache_idx_layers(const inference_kv_cache_t *c);
+int    kv_cache_idx_dim(const inference_kv_cache_t *c);
+__half *kv_cache_idx_i0(inference_kv_cache_t *c, int a);
+__half *kv_cache_idx_p0(inference_kv_cache_t *c, int a);
 /* Host pointer to the whole mapping (blocks in position order, see file-top comment). */
 void  *kv_cache_host_base(const inference_kv_cache_t *c);
 

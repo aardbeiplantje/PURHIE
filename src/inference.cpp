@@ -9,6 +9,7 @@
 #include "quantize.h"
 #include "qmatvec.h"
 #include "kv_cache.h"
+#include "qsa.h"
 #include "tokenizer.h"
 #include "sampler.h"
 #include "qwen_model.h"
@@ -496,17 +497,27 @@ static bool load_qwen4exp(inference_model* m, std::vector<int>& ple_layers) {
     m->gdn_sigmoid_gate = true;
     if (m->hc_rank <= 0) { set_error("hyper_connection.low_rank missing"); return false; }
     if (!bind_hc_mix(m, m->gguf, "output_hc", m->hc_head, false)) return false;
-    // QSA sparse attention is not implemented: only dense attention in the decoder layers (compress ratio 0, as
-    // released). The base model's MTP layer (after them) has ratio 4: as a draft head it attends densely, the same
-    // below top_k * ratio positions; above, only which drafts are accepted can differ (the model verifies them)
+    // QSA sparse attention (qsa.h): a decoder layer with compress ratio > 0 attends to its indexer's top_k / 4 blocks
+    // (load_layer binds the indexer). The base model's MTP block is past the trunk (not in qsa_ratio): as a draft
+    // head it attends densely, the same below top_k positions; above, only which drafts are accepted can differ
+    // (the model verifies them)
     std::vector<uint64_t> ratios;
+    m->qsa_ratio.clear();
     if (kv_u64_array(m->gguf, (a + "attention.compress_ratios").c_str(), ratios))
-        for (size_t l = 0; l < ratios.size() && l < (size_t)m->n_layer; ++l)
-            if (ratios[l] != 0) {
-                set_error("QSA sparse attention (layer %zu: compress ratio %llu) is not supported", l,
-                          (unsigned long long)ratios[l]);
-                return false;
-            }
+        for (size_t l = 0; l < ratios.size() && l < (size_t)m->n_layer; ++l) m->qsa_ratio.push_back((int)ratios[l]);
+    bool any_qsa = false;
+    for (int r : m->qsa_ratio) any_qsa |= r > 0;
+    if (any_qsa) {
+        m->qsa_heads = (int)gguf_arch_int(m->gguf, "attention.indexer.head_count", 0);
+        m->qsa_dim = (int)gguf_arch_int(m->gguf, "attention.indexer.key_length", 0);
+        const int top = (int)gguf_arch_int(m->gguf, "attention.indexer.top_k", 0);
+        if (m->qsa_heads != QSA_IH || m->qsa_dim != QSA_IDIM || top <= 0 || top % 4 != 0) {
+            set_error("QSA: indexer %d x %d top %d (4 x 128, and a top_k that is a multiple of 4)", m->qsa_heads,
+                      m->qsa_dim, top);
+            return false;
+        }
+        m->qsa_top = top / 4;
+    }
     std::vector<uint64_t> pl;
     if (!kv_u64_array(m->gguf, (a + "ple.layers").c_str(), pl) || pl.empty()) return true;
     for (uint64_t l : pl) ple_layers.push_back((int)l);
@@ -644,6 +655,20 @@ static bool load_layer(inference_model* m, gguf_model_t* g, int i, LayerWeights&
             !check_shape("attn_k", i, L.Wk, HKV * HD, E) ||
             !check_shape("attn_v", i, L.Wv, HKV * HD, E) ||
             !check_shape("attn_output", i, L.Wo, E, HQ * HD)) return false;
+        // QSA (qsa.h): a trunk layer with compress ratio > 0 attends through its indexer (the released model's
+        // indexer tensors at ratio 0 are not used: dense; the MTP block is past the trunk, dense too)
+        const bool qsa_layer = i < (int)m->qsa_ratio.size() && m->qsa_ratio[i] > 0;
+        if (qsa_layer) {
+            if (!bind_weight(g, nm(i, "indexer.q_proj.weight"), L.W_qsa_q, true) ||
+                !bind_weight(g, nm(i, "indexer.k_proj.weight"), L.W_qsa_k, true) ||
+                !bind_norm(g, nm(i, "indexer.q_norm.weight"), m->qsa_dim, L.qsa_qnorm, true) ||
+                !bind_norm(g, nm(i, "indexer.k_norm.weight"), m->qsa_dim, L.qsa_knorm, true) ||
+                !check_shape("indexer.q_proj", i, L.W_qsa_q, m->qsa_heads * m->qsa_dim, E) ||
+                !check_shape("indexer.k_proj", i, L.W_qsa_k, m->qsa_dim, E))
+                return false;
+            L.qsa = true;
+            L.qsa_slot = m->n_qsa_layers++;
+        }
     }
 
     // FFN: MoE (router ffn_gate_inp + 3-D expert tensors + a sigmoid-gated shared expert, none in qwen3moe) or dense
@@ -1664,6 +1689,13 @@ int inference_kv_cache_init(inference_model_t* m, int n_ctx) {
         }
     }
     cfg.register_on_use = 1;  // the blocks a context reaches are registered as the attention reaches them (kv_cache.h)
+    // QSA (qsa.h): each block carries the QSA layers' raw indexer keys and pools (F16 caches only)
+    cfg.idx_layers = m->n_qsa_layers;
+    cfg.idx_dim = m->n_qsa_layers > 0 ? m->qsa_dim : 0;
+    if (m->n_qsa_layers > 0 && m->kv_type != KV_CACHE_F16) {
+        set_error("QSA sparse attention needs the F16 KV cache (kv_type %d)", m->kv_type);
+        return -1;
+    }
     m->kvc = kv_cache_create("/dev/shm", &cfg);
     if (!m->kvc) { set_error("kv_cache_create failed"); return -1; }
     m->kv_cfg = cfg;

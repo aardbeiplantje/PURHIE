@@ -21,6 +21,7 @@
 #include "deltanet.h"
 #include "gpu_ops.h"
 #include "glm5_gpu.h"
+#include "qsa.h"
 #include "glm5_ref.h"
 #include "expert_cpu.h"
 #include "qmatvec.h"
@@ -204,6 +205,14 @@ struct Scratch {
     // Mixture of experts (the shared expert uses ffg / ffu / act / proj like a dense FFN)
     float* r_logits = nullptr;  // router logits [n_expert]
     int* ids = nullptr;         // selected experts [n_used]
+    // QSA (qsa.h): the indexer's raw queries [rows][QSA_IH * QSA_IDIM] and keys [rows][QSA_IDIM], the block scores of
+    // a group of rows (qsa_scores_cap floats), and per row its selected positions [4 * top + 4] and their count
+    float* qsa_ixq = nullptr;
+    float* qsa_ixk = nullptr;
+    float* qsa_scores = nullptr;
+    long long qsa_scores_cap = 0;
+    int* qsa_sel = nullptr;
+    int* qsa_nsel = nullptr;
     float* wts = nullptr;       // their renormalized weights [n_used]
     float* sg = nullptr;        // shared-expert gate [1]
     float* moe_g = nullptr;     // expert gate projections [n_used * n_ff_exp]
@@ -270,6 +279,12 @@ struct Scratch {
                                             m->n_head * m->kv_lora})
                                 : 0;  // GLM-5.3: its widest matvec inputs (the streams, KDA's d_inner, MLA's output)
         q8_max_k = (std::max({E, HQ * HD, DI, FF, NU * FE, HCD, GLM}) + 255) / 256 * 256 * rows;
+        // QSA (qsa.h): the indexer's buffers; the block scores of at most 64 rows at a time (of n_ctx / 4 blocks each)
+        const bool qsa = m->n_qsa_layers > 0;
+        const size_t qsa_vcap = qsa ? (size_t)n_ctx / 4 + 2 : 0;
+        const size_t qsa_n_ixq = qsa ? b * QSA_IH * QSA_IDIM : 1, qsa_n_ixk = qsa ? b * QSA_IDIM : 1;
+        const size_t qsa_n_scores = qsa ? std::min<size_t>(b, 64) * qsa_vcap : 1;
+        const size_t qsa_n_sel = qsa ? b * (size_t)(4 * m->qsa_top + 4) : 1, qsa_n_nsel = qsa ? b : 1;
         const size_t sizes[] = {b * E, b * E, b * E, b * 2 * HQ * HD, b * HQ * HD,
                                 b * HKV * HD, b * HKV * HD, b * HQ * HD, b * E,
                                 b * FF, b * FF, b * FF, (size_t)V,
@@ -280,7 +295,8 @@ struct Scratch {
                                 b * HCD, b * HCD, b * HCD, b * R, b * RP, b * HCD, b * NHC,
                                 b * PE, b * PHCD, b * PE, b * PHCD, b * PHCD, b * NU * GU, b * ZX,
                                 b * LT, b * LT, b * LU, (qmatvec_q8_bytes(q8_max_k) + 3) / 4,
-                                (size_t)q8_max_k / 2};
+                                (size_t)q8_max_k / 2, qsa_n_ixq, qsa_n_ixk, qsa_n_scores, qsa_n_sel, qsa_n_nsel};
+        float *qsa_sel_f = nullptr, *qsa_nsel_f = nullptr;  // (QSA int buffers: aliased below)
         float *xh_f = nullptr, *ids_f = nullptr, *gt = nullptr, *gp = nullptr, *gn = nullptr, *ge = nullptr, *gs = nullptr, *gc = nullptr;
         float** const ptrs[] = {&x, &x_alt, &xn, &qfull, &q, &k, &v, &attn, &proj, &ffg, &ffu, &act, &logits,
                                 &qkv, &conv, &z, &alpha, &beta, &lin,
@@ -289,12 +305,16 @@ struct Scratch {
                                 &part_ml, &part_acc,
                                 &res, &res_alt, &hxn, &hlo, &hlo_pad, &hgate, &inj,
                                 &ple_emb, &ple_key, &ple_val, &ple_gated, &ple_normed, &moe_gu, &zx,
-                                &lat, &lat2, &latup, &q8mem, &xh_f};
+                                &lat, &lat2, &latup, &q8mem, &xh_f, &qsa_ixq, &qsa_ixk, &qsa_scores, &qsa_sel_f,
+                                &qsa_nsel_f};
         static_assert(sizeof(sizes) / sizeof(sizes[0]) == sizeof(ptrs) / sizeof(ptrs[0]), "scratch table");
         if (!mem.alloc("/dev/shm/qwen_scratch.bin", sizes, ptrs, sizeof(sizes) / sizeof(sizes[0]),
                        hipExtHostRegisterCoarseGrained))
             return false;
         ids = (int*)ids_f;
+        qsa_sel = (int*)qsa_sel_f;
+        qsa_nsel = (int*)qsa_nsel_f;
+        qsa_scores_cap = (long long)(m->n_qsa_layers > 0 ? std::min<size_t>(b, 64) * ((size_t)n_ctx / 4 + 2) : 0);
         g_tok = (int*)gt;
         g_pair = (int*)gp;
         g_ntiles = (int*)gn;
@@ -796,6 +816,10 @@ struct QwenModel {
             return false;
         }
         if (eng->gemma4 && !gemma_setup()) return false;
+        if (eng->n_qsa_layers > 0 && qsa_gpu_init("qsa.co") != 0) {
+            qwen_set_error("cannot load qsa.co");
+            return false;
+        }
         if (eng->glm5) {
             if (glm5_gpu_init("glm5_gpu.co") != 0) {
                 qwen_set_error("cannot load glm5_gpu.co");
@@ -939,7 +963,18 @@ struct QwenModel {
     // q/k norm, RoPE, the KV cache write, causal attention and the output gate are GPU kernels (attention.hip).
     bool full_attention(const LayerWeights& L, int pos0, int T) {
         const int HQ = eng->n_head, HKV = eng->n_head_kv, DQ = HQ * eng->head_dim;
-        if (!matvec_multi({{&L.Wq, s.qfull}, {&L.Wk, s.k}, {&L.Wv, s.v}}, s.xn, T, P_ATTN)) return false;
+        if (L.qsa) {  // QSA (qsa.h): the indexer's two projections join the batch
+            if (bat) {
+                qwen_set_error("QSA sparse attention: batched decoding is not supported");
+                return false;
+            }
+            if (!matvec_multi({{&L.Wq, s.qfull}, {&L.Wk, s.k}, {&L.Wv, s.v}, {&L.W_qsa_q, s.qsa_ixq},
+                               {&L.W_qsa_k, s.qsa_ixk}},
+                              s.xn, T, P_ATTN))
+                return false;
+        } else if (!matvec_multi({{&L.Wq, s.qfull}, {&L.Wk, s.k}, {&L.Wv, s.v}}, s.xn, T, P_ATTN)) {
+            return false;
+        }
         if (!attention_rows(L, pos0, T, DQ, [&](size_t r, int pos, int Tr, const qmatvec_q8* q8) {
                 inference_kv_cache_t* kvc = kvc_cur ? kvc_cur : eng->kvc;
                 __half* K = kv_cache_k_row(kvc, L.kv_slot, 0);
@@ -962,6 +997,34 @@ struct QwenModel {
                 if (kv_cache_reserve(kvc, pos + Tr) != 0) {
                     qwen_set_error("KV cache: registering the blocks failed");
                     return false;
+                }
+                if (L.qsa) {  // QSA (qsa.h): the indexer's keys, pools and queries, and the rows' selected positions
+                    qsa_index_args ia = {};
+                    ia.ixk = s.qsa_ixk;
+                    ia.ixq = s.qsa_ixq;
+                    ia.qnorm = L.qsa_qnorm;
+                    ia.knorm = L.qsa_knorm;
+                    ia.I0 = kv_cache_idx_i0(kvc, L.qsa_slot);
+                    ia.P0 = kv_cache_idx_p0(kvc, L.qsa_slot);
+                    ia.bstride = kv_cache_block_stride(kvc);
+                    ia.shift = kv_cache_block_shift(kvc);
+                    ia.B = kv_cache_block_tokens(kvc);
+                    ia.pos0 = pos;
+                    ia.T = Tr;
+                    ia.n_rot = eng->n_rot;
+                    ia.K = eng->qsa_top;
+                    ia.base = eng->rope_freq_base;
+                    ia.eps = (float)eng->eps;
+                    ia.scores = s.qsa_scores;
+                    ia.scores_cap = s.qsa_scores_cap;
+                    ia.sel = s.qsa_sel;
+                    ia.sel_stride = 4 * eng->qsa_top + 4;
+                    ia.nsel = s.qsa_nsel;
+                    if (!check(qsa_index(&ia, 0), "QSA indexer")) return false;
+                    o.sel = s.qsa_sel;
+                    o.nsel = s.qsa_nsel;
+                    o.sel_stride = ia.sel_stride;
+                    o.sel_nch = qsa_nch(eng->qsa_top);
                 }
                 return check(attention_forward_opts(s.qfull + r * L.Wq.N, s.k + r * L.Wk.N, s.v + r * L.Wv.N, L.q_norm,
                                                     L.k_norm, K, V, kv_cache_block_shift(kvc),

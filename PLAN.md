@@ -36,12 +36,27 @@ Refreshed 2026-12-05. Each item names its open part only.
    matches the checkpoint's per-layer tensors), 112.8 GB as BF16, 41.7 GB as `q4_0_rocmfp4_fast`; the mmproj is 333 tensors, 1.8 GB F32.
    Converted (2026-12-05): `/data/qwen4-35b-a3b/qwen4-35b-a3b.gguf`, 41.7 GB (383 `q4_0_rocmfp4_fast`, 193 `q8_0` for the token and
    PLE tables, 335 F32, 1 F16 `blk.1.ple_conv1d`), and `qwen4-35b-a3b-mmproj.gguf`, 1.8 GB (333 F32). The BF16 file would not have fit
-   on `/data` (83 GB free).
-   - **Blocked: QSA.** The engine refuses any layer with a compress ratio (`src/inference.cpp:499-506`), so the trunk does not load until
-     the indexer's sparse attention is in the engine. The reference is the fork's `build_qsa_top_k` in `llama.cpp/src/models/qwen4exp.cpp`
-     (a block-pooled indexer key per 4 tokens, top-2048 tokens, a dense fallback below that). Not the GLM-5 DSA indexer
-     (`src/inference_internal.h:170`): that one pools with a learned gate and a softmax, and this checkpoint has no gate tensor, so
-     QSA's pool is a mean of the block's keys. Only the top-k selection and the gather might be shared.
+   on `/data` (83 GB free). **That main file predates the tokenizer fix:** 2589 vocabulary strings were not UTF-8 (the GPT-2 byte
+   alphabet written raw). `tiktoken_json` in `Convert.pm` encodes them now; the re-conversion is
+   `/data/qwen4-35b-a3b/qwen4-35b-a3b.new.gguf` (912 tensors, 248,320 valid tokens), not yet swapped in.
+   - **QSA: in the engine (2026-12-05), checked on a tiny model; the 35B run is next.** `src/qsa.hip` is the indexer: the raw keys
+     per position and their pools per block of 4 (a mean, RMSNorm, RoPE at the block's first position), the index queries, the scores
+     (the sum over heads of relu(q . pool)) and the selection; `src/qsa.cpp` launches them. The KV cache keeps each QSA layer's raw
+     keys and pools (`kv_cache.cpp`); the selected positions feed the usual partial and combine (`attention.cpp`). The selection is the
+     fork's cut: K whole blocks, plus the first 3 - s positions of the next block when the tail s = (q + 1) mod 4 is short (the fork
+     takes `indexer_top_k + 3` cells). Ties at that cut go to the lower position. Not the GLM-5 DSA indexer
+     (`src/inference_internal.h:170`): its pool is a learned gate with a softmax, and this checkpoint has no gate tensor.
+   - **The fork's oracle needed one local change.** Its `ggml_top_k` breaks ties in `std::partial_sort` order, which picks an arbitrary
+     subset of a block. `cmp_top_k` in `llama.cpp/ggml/src/ggml-cpu/ops.cpp` now breaks ties by lower index, the engine's rule.
+     `llama.cpp/` is git-ignored, so the patch is local: the fork dumps are made after it, with `REF_DUMP_NO_FLASH=1` (the QSA mask
+     is F32).
+   - **Tiny-model checks** (`tools/gen_qwen4exp_tiny.py`: 8 layers, full attention at layers 3 and 7; `tests/qwen4exp_verify`). With
+     real selection (`QSA=1 QSA_TOP=8`): residual streams worst cosine 0.99925; 237 of 238 layer updates at 0.999 or more, the worst
+     0.980 at layer 3 position 2, a router near-tie (the fork's experts 7 and 12 at 0.178099 and 0.177842 swap on 1.5e-4 of attention
+     noise); logits cosine 0.999917 with the argmax matching; token by token 0.99989. With dense selection (`QSA_TOP=2048`): 238 of
+     238, worst 0.99997.
+   - **Not yet:** the 35B itself (the fork's dump and the engine's run on the real model; the tokenizer decode check). Batched decode
+     (several sequences at once) returns an error on QSA layers. The MTP draft head stays dense.
    - No PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`. The fork's qwen4exp graph is the
      oracle; its numbers for the 35B depend on the same reading of the config.
    - Not checked numerically: the MoE gating (the fork's qwen4exp uses softmax; the config does not say), the DeltaNet sigmoid gate
@@ -216,7 +231,7 @@ Refreshed 2026-12-05. Each item names its open part only.
       with one layer; hyper-connections (4 streams, rank 256); a vision encoder (`qwen4_moe_vision`, 27 layers, hidden 1152); a 10M-row
       n-gram embedding at layer 2. The card says 35B total, 3B active, plus 20B n-gram embedding and 2B MTP; the Hub shows 57B
       parameters (about 114 GB in BF16). The converter class and the first checks are item 5. The engine runs the layout as `qwen4exp`
-      (hyper-connections, the n-gram table as PLE, DeltaNet, MTP), but its trunk attention is dense only: QSA is not in the engine. The
+      (hyper-connections, the n-gram table as PLE, DeltaNet, MTP); its trunk attention was dense only until QSA (item 5) went in. The
       card names no GGUF in its repo.
 
 13. **The Perl suite on the 122B.** `t/10` and `t/15` fail with `hipHostRegister failed (-3)` on an in-process load of the 122B (the

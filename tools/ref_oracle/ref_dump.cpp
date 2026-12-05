@@ -143,6 +143,9 @@ static int cmd_acts(const char * model_path, const char * prompt, const std::str
     cp.n_batch = 512;
     cp.n_threads = nthr;
     cp.n_threads_batch = nthr;
+    // REF_DUMP_NO_FLASH=1: Flash Attention off. qwen4exp's QSA attention fills its KQ mask as F32 (ggml_fill), which the
+    // default F16 mask (flash attention on) fails on
+    if (getenv("REF_DUMP_NO_FLASH")) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     // REF_DUMP_NO_CB=1: no eval callback (nothing dumped), so llama.cpp runs its graph as llama-completion does
     // (the callback makes the scheduler compute and keep every tensor); only the top-1 next token
     if (!getenv("REF_DUMP_NO_CB")) {

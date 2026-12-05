@@ -2250,7 +2250,8 @@ sub tiktoken_json {
     my %alpha = map { $_ => chr $_ } @bs;
     my $extra = 0;
     for my $b (0 .. 255) { $alpha{$b} //= chr(256 + $extra++) }
-    my $gpt2 = sub { join '', map { $alpha{ord $_} } split //, $_[0] };
+    # (the alphabet's characters above 0x7f are UTF-8 encoded: GGUF strings are bytes, and a raw byte is not UTF-8)
+    my $gpt2 = sub { my $t = join '', map { $alpha{ord $_} } split //, $_[0]; utf8::encode($t); $t };
     my %vocab = map { ($gpt2->($_->[0]) => $_->[1]) } @tok;
     my @merges;
     for my $t (@tok) {

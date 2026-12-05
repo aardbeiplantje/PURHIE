@@ -160,7 +160,14 @@ inference_kv_cache_t *kv_cache_create(const char *shm_path, const kv_cache_confi
                                                 : d_kv * sizeof(__half);
     // A block is mapped from its own file, so it is padded to whole pages (the stride kernels use includes it)
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    c->block_bytes = (2 * (size_t)f.n_layers * B * c->row_bytes + page - 1) / page * page;
+    // QSA indexer segments after the K / V ones: per layer B raw keys and B / 4 pools of idx_dim F16 values
+    if (f.idx_layers < 0 || (f.idx_layers > 0 && (f.kv_type != KV_CACHE_F16 || f.idx_dim <= 0 || B < 4))) {
+        INFER_LOG("kv_cache: indexer segments need an F16 cache, idx_dim > 0 and blocks of 4 positions or more\n");
+        delete c;
+        return nullptr;
+    }
+    const size_t idx_bytes = (size_t)f.idx_layers * ((size_t)B + (size_t)B / 4) * (size_t)f.idx_dim * sizeof(__half);
+    c->block_bytes = (2 * (size_t)f.n_layers * B * c->row_bytes + idx_bytes + page - 1) / page * page;
     c->total_bytes = c->block_bytes * (size_t)(c->cfg.n_ctx / B);
 
     // The slot files live in shm_path if it is a directory, else in its directory
@@ -358,6 +365,20 @@ int kv_cache_block_tokens(const inference_kv_cache_t *c) { return c ? c->block_t
 int kv_cache_block_shift(const inference_kv_cache_t *c) { return c ? c->block_shift : 0; }
 size_t kv_cache_block_bytes(const inference_kv_cache_t *c) { return c ? c->block_bytes : 0; }
 long long kv_cache_block_stride(const inference_kv_cache_t *c) { return c ? (long long)(c->block_bytes / sizeof(__half)) : 0; }
+
+int kv_cache_idx_layers(const inference_kv_cache_t *c) { return c ? c->cfg.idx_layers : 0; }
+int kv_cache_idx_dim(const inference_kv_cache_t *c)    { return c ? c->cfg.idx_dim : 0; }
+
+// Layer a's indexer segment of block 0: its raw keys (B rows) or its pools (B / 4 rows) after them
+static __half *idx_segment(inference_kv_cache_t *c, int a, bool pool) {
+    if (!c || !c->base || a < 0 || a >= c->cfg.idx_layers) return nullptr;
+    const size_t B = (size_t)c->block_tokens, D = (size_t)c->cfg.idx_dim;
+    const size_t off = 2 * (size_t)c->cfg.n_layers * B * c->row_bytes + (size_t)a * (B + B / 4) * D * sizeof(__half) +
+                       (pool ? B * D * sizeof(__half) : 0);
+    return (__half *)((char *)c->base + off);
+}
+__half *kv_cache_idx_i0(inference_kv_cache_t *c, int a) { return idx_segment(c, a, false); }
+__half *kv_cache_idx_p0(inference_kv_cache_t *c, int a) { return idx_segment(c, a, true); }
 
 void *kv_cache_host_base(const inference_kv_cache_t *c)       { return c ? c->base : nullptr; }
 void *kv_cache_device_ptr(const inference_kv_cache_t *c)      { return c ? c->dev_base : nullptr; }

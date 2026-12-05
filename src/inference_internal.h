@@ -179,6 +179,13 @@ struct LayerWeights {
     QuantWeight W_ix_ape;                             // indexer_compressor_ape [ix_kpool x ix_dim]
     const float* ix_k_norm = nullptr;                 // [ix_dim] LayerNorm gamma
     const float* ix_k_norm_b = nullptr;               // [ix_dim] LayerNorm beta
+    // QSA sparse attention (qwen4exp full-attention layers with compress ratio > 0; qsa.h): the indexer's
+    // projections and norms, and qsa_slot, the layer's index among the QSA layers (the KV cache's indexer segments)
+    bool qsa = false;
+    int qsa_slot = -1;
+    QuantWeight W_qsa_q, W_qsa_k;                     // index_q_proj [qsa_heads * qsa_dim x n_embd], index_k_proj [qsa_dim x n_embd]
+    const float* qsa_qnorm = nullptr;                 // [qsa_dim] index_q_norm
+    const float* qsa_knorm = nullptr;                 // [qsa_dim] index_k_norm
 };
 
 // MTP draft head (a qwen4exp nextn sidecar GGUF, inference_set_draft_model): one more full-attention MoE block
@@ -317,6 +324,13 @@ struct inference_model {
     double eps = 1e-5;                                  // normalization epsilon
     int full_attention_interval = 0;                   // informational only; use LayerWeights::kind
     int n_kv_layers = 0;                                // full-attention layers, i.e. KV cache layers
+    // QSA sparse attention (qwen4exp): attention.compress_ratios of the trunk layers, the indexer's heads and width,
+    // the blocks each row selects (indexer.top_k / 4) and the QSA layers (their KV cache indexer segments)
+    std::vector<int> qsa_ratio;
+    int qsa_heads = 0;
+    int qsa_dim = 0;
+    int qsa_top = 0;
+    int n_qsa_layers = 0;
 
     // Gemma-4 (gemma4). head_dim / n_head_kv are then the largest of its layers' (scratch sizes); the KV cache rows
     // are n_head_kv * kv_head_dim values (8 x 256: a global layer's 2 x 512 use the first half of a row)

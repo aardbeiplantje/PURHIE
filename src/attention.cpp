@@ -3,6 +3,7 @@
 #include "inference_log.h"
 #include "kernel_loader.h"
 #include "attention.h"
+#include "qsa.h"
 
 #include <algorithm>
 
@@ -197,6 +198,19 @@ hipError_t attention_forward_opts(const float* qfull, const float* k, const floa
     float scale = opts->scale != 0.0f ? opts->scale : 1.0f / sqrtf((float)D);
     const float* qc = q;
     qmatvec_q8_out o = qmatvec_q8_outputs(q8);
+
+    if (opts->sel) {  // QSA (qsa.h): the partial over the rows' selected positions, then the combine
+        if (D != 256 || kq || window || !opts->nsel || opts->sel_stride <= 0 || opts->sel_nch <= 0 ||
+            (long long)T * opts->sel_nch > slots)
+            return hipErrorInvalidValue;
+        e = qsa_sparse_partial(q, K, V, kv_stride, kv_shift, kv_bstride, opts->sel, opts->sel_stride, opts->nsel, n_q,
+                               n_kv, scale, opts->sel_nch, part_ml, part_acc, T, stream);
+        if (e != hipSuccess) return e;
+        int nch = opts->sel_nch;
+        void* a_comb[] = {&part_ml, &part_acc, &nch, &n_q, (void*)&qfull, &out, &o, &gated, &vrot};
+        return hipModuleLaunchKernel(g_combine[hi], (unsigned)NB, (unsigned)T, 1, 256, 1, 1, 0, stream, a_comb,
+                                     nullptr);
+    }
 
     // attn_flash: NH query heads x TT tiles of 16 tokens per workgroup, sharing one KV head: 4 x 1 (ratio a
     // multiple of 4), head_dim 128 with ratio 2: 4 heads of two KV heads, 256: 2 x 2, 512: 2 x 1 with the D

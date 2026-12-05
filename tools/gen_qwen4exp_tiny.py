@@ -26,7 +26,7 @@ def read_header_kv(path):
     """The metadata of a GGUF (only the header is needed), as [(key, type, value, subtype)]."""
     f = open(path, "rb")
     rd = lambda fmt: struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))[0]
-    rs = lambda: f.read(rd("Q")).decode("utf-8")
+    rs = lambda: f.read(rd("Q")).decode("utf-8", "surrogateescape")  # (raw bytes of byte-level tokens kept)
     assert f.read(4) == b"GGUF"
     rd("I"); rd("Q"); nkv = rd("Q")
     out = []
@@ -54,7 +54,7 @@ class Writer:
 
     def write(self, path, align=32):
         def s(x):
-            b = x.encode("utf-8")
+            b = x.encode("utf-8", "surrogateescape")
             return struct.pack("<Q", len(b)) + b
 
         def val(t, v):
@@ -164,7 +164,11 @@ def main():
     # (TINY_EXPERTS=512,10,640: the release's routing and expert width)
     if os.environ.get("TINY_EXPERTS"):
         NE, NU, FE = (int(x) for x in os.environ["TINY_EXPERTS"].split(","))
-    IH, IK = 4, 128                           # indexer (unused: compress ratios are 0)
+    IH, IK = 4, 128                           # indexer: 4 heads of 128 (qsa.hip's shape)
+    # QSA=1: the full-attention layers have compress ratio 4 (QSA sparse attention through the indexer); QSA_TOP:
+    # the indexer's top_k in tokens (the release's 2048; a small one, e.g. 8, makes selection happen on short prompts)
+    QSA = os.environ.get("QSA", "0") not in ("", "0")
+    QSA_TOP = int(os.environ.get("QSA_TOP", "2048"))
     PLE_L, NGRAM, PER, PCONV = 1, 3, 8, 4     # PLE layer, n-gram size, heads per n-gram, conv width
     PH = (NGRAM - 1) * PER                    # 16 PLE heads
     PD = E // PH                              # their row width (32): PH * PD feeds ple_key / ple_value
@@ -186,14 +190,15 @@ def main():
                     ("ssm.inner_size", U32, DI), ("full_attention_interval", U32, FAI),
                     ("rope.dimension_count", U32, NROT), ("hyper_connection.count", U32, HC),
                     ("hyper_connection.low_rank", U32, LR), ("attention.indexer.head_count", U32, IH),
-                    ("attention.indexer.key_length", U32, IK), ("attention.indexer.top_k", U32, 2048),
+                    ("attention.indexer.key_length", U32, IK), ("attention.indexer.top_k", U32, QSA_TOP),
                     ("ple.ngram_size", U32, NGRAM), ("ple.heads_per_ngram", U32, PER),
                     ("ple.conv_kernel", U32, PCONV), ("ple.eos_token_id", U32, kv[a + "ple.eos_token_id"][1]),
                     ("ple.image_token_id", U32, kv[a + "ple.image_token_id"][1]),
                     ("embedding_length_per_layer_input", U32, PD)]:
         w.add(a + k, t, v)
     w.add(a + "rope.dimension_sections", ARR, [11, 11, 10, 0], I32)
-    w.add(a + "attention.compress_ratios", ARR, [0] * NL + ([4] if mtp else []), U32)
+    ratios = [4 if QSA and (l + 1) % FAI == 0 else 0 for l in range(NL)]
+    w.add(a + "attention.compress_ratios", ARR, ratios + ([4] if mtp else []), U32)
     if mtp:
         w.add(a + "nextn_predict_layers", U32, 1)
     w.add(a + "ple.layers", ARR, [PLE_L], U32)

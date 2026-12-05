@@ -189,7 +189,14 @@ int main(int argc, char** argv) {
                 const double c = cosine(da.data(), db.data(), cap.hcd);
                 ++n_upd;
                 n_close += c >= 0.999;
-                if (getenv("QWEN4EXP_VERIFY_POS") && c < 0.999) printf("      layer %2zu pos %2d: cosine %.6f\n", l, p, c);
+                if (getenv("QWEN4EXP_VERIFY_POS") && c < 0.999) {
+                    double na = 0, nb = 0, nd = 0;  // the engine's and the reference's update, and their difference
+                    for (int i = 0; i < cap.hcd; ++i) {
+                        na += da[i] * da[i], nb += db[i] * db[i], nd += (da[i] - db[i]) * (da[i] - db[i]);
+                    }
+                    printf("      layer %2zu pos %2d: cosine %.6f  |engine update| %.4f |reference| %.4f |diff| %.4f\n", l, p, c,
+                           sqrt(na), sqrt(nb), sqrt(nd));
+                }
                 lw = fmin(lw, c);
             }
             if (getenv("QWEN4EXP_VERIFY_POS")) printf("    layer %2zu alone: worst cosine of its update %.6f\n", l, lw);
