@@ -393,6 +393,14 @@ Refreshed 2026-12-04. Each item names its open part only.
       image (seed 1, guidance 4.0) is coherent (viewed; no same-seed pixel comparison with FP32). Qwen-Image's note says its BF16 flash
       was 1 % off the FP32 reference, so it stays on `attention_f32`; the 2+2 stage check is at 90 tokens, so the longer sequences
       rest on the bench's random-data error.
+    - Attention, a further pass (2026-12-05, not shipped): `sd_flash_attn` is 2.5 s a step (504 launches, 37.5 to 38.4 ms a call at 4608
+      tokens, 13.6 to 13.9 TFLOPS nominal). Ablations of one call: no P-V matmuls 31 ms; no exp2 36 ms; no barriers around the tile
+      store 34 ms; no next-tile global loads 26 ms (the loads of the next K and V tile are exposed, but copying them in coalesced 16-byte
+      chunks changed nothing, 38.5 ms). Q re-read from global at each key tile: 50 ms (slower). The kernel spills 46 VGPRs at 256 (in
+      the hot loop); removing the spills alone left the time unchanged. A 256-row block (16 waves; K and V shared by twice the rows;
+      XOR-swizzled LDS, 64 KB) is byte-identical and 36.5 to 38.3 ms: within the noise, not shipped (patch at
+      `/data/flux2-attn/flash256-experiment.patch`). The next lever is a lower-register design (fewer live fragments, the softmax per
+      32 keys) or an LDS double buffer for K and V; neither is started.
     - Matrix FP8 kernel without scratch memory (2026-12-05): `qi_linear_f8_wmma` held its activation tile in a `uint4` array, which
       went to scratch memory (80 bytes a lane, a load and a store of it every k tile); the array is a native vector (`u32x4_t`) now,
       and the kernel has 244 VGPRs, no scratch, occupancy 5 (was 232, 80 bytes, occupancy 6). The result is bit-identical: the DiT
