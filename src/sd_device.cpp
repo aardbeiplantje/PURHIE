@@ -59,6 +59,7 @@ constexpr int kGroupSplit = 16;  // the group norm's partial sums per group
 constexpr size_t kColFloats = (size_t)1 << 25;  // the im2col chunk: at most 128 MB (a launch covers enough tiles to fill the GPU)
 constexpr size_t kScoreFloats = (size_t)1 << 22;  // the attention's score chunk: at most 16 MB
 constexpr long long kFlashLaunchPairs = (long long)1 << 27;  // the fused attention's query rows x keys x heads per launch (about 25 ms at 1.5 TFLOPS)
+constexpr double kF8LaunchMacs = 1.5e11;  // the FP8 linear's multiply-adds per launch (linear_f8_mx): about 15 ms at 20 TFLOPS
 constexpr long long kGemmLaunchMacs = (long long)1 << 33;    // the FP32 linear's rows x in x out per launch (about 17 ms at 1 TFLOPS)
 
 void check(hipError_t e, const char* what) {
@@ -1417,8 +1418,9 @@ void linear_bf16(const float* x, int T, const uint16_t* W, int in, int out, cons
 
 // The FP8 linear on the matrix units (sd_gpu.hip qi_linear_f8_wmma): the input converted to BF16 once per call (sd_to_bf16); the
 // weights stay in place, decoded to BF16 in LDS. Its output is linear_f8's up to the BF16 rounding of the input. The shapes it does
-// not take (in % 64, W not 4-byte aligned, no kernel) go to linear_f8. Each launch takes at most 5e10 multiply-adds (AGENTS.md: a
-// launch under about 50 ms on the GPU the desktop shares; the tile runs at 8 to 20 TFLOPS, so such a launch is about 5 to 13 ms).
+// not take (in % 64, W not 4-byte aligned, no kernel) go to linear_f8. Each launch takes at most kF8LaunchMacs multiply-adds (AGENTS.md: a
+// launch under about 50 ms on the GPU the desktop shares; at 20 TFLOPS such a launch is about 15 ms). The cap was 5e10 until a profile
+// of one 1024 px step showed the launches of 96 to 288 blocks leaving the CUs idle; at 1.5e11 the DiT step is about 13% faster.
 void linear_f8_mx(const float* x, int T, const uint8_t* W, float wscale, int in, int out, const void* b, int bias_kind, float* y) {
     if (out <= 0 || T <= 0) return;
     if (in % 64 != 0 || (reinterpret_cast<uintptr_t>(W) & 3u) != 0 || !f_qi_linear_f8_wmma || !f_to_bf16) {
@@ -1430,7 +1432,7 @@ void linear_f8_mx(const float* x, int T, const uint8_t* W, float wscale, int in,
     const float* xs = x;
     void* ac[] = {(void*)&xs, (void*)&xb, (void*)&nb};
     launch(f_to_bf16, dim3((unsigned)((nb + kThreads - 1) / kThreads)), ac);
-    const int most = std::max(128, (int)(5e10 / ((double)in * out)) / 128 * 128);
+    const int most = std::max(128, (int)(kF8LaunchMacs / ((double)in * out)) / 128 * 128);
     for (int t0 = 0; t0 < T; t0 += most) {
         const int n = std::min(most, T - t0);
         const uint16_t* xr = xb + (size_t)t0 * in;

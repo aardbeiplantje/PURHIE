@@ -39,10 +39,10 @@ Refreshed 2026-12-04. Each item names its open part only.
    the vision encoder against `src/vision.cpp`; and a PyTorch reference from transformers, if the installed version has the model (not
    checked).
 6. **FLUX.2 dev (item 18): the FP8 linears and the attention are on the matrix units (2026-12-05), and the matrix FP8 kernel no longer
-   spills (2026-12-05); the open speed is the rest of the step.** A 1024 px generation is 31.5 s a step with the text stage and the
-   decode (two steps in 63.0 s, measured; the DiT step alone is about 24 s, `dev_time`; was 47.7 s for one step before the attention
+   spills (2026-12-05); the FP8 launch cap is 1.5e11 (2026-12-05).** A 1024 px generation is 29.9 s a step with the text stage and the
+   decode (two steps in 59.7 s, measured; the DiT step alone is about 21 s, `dev_time`; was 47.7 s for one step before the attention
    and the kernel changes). At 256 px a step is about 4.4 s
-   (estimate). The linears run at 15 to 20 TFLOPS at 4608 tokens (the BF16 hipBLASLt path reaches 11 to 21 on the same shapes). Qwen-Image's
+   (estimate). The linears run at 15 to 28 TFLOPS at 4608 tokens (the BF16 hipBLASLt path reaches 11 to 21 on the same shapes). Qwen-Image's
    FP8 linears still take the scalar kernel and its attention stays FP32 (item 1 and item 4): switching them changes their numbers and
    needs their own check.
 
@@ -54,7 +54,7 @@ Refreshed 2026-12-04. Each item names its open part only.
   Qwen-Image 2.1 (RGBA, 1024 x 1024 at 40 steps in about 127 s; item 16); FLUX.2 klein 4B (1024 x 1024, four steps, about 37 s) and
   klein 9B (NVFP4 and BF16; item 18); MiniMax-H3-Image (item 7); AudioLDM 2; Qwen3-TTS (speech) and Whisper tiny (transcription); vision
   towers for chat models; TRELLIS.2 image to 3D (item 15) with BiRefNet for background removal. Qwen-Image 1 (`qwen-image-1`, RGB, item 16).
-  FLUX.2 dev is served as `flux2-dev` (item 18; about 4.4 s a step at 256 x 256 (estimate); 31.5 s a step at 1024 with the text stage and the decode (measured, two steps in 63 s; the DiT step alone about 24 s)).
+  FLUX.2 dev is served as `flux2-dev` (item 18; about 4.4 s a step at 256 x 256 (estimate); 29.9 s a step at 1024 with the text stage and the decode (measured, two steps in 59.7 s; the DiT step alone about 21 s)).
 - **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
   (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs; `--models-dir`, `--parallel`), and `bin/rocm-convert`.
@@ -408,6 +408,21 @@ Refreshed 2026-12-04. Each item names its open part only.
       profile of one step (rocprofv3) shows the tile's kernels slower in the DiT than in the bench (clocks or power under a long run, or
       a call the bench does not make). The patch is `/data/flux2-tile256/tile256-experiment.patch`. Judge a tile by the step time in
       `dev_time`, not by the bench alone.
+    - Profile of one 1024 px step (2026-12-05, rocprofv3 kernel trace of `flux2_dev_run` at 1 step; `/data/flux2-profile/dev_1024_step_fd0f944.db`,
+      tables `kernels` and `kernel_symbols`): the run is 32.7 s with the GPU busy throughout, in three phases: the text stage 0 to 4.0 s
+      (3.6 s of kernels, BF16), the DiT 4.0 to 28.0 s (23.0 s), the decode 28.0 to 32.7 s (3.5 s). In the DiT, the FP8 linears
+      (`qi_linear_f8_wmma`) are 16.0 s (69%), attention (`sd_flash_attn`, 504 launches) 2.5 s, the hipBLASLt BF16 GEMMs 2.3 s, and the rest
+      2 s. The FP8 linears split by launch: the K = 24576 linear (`out` 6144) took 7.5 s at 256 tokens a launch (96 blocks, 9 TFLOPS in
+      situ), because the 5e10 multiply-add cap allowed only 96 to 288 blocks a launch and the GPU's CUs stood idle.
+    - FP8 launch cap 1.5e11 (2026-12-05): `linear_f8_mx` takes up to 1.5e11 multiply-adds a launch (was 5e10; about 15 ms at 20 TFLOPS,
+      under the 50 ms bound). `dev_linear_bench` (registered weights, 4608 tokens) runs the four dev shapes 1.4 times faster at 1e11 to
+      2e11 (linear1 169 to 116 ms, linear2 121 to 68, img_mlp.0 124 to 75, img_mlp.2 67 to 54) and 3e11 is worse again. The DiT step, by
+      `dev_time` with the switch alternated: 24.4 and 24.8 s at 5e10, 21.4 and 21.3 s at 1.5e11 and 2e11. The stage check is identical,
+      `linear_f8_verify` passes, and the 1024 px PNG is byte-identical to the 5e10 run. In the kernel trace (`/data/flux2-profile/dev_1024_step_cap1p5e11.db`)
+      the FP8 linears fall from 16.0 s to 14.6 s (launches from 2904 to 1080) and the DiT's kernel time from 23.0 s to 21.6 s; the
+      rest of the 3.3 s step gain is probably launch and sync overhead (a host sync follows each launch), which the trace's per-dispatch
+      overhead also inflates in the old run. Tried and not kept: the attention's launch cap
+      (`kFlashLaunchPairs`, 2^27 to 2^29: 21.7 to 22.8 s a step, within noise).
     - Server (2026-12-05): `flux2-dev` is an aux record, a unit of the memory policy (71.4 GB), loaded by its first request. Its files:
       the transformer (`--flux2-dev`, else `--zimage`'s `diffusion_models/flux2_dev_fp8mixed.safetensors`), the text encoder
       (`--flux2-dev-text`, else `text_encoders/mistral_3_small_flux2_bf16.safetensors`), the tokenizer (`--flux2-dev-tokenizer`, else
