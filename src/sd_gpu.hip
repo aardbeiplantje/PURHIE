@@ -1515,6 +1515,83 @@ qi_linear_f8_wmma(const uint8_t* __restrict__ W, const uint16_t* __restrict__ xb
             }
 }
 
+// The FP8 linear with 256 tokens per block: sixteen waves of 32 x 64 (512 threads), the same k order as qi_linear_f8_wmma, so the results
+// are bit-identical. Each weight byte is decoded once per 256 tokens instead of 128, and the output rows are shared by twice the tokens.
+// At in = 6144 (the single blocks' first linear, the dev MLP up) it runs at 27 to 29 TFLOPS at 4608 tokens against 18 to 20 for the
+// 128-token tile; for the wide inputs (18432, 24576) the 128-token tile is faster, so linear_f8_mx takes this one for in <= 8192.
+// The loads: word id = t + 512 j of the 128 x 16 weight words (4-byte loads), and the 256 x 8 activation pieces the same way (16-byte).
+typedef uint32_t u32x2_t __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ void fetch_f8_tile256(const uint8_t* __restrict__ W, const uint16_t* __restrict__ xb, int T, int in, int out,
+                                                 int bm, int bn, int t, int k0, uint32_t (&wv)[4], u32x4_t (&xv)[4]) {
+    for (int j = 0; j < 4; ++j) {
+        const int id = t + 512 * j, gm = bm + id / 16, wd = id % 16;
+        wv[j] = 0u;
+        if (gm < out) wv[j] = *reinterpret_cast<const uint32_t*>(W + (long)gm * in + k0 + 4 * wd);
+    }
+    for (int j = 0; j < 4; ++j) {
+        const int id = t + 512 * j, gn = bn + id / 8, pc = id % 8;
+        xv[j] = u32x4_t{0u, 0u, 0u, 0u};
+        if (gn < T) xv[j] = *reinterpret_cast<const u32x4_t*>(xb + (long)gn * in + k0 + 8 * pc);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+qi_linear_f8_wmma256(const uint8_t* __restrict__ W, const uint16_t* __restrict__ xb, int T, int in, int out, float wscale,
+                     const void* __restrict__ bias, int bias_kind, float* __restrict__ y) {
+    __shared__ __attribute__((aligned(16))) uint16_t As[128][72];
+    __shared__ __attribute__((aligned(16))) uint16_t Bs[256][72];
+    const int t = threadIdx.x, w = t >> 5, l = t & 31;
+    const int wm = w >> 2, wn = w & 3;  // wm 0..3 (32 output rows each), wn 0..3 (64 tokens each)
+    const int bm = blockIdx.y * 128, bn = blockIdx.x * 256;
+    f32x8_t acc[2][4];
+    for (int a = 0; a < 2; ++a)
+        for (int b = 0; b < 4; ++b)
+            for (int i = 0; i < 8; ++i) acc[a][b][i] = 0.0f;
+    uint32_t wv[4];
+    u32x4_t xv[4];
+    fetch_f8_tile256(W, xb, T, in, out, bm, bn, t, 0, wv, xv);
+    for (int k0 = 0; k0 < in; k0 += 64) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {  // the weight words decoded to BF16 (4 per word), as two 32-bit pairs
+            const int id = t + 512 * j, row = id / 16, wd = id % 16;
+            uint32_t q[4];
+            for (int k = 0; k < 4; ++k) q[k] = e4m3_bf16_bits((wv[j] >> (8 * k)) & 0xFFu);
+            const u32x2_t v = {q[0] | (q[1] << 16), q[2] | (q[3] << 16)};
+            *reinterpret_cast<u32x2_t*>(&As[row][4 * wd]) = v;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {  // the activations as they are
+            const int id = t + 512 * j, row = id / 8, pc = id % 8;
+            *reinterpret_cast<u32x4_t*>(&Bs[row][8 * pc]) = xv[j];
+        }
+        __syncthreads();
+        if (k0 + 64 < in) fetch_f8_tile256(W, xb, T, in, out, bm, bn, t, k0 + 64, wv, xv);
+        for (int ks = 0; ks < 4; ++ks) {
+            bf16x16_t af[2], bfr[4];
+            for (int mt = 0; mt < 2; ++mt)
+                af[mt] = *reinterpret_cast<const bf16x16_t*>(&As[wm * 32 + mt * 16 + (l & 15)][ks * 16]);
+            for (int nt = 0; nt < 4; ++nt)
+                bfr[nt] = *reinterpret_cast<const bf16x16_t*>(&Bs[wn * 64 + nt * 16 + (l & 15)][ks * 16]);
+            for (int mt = 0; mt < 2; ++mt)
+                for (int nt = 0; nt < 4; ++nt)
+                    acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af[mt], bfr[nt], acc[mt][nt]);
+        }
+        __syncthreads();
+    }
+    for (int mt = 0; mt < 2; ++mt)
+        for (int nt = 0; nt < 4; ++nt)
+            for (int i = 0; i < 8; ++i) {
+                const int o = bm + wm * 32 + mt * 16 + 2 * i + (l >> 4);
+                const int tok = bn + wn * 64 + nt * 16 + (l & 15);
+                if (o >= out || tok >= T) continue;
+                float bv = 0.0f;
+                if (bias_kind == 1) bv = qi_e4m3(static_cast<const uint8_t*>(bias)[o]);
+                else if (bias_kind == 2) bv = __uint_as_float((uint32_t)static_cast<const uint16_t*>(bias)[o] << 16);
+                else if (bias_kind == 3) bv = static_cast<const float*>(bias)[o];
+                y[(long)tok * out + o] = wscale * acc[mt][nt][i] + bv;
+            }
+}
+
 // The NVFP4 value of a 4-bit E2M1 code (bit 3 the sign, bits 2-0 the magnitude: 0, 0.5, 1, 1.5, 2, 3, 4, 6), as ModelOpt and BFL's
 // checkpoints (diffusers' quantizers/bfl: E2M1_LUT); a code 8 (-0) is -0
 __device__ __forceinline__ float fp4_e2m1(uint32_t c) {
