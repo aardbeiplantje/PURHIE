@@ -1097,6 +1097,23 @@ struct QwenModel {
         if (!matvec_multi({{&L.W_qkv, s.qkv}, {&L.W_z, s.z}, {&L.W_alpha, s.alpha}, {&L.W_beta, s.beta}}, s.xn, T,
                           P_LIN))
             return false;
+        // QWEN_DUMP_DLN=<layer>: on that layer's first call (the prefill), write its qkv and z, then the delta rule's output
+        // before the output projection (dln_final), as raw floats [T][N] to $QWEN_DUMP_DIR
+        static const char* ldump = getenv("QWEN_DUMP_DLN");
+        static bool ldumped = false;
+        const bool ldo = ldump && !ldumped && atoi(ldump) == l;
+        auto dln_write = [&](const char* file, const float* p, size_t n) {
+            if (!sync()) return false;
+            const char* dir = getenv("QWEN_DUMP_DIR") ? getenv("QWEN_DUMP_DIR") : ".";
+            if (FILE* f = fopen((std::string(dir) + "/" + file).c_str(), "wb")) {
+                fwrite(p, sizeof(float), n, f);
+                fclose(f);
+            }
+            return true;
+        };
+        if (ldo && !(dln_write("dln_qkv.f32", s.qkv, (size_t)T * L.W_qkv.N) &&
+                     dln_write("dln_z.f32", s.z, (size_t)T * L.W_z.N)))
+            return false;
         // conv1d + SiLU + q/k L2 norm + gates, then the delta rule + gated norm; alpha/beta become
         // g / sigmoid(beta) in place
         // a verify pass (spec_mid) also keeps the states after its first T - 1 tokens in rs_mid
@@ -1118,6 +1135,8 @@ struct QwenModel {
         }
         if (bat) { if (!produced(s.lin, (int)DI, T)) return false; }
         else mark(s.lin, (int)DI, T, q8_for((int)DI, T));
+        if (ldo && !dln_write("dln_final.f32", s.lin, (size_t)T * L.W_ssm_out.K)) return false;
+        if (ldo) ldumped = true;
         return matvec(L.W_ssm_out, s.lin, s.proj, T, P_LIN);
     }
 
@@ -2567,6 +2586,20 @@ struct QwenModel {
         prof.lap(P_EMBED);
 
         const bool per_layer = layer_cb || qwen_debug();
+        // QWEN_DUMP_LAYER=<layer>: on the first forward from position 0, write that layer's block outputs: s.proj after
+        // its attention or DeltaNet block (blk_attn.f32) and after its FFN (blk_ffn.f32), [T][E] floats, to $QWEN_DUMP_DIR
+        static const char* bdump = getenv("QWEN_DUMP_LAYER");
+        static bool bdumped = false;
+        auto dump_block = [&](int dl, const char* file, const float* p) {
+            if (!sync()) return false;
+            const char* dir = getenv("QWEN_DUMP_DIR") ? getenv("QWEN_DUMP_DIR") : ".";
+            if (FILE* f = fopen((std::string(dir) + "/" + file).c_str(), "wb")) {
+                fwrite(p, sizeof(float), (size_t)T * eng->n_embd, f);
+                fclose(f);
+            }
+            fprintf(stderr, "QWEN_DUMP_LAYER %d: %s, %d rows\n", dl, file, T);
+            return true;
+        };
         for (int l = l0; l < l1; ++l) {
             const LayerWeights& L = eng->layers[l];
             const bool attn = L.kind == LAYER_FULL_ATTN;
@@ -2576,10 +2609,13 @@ struct QwenModel {
             if (!hc_mix(L.hc_attn, T, pc) || !(attn ? full_attention(L, pos0, T) : linear_attention(l, L, T)) ||
                 !section(pc))
                 return -1;
+            const bool bdo = bdump && !bdumped && pos0 == 0 && atoi(bdump) == l;
+            if (bdo && !dump_block(l, "blk_attn.f32", s.proj)) return -1;
             const float* next = l + 1 < eng->n_layer ? eng->layers[l + 1].hc_attn.norm : eng->hc_head.norm;
-            if (!hc_norm(s.proj, L.hc_ffn.norm, T) || !hc_mix(L.hc_ffn, T, P_FFN) || !ffn_core(L, T) ||
-                !hc_norm(s.proj, next, T) || !section(P_FFN))
-                return -1;
+            if (!hc_norm(s.proj, L.hc_ffn.norm, T) || !hc_mix(L.hc_ffn, T, P_FFN) || !ffn_core(L, T)) return -1;
+            if (bdo && !dump_block(l, "blk_ffn.f32", s.proj)) return -1;
+            if (bdo) bdumped = true;
+            if (!hc_norm(s.proj, next, T) || !section(P_FFN)) return -1;
             if (per_layer) {
                 if (!sync()) return -1;
                 for (int t = 0; t < T; ++t) {

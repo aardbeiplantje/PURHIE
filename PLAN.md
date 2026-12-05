@@ -78,7 +78,7 @@ Refreshed 2026-12-05. Each item names its open part only.
      agree; the outliers at positions 48, 87 and 128 come from the input. The first position to leave 0.999 is layer 2, position 48:
      there the fork's 8th and 9th router experts (95, 248) are 0.0005 apart and the engine's router logits differ by up to 0.013,
      so the top 8 differ. The engine's layer-2 MoE input is off by about 0.5% even at position 0; `QMATVEC_NO_WMMA=1` does not
-     change it, so the matmuls' int8 activations are not the source, and the same floor is in layer 0. Not yet located: which
+     change it, so the matmuls' int8 activations are not the source, and the same floor is in layer 0. Narrowed to the output projection (layer 0: the DeltaNet's qkv, z and delta-rule output match the fork to 0.05%; its output projection, a Q8_0-activation matvec on ROCmFP4_FAST weights, adds 0.24% at position 0; the fork's CPU vec_dot takes Q8_0 activations too, so the two int8 quantizers are the suspect). Not yet located: which
      operation adds that floor. Until that is settled, the 35B's selection above 2051 cannot be read
      off the verifier. The MTP draft head stays dense, and batched decode (several sequences at once) returns an error on QSA layers.
      The engine still answers the 9,103-token needle prompt correctly (" 7419."), so the drift is small enough to keep the answer.
