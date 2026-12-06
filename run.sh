@@ -1,7 +1,6 @@
 #!/bin/bash
 DOCKER_IMAGE=${DOCKER_IMAGE:-local/ai/purhie-gfx1151:latest}
-HERE="$BASH_SOURCE"
-HERE="${HERE%/*}"
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # Switch case?
 DOCKER_OPTS=${DOCKER_OPTS:-""}
@@ -99,7 +98,7 @@ while [ "$(docker ps -a -q -f name=^$D$)" ]; do
     sleep 1
 done
 
-exec docker run \
+CID=$(docker run \
     --restart=always \
     --name $D \
     --network=host \
@@ -159,4 +158,23 @@ exec docker run \
     $([ -n "$QMATVEC_PREFILL_SPLIT_VARIANT" ] && echo "-e QMATVEC_PREFILL_SPLIT_VARIANT=$QMATVEC_PREFILL_SPLIT_VARIANT") \
     $DOCKER_OPTS \
         $DOCKER_IMAGE \
-            "$@"
+            "$@") || exit $?
+
+# The container's logs go to ./purhie.log beside this script, appended: the file goes on across container replacements, and each
+# new container's follower starts from its first line. docker logs -f ends when the container stops, and --restart=always starts it
+# again, so the follower attaches again from that moment. It ends when the container is removed. It stays in image-watch's process
+# group, so stopping the group (a new image) ends it too.
+log_follow() {  # log_follow CID LOG
+    local cid=$1 log=$2 since=
+    while docker container inspect "$cid" >/dev/null 2>&1; do
+        if [ -n "$since" ]; then
+            docker logs -f --since "$since" "$cid" >> "$log" 2>&1
+        else
+            docker logs -f "$cid" >> "$log" 2>&1
+        fi
+        since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+        sleep 2
+    done
+}
+log_follow "$CID" "$HERE/purhie.log" </dev/null >/dev/null 2>&1 &
+exit 0
