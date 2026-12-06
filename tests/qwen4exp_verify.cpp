@@ -11,7 +11,9 @@
 //    the layer's update to the streams, per position. At least 95% of them >= 0.999 and none < 0.95. This is the
 //    strict check: a wrong formula shows at every position of every layer of its kind.
 //  - the whole model: the residual streams after every layer (l_last-N, all n_hc streams; worst cosine > 0.9) and
-//    the last token's logits (cosine > 0.98, the same argmax or a near-tie). Errors compound here: the reference
+//    the last token's logits (cosine > 0.98, the same argmax or a near-tie). With QWEN4EXP_VERIFY_FLOOR=<dir> (a fork
+//    run of the prompt with its input perturbed by a few ulp) both cosines are instead no worse than that run's:
+//    the bar is the input-noise floor, not a fixed number. Errors compound here: the reference
 //    quantizes activations to Q8 with other rounding, and with 512 experts (the release, top 10) many tokens
 //    have a near-tie between the 10th and 11th expert, which that noise can swap. On the release model 559 of
 //    564 single-layer updates match; the 5 others are at positions with the smallest router gaps, and the
@@ -45,8 +47,8 @@ static void check(bool ok, const char* what) {
 
 // The last tensor of index.tsv with this name (a name can repeat: the graph names each layer's mixer
 // outputs the same), as floats
-static bool ref(const std::string& name, std::vector<float>& out) {
-    std::ifstream f(g_dir + "/index.tsv");
+static bool ref_in(const std::string& dir, const std::string& name, std::vector<float>& out) {
+    std::ifstream f(dir + "/index.tsv");
     std::string line, file;
     long long n = 0;
     std::getline(f, line);
@@ -61,12 +63,14 @@ static bool ref(const std::string& name, std::vector<float>& out) {
     }
     if (file.empty()) { fprintf(stderr, "reference tensor %s not found\n", name.c_str()); return false; }
     out.resize((size_t)n);
-    FILE* fp = fopen((g_dir + "/" + file).c_str(), "rb");
+    FILE* fp = fopen((dir + "/" + file).c_str(), "rb");
     if (!fp) return false;
     const size_t got = fread(out.data(), sizeof(float), out.size(), fp);
     fclose(fp);
     return got == out.size();
 }
+
+static bool ref(const std::string& name, std::vector<float>& out) { return ref_in(g_dir, name, out); }
 
 static double cosine(const float* a, const float* b, size_t n) {
     double ab = 0, aa = 0, bb = 0;
@@ -142,6 +146,12 @@ int main(int argc, char** argv) {
     double worst = 1.0;
     int worst_l = -1;
     const int split = getenv("QWEN4EXP_VERIFY_SPLIT") ? atoi(getenv("QWEN4EXP_VERIFY_SPLIT")) : 0;
+    // QWEN4EXP_VERIFY_FLOOR=<dir>: a fork run of this prompt with its input perturbed by a few ulp (ref_dump acts with
+    // QWEN4EXP_EMB_SCALE), its residuals and logits in the same format. Input noise that size moves the fork this far
+    // from the reference, so the floor is the bar: the engine passes when it is no further off. Without it, the fixed bar.
+    const char* floor_dir = getenv("QWEN4EXP_VERIFY_FLOOR");
+    double floor_worst = 1.0;
+    bool floor_ok = true;
     for (size_t l = 0; l < cap.layer.size(); ++l) {
         std::vector<float> r;
         if (!ref("l_last-" + std::to_string(l), r) || r.size() != cap.layer[l].size()) {
@@ -167,10 +177,29 @@ int main(int argc, char** argv) {
             }
         }
         if (lw < worst) worst = lw, worst_l = (int)l;
+        if (floor_dir) {  // the floor run's own worst position in this layer, against the same reference
+            std::vector<float> fr;
+            if (!ref_in(floor_dir, "l_last-" + std::to_string(l), fr) || fr.size() != r.size()) {
+                floor_ok = false;
+                continue;
+            }
+            double fw = 1.0;
+            for (int p = 0; p < n; ++p)
+                fw = fmin(fw, cosine(fr.data() + (size_t)p * cap.hcd, r.data() + (size_t)p * cap.hcd, cap.hcd));
+            floor_worst = fmin(floor_worst, fw);
+        }
     }
-    snprintf(what, sizeof(what), "residual streams after every layer vs l_last-N: worst cosine %.6f (layer %d)", worst,
-             worst_l);
-    check(!cap.layer.empty() && worst > 0.9, what);
+    if (floor_dir && floor_ok) {
+        snprintf(what, sizeof(what), "residual streams after every layer vs l_last-N: worst cosine %.6f (layer %d); "
+                 "the floor (input perturbed) %.6f", worst, worst_l, floor_worst);
+        check(!cap.layer.empty() && worst >= floor_worst, what);
+    } else if (floor_dir) {
+        check(false, "residual floor: QWEN4EXP_VERIFY_FLOOR's l_last-N missing or the wrong size");
+    } else {
+        snprintf(what, sizeof(what), "residual streams after every layer vs l_last-N: worst cosine %.6f (layer %d); "
+                 "fixed bar 0.9 (set QWEN4EXP_VERIFY_FLOOR for the floor)", worst, worst_l);
+        check(!cap.layer.empty() && worst > 0.9, what);
+    }
     // Each layer alone, from the reference's input to it (teacher forcing): errors do not compound, so a layer
     // that is wrong stands out. The cosine is over the layer's change to the streams (output - input), which
     // is what the layer computes.
@@ -219,9 +248,17 @@ int main(int argc, char** argv) {
         const float* last = rl.data() + rl.size() - V;
         const double c = cosine(logits.data(), last, (size_t)V);
         const int a = argmax(logits.data(), V);
+        // with QWEN4EXP_VERIFY_FLOOR: the floor run's logits, against the same reference (see the residual check)
+        std::vector<float> fl;
+        const bool floored = floor_dir != nullptr;
+        const double fc = floored && ref_in(floor_dir, "result_output", fl) && fl.size() >= (size_t)V
+                              ? cosine(fl.data() + fl.size() - V, last, (size_t)V) : -1.0;
         snprintf(what, sizeof(what), "last-token logits vs result_output: cosine %.6f, argmax %d (reference %d, its "
-                 "logit there %.4f vs max %.4f)", c, a, ref_next, last[a], last[argmax(last, V)]);
-        check(c > 0.98 && (a == ref_next || last[argmax(last, V)] - last[a] < 0.5f), what);
+                 "logit there %.4f vs max %.4f)%s", c, a, ref_next, last[a], last[argmax(last, V)],
+                 floored ? " (the floor run's cosine is below)" : "");
+        const bool cos_ok = floored ? (fc >= 0 && c >= fc) : c > 0.98;
+        if (floored) printf("    logits floor (input perturbed): cosine %.6f\n", fc);
+        check(cos_ok && (a == ref_next || last[argmax(last, V)] - last[a] < 0.5f), what);
     } else {
         check(false, "reference result_output");
     }
