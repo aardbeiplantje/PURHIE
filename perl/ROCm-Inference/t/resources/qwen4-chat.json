@@ -147,15 +147,16 @@
       "function": {
        "name": "get_weather",
        "arguments": {
-        "city": "Paris",
         "days": 2,
+        "city": "Paris",
+        "metric": true,
         "extra": {
+         "b": 1,
          "a": [
           1,
           2
          ]
-        },
-        "metric": true
+        }
        }
       }
      }
@@ -180,7 +181,7 @@
   "gen": true,
   "enable_thinking": null,
   "reasoning_effort": null,
-  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>Need the tool.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n2\n</parameter>\n<parameter=extra>\n{\"a\": [1, 2]}\n</parameter>\n<parameter=metric>\ntrue\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp\": 21}\n<|im_end|>\n<|im_start|>assistant\n<think></think>It's 21 C.<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think>"
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>Need the tool.</think><tool_call>\n<function=get_weather>\n<parameter=days>\n2\n</parameter>\n<parameter=city>\nParis\n</parameter>\n<parameter=metric>\ntrue\n</parameter>\n<parameter=extra>\n{\"b\": 1, \"a\": [1, 2]}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp\": 21}\n<|im_end|>\n<|im_start|>assistant\n<think></think>It's 21 C.<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think>"
  },
  {
   "name": "tools_no_system",
@@ -194,21 +195,21 @@
    {
     "type": "function",
     "function": {
-     "description": "Get the weather",
      "name": "get_weather",
+     "description": "Get the weather",
      "parameters": {
-      "properties": {
-       "city": {
-        "type": "string"
-       },
-       "days": {
-        "type": "integer"
-       }
-      },
+      "type": "object",
       "required": [
        "city"
       ],
-      "type": "object"
+      "properties": {
+       "days": {
+        "type": "integer"
+       },
+       "city": {
+        "type": "string"
+       }
+      }
      }
     }
    }
@@ -216,7 +217,7 @@
   "gen": true,
   "enable_thinking": null,
   "reasoning_effort": null,
-  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"description\": \"Get the weather\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>"
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"days\": {\"type\": \"integer\"}, \"city\": {\"type\": \"string\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>"
  },
  {
   "name": "tools_with_system",
@@ -234,21 +235,21 @@
    {
     "type": "function",
     "function": {
-     "description": "Get the weather",
      "name": "get_weather",
+     "description": "Get the weather",
      "parameters": {
-      "properties": {
-       "city": {
-        "type": "string"
-       },
-       "days": {
-        "type": "integer"
-       }
-      },
+      "type": "object",
       "required": [
        "city"
       ],
-      "type": "object"
+      "properties": {
+       "days": {
+        "type": "integer"
+       },
+       "city": {
+        "type": "string"
+       }
+      }
      }
     }
    }
@@ -256,7 +257,7 @@
   "gen": true,
   "enable_thinking": null,
   "reasoning_effort": null,
-  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"description\": \"Get the weather\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>"
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"days\": {\"type\": \"integer\"}, \"city\": {\"type\": \"string\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>"
  },
  {
   "name": "tools_bare_schema",
@@ -268,28 +269,28 @@
   ],
   "tools": [
    {
-    "description": "Get the weather",
     "name": "get_weather",
+    "description": "Get the weather",
     "parameters": {
-     "properties": {
-      "city": {
-       "type": "string"
-      },
-      "days": {
-       "type": "integer"
-      }
-     },
+     "type": "object",
      "required": [
       "city"
      ],
-     "type": "object"
+     "properties": {
+      "days": {
+       "type": "integer"
+      },
+      "city": {
+       "type": "string"
+      }
+     }
     }
    }
   ],
   "gen": true,
   "enable_thinking": null,
   "reasoning_effort": null,
-  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"description\": \"Get the weather\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"], \"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"days\": {\"type\": \"integer\"}, \"city\": {\"type\": \"string\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
  },
  {
   "name": "developer_parts_reasoning_key",
@@ -508,6 +509,301 @@
   "enable_thinking": null,
   "reasoning_effort": null,
   "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nSee the picture.<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>user\ndescribe<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools_function_first",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [
+   {
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather",
+     "parameters": {
+      "type": "object",
+      "required": [
+       "city"
+      ],
+      "properties": {
+       "days": {
+        "type": "integer"
+       },
+       "city": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "type": "function"
+   }
+  ],
+  "gen": true,
+  "enable_thinking": null,
+  "reasoning_effort": null,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"days\": {\"type\": \"integer\"}, \"city\": {\"type\": \"string\"}}}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools_no_type",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [
+   {
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather",
+     "parameters": {
+      "type": "object",
+      "required": [
+       "city"
+      ],
+      "properties": {
+       "days": {
+        "type": "integer"
+       },
+       "city": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "gen": true,
+  "enable_thinking": null,
+  "reasoning_effort": null,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"days\": {\"type\": \"integer\"}, \"city\": {\"type\": \"string\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool_results_reordered",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather and time?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Oslo"
+       }
+      }
+     },
+     {
+      "id": "c2",
+      "type": "function",
+      "function": {
+       "name": "get_time",
+       "arguments": {
+        "zone": "CET",
+        "format": "24h"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c2",
+    "content": "09:00"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "-3"
+   },
+   {
+    "role": "user",
+    "content": "thanks"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather",
+     "parameters": {
+      "type": "object",
+      "required": [
+       "city"
+      ],
+      "properties": {
+       "days": {
+        "type": "integer"
+       },
+       "city": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "gen": true,
+  "enable_thinking": null,
+  "reasoning_effort": null,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"days\": {\"type\": \"integer\"}, \"city\": {\"type\": \"string\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather and time?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_time>\n<parameter=zone>\nCET\n</parameter>\n<parameter=format>\n24h\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n-3\n<|im_end|>\n<|im_start|>tool\n09:00\n<|im_end|>\n<|im_start|>user\nthanks<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool_results_unmatched",
+  "messages": [
+   {
+    "role": "user",
+    "content": "go"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "u1",
+      "type": "function",
+      "function": {
+       "name": "a",
+       "arguments": {}
+      }
+     },
+     {
+      "id": "u2",
+      "type": "function",
+      "function": {
+       "name": "b",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "u2",
+    "content": "B"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "zz",
+    "content": "?"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "u1",
+    "content": "A"
+   },
+   {
+    "role": "user",
+    "content": "ok"
+   }
+  ],
+  "tools": null,
+  "gen": true,
+  "enable_thinking": null,
+  "reasoning_effort": null,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=a>\n</function>\n</tool_call><tool_call>\n<function=b>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nB\n<|im_end|>\n<|im_start|>tool\n?\n<|im_end|>\n<|im_start|>tool\nA\n<|im_end|>\n<|im_start|>user\nok<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool_arguments_forms",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "f1",
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "arguments": "{\"days\": 1, \"city\": \"Oslo\"}"
+      }
+     },
+     {
+      "id": "f2",
+      "type": "function",
+      "function": {
+       "name": "ping",
+       "arguments": ""
+      }
+     },
+     {
+      "id": "f3",
+      "type": "function",
+      "function": {
+       "name": "list",
+       "arguments": [
+        {
+         "city": "Rome"
+        },
+        {
+         "days": 3
+        }
+       ]
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "f1",
+    "content": "ok"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "f2",
+    "content": "ok"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "f3",
+    "content": "ok"
+   },
+   {
+    "role": "user",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather",
+     "parameters": {
+      "type": "object",
+      "required": [
+       "city"
+      ],
+      "properties": {
+       "days": {
+        "type": "integer"
+       },
+       "city": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "gen": true,
+  "enable_thinking": null,
+  "reasoning_effort": null,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"required\": [\"city\"], \"properties\": {\"days\": {\"type\": \"integer\"}, \"city\": {\"type\": \"string\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nGo<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=weather>\n<parameter=days>\n1\n</parameter>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=ping>\n</function>\n</tool_call><tool_call>\n<function=list>\n<parameter=city>\nRome\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nok\n<|im_end|>\n<|im_start|>tool\nok\n<|im_end|>\n<|im_start|>tool\nok\n<|im_end|>\n<|im_start|>user\ndone<|im_end|>\n<|im_start|>assistant\n<think>"
  },
  {
   "name": "empty_messages",

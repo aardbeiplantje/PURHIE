@@ -1229,6 +1229,19 @@ sub image_bytes {
     return $bytes;
 }
 
+# The request's messages and tools as the client wrote them: the body read again by json_ordered (each object keeps its
+# keys' order), so a tool definition and a tool call's arguments render in that order
+sub ordered_fields {
+    my ($req, $p, @fields) = @_;
+    return unless grep { exists $p->{$_} } @fields;
+    my $text = $req->{body};
+    return unless defined $text;
+    utf8::decode($text);
+    my $o = eval { ROCm::Inference::json_ordered($text) };
+    return unless ref $o eq 'HASH';
+    $p->{$_} = $o->{$_} for grep { exists $o->{$_} } @fields;
+}
+
 # OpenAI messages as the chat template wants them: text parts joined, tool call arguments as hashes,
 # 'developer' as 'system'. An image part (image_url) becomes an image placeholder in its message's content, and its
 # bytes go to $images in order (the chat's images); a message with none keeps its text as one string.
@@ -1260,7 +1273,7 @@ sub messages {
             $m{tool_calls} = [ map {
                 my %c = %$_;
                 my %f = %{ $c{function} // {} };
-                $f{arguments} = eval { $J->decode($f{arguments}) } // $f{arguments} if defined $f{arguments} && !ref $f{arguments};
+                $f{arguments} = eval { ROCm::Inference::json_ordered($f{arguments}) } // $f{arguments} if defined $f{arguments} && !ref $f{arguments};
                 $c{function} = \%f;
                 \%c;
             } @{ $m{tool_calls} } ];
@@ -3231,6 +3244,7 @@ route::post '/v1/chat/completions' => sub {
     my ($req) = @_;
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
+    ordered_fields($req, $p, qw(messages tools));
     return mm_defer($req) if mm_busy();  # a minimax-h3-image is being made: the request waits until it is done
     my $r = pick($p, 'chat');
     my ($m, $name) = @$r{qw(m id)};

@@ -1,7 +1,8 @@
 {#- Qwen4 chat template (Qwen4-35B-A3B, qwen4exp). It renders what the checkpoint's encoding_qwen4.py
     (Qwen4ChatEncoder) renders: the control tokens are written as text and the tokenizer reads them as special tokens.
     Variables: messages, tools, add_generation_prompt, enable_thinking (false turns thinking off) and reasoning_effort
-    (xhigh, high, low or off; it takes precedence over enable_thinking). Thinking is high by default, as in the encoder. -#}
+    (xhigh, high, low or off; it takes precedence over enable_thinking). Thinking is high by default, as in the encoder.
+    Each run of tool results follows its calls (reorder_tool_results: the engine's renderer sorts them by tool_call_id). -#}
 {%- set ns = namespace(effort='high') -%}
 {%- if reasoning_effort is defined and reasoning_effort is not none -%}
   {%- set ns.effort = reasoning_effort -%}
@@ -50,10 +51,12 @@
 {%- if tools -%}
   {{- '\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n' -}}
   {{- 'You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
-  {#- each tool as json.dumps writes it: "type" first, then "function". The wrapper is written here, as the
-      engine's tojson sorts keys and would put "function" first. -#}
+  {#- each tool as the encoder's json.dumps writes it: a {"type": "function", "function": ...} tool as it is, in its own
+      key order; any other tool under a new wrapper. The engine's tojson keeps the keys' order. -#}
   {%- for t in tools -%}
-    {%- if t.function is defined -%}
+    {%- if t.function is defined and t.type == 'function' -%}
+      {{- (t|tojson) ~ '\n' -}}
+    {%- elif t.function is defined -%}
       {{- '{"type": "function", "function": ' ~ (t.function|tojson) ~ '}\n' -}}
     {%- else -%}
       {{- '{"type": "function", "function": ' ~ (t|tojson) ~ '}\n' -}}
@@ -79,13 +82,27 @@
       {%- set fn = tc.function if (tc.function is defined and tc.function is mapping) else tc -%}
       {{- '<tool_call>\n<function=' ~ fn.name ~ '>\n' -}}
       {%- set args = fn.arguments -%}
-      {%- if args is string -%}
+      {#- no arguments: none, or the empty string (the encoder reads "" as no pairs) -#}
+      {%- if args is none or args is undefined or (args is string and args|trim == '') -%}
+      {%- elif args is string -%}
         {{- raise_exception('tool arguments must be an object: the server parses them') -}}
-      {%- endif -%}
-      {%- if args is mapping -%}
+      {%- elif args is mapping -%}
         {%- for k, v in args.items() -%}
           {{- '<parameter=' ~ k ~ '>\n' ~ (v if v is string else (v|tojson)) ~ '\n</parameter>\n' -}}
         {%- endfor -%}
+      {%- elif args is sequence -%}
+        {#- a list of objects: each object's pairs in turn (the encoder's list form) -#}
+        {%- for item in args -%}
+          {%- if item is mapping -%}
+            {%- for k, v in item.items() -%}
+              {{- '<parameter=' ~ k ~ '>\n' ~ (v if v is string else (v|tojson)) ~ '\n</parameter>\n' -}}
+            {%- endfor -%}
+          {%- else -%}
+            {{- raise_exception('tool argument list elements must be objects') -}}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- else -%}
+        {{- raise_exception('unsupported tool arguments type') -}}
       {%- endif -%}
       {{- '</function>\n</tool_call>' -}}
     {%- endfor -%}

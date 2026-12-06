@@ -80,18 +80,169 @@ our %PY_METHODS = (
     },
     get => sub {
         my ($h, $k, $def) = @_;
-        ref $h eq 'HASH' && defined $k && defined $h->{$k} ? $h->{$k} : $def;
+        ref $h eq 'HASH' && defined $k && defined $h->{$k} ? _py_out($h->{$k}) : $def;
     },
-    items => 'items',
+    items => \&_py_items,
 );
 
-# The tojson filter (tool call arguments, tool definitions) as Python's json.dumps writes it: ", " and ": "
-# separators, non-ASCII kept; keys sorted, as Perl hashes have no order
+# Key order. Perl hashes have no order, so json_ordered reads JSON with each object's keys in the text's order: the
+# object gets the list of them under ORDER_KEY ("\x01order"). _py_tojson and the items filter write an object's keys in
+# that order, as Python's json.dumps and dict.items() do for a client's JSON, so a tool definition and a tool call's
+# arguments render as the client wrote them. An object without the list (built in Perl) has its keys sorted.
+our $ORDER_KEY = "\x01order";
+my $JS_ONE;  # JSON::PP for one string or number, as it writes them (created when first used)
+sub _js_one { require JSON::PP; $JS_ONE //= JSON::PP->new->allow_nonref }
+
+sub _py_keys {
+    my ($h) = @_;
+    my $o = $h->{$ORDER_KEY};
+    my %seen;
+    grep { $_ ne $ORDER_KEY && exists $h->{$_} && !$seen{$_}++ } (ref $o eq 'ARRAY' ? @$o : ()), sort keys %$h;
+}
+
+# json.dumps(v, ensure_ascii=False): ", " and ": " separators, non-ASCII kept, keys in order (see _py_keys)
+sub _py_dumps {
+    my ($v) = @_;
+    return 'null' unless defined $v;
+    return '{' . join(', ', map { _js_one()->encode($_) . ': ' . _py_dumps($v->{$_}) } _py_keys($v)) . '}'
+        if ref $v eq 'HASH';
+    return '[' . join(', ', map { _py_dumps($_) } @$v) . ']' if ref $v eq 'ARRAY';
+    return $v ? 'true' : 'false' if ref $v eq 'JSON::PP::Boolean';
+    _js_one()->encode($v);
+}
+
+# The tojson filter (tool call arguments, tool definitions); indented output (tojson with an indent) keeps sorted keys
 sub _py_tojson {
     my ($v, $indent) = @_;
-    my $js = JSON::PP->new->canonical->allow_nonref->allow_blessed;
-    return $js->indent->indent_length($indent)->space_after->encode($v) =~ s/\n\z//r if $indent;
-    $js->space_after->encode($v) =~ s/("(?:[^"\\]|\\.)*")|,/$1 \/\/ ', '/ger;
+    if ($indent) {
+        require JSON::PP;
+        my $js = JSON::PP->new->canonical->allow_nonref->allow_blessed;
+        return $js->indent->indent_length($indent)->space_after->encode($v) =~ s/\n\z//r;
+    }
+    _py_dumps($v);
+}
+
+# A value as a filter returns it to Minijinja, at any depth. Minijinja hands a filter its booleans as core booleans, and
+# minijinja-xs turns a returned core boolean into the number 1 or 0; a blessed JSON::PP::Boolean comes back as a bool.
+my $is_core_bool;  # builtin::is_bool (Perl 5.36 and later); an older perl has no core booleans to convert
+{ no warnings 'experimental::builtin'; $is_core_bool = defined &builtin::is_bool ? \&builtin::is_bool : sub { 0 } }
+sub _py_out {
+    my ($v) = @_;
+    return ($v ? _py_bool(1) : _py_bool(0)) if $is_core_bool->($v);
+    return [ map { _py_out($_) } @$v ] if ref $v eq 'ARRAY';
+    return { map { $_ => _py_out($v->{$_}) } keys %$v } if ref $v eq 'HASH';
+    $v;
+}
+
+# The items filter: [key, value] pairs in the object's key order (the values as _py_out returns them)
+sub _py_items {
+    my ($h) = @_;
+    ref $h eq 'HASH' ? [ map { [ $_, _py_out($h->{$_}) ] } _py_keys($h) ] : [];
+}
+
+# json_ordered($text): the JSON text as JSON::PP reads it, except that every object also carries its keys in the text's
+# order (under ORDER_KEY). A duplicate key keeps its first place and its last value, as Python's json.loads does. Dies on
+# malformed text.
+sub json_ordered {
+    my ($text) = @_;
+    croak 'json_ordered: no text' unless defined $text;
+    my $s = $text;
+    pos($s) = 0;
+    my $v = _jo_value(\$s);
+    _jo_ws(\$s);
+    _jo_fail(\$s, 'the end of the text') unless (pos($s) // 0) == length $s;
+    return $v;
+}
+
+sub _jo_ws { ${ $_[0] } =~ /\G[ \t\r\n]*/gc; return }
+
+sub _jo_fail {
+    my ($r, $what) = @_;
+    croak sprintf('json_ordered: %s expected at character %d', $what, pos($$r) // 0);
+}
+
+sub _jo_value {
+    my ($r) = @_;
+    _jo_ws($r);
+    if ($$r =~ /\G\{/gc) {
+        my (%h, @order);
+        _jo_ws($r);
+        unless ($$r =~ /\G\}/gc) {
+            while (1) {
+                _jo_ws($r);
+                $$r =~ /\G("[^"\\]*(?:\\.[^"\\]*)*")/gcs or _jo_fail($r, 'a key');
+                my $key = _js_one()->decode(my $raw = $1);
+                _jo_ws($r);
+                $$r =~ /\G:/gc or _jo_fail($r, "':'");
+                my $val = _jo_value($r);
+                push @order, $key unless exists $h{$key};
+                $h{$key} = $val;
+                _jo_ws($r);
+                last if $$r =~ /\G\}/gc;
+                $$r =~ /\G,/gc or _jo_fail($r, "',' or '}'");
+            }
+        }
+        $h{$ORDER_KEY} = \@order;
+        return \%h;
+    }
+    if ($$r =~ /\G\[/gc) {
+        my @a;
+        _jo_ws($r);
+        unless ($$r =~ /\G\]/gc) {
+            while (1) {
+                push @a, _jo_value($r);
+                _jo_ws($r);
+                last if $$r =~ /\G\]/gc;
+                $$r =~ /\G,/gc or _jo_fail($r, "',' or ']'");
+            }
+        }
+        return \@a;
+    }
+    if ($$r =~ /\G("[^"\\]*(?:\\.[^"\\]*)*")/gcs) { return _js_one()->decode(my $raw = $1) }
+    if ($$r =~ /\G(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)/gc) { return 0 + (my $n = $1) }
+    if ($$r =~ /\Gtrue/gc) { require JSON::PP; return JSON::PP::true() }
+    if ($$r =~ /\Gfalse/gc) { require JSON::PP; return JSON::PP::false() }
+    return undef if $$r =~ /\Gnull/gc;
+    _jo_fail($r, 'a value');
+}
+
+# A run of tool messages follows the calls it answers, as the Qwen4 encoder renders it (its reorder_tool_results): each
+# run of consecutive tool messages is put in the order of its calls, matched by tool_call_id to the preceding assistant
+# message's tool_calls[].id. A run with an unmatched id is left as it is.
+sub _reorder_tool_results {
+    my ($messages) = @_;
+    my (@out, %index);
+    my $i = 0;
+    while ($i < @$messages) {
+        my $m = $messages->[$i];
+        my $role = ref $m eq 'HASH' ? ($m->{role} // '') : '';
+        if ($role eq 'assistant') {
+            %index = ();
+            my $pos = 0;
+            for my $c (ref $m->{tool_calls} eq 'ARRAY' ? @{ $m->{tool_calls} } : ()) {
+                $pos++;
+                next unless ref $c eq 'HASH' && defined $c->{id};
+                $index{ $c->{id} } //= $pos;
+            }
+            push @out, $m;
+            $i++;
+            next;
+        }
+        if ($role ne 'tool') { push @out, $m; $i++; next }
+        my (@run, $unmatched);
+        my $off = 0;
+        while ($i < @$messages && ref $messages->[$i] eq 'HASH' && ($messages->[$i]{role} // '') eq 'tool') {
+            my $tm = $messages->[$i];
+            my $cid = exists $tm->{tool_call_id} ? $tm->{tool_call_id} : $tm->{id};
+            my $pos = defined $cid ? $index{$cid} : undef;
+            $unmatched = 1 unless defined $pos;
+            push @run, [ $pos, $off++, $tm ];
+            $i++;
+        }
+        my @sorted = $unmatched ? @run : sort { $a->[0] <=> $b->[0] || $a->[1] <=> $b->[1] } @run;
+        push @out, map { $_->[2] } @sorted;
+    }
+    return \@out;
 }
 
 # The method calls in a template's {{ }} and {% %} tags as filter calls (see %PY_METHODS)
@@ -103,7 +254,8 @@ sub _py_methods {
         while (1) {
             my @t = $s =~ /\G('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\w+|\s+|.)/gs;
             my ($j) = grep { $t[$_] eq '.' && ($t[$_ + 1] // '') =~ /^(?:$names)\z/ && ($t[$_ + 2] // '') eq '(' } 0 .. $#t;
-            return $s unless defined $j;
+            # the Jinja spelling of .items() (x|items) is the same filter: a builtin items would list an object's order key
+            return $s =~ s{\|(\s*)items(?!\w)}{|$1py_items}gr unless defined $j;
             # the receiver: names, attributes, subscripts, calls and string literals left of the dot
             my $k = $j;
             while ($k > 0) {
@@ -187,6 +339,9 @@ sub _tojson_call {
 sub _render_template {
     my ($tmpl, $vars) = @_;
     my %ctx = %$vars;
+    # a template that asks for it (its reorder_tool_results note) gets its tool results in the order of their calls
+    $ctx{messages} = _reorder_tool_results($ctx{messages})
+        if index($tmpl, 'reorder_tool_results') >= 0 && ref $ctx{messages} eq 'ARRAY';
     # Perl has no booleans, and templates test these with 'is false' / 'is true'
     require JSON::PP;
     for (grep { exists $ctx{$_} && !ref $ctx{$_} } qw(add_generation_prompt enable_thinking)) {

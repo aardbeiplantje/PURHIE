@@ -18,7 +18,22 @@ my $here = dirname(__FILE__);
 my $tmpl_path = File::Spec->catfile($here, '..', 'lib', 'ROCm', 'Inference', 'Convert', 'templates', 'qwen4.jinja');
 my $cases_path = File::Spec->catfile($here, 'resources', 'qwen4-chat.json');
 my $tmpl = do { local (@ARGV, $/) = ($tmpl_path); my $t = <>; utf8::decode($t); $t };
-my $cases = do { local (@ARGV, $/) = ($cases_path); my $j = <>; JSON::PP->new->utf8->decode($j) };
+my $cases = do { local (@ARGV, $/) = ($cases_path); my $j = <>; utf8::decode($j); ROCm::Inference::json_ordered($j) };
+
+# the server's reading of a request's tool call arguments: a JSON string is parsed, keeping the object's key order
+sub as_server {
+    my ($messages) = @_;
+    for my $m (@$messages) {
+        next unless ref $m->{tool_calls} eq 'ARRAY';
+        for my $tc (@{ $m->{tool_calls} }) {
+            my $f = $tc->{function} // next;
+            next if ref $f->{arguments} || !defined $f->{arguments} || $f->{arguments} eq '';
+            $f->{arguments} = eval { ROCm::Inference::json_ordered($f->{arguments}) } // $f->{arguments};
+        }
+    }
+    return $messages;
+}
+as_server($_->{messages}) for @$cases;
 
 sub render {
     my ($c) = @_;
@@ -45,6 +60,18 @@ refuses([{ role => 'user', content => [{ type => 'file', file => 'x' }] }], 'an 
 refuses([{ role => 'assistant', content => 'x', tool_calls => [{ function => { name => 'f', arguments => '{"a": 1}' } }] }],
         'tool arguments that are a string (the server parses them)');
 refuses([{ role => 'user', content => 'x' }], 'an unknown reasoning_effort', reasoning_effort => 'max');
+refuses([{ role => 'assistant', content => '', tool_calls => [{ function => { name => 'f', arguments => 5 } }] }],
+        'tool arguments that are a number');
+refuses([{ role => 'assistant', content => '', tool_calls => [{ function => { name => 'f', arguments => [1] } }] }],
+        'a list of tool arguments with an element that is not an object');
+
+# key order: a client's objects keep their keys' order through json_ordered, tojson and items; a Perl object sorts
+my $o = ROCm::Inference::json_ordered('{"b": 1, "a": {"d": [{"z": 0, "y": 1}], "c": "Zürich"}, "b": 2}');
+is(ROCm::Inference::_py_tojson($o), '{"b": 2, "a": {"d": [{"z": 0, "y": 1}], "c": "Zürich"}}',
+   'tojson keeps the order (a repeated key keeps its first place and its last value)');
+is(join(',', map { $_->[0] } @{ ROCm::Inference::_py_items($o) }), 'b,a', 'items keeps the order');
+is(ROCm::Inference::_py_tojson({ b => 1, a => 2 }), '{"a": 2, "b": 1}', 'an object built in Perl has its keys sorted');
+ok(!eval { ROCm::Inference::json_ordered('{"a" 1}'); 1 }, 'json_ordered refuses malformed text');
 
 # the converter gives the GGUF this template (Qwen4 has no template of its own)
 require ROCm::Inference::Convert;

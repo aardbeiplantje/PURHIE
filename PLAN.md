@@ -84,15 +84,19 @@ Refreshed 2026-12-06. Each item names its open part only.
      oracle; its numbers for the 35B depend on the same reading of the config.
    - Not checked numerically: the MoE gating (the fork's qwen4exp uses softmax; the config does not say), the DeltaNet sigmoid gate
      (the engine's qwen4exp sets it), the layer-2 PLE table (the dry run's sizes match the 128 shards), and the vision tower (the
-     `qwen3_5_vision` mmproj layout matches `src/vision.cpp`'s reader; the outputs are not compared).
+     `qwen3_5_vision` mmproj layout matches `src/vision.cpp`'s reader). Its output is wrong (2026-12-06): through the same
+     pipeline the 0.8B tower transcribes a test image correctly and the 35B's reading is invented; the cause is not found. The
+     server does not attach the 35B's vision tower (no `qwen4-35b-a3b.mmproj.gguf` beside the model in `/models`).
    - Chat template (2026-12-06): the checkpoint has none (`encoding_qwen4.py` renders messages in Python), so the converter
      writes the engine's copy of that encoder, `lib/ROCm/Inference/Convert/templates/qwen4.jinja` (`Qwen4Exp::default_chat_template`),
      into `tokenizer.chat_template`. It matches the encoder's output on 16 conversations (`t/15-qwen4-chat.t` against
      `t/resources/qwen4-chat.json`, made by `tools/qwen4_chat_oracle.py`). On the 35B (`/models/qwen4-35b-a3b.gguf`, re-converted
      2026-12-06), `t/20-chat.t` passes 17 of 17: end of turn, multi-turn KV reuse, the thinking budget, streamed reasoning, and a
-     tool call whose result the answer uses. Open, both server-side and the same as GLM's (below): the engine's maps are read in key
-     order, so tool definitions and argument objects are not in the client's order (the encoder keeps it); and tool results are not
-     reordered to the call order when they arrive out of order (the encoder does).
+     tool call whose result the answer uses. Tool calls (2026-12-06): the server reads a request's `messages` and `tools` with their
+     key order (`json_ordered`, `ordered_fields`), so tool definitions and argument objects render in the client's order, as the
+     encoder writes them; a run of tool results follows its calls' order (`reorder_tool_results`, which the template asks for).
+     `t/15-qwen4-chat.t` passes 32 of 32. The served GGUF still embeds the template of commit 1961824: a conversion with this
+     template, or a metadata rewrite, is the user's call.
    - Served (2026-12-06): the server lists `qwen4-35b-a3b` from `/models` (kind chat, arch qwen4exp), and the user reports it
      listed and working on their server.
 6. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**

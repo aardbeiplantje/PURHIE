@@ -15,16 +15,16 @@ from encoding_qwen4 import Qwen4ChatEncoder  # noqa: E402
 
 enc = Qwen4ChatEncoder(None)  # rendering needs no tokenizer
 
-# keys in the order clients send them ("type" first); the function's own keys sorted, as the engine's tojson writes them
+# the keys in the order a client writes them: Python's dicts keep it, and the engine reads JSON in the same order
 TOOL = {
     "type": "function",
     "function": {
-        "description": "Get the weather",
         "name": "get_weather",
+        "description": "Get the weather",
         "parameters": {
-            "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
-            "required": ["city"],
             "type": "object",
+            "required": ["city"],
+            "properties": {"days": {"type": "integer"}, "city": {"type": "string"}},
         },
     },
 }
@@ -73,8 +73,7 @@ history = [
             "type": "function",
             "function": {
                 "name": "get_weather",
-                # sorted keys: the engine's Perl hashes are read in key order (PLAN: Qwen4 chat template)
-                "arguments": {"city": "Paris", "days": 2, "extra": {"a": [1, 2]}, "metric": True},
+                "arguments": {"days": 2, "city": "Paris", "metric": True, "extra": {"b": 1, "a": [1, 2]}},
             },
         }],
     },
@@ -144,6 +143,51 @@ add("system_image", [
     ]},
     {"role": "user", "content": "describe"},
 ])
+
+# tool definitions as clients write them: the wrapper with "function" first, and a function with no "type" wrapper
+add("tools_function_first", [{"role": "user", "content": "Hi"}],
+    tools=[{"function": TOOL["function"], "type": "function"}])
+add("tools_no_type", [{"role": "user", "content": "Hi"}], tools=[{"function": TOOL["function"]}])
+
+# tool results that come back out of order: each run goes in the order of its calls
+add("tool_results_reordered", [
+    {"role": "user", "content": "Weather and time?"},
+    {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Oslo"}}},
+        {"id": "c2", "type": "function", "function": {"name": "get_time", "arguments": {"zone": "CET", "format": "24h"}}},
+    ]},
+    {"role": "tool", "tool_call_id": "c2", "content": "09:00"},
+    {"role": "tool", "tool_call_id": "c1", "content": "-3"},
+    {"role": "user", "content": "thanks"},
+], tools=[TOOL])
+
+# a run with an id that matches no call stays as it came
+add("tool_results_unmatched", [
+    {"role": "user", "content": "go"},
+    {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "u1", "type": "function", "function": {"name": "a", "arguments": {}}},
+        {"id": "u2", "type": "function", "function": {"name": "b", "arguments": {}}},
+    ]},
+    {"role": "tool", "tool_call_id": "u2", "content": "B"},
+    {"role": "tool", "tool_call_id": "zz", "content": "?"},
+    {"role": "tool", "tool_call_id": "u1", "content": "A"},
+    {"role": "user", "content": "ok"},
+])
+
+# arguments in the other forms the encoder reads: a JSON string (the OpenAI form; the test parses it as the server
+# does), the empty string (no arguments), and a list of objects
+add("tool_arguments_forms", [
+    {"role": "user", "content": "Go"},
+    {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "f1", "type": "function", "function": {"name": "weather", "arguments": '{"days": 1, "city": "Oslo"}'}},
+        {"id": "f2", "type": "function", "function": {"name": "ping", "arguments": ""}},
+        {"id": "f3", "type": "function", "function": {"name": "list", "arguments": [{"city": "Rome"}, {"days": 3}]}},
+    ]},
+    {"role": "tool", "tool_call_id": "f1", "content": "ok"},
+    {"role": "tool", "tool_call_id": "f2", "content": "ok"},
+    {"role": "tool", "tool_call_id": "f3", "content": "ok"},
+    {"role": "user", "content": "done"},
+], tools=[TOOL])
 
 add("empty_messages", [])
 
