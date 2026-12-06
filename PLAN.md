@@ -93,7 +93,10 @@ Refreshed 2026-12-06. Each item names its open part only.
      (`ROCM_INFERENCE_TEST_MMPROJ` set to the tower). The server finds the sidecar `NAME.mmproj.gguf` beside the model in
      `--models-dir`: `/models/qwen4-35b-a3b.mmproj.gguf` (a copy of the tower, 2026-12-06), so `GET /v1/models` lists the 35B with
      `vision`. Before the copy the tower sat only in `/data`, under a name the server does not look for, so the 35B had no vision.
-     The host tower (`vision_encode`) is what serves; the GPU tower (`build/vision_gpu_verify`) is not checked against the 35B.
+     The server serves the device tower (`_vision_encode` calls `vision_encode_device`, `src/vision_gpu.cpp`); `vision_encode`
+     (`src/vision.cpp`) is its host reference. `build/vision_gpu_verify` on the 35B's tower (2026-12-06, grid 20 x 28 patches, random
+     pixels, seed 1): patch_embed, block0, merged and output each within 6.6e-6 relative of the host; the device 120 ms warm, the
+     host 1.8 s.
    - Chat template (2026-12-06): the checkpoint has none (`encoding_qwen4.py` renders messages in Python), so the converter
      writes the engine's copy of that encoder, `lib/ROCm/Inference/Convert/templates/qwen4.jinja` (`Qwen4Exp::default_chat_template`),
      into `tokenizer.chat_template`. It matches the encoder's output on 16 conversations (`t/15-qwen4-chat.t` against
