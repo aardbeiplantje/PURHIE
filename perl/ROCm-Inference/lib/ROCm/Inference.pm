@@ -127,6 +127,7 @@ sub _py_tojson {
 my $is_core_bool;  # builtin::is_bool (Perl 5.36 and later); an older perl has no core booleans to convert
 { no warnings 'experimental::builtin'; $is_core_bool = defined &builtin::is_bool ? \&builtin::is_bool : sub { 0 } }
 sub _py_out {
+    no warnings 'experimental::builtin';  # the builtin warns in the caller's scope, here
     my ($v) = @_;
     return ($v ? _py_bool(1) : _py_bool(0)) if $is_core_bool->($v);
     return [ map { _py_out($_) } @$v ] if ref $v eq 'ARRAY';
