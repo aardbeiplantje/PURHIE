@@ -62,7 +62,10 @@ Refreshed 2026-12-06. Each item names its open part only.
      about halfway in gives " 7419."; the prompt without the code gives filler text, so the answer comes from the context. The
      first run of that prompt failed in prefill ("attention kernels: invalid argument"): the partial-result slots gave QSA 8 per row,
      and the sparse path needs `qsa_nch(top)` = 9 (`Scratch` in `qwen_model.cpp` now sizes them from it). The tiny verifiers still pass.
-     Prompts longer than the context return 0 tokens with no error (`inference_generate_ex`).
+     Prompts longer than the context (fixed 2026-12-06): the engine checks the whole prompt before it writes anything
+     (`inference_prefill`, `inference_stream_begin`), `inference_generate_ex` returns that error instead of an empty reply, and the
+     server answers 400 before the reply's status line (`check_prompt`, for chat, streamed chat and raw completions). A prompt that
+     fits but leaves no room ends with `context_full`. `t/82-long-prompt.t` (18 checks); the 35B's suites pass (236 tests).
    - **The 35B against the fork's oracle (2026-12-05; local, git-ignored `llama.cpp/`, patches listed in the oracle memory).** The
      fork's qwen4exp reads the converter's fused tensors as row views (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), skips
      the MTP block's six `nextn.*` tensors (`TENSOR_SKIP`), reads `nextn_predict_layers`, and runs the 40 main layers only. The dump

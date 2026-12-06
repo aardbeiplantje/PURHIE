@@ -907,6 +907,15 @@ sub error {
     die json({ error => { message => $msg, type => $type // 'invalid_request_error' } }, $status);
 }
 
+# A prompt (token ids) must leave room for at least one token of the reply in the model's context. A longer one is the
+# request's error (400), checked before the reply's status line goes out: the engine would fail part way through the prefill
+sub check_prompt {
+    my ($m, $ids) = @_;
+    my ($ctx, $n) = (n_ctx($m), scalar @$ids);
+    error(400, "This model's maximum context length is $ctx tokens, and the prompt is $n tokens: shorten it, or start the server with a larger --ctx")
+        if $ctx && $n >= $ctx;
+}
+
 # The model a request is for (loaded): its 'model' if the server knows it, else the default of the kind. With
 # --models-dir an unknown name is an error; with --model alone any name gets the model, as before.
 sub pick {
@@ -3257,6 +3266,10 @@ route::post '/v1/chat/completions' => sub {
         # --parallel the job's prefill takes the images the same way (chat_start, from a reset of its sequence)
         error(400, "$name has no vision tower: NAME.mmproj.gguf beside its model (--models-dir), or --mmproj with --model") unless $r->{vision};
         @$opts{qw(images vision)} = (\@images, $r->{vision});
+    } else {
+        # (the same render as start_job's; a template error is reported there)
+        my $text = eval { chat_render($m, $messages, %{ $opts->{vars} // {} }) };
+        check_prompt($m, tokenize($m, $text)) if defined $text;
     }
     start_line($q, $p, $opts);
     my ($prompt_tokens, $completion_tokens, $prefill) = (undef, 0, undef);
@@ -3455,6 +3468,7 @@ route::post '/v1/completions' => sub {
     my ($m, $name) = @$r{qw(m id)};
     error(400, "'prompt' is the text the model continues (or an array of them, or token ids)") unless defined $p->{prompt};
     my $prompts = raw_prompts($m, $p->{prompt});
+    check_prompt($m, $_) for @$prompts;
     my $want_lp = raw_logprobs($p);
     my $parallel = cfg_of($r)->{parallel};
     error(400, 'several prompts need --parallel 1 (a raw job is one prompt)') if @$prompts > 1 && $parallel > 1;

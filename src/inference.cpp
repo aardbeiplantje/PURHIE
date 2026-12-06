@@ -2237,7 +2237,10 @@ static int accept_draft(inference_model_t* m, int draft) {
 int inference_prefill(inference_model_t* m, const int32_t* tokens, int n) {
     clear_error();
     if (!m || !m->kvc || !m->qwen || !tokens || n <= 0) { set_error("Invalid state or arguments"); return -1; }
-    if (m->n_past + n > m->n_ctx) { set_error("context full (%d + %d > %d tokens)", m->n_past, n, m->n_ctx); return INFERENCE_ERR_CONTEXT_FULL; }
+    if (m->n_past + n > m->n_ctx) {  // (nothing is written: the whole batch is checked first)
+        set_error("prompt does not fit the context: %d tokens to add, %d in use of %d", n, m->n_past, m->n_ctx);
+        return INFERENCE_ERR_CONTEXT_FULL;
+    }
     // With a block store, the prefill is cut at the block boundaries that get a state snapshot
     const bool snap = m->store_dirfd >= 0 && state_bytes(m) > 0;
     const int B = kv_B(m);
@@ -2410,6 +2413,10 @@ int inference_generate_ex(inference_model_t* model, const int32_t* prompt_ids, i
     // New sequence: prefill the prompt in batches, then sample from the logits in place (no copy)
     seq_reset(model);
     int rc = inference_prefill(model, prompt_ids, prompt_len);
+    if (rc != 0) {  // the prompt does not fit (nothing was written): an error, not an empty reply
+        sampler_free(smp);
+        return rc;
+    }
     for (int i = 0; i < prompt_len; ++i) sampler_accept(smp, prompt_ids[i]);
     for (int step = 0; step < max_new_tokens && rc == 0; ++step) {
         const int next = sampler_sample(smp, qwen_model_logits(model->qwen), model->vocab_size);
@@ -3099,7 +3106,14 @@ inference_stream_t* inference_stream_begin(inference_model_t* m, const int32_t* 
         return nullptr;
     }
     const inference_gen_options o = options ? *options : inference_gen_default_options();
-    const int snap_at = ((o.reuse_prefix ? 0 : m->n_past) + n_prompt) / kv_B(m);
+    // The whole prompt must fit before anything is written: a prompt too long for the context would fail part way through its
+    // prefill chunks, with the first chunks already in the sequence. With reuse_prefix the prompt is the whole sequence.
+    const int used = o.reuse_prefix ? 0 : m->n_past;
+    if ((long long)used + n_prompt > (long long)m->n_ctx) {
+        set_error("prompt of %d tokens does not fit the context (%d tokens, %d in use)", n_prompt, m->n_ctx, used);
+        return nullptr;
+    }
+    const int snap_at = (used + n_prompt) / kv_B(m);
     m->store_snapshot_at = snap_at;
     int rc = 0, from = -1;  // from: prefill_chunk, the prompt's tokens from there on are prefilled by the steps
     const bool chunked = o.prefill_chunk > 0;
