@@ -10,6 +10,8 @@
 // (inference_load_opts.stage_dir; a later run reuses the copy).
 // (0: adaptive, the default).
 // Greedy by default (--temp 0). QWEN_PROFILE=1 prints the time breakdown.
+// With --draft, the head's acceptance is printed (the library's DRAFT events). Both paths print the hash of the
+// generated token ids: equal hashes, equal tokens (the speculative path is checked against plain greedy this way).
 
 #include "qwen_model.h"
 #include "inference.h"
@@ -21,6 +23,40 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+
+// Acceptance of the draft head, from the library's DRAFT events (one per verify pass: n0 drafts proposed, n1
+// accepted) and its PREFILL_END (ms: the prompt's prefill, so the generation's time is the rest).
+struct DraftTally {
+    long passes = 0, proposed = 0, accepted = 0;
+    long reached[4] = {0, 0, 0, 0}, held[4] = {0, 0, 0, 0};  // draft j: passes that proposed it / accepted through it
+    double prefill_ms = 0.0;
+};
+
+static int on_engine_event(void* user, const inference_event* ev) {
+    DraftTally* t = static_cast<DraftTally*>(user);
+    if (ev->type == INFERENCE_EVT_PREFILL_END) t->prefill_ms = ev->ms;
+    if (ev->type == INFERENCE_EVT_DRAFT) {
+        const int k = ev->n0, a = ev->n1;
+        ++t->passes;
+        t->proposed += k;
+        t->accepted += a;
+        for (int j = 1; j <= k && j <= 3; ++j) {
+            ++t->reached[j];
+            if (a >= j) ++t->held[j];
+        }
+    }
+    return 0;
+}
+
+// FNV-1a over the generated token ids: equal ids, equal hash
+static unsigned long long token_hash(const std::vector<int32_t>& ids) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (int32_t id : ids) {
+        h ^= (unsigned long long)(uint32_t)id;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 int main(int argc, char** argv) {
     if (argc < 3) {
@@ -157,15 +193,31 @@ int main(int argc, char** argv) {
         std::vector<int32_t> out((size_t)std::max(n_gen, 1));
         int n_out = 0;
         inference_stop_reason why;
+        DraftTally tally;
+        inference_set_event_cb(engine, on_engine_event, &tally);
         const double t0 = now();
         const int rc = inference_generate_stream(engine, tokens, n_tokens, &o, out.data(), n_gen, &n_out, &why);
         const double t = now() - t0;
+        inference_set_event_cb(engine, nullptr, nullptr);
         inference_free_tokens(tokens, n_tokens);
         if (rc != 0) fprintf(stderr, "Generation failed: %s\n", inference_get_last_error());
         std::vector<char> text((size_t)n_out * 64 + 16);
         inference_detokenize(engine, out.data(), n_out, text.data(), (int)text.size());
         printf("Timing: prompt of %d tokens + %d generated in %.1f ms (%.2f tok/s including the prompt)\n", n_tokens,
                n_out, 1e3 * t, n_out / t);
+        const double gen_s = t - tally.prefill_ms / 1e3;
+        printf("Timing (generation): %d tokens in %.1f ms (%.2f tok/s), prefill %.1f ms\n", n_out, 1e3 * gen_s,
+               n_out / gen_s, tally.prefill_ms);
+        printf("Drafts: %ld passes, %ld proposed, %ld accepted (%.1f%% of the proposed); %.2f tokens a pass\n",
+               tally.passes, tally.proposed, tally.accepted,
+               tally.proposed ? 100.0 * tally.accepted / tally.proposed : 0.0,
+               tally.passes ? (double)(tally.accepted + tally.passes) / tally.passes : 0.0);
+        for (int j = 1; j <= 3; ++j)
+            if (tally.reached[j])
+                printf("  draft %d accepted in %ld of %ld passes that proposed it (%.1f%%)\n", j, tally.held[j],
+                       tally.reached[j], 100.0 * tally.held[j] / tally.reached[j]);
+        printf("Output: %d tokens, hash %016llx\n", n_out,
+               token_hash(std::vector<int32_t>(out.begin(), out.begin() + n_out)));
         printf("Prompt + generation: %s%s\n", prompt, text.data());
         inference_kv_cache_free(engine);
         inference_free_model(engine);
@@ -201,10 +253,12 @@ int main(int argc, char** argv) {
     int n_fwd = 0;
     tokenizer_t* tok = inference_get_tokenizer(engine);
     std::string text;
+    std::vector<int32_t> ids;
     char piece[256];
     for (int i = 0; i < n_gen; ++i) {
         tokenizer_decode(tok, &next, 1, piece, sizeof(piece));
         text += piece;
+        ids.push_back(next);
         printf("Generated token %d: %d '%s'\n", i, next, piece);
         if (tokenizer_is_eog(tok, next) || i + 1 == n_gen) break;
         if (qwen_model_forward(model, next, n_tokens + i, nullptr) != 0) {
@@ -221,6 +275,7 @@ int main(int argc, char** argv) {
     printf("Timing%s: prefill %d tokens %.1f ms (%.2f tok/s), generation %d tokens %.1f ms (%.2f tok/s)\n",
            profile ? " (profiled, extra syncs)" : "", n_tokens, 1e3 * t_prefill, n_tokens / t_prefill, n_fwd,
            1e3 * t_gen, n_fwd > 0 ? n_fwd / t_gen : 0.0);
+    printf("Output: %zu tokens, hash %016llx\n", ids.size(), token_hash(ids));
     printf("Prompt + generation: %s%s\n", prompt, text.c_str());
 
     inference_kv_cache_free(engine);
