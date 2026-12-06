@@ -90,9 +90,10 @@ Refreshed 2026-12-06. Each item names its open part only.
      the image overrides and the M-RoPE positions that `forward` applied: the image rows were the `<|image_pad|>` embedding, and the
      text positions were plain RoPE. `setup_mm` (`src/qwen_model.cpp`) now serves both paths. On `/data/vision-ref/q35-0.8b/test.png`
      the 35B answers "red square, blue circle on multicolored background"; `t/63-server-image.t` passes 24 of 24 with the 35B
-     (`ROCM_INFERENCE_TEST_MMPROJ` set to the tower). The server does not find the tower beside the model (none is in `/models`), so
-     it is given with `--mmproj`. The host tower (`vision_encode`) is what serves; the GPU tower (`build/vision_gpu_verify`) is not
-     checked against the 35B.
+     (`ROCM_INFERENCE_TEST_MMPROJ` set to the tower). The server finds the sidecar `NAME.mmproj.gguf` beside the model in
+     `--models-dir`: `/models/qwen4-35b-a3b.mmproj.gguf` (a copy of the tower, 2026-12-06), so `GET /v1/models` lists the 35B with
+     `vision`. Before the copy the tower sat only in `/data`, under a name the server does not look for, so the 35B had no vision.
+     The host tower (`vision_encode`) is what serves; the GPU tower (`build/vision_gpu_verify`) is not checked against the 35B.
    - Chat template (2026-12-06): the checkpoint has none (`encoding_qwen4.py` renders messages in Python), so the converter
      writes the engine's copy of that encoder, `lib/ROCm/Inference/Convert/templates/qwen4.jinja` (`Qwen4Exp::default_chat_template`),
      into `tokenizer.chat_template`. It matches the encoder's output on 16 conversations (`t/15-qwen4-chat.t` against
@@ -101,8 +102,10 @@ Refreshed 2026-12-06. Each item names its open part only.
      tool call whose result the answer uses. Tool calls (2026-12-06): the server reads a request's `messages` and `tools` with their
      key order (`json_ordered`, `ordered_fields`), so tool definitions and argument objects render in the client's order, as the
      encoder writes them; a run of tool results follows its calls' order (`reorder_tool_results`, which the template asks for).
-     `t/15-qwen4-chat.t` passes 32 of 32. The served GGUF still embeds the template of commit 1961824: a conversion with this
-     template, or a metadata rewrite, is the user's call.
+     `t/15-qwen4-chat.t` passes 32 of 32. The served GGUF was re-converted on 2026-12-06 and embeds the current `qwen4.jinja` (checked
+     byte for byte). The previous file (the template of commit 1961824) is kept at `/data/qwen4-35b-a3b/qwen4-35b-a3b.old.gguf`,
+     41.7 GB, until the user decides to delete it. On the new file `t/20-chat.t` 17 of 17, `t/60-server.t` 124 of 124, `t/80-seq.t` 21 of
+     21, and `t/63-server-image.t` 24 of 24 pass.
    - Served (2026-12-06): the server lists `qwen4-35b-a3b` from `/models` (kind chat, arch qwen4exp), and the user reports it
      listed and working on their server.
 6. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**
