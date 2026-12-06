@@ -1,0 +1,103 @@
+{#- Qwen4 chat template (Qwen4-35B-A3B, qwen4exp). It renders what the checkpoint's encoding_qwen4.py
+    (Qwen4ChatEncoder) renders: the control tokens are written as text and the tokenizer reads them as special tokens.
+    Variables: messages, tools, add_generation_prompt, enable_thinking (false turns thinking off) and reasoning_effort
+    (xhigh, high, low or off; it takes precedence over enable_thinking). Thinking is high by default, as in the encoder. -#}
+{%- set ns = namespace(effort='high') -%}
+{%- if reasoning_effort is defined and reasoning_effort is not none -%}
+  {%- set ns.effort = reasoning_effort -%}
+{%- elif enable_thinking is defined and enable_thinking is not none and not enable_thinking -%}
+  {%- set ns.effort = 'off' -%}
+{%- endif -%}
+{%- if ns.effort not in ['xhigh', 'high', 'low', 'off'] -%}
+  {{- raise_exception('unsupported reasoning_effort: ' ~ ns.effort) -}}
+{%- endif -%}
+
+{#- content as text: a string, or a list of parts (text, and the media pads of the encoder) -#}
+{%- macro text_of(content) -%}
+  {%- if content is not defined or content is none -%}
+  {%- elif content is string -%}
+    {{- content -}}
+  {%- else -%}
+    {%- for part in content -%}
+      {%- if part is string -%}
+        {{- part -}}
+      {%- elif part.type == 'text' -%}
+        {{- part.text -}}
+      {%- elif part.type in ['image', 'image_url'] -%}
+        {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+      {%- elif part.type in ['video', 'video_url'] -%}
+        {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+      {%- elif part.type in ['audio', 'audio_url'] -%}
+        {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+      {%- else -%}
+        {{- raise_exception('unsupported content part type') -}}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+{%- endmacro -%}
+
+{#- the think block's text: reasoning_content (or its older name, reasoning), stripped -#}
+{%- macro reasoning_of(m) -%}
+  {%- if m.reasoning_content is defined -%}
+    {{- text_of(m.reasoning_content)|trim -}}
+  {%- elif m.reasoning is defined -%}
+    {{- text_of(m.reasoning)|trim -}}
+  {%- endif -%}
+{%- endmacro -%}
+
+{#- the first system turn is always the reasoning-effort instruction; the tools go into it -#}
+{{- '<|im_start|>system\nReasoning effort is set to ' ~ ns.effort ~ '.' -}}
+{%- if tools -%}
+  {{- '\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n' -}}
+  {{- 'You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+  {#- each tool as json.dumps writes it: "type" first, then "function". The wrapper is written here, as the
+      engine's tojson sorts keys and would put "function" first. -#}
+  {%- for t in tools -%}
+    {%- if t.function is defined -%}
+      {{- '{"type": "function", "function": ' ~ (t.function|tojson) ~ '}\n' -}}
+    {%- else -%}
+      {{- '{"type": "function", "function": ' ~ (t|tojson) ~ '}\n' -}}
+    {%- endif -%}
+  {%- endfor -%}
+  {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
+  {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n' -}}
+  {{- '{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+
+{%- for m in messages -%}
+  {%- set role = 'system' if m.role == 'developer' else m.role -%}
+  {%- if role == 'system' -%}
+    {{- '<|im_start|>system\n' ~ text_of(m.content) ~ '<|im_end|>\n' -}}
+  {%- elif role == 'user' -%}
+    {{- '<|im_start|>user\n' ~ text_of(m.content) ~ '<|im_end|>\n' -}}
+  {%- elif role == 'tool' -%}
+    {{- '<|im_start|>tool\n' ~ text_of(m.content) ~ '\n<|im_end|>\n' -}}
+  {%- elif role == 'assistant' -%}
+    {{- '<|im_start|>assistant\n<think>' ~ reasoning_of(m) ~ '</think>' ~ text_of(m.content)|trim -}}
+    {%- for tc in (m.tool_calls or []) -%}
+      {%- set fn = tc.function if (tc.function is defined and tc.function is mapping) else tc -%}
+      {{- '<tool_call>\n<function=' ~ fn.name ~ '>\n' -}}
+      {%- set args = fn.arguments -%}
+      {%- if args is string -%}
+        {{- raise_exception('tool arguments must be an object: the server parses them') -}}
+      {%- endif -%}
+      {%- if args is mapping -%}
+        {%- for k, v in args.items() -%}
+          {{- '<parameter=' ~ k ~ '>\n' ~ (v if v is string else (v|tojson)) ~ '\n</parameter>\n' -}}
+        {%- endfor -%}
+      {%- endif -%}
+      {{- '</function>\n</tool_call>' -}}
+    {%- endfor -%}
+    {{- '<|im_end|>\n' -}}
+  {%- else -%}
+    {{- raise_exception('unsupported message role: ' ~ role) -}}
+  {%- endif -%}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+  {{- '<|im_start|>assistant\n<think>' -}}
+  {%- if ns.effort == 'off' -%}
+    {{- '</think>' -}}
+  {%- endif -%}
+{%- endif -%}

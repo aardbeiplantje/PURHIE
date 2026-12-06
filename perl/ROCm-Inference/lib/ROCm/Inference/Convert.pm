@@ -831,6 +831,9 @@ sub looks_special {
 # tokens, here each architecture says (a converter option overrides)
 sub tokenizer_pre { croak ref($_[0]) . ': no tokenizer_pre (give --pre)' }
 
+# the chat template a checkpoint without one gets (its class's; Qwen4 has its own): none by default
+sub default_chat_template { undef }
+
 # gguf-py's SpecialVocab: merges, special token ids, add_*_token, chat template, normalizer flags
 sub special_vocab {
     my ($self, $n_vocab, %opt) = @_;
@@ -963,6 +966,7 @@ sub special_vocab {
     for my $typ (qw(bos eos unk sep pad cls mask eot eom)) {
         $self->kv("tokenizer.ggml.add_${typ}_token", BOOL, $add{$typ}) if exists $add{$typ};
     }
+    $template //= $self->default_chat_template;
     $self->kv('tokenizer.chat_template', STR, $template) if defined $template;
     $self->kv('tokenizer.ggml.normalizer.nfc', BOOL, $norm{nfc}) if exists $norm{nfc};
     $self->kv('tokenizer.ggml.normalizer.lowercase', BOOL, $norm{lowercase}) if exists $norm{lowercase};
@@ -2061,6 +2065,15 @@ use Carp qw(croak);
 our @ISA = ('ROCm::Inference::Convert::Qwen35');
 __PACKAGE__->register(qw(Qwen4ExpForConditionalGeneration Qwen4ExpForCausalLM));
 sub arch { 'qwen4exp' }
+
+# The checkpoint has no chat template: encoding_qwen4.py renders the messages in Python. The engine's copy of that
+# encoder is Convert/templates/qwen4.jinja (t/15-qwen4-chat.t checks it against the encoder's output).
+sub default_chat_template {
+    my $path = File::Spec->catfile(File::Basename::dirname(__FILE__), 'Convert', 'templates', 'qwen4.jinja');
+    my $tpl = ROCm::Inference::Convert::_slurp($path);
+    utf8::decode($tpl);
+    return $tpl;
+}
 
 sub layer_table {
     my ($self) = @_;

@@ -34,11 +34,11 @@ Refreshed 2026-12-05. Each item names its open part only.
    regex is the card's `pretokenize_regex`); and the trunk's compress ratio, 4 on the ten indexed full-attention layers (3, 7, ..., 39)
    and the MTP block, from the card's budget of 512 blocks of 4 tokens (2048 tokens). `--dry-run` passes: 912 GGUF tensors (the count
    matches the checkpoint's per-layer tensors), 112.8 GB as BF16, 41.7 GB as `q4_0_rocmfp4_fast`; the mmproj is 333 tensors, 1.8 GB F32.
-   Converted (2026-12-05): `/data/qwen4-35b-a3b/qwen4-35b-a3b.gguf`, 41.7 GB (383 `q4_0_rocmfp4_fast`, 193 `q8_0` for the token and
+   Converted (2026-12-05; now `/models/qwen4-35b-a3b.gguf`, moved from `/data` on 2026-12-06): 41.7 GB (383 `q4_0_rocmfp4_fast`, 193 `q8_0` for the token and
    PLE tables, 335 F32, 1 F16 `blk.1.ple_conv1d`), and `qwen4-35b-a3b-mmproj.gguf`, 1.8 GB (333 F32). The BF16 file would not have fit
    on `/data` (83 GB free). **That main file predates the tokenizer fix:** 2589 vocabulary strings were not UTF-8 (the GPT-2 byte
    alphabet written raw). `tiktoken_json` in `Convert.pm` encodes them now. The re-conversion (912 tensors, 248,320 valid
-   tokens) is swapped in: `/data/qwen4-35b-a3b/qwen4-35b-a3b.gguf` (2026-12-05). The old file (bad tokens) is deleted. The new
+   tokens) is swapped in (2026-12-05), and the file was re-converted 2026-12-06 with the chat template (the `/models` copy). The old file (bad tokens) is deleted. The new
    file's Unicode output checks clean (accents, CJK, emoji).
    - **QSA: in the engine (2026-12-05), checked on a tiny model; the 35B run is next.** `src/qsa.hip` is the indexer: the raw keys
      per position and their pools per block of 4 (a mean, RMSNorm, RoPE at the block's first position), the index queries, the scores
@@ -85,8 +85,14 @@ Refreshed 2026-12-05. Each item names its open part only.
    - Not checked numerically: the MoE gating (the fork's qwen4exp uses softmax; the config does not say), the DeltaNet sigmoid gate
      (the engine's qwen4exp sets it), the layer-2 PLE table (the dry run's sizes match the 128 shards), and the vision tower (the
      `qwen3_5_vision` mmproj layout matches `src/vision.cpp`'s reader; the outputs are not compared).
-   - No chat template: the checkpoint has none (`encoding_qwen4.py` renders messages in Python), so the GGUF carries no
-     `tokenizer.chat_template`. The chat path needs one written from that encoder.
+   - Chat template (2026-12-06): the checkpoint has none (`encoding_qwen4.py` renders messages in Python), so the converter
+     writes the engine's copy of that encoder, `lib/ROCm/Inference/Convert/templates/qwen4.jinja` (`Qwen4Exp::default_chat_template`),
+     into `tokenizer.chat_template`. It matches the encoder's output on 16 conversations (`t/15-qwen4-chat.t` against
+     `t/resources/qwen4-chat.json`, made by `tools/qwen4_chat_oracle.py`). On the 35B (`/models/qwen4-35b-a3b.gguf`, re-converted
+     2026-12-06), `t/20-chat.t` passes 17 of 17: end of turn, multi-turn KV reuse, the thinking budget, streamed reasoning, and a
+     tool call whose result the answer uses. Open, both server-side and the same as GLM's (below): the engine's maps are read in key
+     order, so tool definitions and argument objects are not in the client's order (the encoder keeps it); and tool results are not
+     reordered to the call order when they arrive out of order (the encoder does).
 6. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**
    - The image jobs of z-image-turbo, minimax-h3-image and sd: all three are still synchronous.
    - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not diagnosed.
