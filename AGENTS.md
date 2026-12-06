@@ -7,12 +7,14 @@ only: it is git-ignored and not part of the repository.
 
 See `ARCHITECTURE.md` for how it is built. See `PLAN.md` for current status and roadmap. **On any request involving progress, next steps, or work planning, read `PLAN.md` first** to understand what is done and what remains. Do not read it for git maintenance or one-off code changes that don't affect the project trajectory.
 
-## State (2026-12-05)
+## State (2026-12-06)
 
 - **Image jobs:** FLUX.2 klein 4B, klein 9B (NVFP4 and BF16) and dev run as image jobs (`POST /v1/images/jobs`). The server drives
   one sampler step per round and answers between rounds, with no callback. The job API is `f2_job_*` (klein, `src/flux2_api.h`),
   `f2dev_job_*` (dev, `src/flux2_dev_api.h`) and `ROCm::Inference::Flux2::Job`. Qwen-Image 1 and 2.1 are jobs too.
   z-image-turbo, minimax-h3-image and sd are still synchronous.
+- **Qwen4-35B-A3B** (`qwen4exp`, served as `qwen4-35b-a3b`): its trunk attention is sparse (QSA, `src/qsa.hip`), and its MTP block
+  is the draft head (`--draft`, `inference_set_draft_model`).
 - **Open work, decisions and measured dead ends** are in `PLAN.md`: start at `â–¶ Next`.
 
 ## Branches
@@ -80,7 +82,7 @@ before deleting it, and leave the tool's own folders alone (`/tmp/claude-1000/â€
 Ask before deleting anything large or referenced: the model files (`/data/q4_0`, `/data/hf`), the reference dumps the tests
 read (`/data/conv`, `/data/trellis2`, `/data/zimage-ref`, `/data/vision-ref`, `/data/birefnet-ref`, `/data/ocr-ref`,
 `/data/audio-ref`, `/data/audioldm2`, `/data/image-ref`), and anything the user made. The agent's Bash tool may deny `rm -rf`
-under its own permission rules (it has, in this session; the container does not block it, as the user's shell showed): then
+under its own permission rules: then
 report the denied command and let the user run it, rather than working around the denial.
 
 ## Temp Snippets and Debugging
@@ -107,6 +109,7 @@ Or for all source files at once:
 ```bash
 find src tests -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.hip' | xargs sed -i 's/[[:space:]]*$//'
 ```
+
 ## Container image
 
 The image is built from this repository's `Dockerfile` (`docker-bake.hcl`, the image `local/ai/purhie-gfx1151:latest`).

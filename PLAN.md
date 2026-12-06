@@ -1,8 +1,8 @@
 # Project Plan: rocm-hip (Strix Halo, gfx1151)
 
-State as of 2026-12-05. This file holds open work only: the next steps, the open items with what is known about them, the leads, the
+State as of 2026-12-06. This file holds open work only: the next steps, the open items with what is known about them, the leads, the
 decisions that still matter, and the measured dead ends. Finished work is in git: the commits name what was checked. The file before
-the 2026-12-05 pruning is at `30c68be`, and before the 2026-12-04 pruning at `a2ff341`. Item numbers are kept from those files, because
+the 2026-12-06 pruning is at `7f7526d`, before the 2026-12-05 pruning at `30c68be`, and before the 2026-12-04 pruning at `a2ff341`. Item numbers are kept from those files, because
 code comments cite them. Design: ARCHITECTURE.md.
 
 How the work runs: each open item is a package with its check. The main session briefs it, reviews the commit, reruns the check on
@@ -12,130 +12,16 @@ How the work runs: each open item is a package with its check. The main session 
 
 Refreshed 2026-12-06. Each item names its open part only.
 
-1. **Decisions for the user:**
-   - **Vision (see Audio, vision and image below).** A picture attached to a chat goes to the chat model when the server lists it with
-     the `vision` capability (its tower is loaded). Otherwise aicli sends the picture to the vision model `AI_VISION_MODEL` names, or
-     else the first one in sorted order (`ai.pm`, `vision_label`), and the chat keeps its own model. The user's decision (2026-12-04):
-     Qwen3.5-4B for that fallback (the 27B and 35B towers cost about 5x the 4B's: 84 s against 443 s on a 12.6 MP photo). Done: aicli's
-     default is Qwen3.5-4B when it is listed (`ai.pm`, `vision_label`, committed; the user confirmed it on 2026-12-06).
-   - **Qwen-Image 1's default size and steps: decided (the user's, 2026-12-04): 1024 x 1024, 20 steps, cfg 4, as they are.** A
-     1024 x 1024 image takes about 17 minutes. Not scheduled (the user, 2026-12-04: leave qwen-image-1 as it is): why v1's DiT pass
-     takes about 25 s at 1024 while 2.1's takes about 3 s, with similar per-token compute (not profiled; item 4). Dropped by the user on 2026-12-06: not pursued.
-2. **GLM-5.3 (item 2): dropped by the user on 2026-12-06.** Not pursued.
-3. **Deployment, waiting on the user:** the deployed service check (item 1). The GLM-5.3 CPU measurement (item 3) is dropped by the user, 2026-12-06.
-   The deployed service check is carried from 2026-11-30.
-4. **Open, not scheduled:** `regress-full` (item 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30);
-   qwen-image-1's DiT pass (items 1 and 16: the user's decision of 2026-12-04, leave it as it is). The chat stalls while an image
-   runs: 0.1 to 0.2 tok/s during a qwen-image-1 job on 2026-12-04, with `linear_f8`'s pieces (`d0ac1d5`) built. That breaks the rule
-   that the chat stays responsive (AGENTS.md), so it stays open until someone schedules it.
-5. **Qwen4-35B-A3B: bring-up (started 2026-12-05; the weights are complete in `/workspace1/Qwen4-35B-A3B`: 33 shards, 1466
-   tensors, 114 GB BF16).** Done in `rocm-convert`: `ROCm::Inference::Convert::Qwen4Moe`, a `Qwen4Exp` subclass that writes
-   `qwen4exp` GGUFs; the tokenizer, built from `tiktoken.model` (vocabulary and merges from its ranks, pre-tokenizer `qwen35`, whose
-   regex is the card's `pretokenize_regex`); and the trunk's compress ratio, 4 on the ten indexed full-attention layers (3, 7, ..., 39)
-   and the MTP block, from the card's budget of 512 blocks of 4 tokens (2048 tokens). `--dry-run` passes: 912 GGUF tensors (the count
-   matches the checkpoint's per-layer tensors), 112.8 GB as BF16, 41.7 GB as `q4_0_rocmfp4_fast`; the mmproj is 333 tensors, 1.8 GB F32.
-   Converted (2026-12-05; now `/models/qwen4-35b-a3b.gguf`, moved from `/data` on 2026-12-06): 41.7 GB (383 `q4_0_rocmfp4_fast`, 193 `q8_0` for the token and
-   PLE tables, 335 F32, 1 F16 `blk.1.ple_conv1d`), and `qwen4-35b-a3b-mmproj.gguf`, 1.8 GB (333 F32). The BF16 file would not have fit
-   on `/data` (83 GB free). **That main file predates the tokenizer fix:** 2589 vocabulary strings were not UTF-8 (the GPT-2 byte
-   alphabet written raw). `tiktoken_json` in `Convert.pm` encodes them now. The re-conversion (912 tensors, 248,320 valid
-   tokens) is swapped in (2026-12-05), and the file was re-converted 2026-12-06 with the chat template (the `/models` copy). The old file (bad tokens) is deleted. The new
-   file's Unicode output checks clean (accents, CJK, emoji).
-   - **QSA: in the engine (2026-12-05), checked on a tiny model; the 35B run is next.** `src/qsa.hip` is the indexer: the raw keys
-     per position and their pools per block of 4 (a mean, RMSNorm, RoPE at the block's first position), the index queries, the scores
-     (the sum over heads of relu(q . pool)) and the selection; `src/qsa.cpp` launches them. The KV cache keeps each QSA layer's raw
-     keys and pools (`kv_cache.cpp`); the selected positions feed the usual partial and combine (`attention.cpp`). The selection is the
-     fork's cut: K whole blocks, plus the first 3 - s positions of the next block when the tail s = (q + 1) mod 4 is short (the fork
-     takes `indexer_top_k + 3` cells). Ties at that cut go to the lower position. Not the GLM-5 DSA indexer
-     (`src/inference_internal.h:170`): its pool is a learned gate with a softmax, and this checkpoint has no gate tensor.
-   - **The fork's oracle needed one local change.** Its `ggml_top_k` breaks ties in `std::partial_sort` order, which picks an arbitrary
-     subset of a block. `cmp_top_k` in `llama.cpp/ggml/src/ggml-cpu/ops.cpp` now breaks ties by lower index, the engine's rule.
-     `llama.cpp/` is git-ignored, so the patch is local: the fork dumps are made after it, with `REF_DUMP_NO_FLASH=1` (the QSA mask
-     is F32).
-   - **Tiny-model checks** (`tools/gen_qwen4exp_tiny.py`: 8 layers, full attention at layers 3 and 7; `tests/qwen4exp_verify`). With
-     real selection (`QSA=1 QSA_TOP=8`): residual streams worst cosine 0.99925; 237 of 238 layer updates at 0.999 or more, the worst
-     0.980 at layer 3 position 2, a router near-tie (the fork's experts 7 and 12 at 0.178099 and 0.177842 swap on 1.5e-4 of attention
-     noise); logits cosine 0.999917 with the argmax matching; token by token 0.99989. With dense selection (`QSA_TOP=2048`): 238 of
-     238, worst 0.99997.
-   - **The 35B in the engine (2026-12-05, `qwen4-35b-a3b.new.gguf`, greedy, `scratchpad` program, not in the repo):** "The capital of
-     France is" gives " Paris. The capital of Italy is Rome". A 9,103-token prompt (context 16,384, real selection: K = 512 blocks,
-     2,048 positions) with "The secret code is 7419." 20 tokens in gives " 7419." (13.6 s for the prefill and 12 tokens); the same code
-     about halfway in gives " 7419."; the prompt without the code gives filler text, so the answer comes from the context. The
-     first run of that prompt failed in prefill ("attention kernels: invalid argument"): the partial-result slots gave QSA 8 per row,
-     and the sparse path needs `qsa_nch(top)` = 9 (`Scratch` in `qwen_model.cpp` now sizes them from it). The tiny verifiers still pass.
-     Prompts longer than the context (fixed 2026-12-06): the engine checks the whole prompt before it writes anything
-     (`inference_prefill`, `inference_stream_begin`), `inference_generate_ex` returns that error instead of an empty reply, and the
-     server answers 400 before the reply's status line (`check_prompt`, for chat, streamed chat and raw completions). A prompt that
-     fits but leaves no room ends with `context_full`. `t/82-long-prompt.t` (18 checks); the 35B's suites pass (236 tests).
-   - **QSA's sparse partial rewritten (2026-12-06, `src/qsa.hip`).** One workgroup per (KV head, chunk, row): the query heads of a KV
-     head share one read of each selected row; the loads are 16-byte and unconditional; the rows go in launches of 512 (the AGENTS.md
-     launch limit: the old kernel took 72 ms for 2048 rows). `tests/qsa_partial_verify.cpp` (`make build/qsa_partial_verify`, run with
-     `INFERENCE_KERNEL_DIR=build/co`) checks it against a double-precision host reference (m and l to 2e-7 relative, acc to 4e-6
-     absolute) and times it. On the 35B: decode's `qsa_attn_part` 1,545 -> 896 us a token (about 90 us a call); decode 55.7 -> 58.8
-     tok/s at 2k and 55.1 -> 57.9 at 8k; the 8k prefill 9.1 -> 6.9 s (1,197 tok/s). Tokens unchanged at 2k and 8k (128 greedy);
-     `t/81-seq-batch.t` 4/4. Open: prefill's QSA now looks bound by the selected rows' reads (estimate: 8.6 GB of K and V per 2048 rows,
-     at about 250 GB/s); rows that select the same positions could share a read. `hc_norm` (406 launches a token across the
-     hyper-connections) is the next decode and prefill target.
-   - **Decode's hyper-connection up and QSA, the second round (2026-12-06).** The up projection of the mixers is Q8_0 in this
-     checkpoint, so the fused SiLU + quantize + matvec now covers Q8_0 (`matvec_q8_lr_q8_0`, commit 89986b0): `hc_lowrank` runs only
-     in prefill (81 launches a token gone). `tests/hc_up_fused_verify.cpp` checks it bit for bit against `gpu_hc_lowrank` + the Q8_0
-     matvec at the model's shape (K 320, N 8192). QSA's selection: the 31-step binary search over the score bits is a 4-pass radix
-     select (same tau and ties; `tests/qsa_select_verify.cpp` checks the cut against a host reference on five cases, including
-     all-zero queries, where every score ties). The partial: score reductions by DPP row ops (`row_xor`, not `__shfl_xor`), batched
-     loads (8 score rounds, 8 value rows per batch), and the softmax by wave shuffles (one barrier each, not a 16-barrier tree).
-     Measured on the 35B: decode `qsa_attn_part` 89.5 -> 46.8 us a call in-situ (rocprof, 2k); `qsa_select` 22.6 -> 7.5 us; the
-     harness's cold decode call (K and V evicted) 63 -> 47 us, hot 49 -> 23 us, the 2048-row prefill call 53 -> 18 ms. Decode 58.8
-     -> 62.7 tok/s at 2k and 57.9 -> 62.4 at 8k (128 greedy, tokens unchanged). Tried and reverted: prefetching value batches across
-     the score rounds (256 VGPRs, 16 spilled: the compiler hoists the loads; 212 with none). Open: the cold call is still about 7
-     serialized memory round trips (`sel` and `nsel`, two score batches, four value batches) on 18 workgroups; a 128-position chunk
-     for decode would double the workgroups, but it changes `qsa_nch` and the partial buffers (prefill's share grows 2x unless the
-     chunk is decode-only).
-   - **The 35B against the fork's oracle (2026-12-05; local, git-ignored `llama.cpp/`, patches listed in the oracle memory).** The
-     fork's qwen4exp reads the converter's fused tensors as row views (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), skips
-     the MTP block's six `nextn.*` tensors (`TENSOR_SKIP`), reads `nextn_predict_layers`, and runs the 40 main layers only. The dump
-     of "The capital of France is" (5 tokens) gives top-1 11751 ` Paris`, the engine's first token. `qwen4exp_verify`: PASS. Residual
-     streams worst cosine 0.994174 (layer 24); each layer alone 194 of 195 updates at 0.999 or more, worst 0.993259 (layer 15);
-     logits cosine 0.996216, argmax 11751; token by token 0.99928. At 5 tokens every layer selects densely (V <= K).
-     **Longer prompts do not agree** (2026-12-05; `ref_dump` with `REF_DUMP_ONLY=l_last-,result_output` keeps the verifier's
-     tensors only, so a dump is GB, not 240 GB): 224 tokens: residual worst 0.44 (layer 22), each layer alone 8646 of 8736 updates
-     at 0.999 (worst 0.93, layer 13), logits 0.992; 953 tokens: residual 0.33, 98.8% of updates, worst 0.77; 2314 tokens: residual
-     0.25, 98.9%, logits 0.965. The gap is already there below position 2051 (dense), so it is not the sparse selection; it grows
-     with the prompt and is not the matmul rounding (`QMATVEC_NO_WMMA=1` gives the same). Located in part (2026-12-05, 224 tokens; its dumps,
-     in `/data/qsa-test`, were removed on 2026-12-06): the layer-3 query and key match the fork to about 1% per position, position 0 to 0.1%, so RoPE and the norms
-     agree; the outliers at positions 48, 87 and 128 come from the input. The first position to leave 0.999 is layer 2, position 48:
-     there the fork's 8th and 9th router experts (95, 248) are 0.0005 apart and the engine's router logits differ by up to 0.013,
-     so the top 8 differ. The engine's layer-2 MoE input is off by about 0.5% even at position 0; `QMATVEC_NO_WMMA=1` does not
-     change it, so the matmuls' int8 activations are not the source, and the same floor is in layer 0. Narrowed to the output projection (layer 0: the DeltaNet's qkv, z and delta-rule output match the fork to 0.05%; its output projection, a Q8_0-activation matvec on ROCmFP4_FAST weights, adds 0.24% at position 0; the fork's CPU vec_dot takes Q8_0 activations too, the engine's int8 quantizer matches ggml's Q8_0 rule exactly on its own input, 0 of 917,504 values and no scale differs, so it is ruled out: the 0.24% is the upstream 0.05% re-rounded to int8, and the DeltaNet's input differs from the fork's by 0.01 to 0.02% (its int8 form is exact for the engine's own input). Given the same input, the engine's int8 kernels reproduce the fork's qkv to 1e-7 (checked with the fork's `hc_mixed-0` and a GGUF decode of channels 0 to 8000), so the kernels and the quantizer are right: int8 rounding turns the input's 0.01% into single-value flips, about 0.05% per matmul. The seed is the first op where the engine's stream differs from the fork's at position 0, narrowed (2026-12-05): the embedding and the attention block's normed streams match the fork exactly (hc_init, hc_norm-0), so the seed is in the hc gate: the engine's gate, after the sigmoid, is within rms 7e-5 of the fork's. The engine's gate equals a Perl model of its own int8 path (the Q8_0 rule, lo quantized) to about 1e-5; the fork's gate differs from that model and from the engine by up to 1e-4, and neither quantizer variant (id from the unrounded scale, or from the FP16 one) reproduces it. The hc gate is located (2026-12-05): with `hc_pre` and `hc_lo` callbacks in the local fork patch (`build_hc_mix`, git-ignored), the down projection (before SiLU) matches the fork to 1.6e-4 relative at worst (224 tokens, position 24), and SiLU(down / HC) to 5.5e-4. The cause is the input, not a kernel: the engine's `hc_norm` output differs from the fork's (GPU reduction against the CPU's) by at most 3.8e-6 (about 30 ulp near 2). Only 3 of 8,192 int8 values flip between the two inputs at position 24, and the Perl model fed the engine's input instead of the fork's moves the down projection by 4 to 5e-3 per row. The model of the Q8_0 rule on the fork's input matches the fork's down projection to 2.8e-3 at worst, so the fork is the rule. The engine's own int8 matches the model on its input to about 1e-3 per row typically; its worst row (7e-2 at position 24) is not yet explained (the fused `gpu_hc_norm` writes its int8 form inside the kernel, and that buffer is not dumped). The reciprocal of the FP16 scale is worse for both, so the unrounded scale is the rule. So the gate's gap is the rounding floor of an ulp-level input difference. The 224-token drift fits that floor: each int8 matmul turns sub-ulp input noise into single-value flips, and the layer-2 router tie at position 48 (0.0005 apart) is well inside it. The one-ulp test (2026-12-06) says the gap is that floor. Scaling the fork's embedding by 1+2^-23 (about one ulp; `QWEN4EXP_EMB_SCALE`, a local patch, git-ignored) moves its own residuals, in the verifier's metric (the worst per-position cosine over the 8192 stream values), to 0.453 at the lowest layer (26) at 224 tokens. An 8-ulp scale gives 0.404 there, and the engine's verifier gives 0.44 (layer 22). At 2314 tokens the one-ulp fork gives 0.309 (layer 26) against the engine's 0.250 (layer 22). The top-1 stays 198 at 224 tokens and 220 at 2314 tokens. The layer-2 router logits move by up to 0.26 at position 181, where the engine differs from the fork by 0.25. At position 48 the one-ulp fork takes expert 248 into its 9th slot, the engine's choice, where the unperturbed fork takes 95 (their logits differ by 0.0005). So the router flip that starts the drift is reproduced by a one-ulp change to the input. Caveats: one prompt and one perturbation (a uniform embedding scale). The engine's residual drift lies between the fork's own one-ulp and eight-ulp floors, so it is the size of input noise. The residual figures were corrected on 2026-12-06: an earlier `tools/cmp_resid.pl` read token 0 alone (the tensor is [2048][4][T]); the table is now per position. The verifier's residual and logits bars now come from a floor run (`QWEN4EXP_VERIFY_FLOOR`: the fork with its embedding scaled by eight ulp, 2026-12-06). At 224 tokens the residual passes (0.441 against 0.404) and the logits miss by 0.002 (0.9923 against 0.9943). At 2314 tokens both miss: residual 0.250 against 0.341, logits 0.9654 against 0.9744. The floors are not monotone in the perturbation (2314 tokens: 0.309 at one ulp, 0.341 at eight), so one floor run is a noisy bar. The verifier now takes the minimum over several floors: `QWEN4EXP_VERIFY_FLOOR` is a colon-separated list of fork dumps (2026-12-06: the fork with its embedding scaled by 1, 2, 4, 8 and 32 ulp). At 2314 tokens the floors' worst cosines are 0.309 (1 ulp, layer 26), 0.298 (2 ulp, layer 24), 0.246 (4 ulp, layer 23), 0.341 (8 ulp, layer 28) and 0.243 (32 ulp, layer 24). Against the lowest, 0.242772, the engine's residual passes at 0.250114 (layer 22), so the 2314-token residual sits inside the range the fork's own perturbations span, at its low end. The logits do not pass: 0.965422 against 0.966156, short by 0.0007. The minimum is the lenient choice, as approved. The same run also fails `qwen_model_run_layers: bad arguments` at 2314 tokens (the known limit), so the per-layer-alone check reads 0 of 0 updates, and token by token gives 0.9666 against the fixed bar. QSA selection above 2051 tokens (2026-12-06; the 2314-token prompt, the 263 rows of each QSA layer past the 2051-position width, the fork's `indexer_top_k` against the engine's `QWEN_DUMP_QSA_SEL` selections, compared with `tools/cmp_qsa.pl`): the engine agrees with the fork on 98.8% of each row's selected positions (2630 rows over the 10 QSA layers), and 5.2% of rows agree exactly. The fork's own one-ulp input perturbation gives 98.8% and 5.9%, so the engine sits at the floor of the fork's rounding. Every disagreement is a whole-block swap at the cut (both sides keep the three tail positions), and the fork's score gap at the cut has a median of 1.3 on a cut score of 32 to 65. Agreement falls with depth as the residuals drift (layer 3: 99.8%; layer 35: 98.4%), so the test above 2051 is agreement against the fork's own perturbation, not exact top-8 equality. The MTP draft head stays dense. Batched decode (several sequences at once) runs on QSA layers since 2026-12-06: each row's indexer inputs are its own row of the projections (`full_attention`, `src/qwen_model.cpp`). `t/81-seq-batch.t` passes on the tiny QSA model (`/data/qsa-test/qsa_tiny.gguf`) and on the 35B (prompts of 3, 5 and 136 tokens, each stream against its solo generate), and `t/80-seq.t` passes 21 of 21 on the 35B (batched chat).
-     The engine still answers the 9,103-token needle prompt correctly (" 7419."), so the drift is small enough to keep the answer.
-   - No PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`. The fork's qwen4exp graph is the
-     oracle; its numbers for the 35B depend on the same reading of the config.
-   - Not checked numerically: the MoE gating (the fork's qwen4exp uses softmax; the config does not say), the DeltaNet sigmoid gate
-     (the engine's qwen4exp sets it), and the layer-2 PLE table (the dry run's sizes match the 128 shards).
-   - Vision (2026-12-06): the 35B's tower (`/data/qwen4-35b-a3b/qwen4-35b-a3b-mmproj.gguf`, the `qwen3_5_vision` layout that
-     `src/vision.cpp` reads) matches transformers' Qwen3.5 vision model on the checkpoint's tensors (`build/vision_verify` against
-     `/data/vision-ref/qwen4-35b`). The answers were wrong because `forward_hc`, the path every hyper-connection model takes, skipped
-     the image overrides and the M-RoPE positions that `forward` applied: the image rows were the `<|image_pad|>` embedding, and the
-     text positions were plain RoPE. `setup_mm` (`src/qwen_model.cpp`) now serves both paths. On `/data/vision-ref/q35-0.8b/test.png`
-     the 35B answers "red square, blue circle on multicolored background"; `t/63-server-image.t` passes 24 of 24 with the 35B
-     (`ROCM_INFERENCE_TEST_MMPROJ` set to the tower). The server finds the sidecar `NAME.mmproj.gguf` beside the model in
-     `--models-dir`: `/models/qwen4-35b-a3b.mmproj.gguf` (a copy of the tower, 2026-12-06), so `GET /v1/models` lists the 35B with
-     `vision`. Before the copy the tower sat only in `/data`, under a name the server does not look for, so the 35B had no vision.
-     The server serves the device tower (`_vision_encode` calls `vision_encode_device`, `src/vision_gpu.cpp`); `vision_encode`
-     (`src/vision.cpp`) is its host reference. `build/vision_gpu_verify` on the 35B's tower (2026-12-06, grid 20 x 28 patches, random
-     pixels, seed 1): patch_embed, block0, merged and output each within 6.6e-6 relative of the host; the device 120 ms warm, the
-     host 1.8 s.
-   - Chat template (2026-12-06): the checkpoint has none (`encoding_qwen4.py` renders messages in Python), so the converter
-     writes the engine's copy of that encoder, `lib/ROCm/Inference/Convert/templates/qwen4.jinja` (`Qwen4Exp::default_chat_template`),
-     into `tokenizer.chat_template`. It matches the encoder's output on 16 conversations (`t/15-qwen4-chat.t` against
-     `t/resources/qwen4-chat.json`, made by `tools/qwen4_chat_oracle.py`). On the 35B (`/models/qwen4-35b-a3b.gguf`, re-converted
-     2026-12-06), `t/20-chat.t` passes 17 of 17: end of turn, multi-turn KV reuse, the thinking budget, streamed reasoning, and a
-     tool call whose result the answer uses. Tool calls (2026-12-06): the server reads a request's `messages` and `tools` with their
-     key order (`json_ordered`, `ordered_fields`), so tool definitions and argument objects render in the client's order, as the
-     encoder writes them; a run of tool results follows its calls' order (`reorder_tool_results`, which the template asks for).
-     `t/15-qwen4-chat.t` passes 32 of 32. The served GGUF was re-converted on 2026-12-06 and embeds the current `qwen4.jinja` (checked
-     byte for byte). The previous file (the template of commit 1961824) was deleted on 2026-12-06, at the user's request. On the new file `t/20-chat.t` 17 of 17, `t/60-server.t` 124 of 124, `t/80-seq.t` 21 of
-     21, and `t/63-server-image.t` 24 of 24 pass.
-   - Served (2026-12-06): the server lists `qwen4-35b-a3b` from `/models` (kind chat, arch qwen4exp), and the user reports it
-     listed and working on their server.
+1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s, with similar compute; not profiled).
+2. **GLM-5.3: dropped by the user (2026-12-06).** Its open points are under Tabled.
+3. **Deployment, waiting on the user:** the deployed service check (Open items 1). The user reports Qwen4-35B-A3B listed and working on their server (2026-12-06).
+4. **Open, not scheduled:** `regress-full` (Open items 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30); and the chat stalls while an image runs: 0.1 to 0.2 tok/s during a qwen-image-1 job (2026-12-04, with `linear_f8`'s pieces built). That breaks the rule that the chat stays responsive (AGENTS.md), so it stays open until someone schedules it.
+5. **Qwen4-35B-A3B (served as `qwen4-35b-a3b`; arch `qwen4exp`, `q4_0_rocmfp4_fast`).** The bring-up is done: the converter (`ROCm::Inference::Convert::Qwen4Moe`), the tokenizer, the chat template, the vision tower, QSA sparse attention, batched decode, and the server's listing. Its suites pass: `t/15-qwen4-chat.t` 32, `t/20-chat.t` 17, `t/60-server.t` 124, `t/63-server-image.t` 24, `t/80-seq.t` 21, `t/81-seq-batch.t` 4, `t/82-long-prompt.t` 18. Open:
+   - **Speculative decoding: acceptance not measured yet (2026-12-06, in progress).** The model's own MTP block is the draft head (`--draft` with the model's file; `inference_set_draft_model`). The acceptance and the speed against plain greedy, at 1, 2 and 3 drafts and adaptive, go here when measured. The text must equal plain greedy's.
+   - **Speed.** Decode 62.7 tok/s at 2k and 62.4 at 8k (128 greedy). A decode token is about 15.9 ms: MoE about 4.2 ms, DeltaNet 3.4, hyper-connections 2.7 (`hc_norm` is 406 launches a token), the LM head 2.3, QSA about 0.66. The launch overhead (about 900 dispatches a token) is not measured. The cold QSA partial is about seven serialized memory round trips on 18 workgroups; a 128-position decode chunk would double the workgroups, but it changes `qsa_nch` and the partial buffers. Prefill's QSA looks bound by the selected rows' reads (an estimate: 8.6 GB of K and V per 2048 rows at about 250 GB/s); rows that select the same positions could share a read.
+   - **Numerics against the fork's oracle (the local `llama.cpp/`, git-ignored; `tests/qwen4exp_verify`).** Short prompts agree to the fork's rounding floor. Longer prompts drift, and the drift starts at a layer-2 router tie that a one-ulp change to the fork's embedding reproduces: the engine's hc gate sits at the int8 rounding floor. At 2,314 tokens the residual passes the verifier's bar (0.250 against the lowest of the fork's own perturbation floors, 0.243) and the logits miss it by 0.0007 (0.965422 against 0.966156; the minimum over the floors, as the user approved). The per-layer check there fails with `qwen_model_run_layers: bad arguments` (the known limit). QSA selection above 2,051 tokens agrees with the fork on 98.8% of each row's positions; the fork's own one-ulp perturbation gives 98.8%. The 9,103-token needle prompt still answers " 7419.".
+   - **Not checked numerically:** the MoE gating (the fork uses softmax; the config does not say), the DeltaNet sigmoid gate, and the layer-2 PLE table (the dry run's sizes match). There is no PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`, so the fork's graph is the oracle.
+   - The MTP draft head stays dense attention (not QSA).
 6. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**
    - The image jobs of z-image-turbo, minimax-h3-image and sd: all three are still synchronous.
    - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not diagnosed.
@@ -148,7 +34,7 @@ Refreshed 2026-12-06. Each item names its open part only.
 
 ## Status in brief
 
-- **Engine:** runs qwen2, qwen3, qwen3moe, qwen35 / qwen35moe, qwen4exp (Qwen3.8-Flash-Next), gemma4, gemma-embedding, nemotron_h_moe,
+- **Engine:** runs qwen2, qwen3, qwen3moe, qwen35 / qwen35moe, qwen4exp (Qwen3.8-Flash-Next and Qwen4-35B-A3B, served 2026-12-06 with QSA sparse attention and an MTP draft head), gemma4, gemma-embedding, nemotron_h_moe,
   llama and glm5-next (GLM-5.3-Flash, experts paged from disk; on the CPU pass with a block store) from zero-copy GGUF mappings on the UMA.
 - **Images, audio, 3D on the engine:** sd-turbo; Z-Image-Turbo (item 17); Qwen-Image 2.1 (item 16); Qwen-Image 1 (`qwen-image-1`,
   item 16); FLUX.2 klein 4B (`flux2-klein-4b`), klein 9B (`flux2-klein-9b-nvfp4`, `flux2-klein-9b`) and dev (`flux2-dev`), item 18;
@@ -162,9 +48,10 @@ Refreshed 2026-12-06. Each item names its open part only.
   The AI harness (`./aicli.git`, its own repository) has a tool for each generator: `generate_image` takes a `model` argument, and the
   FLUX.2 names are listed in its description by hand (`3b86155`). `run.sh` passes the host's time zone to the container (`TZ`).
 - **Deployment:** the image is built from this repository (`docker-bake.hcl`) from GitHub `main`; the user's watcher restarts the
-  container from each new image; a build starts when `.build-trigger` is touched. Last completed build: 2026-12-05 16:15 (exit 0), from
-  `6fe8fd7` (the FLUX.2 image jobs). Older builds: `build-watch.log`.
+  container from each new image; a build starts when `.build-trigger` is touched. Last completed build: 2026-12-06 20:52 (exit 0), from
+  `7f7526d` (QSA's radix select and DPP reductions, the Q8_0 up fusion). Older builds: `build-watch.log`.
 - **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since); `make regress-full` has not been run.
+  The 2026-12-06 checks: the Qwen4-35B suites (▶ Next 5), and `qsa_select_verify`, `qsa_partial_verify` and `hc_up_fused_verify` pass.
   `tests/convert_verify.sh` passed 2026-12-03 (27 comparisons, exit 0). The 3D server test `t/72-trellis2.t`: 53 of 53 (2026-11-26). The
   OCR server test `t/76-ocr.t` (`ROCM_INFERENCE_TEST_OCR`): 20 of 20 (2026-11-29). The FLUX.2 server test `t/78-flux2.t`: 8 checks
   (2026-11-30). The FLUX.2 stage checks on 2026-12-05: `flux2_mistral_verify`, `flux2_generate_verify`, `flux2_dit_verify`,
@@ -176,21 +63,12 @@ Refreshed 2026-12-06. Each item names its open part only.
    `id_slot` added), one short speech request. The 3D route works through nginx and the harness (the user, 2026-11-26). This session
    cannot reach the service.
 
-2. **KV snapshots during prompt processing, for the large CPU-only models (GLM first, then DeepSeek).** Done for GLM-5.3 on the CPU pass
-   (`INFERENCE_CPU_ONLY=1`; `5071860`, `e227e8a`, `bf8f737`). The store's blocks are 256 tokens: `--store-snapshot-every 2` gives a
-   snapshot every 512 tokens (the server default 4: every 1024; 0 refuses the store for GLM). The store keeps the KDA state (`.rst`,
-   152.6 MB per snapshot) and each block's MLA rows (`.glr`, 9.0 MB per 256-token block); a resume restores the rows and the deepest
-   snapshot's KDA state. Measured 2026-11-30 through the server (1321-token prompt, greedy): cold 15 min 11 s; restarted on the store,
-   1280 tokens reused, 50 s, the same reply. The GPU pass refuses a store (`inference_store_open`).
-   - Open, memory: the memory check counts the 171 GB file as held and the KV for the context (21 GB at the 1M default, so `--ctx`
-     matters). A warning only, but the CPU pass pages the file, so the count is wrong for this mode.
-   - Open, GPU pass: a divergent prompt restarts from position 0 (its KDA state is not rewound); not run on the GPU.
-   - Open: DeepSeek (not started). Disk: a 10k-token prompt at every 512 tokens is about 2.9 GB of snapshots plus 0.35 GB of rows. Set
-     `--store-max` or move the store to a larger disk before a long run.
+2. **Retired 2026-12-06 (the user dropped GLM-5.3's CPU work):** the KV snapshots during prompt processing for the large CPU-only models
+   (done for GLM on the CPU pass: `5071860`, `e227e8a`, `bf8f737`; measured 2026-11-30 through the server: a 1321-token prompt cold in
+   15 min 11 s, and 50 s with 1280 tokens reused from the store, the same reply), and the GLM CPU measurement in the deployment. Their
+   open points are under Tabled.
 
-3. **GLM-5.3 on the CPU in the deployment (user).** Measure tokens per second and `VmLck`, `RssAnon`, `RssFile`, `RssShmem` during a real
-   conversation (with the store, a container restart no longer resets the prefill). Measured here on 2026-11-30 at 1.3k tokens: prefill
-   1.5 tok/s, decode 1.0 to 1.2 tok/s. Earlier, 2.9 tok/s CPU-only (not reconciled with this).
+3. **Retired 2026-12-06:** the GLM-5.3 CPU measurement (item 2).
 
 4. **Retired 2026-12-04:** `tests/convert_verify.sh` passes in full (`4779d8a`). Nothing open.
 
@@ -296,15 +174,10 @@ Refreshed 2026-12-06. Each item names its open part only.
     - The fork's qwen4exp is behind upstream's (`recurrent_layers` as indices, not bool flags): the user's to port.
 
 12. **Watch or table:** Qwen3.8-2.4T-A95B (tabled); the memory measurement of the deployment's GPU pins (tabled: GLM runs on the CPU).
-    - **Qwen4-35B-A3B (out, 2026-12; scheduled as Next item 5).** The Hugging Face card (`Qwen/Qwen4-35B-A3B`) and its `config.json` were
-      read on 2026-12-04. Apache-2.0; `Qwen4MoeForConditionalGeneration`; 40 layers, hidden 2048. The layers are hybrid: 30 Gated
-      DeltaNet (32 V heads, 16 QK heads, head dim 128) and 10 full attention (16 Q heads, 2 KV heads, head dim 256, partial RoPE 0.25)
-      with a sparse indexer (budget 2048 tokens). 256 experts, 8 routed and 1 shared (512 each); vocab 248320; context 1,048,576; MTP
-      with one layer; hyper-connections (4 streams, rank 256); a vision encoder (`qwen4_moe_vision`, 27 layers, hidden 1152); a 10M-row
-      n-gram embedding at layer 2. The card says 35B total, 3B active, plus 20B n-gram embedding and 2B MTP; the Hub shows 57B
-      parameters (about 114 GB in BF16). The converter class and the first checks are item 5. The engine runs the layout as `qwen4exp`
-      (hyper-connections, the n-gram table as PLE, DeltaNet, MTP); its trunk attention was dense only until QSA (item 5) went in. The
-      card names no GGUF in its repo.
+    - **Qwen4-35B-A3B: served (2026-12-06); scheduled as Next item 5.** The card (`Qwen/Qwen4-35B-A3B`, Apache-2.0; read 2026-12-04): 40
+      layers, hidden 2048; 30 Gated DeltaNet and 10 full-attention layers (QSA at layers 3, 7, ..., 39, budget 2048 tokens); 256 experts
+      with 8 routed and 1 shared; hyper-connections (4 streams); one MTP layer; a vision encoder; a 10M-row n-gram embedding at layer 2
+      (the engine's PLE). The card says 35B total and 3B active; the Hub shows 57B parameters. The card names no GGUF in its repo.
 
 13. **The Perl suite on the 122B.** `t/10` and `t/15` fail with `hipHostRegister failed (-3)` on an in-process load of the 122B (the
     server's load of the same file works); `t/65-models-dir` hung once (killed); `t/70-stage` ran for hours (killed). Cause (2026-11-27,
@@ -504,9 +377,9 @@ other than the image.
 
 Not re-tested for this summary. A blank means no open item is recorded.
 
-- **GLM-5.3-Flash (glm5-next):** the CPU pass has a block store, measured through the server (item 2: cold 15 min, a resume of 50 s with
+- **GLM-5.3-Flash (glm5-next):** the CPU pass has a block store, measured through the server on 2026-11-30 (cold 15 min; a resume of 50 s with
   1280 tokens reused, the same replies); the memory check's warning is open. Prefill 1.5 tok/s and decode 1.0 to 1.2 tok/s at 1.3k tokens
-  on 2026-11-30; the deployment is unmeasured (item 3). The GPU pass has no store, and its divergence fix is unverified (item 2). The MTP
+  on 2026-11-30; The GPU pass has no store. The store and the CPU measurement were dropped on 2026-12-06 (Tabled). The MTP
   block (blk.45) is not bound as a draft head (the index is shared, so a verify's rollback must roll it back too). Sparse MLA prefill is
   about 40% of a long prefill and is not on WMMA. Batched sequences are not supported. Its vision track (`glm5_next_vision`) is not
   started. Speed work tabled (user, 2026-11-12: 4.3 to 7.6 tok/s is fine).
@@ -631,7 +504,10 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 
 ## Decisions by the user
 
+- 2026-12-06: GLM-5.3-Flash's CPU work is dropped (Open items 2 and 3; Tabled); qwen-image-1's speed is not pursued (▶ Next 1).
+- 2026-12-06: the Qwen4 verifier's residual and logits bars are the minimum over the fork's own perturbation floors (approved; ▶ Next 5).
 - 2026-12-03: MiniMax-H3-Image's default is the exact path; the fast linears stay an option (item 7).
+- 2026-12-04: aicli's vision fallback is Qwen3.5-4B (the 27B and 35B towers cost about 5x the 4B's); confirmed 2026-12-06 (▶ Next 1).
 - 2026-12-04: confirmed again: MiniMax-H3-Image's fast path is not the default; the exact path stays the default.
 - 2026-12-03: models are found in `--models-dir` and loaded on their first request, never all at start; each can be unloaded (LRU); run.sh
   passes no FLUX.2 flags (the server scans the directory).
@@ -667,6 +543,11 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 ## Tabled
 
 - GLM-5.3-Flash speed work (see above).
+- GLM-5.3-Flash's CPU KV store and CPU measurement (dropped 2026-12-06). The open points were: the memory check counts the 171 GB file and
+  the KV for the context (the CPU pass pages the file, so the count is wrong for this mode); the GPU pass refuses a store, and its
+  divergence restart is unverified (its KDA state is not rewound); DeepSeek's store is not started; a 10k-token prompt at every 512
+  tokens is about 2.9 GB of snapshots (`--store-max` or a larger disk first).
+- qwen-image-1's speed (the DiT pass; dropped 2026-12-06, ▶ Next 1).
 - Older architectures: gpt-oss, deepseek2, glm4, phi3, gemma2 / gemma3, Mistral.
 - The ROCmFP4_FAST WMMA kernel work ("move on, table this for now", 2026-11-04).
 - A CPAN release of ROCm::Inference, Minijinja and Web::Route (the Docker image builds them from source).
