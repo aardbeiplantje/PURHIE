@@ -73,8 +73,8 @@ Refreshed 2026-12-05. Each item names its open part only.
      tensors only, so a dump is GB, not 240 GB): 224 tokens: residual worst 0.44 (layer 22), each layer alone 8646 of 8736 updates
      at 0.999 (worst 0.93, layer 13), logits 0.992; 953 tokens: residual 0.33, 98.8% of updates, worst 0.77; 2314 tokens: residual
      0.25, 98.9%, logits 0.965. The gap is already there below position 2051 (dense), so it is not the sparse selection; it grows
-     with the prompt and is not the matmul rounding (`QMATVEC_NO_WMMA=1` gives the same). Located in part (2026-12-05, 224 tokens; dumps in
-     /data/qsa-test): the layer-3 query and key match the fork to about 1% per position, position 0 to 0.1%, so RoPE and the norms
+     with the prompt and is not the matmul rounding (`QMATVEC_NO_WMMA=1` gives the same). Located in part (2026-12-05, 224 tokens; its dumps,
+     in `/data/qsa-test`, were removed on 2026-12-06): the layer-3 query and key match the fork to about 1% per position, position 0 to 0.1%, so RoPE and the norms
      agree; the outliers at positions 48, 87 and 128 come from the input. The first position to leave 0.999 is layer 2, position 48:
      there the fork's 8th and 9th router experts (95, 248) are 0.0005 apart and the engine's router logits differ by up to 0.013,
      so the top 8 differ. The engine's layer-2 MoE input is off by about 0.5% even at position 0; `QMATVEC_NO_WMMA=1` does not
