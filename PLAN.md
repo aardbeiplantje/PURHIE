@@ -103,8 +103,7 @@ Refreshed 2026-12-06. Each item names its open part only.
      key order (`json_ordered`, `ordered_fields`), so tool definitions and argument objects render in the client's order, as the
      encoder writes them; a run of tool results follows its calls' order (`reorder_tool_results`, which the template asks for).
      `t/15-qwen4-chat.t` passes 32 of 32. The served GGUF was re-converted on 2026-12-06 and embeds the current `qwen4.jinja` (checked
-     byte for byte). The previous file (the template of commit 1961824) is kept at `/data/qwen4-35b-a3b/qwen4-35b-a3b.old.gguf`,
-     41.7 GB, until the user decides to delete it. On the new file `t/20-chat.t` 17 of 17, `t/60-server.t` 124 of 124, `t/80-seq.t` 21 of
+     byte for byte). The previous file (the template of commit 1961824) was deleted on 2026-12-06, at the user's request. On the new file `t/20-chat.t` 17 of 17, `t/60-server.t` 124 of 124, `t/80-seq.t` 21 of
      21, and `t/63-server-image.t` 24 of 24 pass.
    - Served (2026-12-06): the server lists `qwen4-35b-a3b` from `/models` (kind chat, arch qwen4exp), and the user reports it
      listed and working on their server.
