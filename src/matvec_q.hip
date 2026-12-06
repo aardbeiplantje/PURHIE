@@ -2104,18 +2104,17 @@ extern "C" __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK) matvec_q8t_q6_
     else matvec_q8t_q6_K_body<4>(Q8T_ARGS);
 }
 
-// matvec_q8_lr_q4_0_rocmfp4_fast(W, row_bytes, lo, n, K, scale, y, N, L): y = W x for one token, where x is
-// SiLU(lo * scale) zero-padded from n to K values and quantized to Q8_0 by every workgroup into LDS first, with
-// hc_lowrank's and q8_block_value's arithmetic (so the same bits as those two kernels and matvec_q8 after them).
-// The qwen4exp mixers' up projection (K = 384 padded from the rank 320) without the separate hc_lowrank launch.
-// K % 128 == 0, K <= LR_MAXK.
+// The fused up projections, matvec_q8_lr_<type>(W, row_bytes, lo, n, K, scale, y, N, L, osc): y = W x for one token,
+// where x is SiLU(lo * scale) zero-padded from n to K values and quantized to Q8_0 by every workgroup into LDS first,
+// with hc_lowrank's and q8_block_value's arithmetic (so the same bits as those two kernels and matvec_q8 after them).
+// The qwen4exp mixers' up projection without the separate hc_lowrank launch. y gets the matrix's output scale osc.s[0]
+// as matvec_q8 applies it. K % 128 (ROCmFP4_FAST) or K % 64 (Q8_0), K <= LR_MAXK.
 #define LR_MAXK 1024
-extern "C" __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK)
-matvec_q8_lr_q4_0_rocmfp4_fast(const uint8_t *W, long long row_bytes, const float *lo, int n, int K, float scale,
-                               float *y, int N, int L) {
-    __shared__ __attribute__((aligned(16))) int8_t xs[LR_MAXK];
-    __shared__ float xd[LR_MAXK / 32];
-    for (int i = threadIdx.x; i < K; i += 32 * ROWS_PER_BLOCK) {  // whole 32-value blocks per wave (K % 128)
+
+// The quantized input in LDS (xs: the values, xd: the 32-value blocks' scales) for the fused kernels; the caller
+// syncs before reading it. K % 32 == 0 keeps each wave's 32 threads in the same iterations (its shuffles are uniform).
+__device__ __forceinline__ void lr_quant_lds(const float *lo, int n, int K, float scale, int8_t *xs, float *xd) {
+    for (int i = threadIdx.x; i < K; i += 32 * ROWS_PER_BLOCK) {
         float v = 0.0f;
         if (i < n) {
             const float a = lo[i] * scale;
@@ -2127,12 +2126,34 @@ matvec_q8_lr_q4_0_rocmfp4_fast(const uint8_t *W, long long row_bytes, const floa
         xs[i] = (int8_t)(int)rintf(v * id0);
         if ((threadIdx.x & 31) == 0) xd[i / 32] = __half2float(__float2half(am / 127.0f));
     }
+}
+
+extern "C" __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK)
+matvec_q8_lr_q4_0_rocmfp4_fast(const uint8_t *W, long long row_bytes, const float *lo, int n, int K, float scale,
+                               float *y, int N, int L, OScale osc) {
+    __shared__ __attribute__((aligned(16))) int8_t xs[LR_MAXK];
+    __shared__ float xd[LR_MAXK / 32];
+    lr_quant_lds(lo, n, K, scale, xs, xd);
     __syncthreads();
     Q8_ROW_INDEX
     if (row >= N) return;
     float acc = mv_rocmfp4_fast(W + (long long)row * row_bytes, xs, xd, nullptr, K, gl, L);
     Q8_REDUCE(acc)
-    if (gl == 0) y[row] = acc;
+    if (gl == 0) y[row] = acc * osc.s[0];
+}
+
+extern "C" __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK)
+matvec_q8_lr_q8_0(const uint8_t *W, long long row_bytes, const float *lo, int n, int K, float scale, float *y, int N,
+                  int L, OScale osc) {
+    __shared__ __attribute__((aligned(16))) int8_t xs[LR_MAXK];
+    __shared__ float xd[LR_MAXK / 32];
+    lr_quant_lds(lo, n, K, scale, xs, xd);
+    __syncthreads();
+    Q8_ROW_INDEX
+    if (row >= N) return;
+    float acc = mv_q8_0(W + (long long)row * row_bytes, xs, xd, nullptr, K, gl, L);
+    Q8_REDUCE(acc)
+    if (gl == 0) y[row] = acc * osc.s[0];
 }
 
 MATVEC_Q8_KERNELS(q4_0_rocmfp4, mv_rocmfp4, 0)

@@ -84,6 +84,7 @@ GENERATE_VERIFY = $(BINDIR)/generate_verify
 EVENTS_TEST = $(BINDIR)/events_test
 QWEN4EXP_VERIFY = $(BINDIR)/qwen4exp_verify
 QSA_PARTIAL_VERIFY = $(BINDIR)/qsa_partial_verify  # the QSA sparse partial vs a host reference, and its time (tests/qsa_partial_verify.cpp)
+HC_UP_FUSED_VERIFY = $(BINDIR)/hc_up_fused_verify  # the fused hc up projection (Q8_0 / ROCmFP4_FAST) vs hc_lowrank + matvec (tests/hc_up_fused_verify.cpp)
 GLM5NEXT_VERIFY = $(BINDIR)/glm5next_verify
 MTP_VERIFY = $(BINDIR)/mtp_verify
 MTP_OWN_VERIFY = $(BINDIR)/mtp_own_verify
@@ -731,6 +732,9 @@ $(QWEN4EXP_VERIFY): $(TESTSDIR)/qwen4exp_verify.cpp $(QWEN_MODEL_LIB) $(INFERENC
 
 $(QSA_PARTIAL_VERIFY): $(TESTSDIR)/qsa_partial_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/qsa.co
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/qsa_partial_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
+
+$(HC_UP_FUSED_VERIFY): $(TESTSDIR)/hc_up_fused_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/matvec_q.co $(CODIR)/gpu_ops.co
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/hc_up_fused_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
 # GLM-5.3-Flash (glm5-next) vs upstream llama.cpp, on tools/gen_glm5next_ckpt.py's model as FAST
 $(GLM5NEXT_VERIFY): $(TESTSDIR)/glm5next_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/matvec_q.co $(CODIR)/deltanet.co $(CODIR)/attention.co $(CODIR)/gpu_ops.co

@@ -39,6 +39,7 @@ static hipFunction_t g_fn_wmmaf[QMV_MAX_TYPE];   // WMMA float kernels (F16, BF1
 static hipFunction_t g_fn_wmmah[QMV_MAX_TYPE];   // the same on 16-bit x, matmul_wmma_h_<type>
 static hipFunction_t g_round_half[QMV_MAX_TYPE];  // x -> 16-bit x for them, round_half_<type>
 static hipFunction_t g_lr_fast = nullptr;         // matvec_q8_lr_q4_0_rocmfp4_fast
+static hipFunction_t g_lr_q8 = nullptr;           // matvec_q8_lr_q8_0
 static hipFunction_t g_fn_q8t[QMV_MAX_TYPE];     // int8 kernels for 2..4 tokens, matvec_q8t_<type>
 static bool g_use_wmma = true;
 static int g_wmma_min_t = 32;  // smaller batches, and N < 64 (a 64-row tile mostly padding), stay on matmul_q8_<type>
@@ -144,6 +145,7 @@ int qmatvec_init(const char *co_path) {
     if (hipModuleGetFunction(&g_mm_bf16f, g_mod, "matmul_f_bf16f") != hipSuccess) g_mm_bf16f = nullptr;
     if (hipModuleGetFunction(&g_mm_f32_tile, g_mod, "matmul_f32_tile") != hipSuccess) g_mm_f32_tile = nullptr;
     if (hipModuleGetFunction(&g_lr_fast, g_mod, "matvec_q8_lr_q4_0_rocmfp4_fast") != hipSuccess) g_lr_fast = nullptr;
+    if (hipModuleGetFunction(&g_lr_q8, g_mod, "matvec_q8_lr_q8_0") != hipSuccess) g_lr_q8 = nullptr;
     if (hipModuleGetFunction(&g_quant_rows_q8_0, g_mod, "quantize_rows_q8_0") != hipSuccess) g_quant_rows_q8_0 = nullptr;
     if (hipModuleGetFunction(&g_mv_q8_0s, g_mod, "matvec_q8_0s") != hipSuccess) g_mv_q8_0s = nullptr;
     g_use_wmma = getenv("QMATVEC_NO_WMMA") == nullptr && getenv("QMATVEC_NO_WMMA_MM") == nullptr;  // A/B: all / matmuls only
@@ -169,7 +171,7 @@ void qmatvec_free(void) {
     memset(g_round_half, 0, sizeof(g_round_half));
     memset(g_fn_q8t, 0, sizeof(g_fn_q8t));
     g_quant = nullptr;
-    g_mm_f32 = g_mm_f32_tile = g_quant_rows_q8_0 = g_mv_q8_0s = g_lr_fast = nullptr;
+    g_mm_f32 = g_mm_f32_tile = g_quant_rows_q8_0 = g_mv_q8_0s = g_lr_fast = g_lr_q8 = nullptr;
 }
 
 // ---------------------------------------------------------------- output scales (NVFP4's global scale)
@@ -464,8 +466,12 @@ hipError_t qmatvec_launch_q8_pair(int type, const void *W, int N, float *y, cons
     return qmatvec_launch_q8_multi(type, 2, Ws, Ns, ys, row_bytes, q, K, stream);
 }
 
+// K % 128 for ROCmFP4_FAST (quads of 32-value blocks), K % 64 for Q8_0 (pairs), K <= LR_MAXK (matvec_q.hip)
 int qmatvec_q8_lr_supported(int type, int K) {
-    return g_lr_fast && type == QT_Q4_0_ROCMFP4_FAST && K % 128 == 0 && K <= 1024;  // LR_MAXK in matvec_q.hip
+    if (K > 1024) return 0;
+    if (type == QT_Q4_0_ROCMFP4_FAST) return g_lr_fast && K % 128 == 0;
+    if (type == QT_Q8_0) return g_lr_q8 && K % 64 == 0;
+    return 0;
 }
 
 hipError_t qmatvec_launch_q8_lr(int type, const void *W, size_t row_bytes, const float *lo, int n, int K, float scale,
@@ -474,11 +480,13 @@ hipError_t qmatvec_launch_q8_lr(int type, const void *W, size_t row_bytes, const
     if (n > K || row_bytes != qt_row_size(type, K) || row_bytes % 4 != 0 || ((uintptr_t)W & 3) != 0)
         return hipErrorInvalidValue;
     long long rb = (long long)row_bytes;
+    // The same lanes per row and output scale as qmatvec_launch_q8 gives this matrix
     int L = q8_lanes_per_row(type, K, N);
-    void *args[] = {(void *)&W, &rb, (void *)&lo, &n, &K, &scale, &y, &N, &L};
+    OScale osc = oscale1(W);
+    void *args[] = {(void *)&W, &rb, (void *)&lo, &n, &K, &scale, &y, &N, &L, &osc};
     const int rows = QMV_ROWS_PER_BLOCK * 32 / L;
-    return hipModuleLaunchKernel(g_lr_fast, (unsigned)((N + rows - 1) / rows), 1, 1, 32 * QMV_ROWS_PER_BLOCK, 1, 1,
-                                 0, stream, args, nullptr);
+    return hipModuleLaunchKernel(type == QT_Q8_0 ? g_lr_q8 : g_lr_fast, (unsigned)((N + rows - 1) / rows), 1, 1,
+                                 32 * QMV_ROWS_PER_BLOCK, 1, 1, 0, stream, args, nullptr);
 }
 
 hipError_t qmatvec_launch_q8_multi(int type, int n, const void *const *Ws, const int *Ns, float *const *ys,
