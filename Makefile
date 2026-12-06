@@ -83,6 +83,7 @@ SAMPLER_VERIFY = $(BINDIR)/sampler_verify
 GENERATE_VERIFY = $(BINDIR)/generate_verify
 EVENTS_TEST = $(BINDIR)/events_test
 QWEN4EXP_VERIFY = $(BINDIR)/qwen4exp_verify
+QSA_PARTIAL_VERIFY = $(BINDIR)/qsa_partial_verify  # the QSA sparse partial vs a host reference, and its time (tests/qsa_partial_verify.cpp)
 GLM5NEXT_VERIFY = $(BINDIR)/glm5next_verify
 MTP_VERIFY = $(BINDIR)/mtp_verify
 MTP_OWN_VERIFY = $(BINDIR)/mtp_own_verify
@@ -727,6 +728,9 @@ $(MTP_VERIFY): $(TESTSDIR)/mtp_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(C
 # Phase 21: qwen4exp (hyper-connections, PLE) vs the reference, on tools/gen_qwen4exp_tiny.py's model
 $(QWEN4EXP_VERIFY): $(TESTSDIR)/qwen4exp_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/matvec_q.co $(CODIR)/deltanet.co $(CODIR)/attention.co $(CODIR)/gpu_ops.co
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/qwen4exp_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
+
+$(QSA_PARTIAL_VERIFY): $(TESTSDIR)/qsa_partial_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/qsa.co
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/qsa_partial_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
 # GLM-5.3-Flash (glm5-next) vs upstream llama.cpp, on tools/gen_glm5next_ckpt.py's model as FAST
 $(GLM5NEXT_VERIFY): $(TESTSDIR)/glm5next_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/matvec_q.co $(CODIR)/deltanet.co $(CODIR)/attention.co $(CODIR)/gpu_ops.co

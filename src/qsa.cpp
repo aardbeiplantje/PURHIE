@@ -34,7 +34,8 @@ void qsa_gpu_free(void) {
     g_mod = nullptr;
 }
 
-static const int kIdim = 128;  // QSA_IDIM, QSA_IH in qsa.hip
+static const int kIdim = 128;     // QSA_IDIM, QSA_IH in qsa.hip
+static const int kPartRows = 512;  // rows per sparse-partial launch
 
 hipError_t qsa_index(const qsa_index_args* a, hipStream_t stream) {
     if (!g_mod) return hipErrorInvalidDeviceFunction;
@@ -89,9 +90,20 @@ hipError_t qsa_sparse_partial(const float* q, const __half* K, const __half* V, 
                               long long kv_bstride, const int* sel, int sel_stride, const int* nsel, int n_q, int n_kv,
                               float scale, int nch, float* part_ml, float* part_acc, int T, hipStream_t stream) {
     if (!g_mod) return hipErrorInvalidDeviceFunction;
-    if (n_q <= 0 || n_kv <= 0 || n_q % n_kv != 0 || nch <= 0 || T <= 0) return hipErrorInvalidValue;
-    void* a[] = {(void*)&q,        (void*)&K,           (void*)&V,        (void*)&kv_stride, (void*)&kv_shift,
-                 (void*)&kv_bstride, (void*)&sel,         (void*)&sel_stride, (void*)&nsel, (void*)&n_q,
-                 (void*)&n_kv,      (void*)&scale,       (void*)&nch,      &part_ml,          &part_acc};
-    return hipModuleLaunchKernel(f_part, (unsigned)n_q, (unsigned)nch, (unsigned)T, 256, 1, 1, 0, stream, a, nullptr);
+    if (n_q <= 0 || n_kv <= 0 || n_q % n_kv != 0 || n_q / n_kv > QSA_GQA_MAX || nch <= 0 || T <= 0 ||
+        kv_stride <= 0 || kv_stride % 8 != 0 || kv_bstride <= 0 || kv_bstride % 8 != 0)
+        return hipErrorInvalidValue;
+    // One workgroup per (KV head, chunk, row): a row's keys and values are read once for all its query heads. The rows
+    // go in launches of kPartRows (AGENTS.md: a launch stays under about 50 ms)
+    for (int z0 = 0; z0 < T; z0 += kPartRows) {
+        const int rows = std::min(kPartRows, T - z0);
+        void* a[] = {(void*)&q,        (void*)&K,           (void*)&V,        (void*)&kv_stride, (void*)&kv_shift,
+                     (void*)&kv_bstride, (void*)&sel,         (void*)&sel_stride, (void*)&nsel, (void*)&n_q,
+                     (void*)&n_kv,      (void*)&scale,       (void*)&nch,      &part_ml,          &part_acc,
+                     (void*)&z0};
+        const hipError_t e = hipModuleLaunchKernel(f_part, (unsigned)n_kv, (unsigned)nch, (unsigned)rows, 256, 1, 1, 0,
+                                                   stream, a, nullptr);
+        if (e != hipSuccess) return e;
+    }
+    return hipSuccess;
 }

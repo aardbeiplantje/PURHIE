@@ -29,6 +29,9 @@ extern "C" {
 // Positions per sparse-partial chunk (one workgroup of 256 threads: one entry each)
 #define QSA_CHUNK 256
 
+// Query heads per KV head the sparse partial takes (its workgroup holds them all in registers and LDS)
+#define QSA_GQA_MAX 8
+
 // Chunks per row of the sparse partial for top_blocks selected blocks: 4 positions each plus the tail (at most 3)
 static inline int qsa_nch(int top_blocks) { return (4 * top_blocks + 3 + QSA_CHUNK - 1) / QSA_CHUNK; }
 
@@ -63,9 +66,11 @@ typedef struct {
 // (into sel / nsel). hipSuccess, or the first failing launch's error.
 hipError_t qsa_index(const qsa_index_args* a, hipStream_t stream);
 
-// Partial attention over each row's selected positions: grid (n_q, nch, T), 256 threads, head_dim 256. Writes the
-// partial results attn_combine reads (part_ml [T][n_q][nch][2], part_acc [T][n_q][nch][256]). q is [T][n_q][256]
-// as attn_prep leaves it. sel / nsel as qsa_index's.
+// Partial attention over each row's selected positions: grid (n_kv, nch, rows) per launch, several launches for many
+// rows, 256 threads, head_dim 256. The query heads of a KV head (n_q / n_kv of them, at most QSA_GQA_MAX) share one
+// workgroup's reads of the keys and values. Writes the partial results attn_combine reads (part_ml [T][n_q][nch][2],
+// part_acc [T][n_q][nch][256]). q is [T][n_q][256] as attn_prep leaves it. sel / nsel as qsa_index's. kv_stride and
+// kv_bstride are multiples of 8.
 hipError_t qsa_sparse_partial(const float* q, const __half* K, const __half* V, int kv_stride, int kv_shift,
                               long long kv_bstride, const int* sel, int sel_stride, const int* nsel, int n_q, int n_kv,
                               float scale, int nch, float* part_ml, float* part_acc, int T, hipStream_t stream);

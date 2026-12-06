@@ -66,6 +66,15 @@ Refreshed 2026-12-06. Each item names its open part only.
      (`inference_prefill`, `inference_stream_begin`), `inference_generate_ex` returns that error instead of an empty reply, and the
      server answers 400 before the reply's status line (`check_prompt`, for chat, streamed chat and raw completions). A prompt that
      fits but leaves no room ends with `context_full`. `t/82-long-prompt.t` (18 checks); the 35B's suites pass (236 tests).
+   - **QSA's sparse partial rewritten (2026-12-06, `src/qsa.hip`).** One workgroup per (KV head, chunk, row): the query heads of a KV
+     head share one read of each selected row; the loads are 16-byte and unconditional; the rows go in launches of 512 (the AGENTS.md
+     launch limit: the old kernel took 72 ms for 2048 rows). `tests/qsa_partial_verify.cpp` (`make build/qsa_partial_verify`, run with
+     `INFERENCE_KERNEL_DIR=build/co`) checks it against a double-precision host reference (m and l to 2e-7 relative, acc to 4e-6
+     absolute) and times it. On the 35B: decode's `qsa_attn_part` 1,545 -> 896 us a token (about 90 us a call); decode 55.7 -> 58.8
+     tok/s at 2k and 55.1 -> 57.9 at 8k; the 8k prefill 9.1 -> 6.9 s (1,197 tok/s). Tokens unchanged at 2k and 8k (128 greedy);
+     `t/81-seq-batch.t` 4/4. Open: prefill's QSA now looks bound by the selected rows' reads (estimate: 8.6 GB of K and V per 2048 rows,
+     at about 250 GB/s); rows that select the same positions could share a read. `hc_norm` (406 launches a token across the
+     hyper-connections) is the next decode and prefill target.
    - **The 35B against the fork's oracle (2026-12-05; local, git-ignored `llama.cpp/`, patches listed in the oracle memory).** The
      fork's qwen4exp reads the converter's fused tensors as row views (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), skips
      the MTP block's six `nextn.*` tensors (`TENSOR_SKIP`), reads `nextn_predict_layers`, and runs the 40 main layers only. The dump
