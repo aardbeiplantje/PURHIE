@@ -966,11 +966,7 @@ struct QwenModel {
     // q/k norm, RoPE, the KV cache write, causal attention and the output gate are GPU kernels (attention.hip).
     bool full_attention(const LayerWeights& L, int pos0, int T) {
         const int HQ = eng->n_head, HKV = eng->n_head_kv, DQ = HQ * eng->head_dim;
-        if (L.qsa) {  // QSA (qsa.h): the indexer's two projections join the batch
-            if (bat) {
-                qwen_set_error("QSA sparse attention: batched decoding is not supported");
-                return false;
-            }
+        if (L.qsa) {  // QSA (qsa.h): the indexer's two projections join the batch (a batch's rows: one token each)
             if (!matvec_multi({{&L.Wq, s.qfull}, {&L.Wk, s.k}, {&L.Wv, s.v}, {&L.W_qsa_q, s.qsa_ixq},
                                {&L.W_qsa_k, s.qsa_ixk}},
                               s.xn, T, P_ATTN))
@@ -1003,8 +999,10 @@ struct QwenModel {
                 }
                 if (L.qsa) {  // QSA (qsa.h): the indexer's keys, pools and queries, and the rows' selected positions
                     qsa_index_args ia = {};
-                    ia.ixk = s.qsa_ixk;
-                    ia.ixq = s.qsa_ixq;
+                    // the projections above took all rows at once: row r's indexer inputs are row r of them (r is the
+                    // batch row, or 0 for a prefill chunk, whose rows are one sequence's tokens)
+                    ia.ixk = s.qsa_ixk + r * L.W_qsa_k.N;
+                    ia.ixq = s.qsa_ixq + r * L.W_qsa_q.N;
                     ia.qnorm = L.qsa_qnorm;
                     ia.knorm = L.qsa_knorm;
                     ia.I0 = kv_cache_idx_i0(kvc, L.qsa_slot);
