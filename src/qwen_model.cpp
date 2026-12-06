@@ -1024,6 +1024,28 @@ struct QwenModel {
                     ia.sel_stride = 4 * eng->qsa_top + 4;
                     ia.nsel = s.qsa_nsel;
                     if (!check(qsa_index(&ia, 0), "QSA indexer")) return false;
+                    // QWEN_DUMP_QSA_SEL=1: each QSA layer's selected positions (s.qsa_sel, [rows][sel_stride] int32) and
+                    // counts (s.qsa_nsel, [rows]) to $QWEN_DUMP_DIR (default .) as qsa_sel_<layer>.i32 and
+                    // qsa_nsel_<layer>.i32, against the fork's indexer_top_k. A long prompt is prefilled in chunks, so
+                    // each call's rows go to their own positions (pos), and a later prefill rewrites the same values
+                    static const bool seldump = getenv("QWEN_DUMP_QSA_SEL") != nullptr;
+                    if (seldump) {
+                        if (!sync()) return false;
+                        const std::string tag = std::string(getenv("QWEN_DUMP_DIR") ? getenv("QWEN_DUMP_DIR") : ".") + "/";
+                        const std::string li = std::to_string((int)(&L - eng->layers.data()));
+                        auto put = [](const std::string& path, const void* data, size_t bytes, long long at) {
+                            FILE* f = fopen(path.c_str(), "r+b");
+                            if (!f) f = fopen(path.c_str(), "wb");
+                            if (!f) return;
+                            fseek(f, at, SEEK_SET);
+                            fwrite(data, 1, bytes, f);
+                            fclose(f);
+                        };
+                        put(tag + "qsa_sel_" + li + ".i32", s.qsa_sel, (size_t)Tr * ia.sel_stride * sizeof(int),
+                            (long long)pos * ia.sel_stride * sizeof(int));
+                        put(tag + "qsa_nsel_" + li + ".i32", s.qsa_nsel, (size_t)Tr * sizeof(int),
+                            (long long)pos * sizeof(int));
+                    }
                     o.sel = s.qsa_sel;
                     o.nsel = s.qsa_nsel;
                     o.sel_stride = ia.sel_stride;

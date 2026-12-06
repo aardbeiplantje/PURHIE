@@ -39,6 +39,22 @@ static std::vector<llama_token> tokenize(const llama_vocab * vocab, const std::s
     return toks;
 }
 
+// REF_DUMP_TOKENS=<file>: the token ids of a file (a reference dump's tokens.txt), instead of tokenizing the prompt
+static std::vector<llama_token> read_tokens(const char * path) {
+    FILE * f = fopen(path, "r");
+    if (!f) {
+        perror(path);
+        exit(1);
+    }
+    std::vector<llama_token> toks;
+    int id;
+    while (fscanf(f, "%d", &id) == 1) {
+        toks.push_back(id);
+    }
+    fclose(f);
+    return toks;
+}
+
 static std::string sanitize(const char * name) {
     std::string s;
     for (const char * p = name; *p; ++p) {
@@ -78,7 +94,9 @@ static bool dump_cb(struct ggml_tensor * t, bool ask, void * user_data) {
         return true; // observe every node
     }
     auto * st = (dump_state *)user_data;
-    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) == 0) {
+    // qwen4exp's QSA selection (indexer_top_k): the I32 indices, written raw as .i32
+    const bool ids = t->type == GGML_TYPE_I32 && strncmp(t->name, "indexer_top_k", 13) == 0;
+    if ((t->type != GGML_TYPE_F32 && !ids) || !ggml_is_contiguous(t) || ggml_nelements(t) == 0) {
         return true;
     }
     // KV/recurrent cache views are large and not per-token activations
@@ -99,7 +117,7 @@ static bool dump_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     ggml_backend_tensor_get(t, buf.data(), 0, nb);
 
     char fname[512];
-    snprintf(fname, sizeof(fname), "%04d_%s.f32", st->seq, sanitize(t->name).c_str());
+    snprintf(fname, sizeof(fname), "%04d_%s.%s", st->seq, sanitize(t->name).c_str(), ids ? "i32" : "f32");
     std::string path = st->outdir + "/" + fname;
     FILE * f = fopen(path.c_str(), "wb");
     if (!f) {
@@ -142,7 +160,7 @@ static int cmd_acts(const char * model_path, const char * prompt, const std::str
     mkdirs(outdir);
     llama_model * model = load_model(model_path);
     const llama_vocab * vocab = llama_model_get_vocab(model);
-    auto toks = tokenize(vocab, prompt);
+    auto toks = getenv("REF_DUMP_TOKENS") ? read_tokens(getenv("REF_DUMP_TOKENS")) : tokenize(vocab, prompt);
 
     dump_state st;
     st.outdir = outdir;
