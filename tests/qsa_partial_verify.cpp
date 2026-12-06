@@ -7,7 +7,8 @@
 // the chunk boundaries among them. The entries past a row's count hold an index that must never be read. Checks per
 // (row, head, chunk) the partial (m, l) and acc against the reference: m and l to 1e-4 relative, acc to 1e-4 of its
 // largest magnitude. Then times the decode-shaped call (T = 1, the full selection) and the prefill-shaped one (T = 2048
-// rows). Exit 0 when every check passes.
+// rows). The decode-shaped call is also timed cold (after a 256 MB write that evicts the caches): the K and V of a decode
+// step come from memory. Exit 0 when every check passes.
 
 #include "qsa.h"
 
@@ -198,6 +199,31 @@ int main() {
         float ms = 0.0f;
         CK(hipEventElapsedTime(&ms, t0, t1));
         printf("%s: %.1f us per call (2051 selected positions per row)\n", tm.name, 1000.0f * ms / tm.reps);
+    }
+    // The decode call with the keys and values cold: a 256 MB write before each call evicts the caches, as a decode step
+    // finds them (the loop above reads the same K and V every call, so they stay cached). Only the call is timed.
+    {
+        const size_t flush_bytes = (size_t)256 << 20;
+        void* dflush = nullptr;
+        CK(hipMalloc(&dflush, flush_bytes));
+        hipEvent_t a0, a1;
+        CK(hipEventCreate(&a0));
+        CK(hipEventCreate(&a1));
+        const int reps = 50;
+        float total = 0.0f;
+        for (int r = 0; r < reps; ++r) {
+            CK(hipMemsetAsync(dflush, r, flush_bytes, 0));
+            CK(hipEventRecord(a0, 0));
+            CK(qsa_sparse_partial(dq2, dK, dV, s.kv_stride, s.kv_shift, s.kv_bstride, dsel2, s.sel_stride, dnsel2, s.n_q,
+                                  s.n_kv, s.scale, s.nch, dml2, dacc2, 1, 0));
+            CK(hipEventRecord(a1, 0));
+            CK(hipEventSynchronize(a1));
+            float ms = 0.0f;
+            CK(hipEventElapsedTime(&ms, a0, a1));
+            total += ms;
+        }
+        printf("decode (T = 1), cold: %.1f us per call (2051 selected positions per row)\n", 1000.0f * total / reps);
+        CK(hipFree(dflush));
     }
     return ok ? 0 : 1;
 }

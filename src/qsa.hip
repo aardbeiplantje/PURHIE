@@ -124,22 +124,6 @@ extern "C" __global__ void qsa_score(const float* ixq, const __half* P0, long lo
     scores[(size_t)y * vcap + b] = total;
 }
 
-// Count of scores >= thr (bits of non-negative floats order like the floats) over b < V, for all threads of the
-// workgroup; returns the count in every thread. cnt is LDS of 256 entries.
-__device__ __forceinline__ unsigned qsa_count_ge(const float* sc, int V, unsigned thr, unsigned* cnt) {
-    unsigned c = 0;
-    for (int b = threadIdx.x; b < V; b += 256) c += __float_as_uint(sc[b]) >= thr;
-    cnt[threadIdx.x] = c;
-    __syncthreads();
-    for (int o = 128; o > 0; o >>= 1) {
-        if ((int)threadIdx.x < o) cnt[threadIdx.x] += cnt[threadIdx.x + o];
-        __syncthreads();
-    }
-    const unsigned total = cnt[0];
-    __syncthreads();
-    return total;
-}
-
 // The selected positions of rows zg0 + y: sel[z * sel_stride ..] = the positions of the selected blocks (ascending
 // block order), then the tail, and nsel[z] their count. This is the reference's cut, indexer_top_k + 3 cells scored per
 // block: with s = (q + 1) mod 4 tail cells, it takes K whole blocks and, unless s = 3, the first 3 - s cells of the next
@@ -147,9 +131,10 @@ __device__ __forceinline__ unsigned qsa_count_ge(const float* sc, int V, unsigne
 // (G), block 256.
 extern "C" __global__ void qsa_select(const float* scores, int vcap, int K, int* sel, int sel_stride, int* nsel,
                                       int pos0, int zg0) {
-    __shared__ unsigned cnt[256];
+    __shared__ int hist[256], wsum[8];
     __shared__ int ca[256], ce[256], pa[256], pe[256];
-    __shared__ unsigned tau_s;
+    __shared__ unsigned pref_s;  // the radix select's prefix of tau, and the rank k of tau among its entries
+    __shared__ int k_s;
     const int y = blockIdx.x, zt = zg0 + y, t = threadIdx.x;
     const int q = pos0 + zt, V = (q + 1) >> 2;
     const int s = q + 1 - 4 * V;  // the tail: positions 4 V .. q
@@ -164,18 +149,45 @@ extern "C" __global__ void qsa_select(const float* scores, int vcap, int K, int*
         // the blocks touched: K, plus the next in rank unless the tail has 3 cells; last_n cells of the last one
         const int kb = s == 3 ? K : K + 1;
         const int last_n = s == 3 ? 4 : 3 - s;
-        // largest tau with count(>= tau) >= kb (count(>= 0) = V >= kb)
-        unsigned lo = 0u, hi = 0x7f800000u;
-        while (lo < hi) {
-            const unsigned mid = lo + (hi - lo + 1) / 2;
-            if ((int)qsa_count_ge(sc, V, mid, cnt) >= kb) lo = mid;
-            else hi = mid - 1;
+        // tau, the kb-th largest score (the bits of non-negative floats order like them): a radix select over the 4 bytes
+        // of the bits from the top. Each pass histograms the digit of the entries that match the prefix found so far, and
+        // takes the digit where the rank k falls. At the end ties = kb - (the entries above tau) >= 1: the rank, among the
+        // entries equal to tau, of the one taken in part (the last in block order). 4 passes of ~4 barriers each.
+        if (t == 0) {
+            pref_s = 0u;
+            k_s = kb;
         }
-        if (t == 0) tau_s = lo;
         __syncthreads();
-        const unsigned tau = tau_s;
-        const int c_gt = (int)qsa_count_ge(sc, V, tau + 1u, cnt);
-        const int ties = kb - c_gt;  // >= 1: the last tie in block order is the one taken in part
+        for (int p = 0; p < 4; ++p) {
+            const int sh = 24 - 8 * p;
+            const unsigned hmask = p == 0 ? 0u : 0xFFFFFFFFu << (sh + 8), pref = pref_s;
+            const int k = k_s;
+            hist[t] = 0;
+            __syncthreads();
+            for (int b = t; b < V; b += 256) {
+                const unsigned key = __float_as_uint(sc[b]);
+                if ((key & hmask) == pref) atomicAdd(&hist[(key >> sh) & 255u], 1);
+            }
+            __syncthreads();
+            // the entries with a digit >= t: this wave's suffix from lane t, plus the later waves' totals
+            int v = hist[t];
+            for (int o = 1; o < 32; o <<= 1) {
+                const int n = __shfl_down(v, o, 32);
+                if ((t & 31) + o < 32) v += n;
+            }
+            if ((t & 31) == 0) wsum[t >> 5] = v;
+            __syncthreads();
+            int S = v;
+            for (int w = (t >> 5) + 1; w < 8; ++w) S += wsum[w];
+            const int Sn = S - hist[t];  // digits > t
+            if (Sn < k && k <= S) {      // the digit where the rank falls: exactly one thread
+                pref_s = pref | ((unsigned)t << sh);
+                k_s = k - Sn;
+            }
+            __syncthreads();
+        }
+        const unsigned tau = pref_s;
+        const int ties = k_s;  // >= 1: the last tie in block order is the one taken in part
         // per-thread ranges of blocks, in order: counts above tau and at tau
         const int chunk = (V + 255) / 256, b0 = t * chunk, b1 = min(V, b0 + chunk);
         int a = 0, e = 0;
@@ -226,7 +238,8 @@ extern "C" __global__ void qsa_select(const float* scores, int vcap, int K, int*
 // Scores: the chunk's 256 entries in 16 groups of 16 lanes. Lane l of a group holds dims 16 l .. 16 l + 15 of each head in
 // registers, so a row is two 16-byte loads per lane, and the group reduces each head's dot product with 4 shuffles.
 // Values: 8 groups of 32 lanes; lane l owns dims 8 l .. 8 l + 7 (one 16-byte load per row), and group w takes rows w,
-// w + 8, ..., so 8 rows are in flight. The groups' sums meet in LDS, four heads at a time.
+// w + 8, ..., in batches of 8 rows whose loads are in flight together. The groups' sums meet in LDS, four heads at a time.
+// The loads of the scores and values are issued in batches (8 rounds, 8 rows), so a batch costs one memory latency.
 //
 // The loads are unconditional: an entry past the row's count reads position 0 with weight 0, so no load waits on a
 // branch and the loads of a loop can overlap.
@@ -234,10 +247,47 @@ extern "C" __global__ void qsa_select(const float* scores, int vcap, int K, int*
 #define QSA_GQA_MAX 8  // query heads per KV head the kernel takes (qsa.h)
 #endif
 
+// v from the lane whose index differs in bits M (M < 16: within the lane's row of 16): DPP row_xmask, an ALU move instead
+// of __shfl_xor's ds_bpermute through the LDS crossbar (as attention.hip's row_xor)
+template <int M>
+__device__ __forceinline__ float row_xor(float v) {
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x160 | M, 0xf, 0xf, false));
+}
+
 __device__ __forceinline__ void qsa_unpack8(uint4 v, float* f) {
     const __half* h = reinterpret_cast<const __half*>(&v);
 #pragma unroll
     for (int i = 0; i < 8; ++i) f[i] = __half2float(h[i]);
+}
+
+// The 16 bytes of lane `lane` (its 8 dims) of the value row of position p (-1: position 0, whose weight is 0)
+__device__ __forceinline__ uint4 qsa_load_v(const __half* V, int p, int kv_shift, long long kv_bstride, int kv_stride,
+                                            int kh, int lane) {
+    const int pc = p >= 0 ? p : 0, pmask = (1 << kv_shift) - 1;
+    return *reinterpret_cast<const uint4*>(V + (size_t)(pc >> kv_shift) * (size_t)kv_bstride +
+                                           (size_t)(pc & pmask) * kv_stride + kh * 256 + lane * 8);
+}
+
+// One score round of a group: entry ee's 16 dims (kv: the two 16-byte halves of this lane's dims) against each head's
+// query registers; the group's lane 0 writes the scores
+__device__ __forceinline__ void qsa_score_entry(const uint4 (&kv)[2], const float (&qr)[QSA_GQA_MAX][16], int G, int ee,
+                                                bool valid, int l, float scale, float (&sc)[QSA_GQA_MAX][256]) {
+    float kf[16];
+    qsa_unpack8(kv[0], kf);
+    qsa_unpack8(kv[1], kf + 8);
+#pragma unroll
+    for (int j = 0; j < QSA_GQA_MAX; ++j) {
+        if (j < G) {
+            float a = 0.0f;
+#pragma unroll
+            for (int d = 0; d < 16; ++d) a += qr[j][d] * kf[d];
+            a += row_xor<8>(a);
+            a += row_xor<4>(a);
+            a += row_xor<2>(a);
+            a += row_xor<1>(a);
+            if (l == 0) sc[j][ee] = valid ? a * scale : -INFINITY;
+        }
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(256)
@@ -245,15 +295,21 @@ qsa_attn_part(const float* q, const __half* K, const __half* V, int kv_stride, i
               const int* sel, int sel_stride, const int* nsel, int n_q, int n_kv, float scale, int nch,
               float* part_ml, float* part_acc, int z0) {
     __shared__ float sc[QSA_GQA_MAX][256];   // scores, then weights: [head][entry]
-    __shared__ float red[QSA_GQA_MAX][256];  // tree reductions over the entries
     __shared__ int sp[256];                  // the chunk's positions; -1 past the row's count
+    __shared__ float wmax[QSA_GQA_MAX][8];   // per wave: the largest score of each head
+    __shared__ float wsum[QSA_GQA_MAX][8];   // per wave: the sum of each head's weights
     __shared__ float vred[8][4][256];        // value sums: [row group][head of a pass][dim]
     const int kh = blockIdx.x, c = blockIdx.y, z = blockIdx.z + z0, t = threadIdx.x;  // z0: the launch's first row
     const int G = n_q / n_kv;
     const int pmask = (1 << kv_shift) - 1;
-    const int ns = nsel[z];
     const int e0 = c * 256;
-    sp[t] = e0 + t < ns ? sel[(size_t)z * sel_stride + e0 + t] : -1;
+    const int g = t >> 4, l = t & 15;      // score groups: 16 lanes per entry
+    const int wv = t >> 5, lane = t & 31;  // value groups: 32 lanes per row
+    // the row's count and this chunk's entries of its selection, loaded together (one memory latency); an entry past the
+    // count is -1 (sel_stride >= the count, so the clamped read stays in the row)
+    const int ns = nsel[z];
+    const int raw = sel[(size_t)z * sel_stride + min(e0 + t, sel_stride - 1)];
+    sp[t] = e0 + t < ns ? raw : -1;
 
     // this lane's dims of each query head of the KV head (lane l: dims 16 l .. 16 l + 15), in registers
     float qr[QSA_GQA_MAX][16];
@@ -269,94 +325,90 @@ qsa_attn_part(const float* q, const __half* K, const __half* V, int kv_stride, i
     }
     __syncthreads();  // sp
 
-    // scores: group g takes entries g, g + 16, ...; the 16 lanes of a group reduce each head's dot product
-    const int g = t >> 4, l = t & 15;
+    // Scores: group g takes entries g + 16 r, r = 0 .. 15, in two batches of 8 rounds (a batch's loads in flight together)
+#pragma unroll 1
+    for (int rb = 0; rb < 16; rb += 8) {
+        uint4 kv[8][2];
 #pragma unroll
-    for (int r = 0; r < 16; ++r) {
-        const int ee = r * 16 + g;
-        const int p = sp[ee];
-        const int pc = p >= 0 ? p : 0;
-        const __half* kr = K + (size_t)(pc >> kv_shift) * (size_t)kv_bstride + (size_t)(pc & pmask) * kv_stride +
-                           kh * 256 + l * 16;
-        float kf[16];
-        qsa_unpack8(reinterpret_cast<const uint4*>(kr)[0], kf);
-        qsa_unpack8(reinterpret_cast<const uint4*>(kr)[1], kf + 8);
-#pragma unroll
-        for (int j = 0; j < QSA_GQA_MAX; ++j) {
-            if (j < G) {
-                float a = 0.0f;
-#pragma unroll
-                for (int d = 0; d < 16; ++d) a += qr[j][d] * kf[d];
-                a += __shfl_xor(a, 8, 16);
-                a += __shfl_xor(a, 4, 16);
-                a += __shfl_xor(a, 2, 16);
-                a += __shfl_xor(a, 1, 16);
-                if (l == 0) sc[j][ee] = p >= 0 ? a * scale : -INFINITY;
-            }
+        for (int i = 0; i < 8; ++i) {
+            const int p = sp[(rb + i) * 16 + g];
+            const int pc = p >= 0 ? p : 0;
+            const uint4* kr = reinterpret_cast<const uint4*>(K + (size_t)(pc >> kv_shift) * (size_t)kv_bstride +
+                                                             (size_t)(pc & pmask) * kv_stride + kh * 256 + l * 16);
+            kv[i][0] = kr[0];
+            kv[i][1] = kr[1];
         }
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            qsa_score_entry(kv[i], qr, G, (rb + i) * 16 + g, sp[(rb + i) * 16 + g] >= 0, l, scale, sc);
     }
     __syncthreads();
 
-    // softmax over the chunk, per head: the maximum, then exp and the sum
+    // softmax over the chunk, per head: the maximum, then exp and the sum. Each wave reduces its 32 entries with shuffles,
+    // and the 8 wave results meet in LDS (one barrier each)
 #pragma unroll
-    for (int j = 0; j < QSA_GQA_MAX; ++j) red[j][t] = j < G ? sc[j][t] : -INFINITY;
-    __syncthreads();
-    for (int o = 128; o > 0; o >>= 1) {
-        if (t < o) {
+    for (int j = 0; j < QSA_GQA_MAX; ++j) {
+        float m = j < G ? sc[j][t] : -INFINITY;
 #pragma unroll
-            for (int j = 0; j < QSA_GQA_MAX; ++j) red[j][t] = fmaxf(red[j][t], red[j][t + o]);
-        }
-        __syncthreads();
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+        if (lane == 0) wmax[j][wv] = m;
     }
+    __syncthreads();
     float Mraw[QSA_GQA_MAX], mref[QSA_GQA_MAX];
 #pragma unroll
     for (int j = 0; j < QSA_GQA_MAX; ++j) {
-        Mraw[j] = red[j][0];
-        mref[j] = Mraw[j] > -INFINITY ? Mraw[j] : 0.0f;
+        float m = wmax[j][0];
+#pragma unroll
+        for (int w8 = 1; w8 < 8; ++w8) m = fmaxf(m, wmax[j][w8]);
+        Mraw[j] = m;
+        mref[j] = m > -INFINITY ? m : 0.0f;
     }
-    __syncthreads();  // every thread has read the maxima before red is reused
     const bool valid = sp[t] >= 0;
 #pragma unroll
     for (int j = 0; j < QSA_GQA_MAX; ++j) {
         float w = 0.0f;
         if (j < G && valid) w = __expf(sc[j][t] - mref[j]);
         if (j < G) sc[j][t] = w;
-        red[j][t] = w;
+        float s = w;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
+        if (lane == 0) wsum[j][wv] = s;
     }
     __syncthreads();
-    for (int o = 128; o > 0; o >>= 1) {
-        if (t < o) {
-#pragma unroll
-            for (int j = 0; j < QSA_GQA_MAX; ++j) red[j][t] += red[j][t + o];
-        }
-        __syncthreads();
-    }
     float L[QSA_GQA_MAX];
 #pragma unroll
-    for (int j = 0; j < QSA_GQA_MAX; ++j) L[j] = red[j][0];
+    for (int j = 0; j < QSA_GQA_MAX; ++j) {
+        float s = wsum[j][0];
+#pragma unroll
+        for (int w8 = 1; w8 < 8; ++w8) s += wsum[j][w8];
+        L[j] = s;
+    }
 
-    // values: group wv (8 groups of 32 lanes) takes rows wv, wv + 8, ...; lane l owns dims 8 l .. 8 l + 7
-    const int wv = t >> 5, lane = t & 31;
+    // values: group wv (8 groups of 32 lanes) takes rows wv + 8 m, m = 0 .. 31, in 4 batches of 8 rows; lane l owns dims
+    // 8 l .. 8 l + 7
     float acc[QSA_GQA_MAX][8];
 #pragma unroll
     for (int j = 0; j < QSA_GQA_MAX; ++j) {
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[j][k] = 0.0f;
     }
-#pragma unroll 4
-    for (int i = wv; i < 256; i += 8) {
-        const int p = sp[i];
-        const int pc = p >= 0 ? p : 0;
-        const __half* vr = V + (size_t)(pc >> kv_shift) * (size_t)kv_bstride + (size_t)(pc & pmask) * kv_stride +
-                           kh * 256 + lane * 8;
-        float vf[8];
-        qsa_unpack8(*reinterpret_cast<const uint4*>(vr), vf);
+#pragma unroll 1
+    for (int b = 0; b < 4; ++b) {
+        uint4 vv[8];
 #pragma unroll
-        for (int j = 0; j < QSA_GQA_MAX; ++j) {
-            if (j < G) {
-                const float w = sc[j][i];
+        for (int k = 0; k < 8; ++k) vv[k] = qsa_load_v(V, sp[wv + 64 * b + 8 * k], kv_shift, kv_bstride, kv_stride, kh, lane);
 #pragma unroll
-                for (int k = 0; k < 8; ++k) acc[j][k] += w * vf[k];
+        for (int k = 0; k < 8; ++k) {
+            const int i = wv + 64 * b + 8 * k;
+            float vf[8];
+            qsa_unpack8(vv[k], vf);
+#pragma unroll
+            for (int j = 0; j < QSA_GQA_MAX; ++j) {
+                if (j < G) {
+                    const float w = sc[j][i];
+#pragma unroll
+                    for (int x = 0; x < 8; ++x) acc[j][x] += w * vf[x];
+                }
             }
         }
     }

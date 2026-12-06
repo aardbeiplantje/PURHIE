@@ -75,6 +75,20 @@ Refreshed 2026-12-06. Each item names its open part only.
      `t/81-seq-batch.t` 4/4. Open: prefill's QSA now looks bound by the selected rows' reads (estimate: 8.6 GB of K and V per 2048 rows,
      at about 250 GB/s); rows that select the same positions could share a read. `hc_norm` (406 launches a token across the
      hyper-connections) is the next decode and prefill target.
+   - **Decode's hyper-connection up and QSA, the second round (2026-12-06).** The up projection of the mixers is Q8_0 in this
+     checkpoint, so the fused SiLU + quantize + matvec now covers Q8_0 (`matvec_q8_lr_q8_0`, commit 89986b0): `hc_lowrank` runs only
+     in prefill (81 launches a token gone). `tests/hc_up_fused_verify.cpp` checks it bit for bit against `gpu_hc_lowrank` + the Q8_0
+     matvec at the model's shape (K 320, N 8192). QSA's selection: the 31-step binary search over the score bits is a 4-pass radix
+     select (same tau and ties; `tests/qsa_select_verify.cpp` checks the cut against a host reference on five cases, including
+     all-zero queries, where every score ties). The partial: score reductions by DPP row ops (`row_xor`, not `__shfl_xor`), batched
+     loads (8 score rounds, 8 value rows per batch), and the softmax by wave shuffles (one barrier each, not a 16-barrier tree).
+     Measured on the 35B: decode `qsa_attn_part` 89.5 -> 46.8 us a call in-situ (rocprof, 2k); `qsa_select` 22.6 -> 7.5 us; the
+     harness's cold decode call (K and V evicted) 63 -> 47 us, hot 49 -> 23 us, the 2048-row prefill call 53 -> 18 ms. Decode 58.8
+     -> 62.7 tok/s at 2k and 57.9 -> 62.4 at 8k (128 greedy, tokens unchanged). Tried and reverted: prefetching value batches across
+     the score rounds (256 VGPRs, 16 spilled: the compiler hoists the loads; 212 with none). Open: the cold call is still about 7
+     serialized memory round trips (`sel` and `nsel`, two score batches, four value batches) on 18 workgroups; a 128-position chunk
+     for decode would double the workgroups, but it changes `qsa_nch` and the partial buffers (prefill's share grows 2x unless the
+     chunk is decode-only).
    - **The 35B against the fork's oracle (2026-12-05; local, git-ignored `llama.cpp/`, patches listed in the oracle memory).** The
      fork's qwen4exp reads the converter's fused tensors as row views (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), skips
      the MTP block's six `nextn.*` tensors (`TENSOR_SKIP`), reads `nextn_predict_layers`, and runs the 40 main layers only. The dump
