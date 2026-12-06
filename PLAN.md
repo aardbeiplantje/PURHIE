@@ -83,10 +83,16 @@ Refreshed 2026-12-06. Each item names its open part only.
    - No PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`. The fork's qwen4exp graph is the
      oracle; its numbers for the 35B depend on the same reading of the config.
    - Not checked numerically: the MoE gating (the fork's qwen4exp uses softmax; the config does not say), the DeltaNet sigmoid gate
-     (the engine's qwen4exp sets it), the layer-2 PLE table (the dry run's sizes match the 128 shards), and the vision tower (the
-     `qwen3_5_vision` mmproj layout matches `src/vision.cpp`'s reader). Its output is wrong (2026-12-06): through the same
-     pipeline the 0.8B tower transcribes a test image correctly and the 35B's reading is invented; the cause is not found. The
-     server does not attach the 35B's vision tower (no `qwen4-35b-a3b.mmproj.gguf` beside the model in `/models`).
+     (the engine's qwen4exp sets it), and the layer-2 PLE table (the dry run's sizes match the 128 shards).
+   - Vision (2026-12-06): the 35B's tower (`/data/qwen4-35b-a3b/qwen4-35b-a3b-mmproj.gguf`, the `qwen3_5_vision` layout that
+     `src/vision.cpp` reads) matches transformers' Qwen3.5 vision model on the checkpoint's tensors (`build/vision_verify` against
+     `/data/vision-ref/qwen4-35b`). The answers were wrong because `forward_hc`, the path every hyper-connection model takes, skipped
+     the image overrides and the M-RoPE positions that `forward` applied: the image rows were the `<|image_pad|>` embedding, and the
+     text positions were plain RoPE. `setup_mm` (`src/qwen_model.cpp`) now serves both paths. On `/data/vision-ref/q35-0.8b/test.png`
+     the 35B answers "red square, blue circle on multicolored background"; `t/63-server-image.t` passes 24 of 24 with the 35B
+     (`ROCM_INFERENCE_TEST_MMPROJ` set to the tower). The server does not find the tower beside the model (none is in `/models`), so
+     it is given with `--mmproj`. The host tower (`vision_encode`) is what serves; the GPU tower (`build/vision_gpu_verify`) is not
+     checked against the 35B.
    - Chat template (2026-12-06): the checkpoint has none (`encoding_qwen4.py` renders messages in Python), so the converter
      writes the engine's copy of that encoder, `lib/ROCm/Inference/Convert/templates/qwen4.jinja` (`Qwen4Exp::default_chat_template`),
      into `tokenizer.chat_template`. It matches the encoder's output on 16 conversations (`t/15-qwen4-chat.t` against

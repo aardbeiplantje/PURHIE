@@ -1375,28 +1375,12 @@ struct QwenModel {
         return true;
     }
 
-    // T consecutive tokens at positions pos0 .. pos0 + T - 1 (T <= s.B): the CPU decodes their embedding rows into
-    // the residual stream, then the whole forward pass is one GPU queue with a single sync before the last
-    // token's logits are read (more syncs when profiling or when a layer callback / QWEN_DEBUG wants the residual
-    // after each layer). Every kernel computes each token exactly as it would one at a time, so a prefill gives
-    // the same results as feeding the tokens one by one.
-    int forward(const int* tokens, int T, int pos0, float* logits_out) {
-        const int E = eng->n_embd;
-        const float eps = (float)eng->eps;
-        if (T <= 0 || T > s.B) { qwen_set_error("batch of %d tokens (max %d)", T, s.B); return -1; }
-        if (!eng->kvc || pos0 < 0 || pos0 + T > kv_cache_n_ctx(eng->kvc)) {
-            qwen_set_error("positions %d..%d out of range", pos0, pos0 + T - 1);
-            return -1;
-        }
-
-        if (eng->n_hc > 0) return forward_hc(tokens, T, pos0, logits_out);
-        if (eng->gemma4) return forward_gemma(tokens, T, pos0, logits_out);
-        if (eng->nemotron) return forward_nemotron(tokens, T, pos0, logits_out);
-        if (eng->glm5 && eng->cpu_only) return forward_glm5_cpu(tokens, T, pos0, logits_out);
-        if (eng->glm5) return forward_glm5(tokens, T, pos0, logits_out);
-        prof.start();
-        // a prompt's overrides (qwen_model_set_mm): the image rows' embeddings and this batch's M-RoPE positions
-        const int64_t g0 = (int64_t)pos0 - mm_base;
+    // A prompt's overrides for a forward of T tokens at pos0 (qwen_model_set_mm), for forward and forward_hc alike: when
+    // the rows g0 .. g0 + T - 1 (g0 is the position within the prompt's image span) are image rows, the caller's
+    // embeddings replace their tokens' (mm_use), and the M-RoPE positions go to mpos_dev (mpos_active); otherwise the
+    // forward uses plain RoPE. Returns 1 when the rows are overridden, 0 when not, -1 on error.
+    int setup_mm(int pos0, int T, int64_t& g0) {
+        g0 = (int64_t)pos0 - mm_base;
         // (not for a batch of sequences: its rows are decode tokens, each on its own sequence's overrides)
         const bool mm_on = !bat && mm_emb && mm_n > 0 && g0 >= 0 && g0 + T <= mm_n;
         mpos_active = mm_on && !mm_pos.empty();
@@ -1418,6 +1402,33 @@ struct QwenModel {
                 return -1;
             }
         }
+        return mm_on ? 1 : 0;
+    }
+
+    // T consecutive tokens at positions pos0 .. pos0 + T - 1 (T <= s.B): the CPU decodes their embedding rows into
+    // the residual stream, then the whole forward pass is one GPU queue with a single sync before the last
+    // token's logits are read (more syncs when profiling or when a layer callback / QWEN_DEBUG wants the residual
+    // after each layer). Every kernel computes each token exactly as it would one at a time, so a prefill gives
+    // the same results as feeding the tokens one by one.
+    int forward(const int* tokens, int T, int pos0, float* logits_out) {
+        const int E = eng->n_embd;
+        const float eps = (float)eng->eps;
+        if (T <= 0 || T > s.B) { qwen_set_error("batch of %d tokens (max %d)", T, s.B); return -1; }
+        if (!eng->kvc || pos0 < 0 || pos0 + T > kv_cache_n_ctx(eng->kvc)) {
+            qwen_set_error("positions %d..%d out of range", pos0, pos0 + T - 1);
+            return -1;
+        }
+
+        if (eng->n_hc > 0) return forward_hc(tokens, T, pos0, logits_out);
+        if (eng->gemma4) return forward_gemma(tokens, T, pos0, logits_out);
+        if (eng->nemotron) return forward_nemotron(tokens, T, pos0, logits_out);
+        if (eng->glm5 && eng->cpu_only) return forward_glm5_cpu(tokens, T, pos0, logits_out);
+        if (eng->glm5) return forward_glm5(tokens, T, pos0, logits_out);
+        prof.start();
+        // a prompt's overrides (qwen_model_set_mm): the image rows' embeddings and this batch's M-RoPE positions
+        int64_t g0 = 0;
+        const int mm_on = setup_mm(pos0, T, g0);
+        if (mm_on < 0) return -1;
         for (int t = 0; t < T; ++t) {
             if (tokens[t] < 0 || tokens[t] >= eng->vocab_size) { qwen_set_error("token %d out of range", tokens[t]); return -1; }
             if (mm_on && mm_use[g0 + t]) {  // an image row: the caller's embedding
@@ -2646,10 +2657,17 @@ struct QwenModel {
         kvc_cur = bat ? nullptr : eng->kvc;  // (a batch: each row's own sequence's, use_seq)
         prof.start();
         if (eng->ple_table.data && (pos0 > 0 || bat) && !sync()) return -1;  // a queued state restore may set ple_hist
+        // a prompt's image overrides, as forward takes them (this path is every hyper-connection model: the 35B's
+        // image rows went unread until this check was here)
+        int64_t g0 = 0;
+        const int mm_on = setup_mm(pos0, T, g0);
+        if (mm_on < 0) return -1;
         for (int t = 0; t < T; ++t) {
             if (tokens[t] < 0 || tokens[t] >= eng->vocab_size) { qwen_set_error("token %d out of range", tokens[t]); return -1; }
             float* r = s.res + (size_t)t * HCD;  // every stream starts as the embedding
-            if (qt_to_float(eng->token_embd.type, eng->token_embd.row(tokens[t]), r, E) != 0) {
+            if (mm_on && mm_use[g0 + t]) {  // an image row: the caller's embedding
+                memcpy(r, mm_emb + (size_t)(g0 + t) * E, sizeof(float) * E);
+            } else if (qt_to_float(eng->token_embd.type, eng->token_embd.row(tokens[t]), r, E) != 0) {
                 qwen_set_error("cannot decode token_embd type %d", eng->token_embd.type);
                 return -1;
             }
