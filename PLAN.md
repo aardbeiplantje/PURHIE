@@ -93,6 +93,8 @@ Refreshed 2026-12-05. Each item names its open part only.
      tool call whose result the answer uses. Open, both server-side and the same as GLM's (below): the engine's maps are read in key
      order, so tool definitions and argument objects are not in the client's order (the encoder keeps it); and tool results are not
      reordered to the call order when they arrive out of order (the encoder does).
+   - Served (2026-12-06): the server lists `qwen4-35b-a3b` from `/models` (kind chat, arch qwen4exp), and the user reports it
+     listed and working on their server.
 6. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**
    - The image jobs of z-image-turbo, minimax-h3-image and sd: all three are still synchronous.
    - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not diagnosed.
