@@ -42,6 +42,8 @@ hipError_t qsa_index(const qsa_index_args* a, hipStream_t stream) {
     if (!a || a->T <= 0 || a->pos0 < 0 || a->shift < 2 || a->B != (1 << a->shift) || a->K <= 0 || a->n_rot <= 0 ||
         a->n_rot > kIdim || a->n_rot % 2 != 0 || a->sel_stride < 4 * a->K + 4)
         return hipErrorInvalidValue;
+    // qsa_score reads the pools as 16-byte vectors
+    if ((reinterpret_cast<uintptr_t>(a->P0) & 15) != 0 || (a->bstride & 7) != 0) return hipErrorInvalidValue;
     qsa_index_args s = *a;
     const int T = s.T, last = s.pos0 + T - 1;
     // the groups whose last member is in this batch (their earlier members are cached): 4 g + 3 >= pos0, <= last

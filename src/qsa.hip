@@ -107,18 +107,37 @@ extern "C" __global__ void qsa_index_q(float* ixq, const float* qnorm, int n_rot
 
 // Block scores of rows zg0 + y (y = blockIdx.y), blocks b < V of that row (V = floor((q + 1) / 4), q its position):
 // scores[y * vcap + b] = sum over heads of relu(q_h . P_b). grid (ceil(vcap / QSA_IDIM), G), block QSA_IDIM.
+__device__ __forceinline__ void qsa_unpack8(uint4 v, float* f);
+
+// The block's row queries are staged in LDS once (every thread of the workgroup reads the same ones), and each block's
+// key row is read as 16 x 16 bytes into registers. The dot products keep qsa_score's order (heads, then dims in
+// ascending order), so the scores are the same bits as the element-wise version.
 extern "C" __global__ void qsa_score(const float* ixq, const __half* P0, long long bstride, int shift, int B,
                                      float* scores, int vcap, int pos0, int zg0) {
+    __shared__ float qs[QSA_IH * QSA_IDIM];
     const int y = blockIdx.y, zt = zg0 + y;
     const int b = blockIdx.x * QSA_IDIM + threadIdx.x;
     const int V = (pos0 + zt + 1) >> 2;
-    if (b >= V || b >= vcap) return;
     const float* q = ixq + (size_t)zt * QSA_IH * QSA_IDIM;
-    const __half* P = P0 + (size_t)(b >> (shift - 2)) * (size_t)bstride + (size_t)(b & (B / 4 - 1)) * QSA_IDIM;
+    for (int i = threadIdx.x; i < QSA_IH * QSA_IDIM; i += blockDim.x) qs[i] = q[i];
+    __syncthreads();
+    if (b >= V || b >= vcap) return;
+    const uint4* P = reinterpret_cast<const uint4*>(P0 + (size_t)(b >> (shift - 2)) * (size_t)bstride +
+                                                    (size_t)(b & (B / 4 - 1)) * QSA_IDIM);
+    uint4 pv[QSA_IDIM / 8];
+#pragma unroll
+    for (int j = 0; j < QSA_IDIM / 8; ++j) pv[j] = P[j];
     float total = 0.0f;
+#pragma unroll
     for (int h = 0; h < QSA_IH; ++h) {
         float dot = 0.0f;
-        for (int d = 0; d < QSA_IDIM; ++d) dot += q[h * QSA_IDIM + d] * __half2float(P[d]);
+#pragma unroll
+        for (int j = 0; j < QSA_IDIM / 8; ++j) {
+            float f[8];
+            qsa_unpack8(pv[j], f);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) dot += qs[h * QSA_IDIM + 8 * j + k] * f[k];
+        }
         total += fmaxf(dot, 0.0f);
     }
     scores[(size_t)y * vcap + b] = total;
