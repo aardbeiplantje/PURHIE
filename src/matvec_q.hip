@@ -1578,6 +1578,27 @@ __device__ __forceinline__ float mv_q8_0(const uint8_t *wr, const int8_t *q8, co
     (void)bs;
     const int npairs = K / 64;
     float acc = 0.0f;
+    if (npairs >= 4 * L) {
+        // Long rows (the qwen4exp hyper-connection down, K = 8192: four pairs a lane): the four pairs of a step are
+        // loaded together, so a lane waits one memory latency per step instead of one per pair. The adds keep the
+        // one-pair loop's order (pair by pair, block 0 then 1), so the bits are the same. Uniform per launch.
+        for (int p0 = lane; p0 < npairs; p0 += 4 * L) {
+            uint32_t qs[4][2][8];
+            float e[4][2];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) q8_0_pair(wr + (long long)min(p0 + k * L, npairs - 1) * 68, qs[k], e[k]);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int p = p0 + k * L;
+                if (p < npairs) {
+                    const int ib = 2 * p;
+                    acc += q8_0_q8_block(qs[k][0], e[k][0], q8 + ib * 32, d8[ib]);
+                    acc += q8_0_q8_block(qs[k][1], e[k][1], q8 + (ib + 1) * 32, d8[ib + 1]);
+                }
+            }
+        }
+        return acc;
+    }
     for (int p = lane; p < npairs; p += L) {
         uint32_t qs[2][8];
         float e[2];
