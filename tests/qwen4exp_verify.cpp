@@ -146,10 +146,22 @@ int main(int argc, char** argv) {
     double worst = 1.0;
     int worst_l = -1;
     const int split = getenv("QWEN4EXP_VERIFY_SPLIT") ? atoi(getenv("QWEN4EXP_VERIFY_SPLIT")) : 0;
-    // QWEN4EXP_VERIFY_FLOOR=<dir>: a fork run of this prompt with its input perturbed by a few ulp (ref_dump acts with
-    // QWEN4EXP_EMB_SCALE), its residuals and logits in the same format. Input noise that size moves the fork this far
-    // from the reference, so the floor is the bar: the engine passes when it is no further off. Without it, the fixed bar.
-    const char* floor_dir = getenv("QWEN4EXP_VERIFY_FLOOR");
+    // QWEN4EXP_VERIFY_FLOOR=<dir>[:<dir>...]: fork runs of this prompt with their inputs perturbed by a few ulp (ref_dump
+    // acts with QWEN4EXP_EMB_SCALE), their residuals and logits in the same format. Input noise that size moves the fork
+    // this far from the reference, so the lowest of those runs is the bar: the engine passes when it is no further off.
+    // Without it, the fixed bars.
+    std::vector<std::string> floor_dirs;
+    if (const char* fd = getenv("QWEN4EXP_VERIFY_FLOOR")) {
+        const std::string s = fd;
+        size_t from = 0;
+        while (from <= s.size()) {
+            size_t to = s.find(':', from);
+            if (to == std::string::npos) to = s.size();
+            if (to > from) floor_dirs.push_back(s.substr(from, to - from));
+            from = to + 1;
+        }
+    }
+    const bool floored = !floor_dirs.empty();
     double floor_worst = 1.0;
     bool floor_ok = true;
     for (size_t l = 0; l < cap.layer.size(); ++l) {
@@ -177,9 +189,9 @@ int main(int argc, char** argv) {
             }
         }
         if (lw < worst) worst = lw, worst_l = (int)l;
-        if (floor_dir) {  // the floor run's own worst position in this layer, against the same reference
+        for (const std::string& fdir : floor_dirs) {  // each floor run's worst position in this layer, against the reference
             std::vector<float> fr;
-            if (!ref_in(floor_dir, "l_last-" + std::to_string(l), fr) || fr.size() != r.size()) {
+            if (!ref_in(fdir, "l_last-" + std::to_string(l), fr) || fr.size() != r.size()) {
                 floor_ok = false;
                 continue;
             }
@@ -189,11 +201,11 @@ int main(int argc, char** argv) {
             floor_worst = fmin(floor_worst, fw);
         }
     }
-    if (floor_dir && floor_ok) {
+    if (floored && floor_ok) {
         snprintf(what, sizeof(what), "residual streams after every layer vs l_last-N: worst cosine %.6f (layer %d); "
-                 "the floor (input perturbed) %.6f", worst, worst_l, floor_worst);
+                 "the lowest of %zu floor runs (input perturbed) %.6f", worst, worst_l, floor_dirs.size(), floor_worst);
         check(!cap.layer.empty() && worst >= floor_worst, what);
-    } else if (floor_dir) {
+    } else if (floored) {
         check(false, "residual floor: QWEN4EXP_VERIFY_FLOOR's l_last-N missing or the wrong size");
     } else {
         snprintf(what, sizeof(what), "residual streams after every layer vs l_last-N: worst cosine %.6f (layer %d); "
@@ -248,16 +260,19 @@ int main(int argc, char** argv) {
         const float* last = rl.data() + rl.size() - V;
         const double c = cosine(logits.data(), last, (size_t)V);
         const int a = argmax(logits.data(), V);
-        // with QWEN4EXP_VERIFY_FLOOR: the floor run's logits, against the same reference (see the residual check)
-        std::vector<float> fl;
-        const bool floored = floor_dir != nullptr;
-        const double fc = floored && ref_in(floor_dir, "result_output", fl) && fl.size() >= (size_t)V
-                              ? cosine(fl.data() + fl.size() - V, last, (size_t)V) : -1.0;
+        // with QWEN4EXP_VERIFY_FLOOR: the floor runs' logits, against the same reference (see the residual check)
+        double fc = 1.0;  // the lowest of them
+        bool fl_ok = floored;
+        for (const std::string& fdir : floor_dirs) {
+            std::vector<float> fl;
+            if (!ref_in(fdir, "result_output", fl) || fl.size() < (size_t)V) { fl_ok = false; break; }
+            fc = fmin(fc, cosine(fl.data() + fl.size() - V, last, (size_t)V));
+        }
         snprintf(what, sizeof(what), "last-token logits vs result_output: cosine %.6f, argmax %d (reference %d, its "
                  "logit there %.4f vs max %.4f)%s", c, a, ref_next, last[a], last[argmax(last, V)],
-                 floored ? " (the floor run's cosine is below)" : "");
-        const bool cos_ok = floored ? (fc >= 0 && c >= fc) : c > 0.98;
-        if (floored) printf("    logits floor (input perturbed): cosine %.6f\n", fc);
+                 floored ? " (the lowest floor run's cosine is below)" : "");
+        const bool cos_ok = floored ? (fl_ok && c >= fc) : c > 0.98;
+        if (fl_ok) printf("    logits floor (lowest of %zu input-perturbed runs): cosine %.6f\n", floor_dirs.size(), fc);
         check(cos_ok && (a == ref_next || last[argmax(last, V)] - last[a] < 0.5f), what);
     } else {
         check(false, "reference result_output");
