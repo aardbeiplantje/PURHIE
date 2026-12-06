@@ -327,6 +327,19 @@ qsa_attn_part(const float* q, const __half* K, const __half* V, int kv_stride, i
     // the row's count and this chunk's entries of its selection, loaded together (one memory latency); an entry past the
     // count is -1 (sel_stride >= the count, so the clamped read stays in the row)
     const int ns = nsel[z];
+    if (e0 >= ns) {
+        // a chunk past the row's count has no entries: its partial is the empty one the code below writes (max -inf,
+        // sum 0, accumulators 0), so the workgroup writes that and skips the rest (uniform: every thread has ns)
+        for (int j = 0; j < G; ++j) part_acc[(((size_t)z * n_q + kh * G + j) * nch + c) * 256 + t] = 0.0f;
+        if (t == 0) {
+            for (int j = 0; j < G; ++j) {
+                const size_t idx = ((size_t)z * n_q + kh * G + j) * nch + c;
+                part_ml[2 * idx] = -INFINITY;
+                part_ml[2 * idx + 1] = 0.0f;
+            }
+        }
+        return;
+    }
     const int raw = sel[(size_t)z * sel_stride + min(e0 + t, sel_stride - 1)];
     sp[t] = e0 + t < ns ? raw : -1;
 
