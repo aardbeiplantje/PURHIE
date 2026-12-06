@@ -1962,6 +1962,29 @@ __device__ __forceinline__ float mv_q5_K(const uint8_t *wr, const int8_t *q8, co
                        bs + in_row * (K / ((KQ) == 2 ? 32 : 16)), K, gl, L);                             \
         Q8_REDUCE(acc)                                                                                   \
         if (gl == 0) (m2 ? y2 : y)[((long long)t * n_used + slot) * N + row] = acc * osc.of(m2, e);                      \
+    }                                                                                                    \
+    /* matvec_q8_idts_##name (ROCmFP4_FAST has its own, matvec_q8_idt_q4_0_rocmfp4_fast): matvec_q8_id_##name for a verify pass (T >= 2 tokens) that reads each expert's rows once. \
+       The first entry of ids (flat index t * n_used + slot) with a given expert computes the rows of every entry with \
+       that expert, each with the single-token kernel's arithmetic (the same FN, lane split and input row), so the results \
+       are bit for bit those of matvec_q8_id_##name; the other entries return. */                       \
+    extern "C" __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK) matvec_q8_idts_##name(Q8ID_ARGS, OScaleId osc) { \
+        Q8_ROW_INDEX                                                                                     \
+        if (row >= N) return;                                                                            \
+        const bool m2 = (int)blockIdx.y >= n_used;                                                       \
+        const int slot = blockIdx.y - (m2 ? n_used : 0), me = (int)blockIdx.z * n_used + slot;           \
+        const int e = ids[me], total = (int)gridDim.z * n_used;                                          \
+        for (int i = 0; i < me; ++i)                                                                     \
+            if (ids[i] == e) return;                                                                     \
+        for (int i = me; i < total; ++i) {                                                               \
+            if (ids[i] != e) continue;                                                                   \
+            const uint8_t *wr = e >= 0 ? (m2 ? W2 : W) + ((long long)e * N + row) * row_bytes            \
+                                       : (m2 ? W2x : Wx) + (long long)row * row_bytes;                    \
+            const long long in_row = x_per_slot ? (long long)i : (long long)(i / n_used);                \
+            float acc = FN(wr, q8 + in_row * K, d8 + in_row * (K / ((KQ) == 1 ? 256 : 32)),               \
+                           bs + in_row * (K / ((KQ) == 2 ? 32 : 16)), K, gl, L);                          \
+            Q8_REDUCE(acc)                                                                               \
+            if (gl == 0) (m2 ? y2 : y)[(long long)i * N + row] = acc * osc.of(m2, e);                   \
+        }                                                                                                \
     }
 
 // The same for NT tokens (2..4): each lane decodes its quads once and applies them to every token's Q8_0 input
@@ -2087,6 +2110,57 @@ __device__ __forceinline__ void matvec_q8t_q6_K_body(Q8_ARGS) {
         float v = acc[t];
         Q8_REDUCE(v)
         if (gl == 0) yr[(long long)t * nm] = v;
+    }
+}
+
+// matvec_q8_idt_q4_0_rocmfp4_fast (the verify pass's owner kernel, see MATVEC_Q8_KERNELS' matvec_q8_idts_<type>):
+// the owner of an expert reads each of its rows once and computes all of that expert's entries (up to four: one
+// per token, as a token's experts are distinct) with mv_rocmfp4_fast_tp, each with its own input row and the
+// single-token arithmetic. Same grid, arguments and results as matvec_q8_id_q4_0_rocmfp4_fast.
+template <int NT>
+__device__ __forceinline__ void idt_rocmfp4_emit(const uint8_t *wr, const int8_t *const *qq, const float *const *dd,
+                                                 const int *occ, int K, int gl, int L, float *out_y, int N, int row,
+                                                 float scale) {
+    float out[NT];
+    mv_rocmfp4_fast_tp<NT>(wr, qq, dd, K, gl, L, out);
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        float acc = out[k];
+        Q8_REDUCE(acc)
+        if (gl == 0) out_y[(long long)occ[k] * N + row] = acc * scale;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK) matvec_q8_idt_q4_0_rocmfp4_fast(Q8ID_ARGS,
+                                                                                                 OScaleId osc) {
+    Q8_ROW_INDEX
+    if (row >= N) return;
+    const bool m2 = (int)blockIdx.y >= n_used;
+    const int slot = blockIdx.y - (m2 ? n_used : 0), me = (int)blockIdx.z * n_used + slot;
+    const int e = ids[me], total = (int)gridDim.z * n_used;
+    for (int i = 0; i < me; ++i)
+        if (ids[i] == e) return;  // an earlier entry of this expert is the owner
+    const uint8_t *wr = e >= 0 ? (m2 ? W2 : W) + ((long long)e * N + row) * row_bytes
+                               : (m2 ? W2x : Wx) + (long long)row * row_bytes;
+    float *out_y = m2 ? y2 : y;
+    const float scale = osc.of(m2, e);
+    for (int i0 = me; i0 < total;) {  // the entries of e, four at a time
+        int occ[4], c = 0, i = i0;
+        for (; i < total && c < 4; ++i)
+            if (ids[i] == e) occ[c++] = i;
+        const int8_t *qq[4];
+        const float *dd[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const long long in_row = x_per_slot ? (long long)occ[k < c ? k : 0] : (long long)(occ[k < c ? k : 0] / n_used);
+            qq[k] = q8 + in_row * K;
+            dd[k] = d8 + in_row * (K / 32);
+        }
+        if (c == 1) idt_rocmfp4_emit<1>(wr, qq, dd, occ, K, gl, L, out_y, N, row, scale);
+        else if (c == 2) idt_rocmfp4_emit<2>(wr, qq, dd, occ, K, gl, L, out_y, N, row, scale);
+        else if (c == 3) idt_rocmfp4_emit<3>(wr, qq, dd, occ, K, gl, L, out_y, N, row, scale);
+        else if (c == 4) idt_rocmfp4_emit<4>(wr, qq, dd, occ, K, gl, L, out_y, N, row, scale);
+        i0 = i;
     }
 }
 

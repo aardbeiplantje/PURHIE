@@ -176,6 +176,9 @@ hipError_t qmatvec_launch_q8_id_pair(int type, const void *W, const void *W2, si
 hipError_t qmatvec_launch_q8_id_x(int type, const void *W, const void *W2, const void *Wx, const void *W2x,
                                   size_t row_bytes, const int32_t *ids, int n_used, int x_per_slot,
                                   const qmatvec_q8 *q, float *y, float *y2, int N, int K, int T, hipStream_t stream);
+// Verify passes (T >= 2) read each expert's rows once (default, 1) or one kernel per entry (0: the reference the
+// shared-read results are checked against, tests/expert_share_verify.cpp)
+void qmatvec_set_expert_reads_shared(int on);
 hipError_t qmatvec_launch_id(int type, const void *W, size_t row_bytes, const int32_t *ids, int n_used, int x_per_slot,
                              const float *x, float *y, int N, int K, int T, hipStream_t stream);
 

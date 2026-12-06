@@ -84,7 +84,8 @@ GENERATE_VERIFY = $(BINDIR)/generate_verify
 EVENTS_TEST = $(BINDIR)/events_test
 QWEN4EXP_VERIFY = $(BINDIR)/qwen4exp_verify
 QSA_PARTIAL_VERIFY = $(BINDIR)/qsa_partial_verify  # the QSA sparse partial vs a host reference, and its time (tests/qsa_partial_verify.cpp)
-HC_UP_FUSED_VERIFY = $(BINDIR)/hc_up_fused_verify  # the fused hc up projection (Q8_0 / ROCmFP4_FAST) vs hc_lowrank + matvec (tests/hc_up_fused_verify.cpp)
+EXPERT_SHARE_VERIFY = $(BINDIR)/expert_share_verify  # a verify pass's expert matvecs with each expert read once vs one kernel per entry, bitwise (tests/expert_share_verify.cpp)
+HC_UP_FUSED_VERIFY = $(BINDIR)/hc_up_fused_verify  #the fused hc up projection (Q8_0 / ROCmFP4_FAST) vs hc_lowrank + matvec (tests/hc_up_fused_verify.cpp)
 QSA_SELECT_VERIFY = $(BINDIR)/qsa_select_verify  # the QSA indexer's selection vs a host reference of its cut, with ties (tests/qsa_select_verify.cpp)
 GLM5NEXT_VERIFY = $(BINDIR)/glm5next_verify
 MTP_VERIFY = $(BINDIR)/mtp_verify
@@ -736,6 +737,9 @@ $(QSA_PARTIAL_VERIFY): $(TESTSDIR)/qsa_partial_verify.cpp $(QWEN_MODEL_LIB) $(IN
 
 $(HC_UP_FUSED_VERIFY): $(TESTSDIR)/hc_up_fused_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/matvec_q.co $(CODIR)/gpu_ops.co
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/hc_up_fused_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
+
+$(EXPERT_SHARE_VERIFY): $(TESTSDIR)/expert_share_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/matvec_q.co
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/expert_share_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
 $(QSA_SELECT_VERIFY): $(TESTSDIR)/qsa_select_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/qsa.co
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/qsa_select_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@

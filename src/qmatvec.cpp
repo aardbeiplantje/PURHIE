@@ -29,6 +29,9 @@ static hipFunction_t g_mm_f32_tile = nullptr;  // matmul_f32_tile: F32 prefill, 
 static hipFunction_t g_quant_rows_q8_0 = nullptr, g_mv_q8_0s = nullptr;  // int8 copy of a float LM head
 static hipFunction_t g_fn_mm[QMV_MAX_TYPE];  // batched int8 kernels, matmul_q8_<type>
 static hipFunction_t g_fn_q8_id[QMV_MAX_TYPE];  // expert-indexed int8 kernels, matvec_q8_id_<type>
+static hipFunction_t g_fn_q8_idt[QMV_MAX_TYPE];  // the same for verify passes (T >= 2): matvec_q8_idt_<type>, which reads
+                                                 // each expert's rows once (bit-identical results)
+static int g_expert_reads_shared = 0;            // 1: verify passes share each expert's rows (matvec_q8_idt_<type>)
 static hipFunction_t g_fn_id[QMV_MAX_TYPE];     // expert-indexed float kernels, matvec_id_<type>
 static hipFunction_t g_fn_mm_id[QMV_MAX_TYPE];  // expert-tiled batched int8 kernels, matmul_q8_id_<type>
 static hipFunction_t g_fn_wmma[QMV_MAX_TYPE];   // WMMA tiled int8 kernels, matmul_wmma_<type> (Phase 20 W2)
@@ -118,6 +121,12 @@ int qmatvec_init(const char *co_path) {
         if (hipModuleGetFunction(&g_fn_mm[t], g_mod, name) != hipSuccess) g_fn_mm[t] = nullptr;
         snprintf(name, sizeof(name), "matvec_q8_id_%s", tr->name);
         if (hipModuleGetFunction(&g_fn_q8_id[t], g_mod, name) != hipSuccess) g_fn_q8_id[t] = nullptr;
+        // a verify pass's owner kernel: matvec_q8_idt_<type> if the type has its own, else the generic matvec_q8_idts_<type>
+        snprintf(name, sizeof(name), "matvec_q8_idt_%s", tr->name);
+        if (hipModuleGetFunction(&g_fn_q8_idt[t], g_mod, name) != hipSuccess) {
+            snprintf(name, sizeof(name), "matvec_q8_idts_%s", tr->name);
+            if (hipModuleGetFunction(&g_fn_q8_idt[t], g_mod, name) != hipSuccess) g_fn_q8_idt[t] = nullptr;
+        }
         snprintf(name, sizeof(name), "matvec_id_%s", tr->name);
         if (hipModuleGetFunction(&g_fn_id[t], g_mod, name) != hipSuccess) g_fn_id[t] = nullptr;
         snprintf(name, sizeof(name), "matmul_q8_id_%s", tr->name);
@@ -150,6 +159,7 @@ int qmatvec_init(const char *co_path) {
     if (hipModuleGetFunction(&g_mv_q8_0s, g_mod, "matvec_q8_0s") != hipSuccess) g_mv_q8_0s = nullptr;
     g_use_wmma = getenv("QMATVEC_NO_WMMA") == nullptr && getenv("QMATVEC_NO_WMMA_MM") == nullptr;  // A/B: all / matmuls only
     if (const char *v = getenv("QMATVEC_WMMA_MIN_T")) g_wmma_min_t = atoi(v);  // tests: route small batches to WMMA
+    g_expert_reads_shared = getenv("QMATVEC_EXPERT_SHARED") != nullptr;  // opt in: verify passes share each expert's rows
     return 0;
 }
 
@@ -602,9 +612,14 @@ hipError_t qmatvec_launch_q8_id_x(int type, const void *W, const void *W2, const
                     (void *)&bs, (void *)&y, (void *)&y2, &N, &K, &L, (void *)&Wx, (void *)&W2x, &osc};
     const int rows = QMV_ROWS_PER_BLOCK * 32 / L;
     const unsigned gx = (unsigned)((N + rows - 1) / rows);
-    return hipModuleLaunchKernel(g_fn_q8_id[type], gx, (unsigned)(n_used * (W2 ? 2 : 1)), (unsigned)T,
+    // A verify pass (T >= 2) reads each expert's rows once (matvec_q8_idt_<type>); the same arithmetic per entry
+    hipFunction_t fn = g_fn_q8_id[type];
+    if (T >= 2 && g_expert_reads_shared && g_fn_q8_idt[type]) fn = g_fn_q8_idt[type];
+    return hipModuleLaunchKernel(fn, gx, (unsigned)(n_used * (W2 ? 2 : 1)), (unsigned)T,
                                  32 * QMV_ROWS_PER_BLOCK, 1, 1, 0, stream, args, nullptr);
 }
+
+void qmatvec_set_expert_reads_shared(int on) { g_expert_reads_shared = on; }
 
 hipError_t qmatvec_launch_id(int type, const void *W, size_t row_bytes, const int32_t *ids, int n_used, int x_per_slot,
                              const float *x, float *y, int N, int K, int T, hipStream_t stream) {
