@@ -197,7 +197,7 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
       CFG 1 (its own sigmas: not checked).
     - Open, server: a 2.1 edit job and a 2.1 cancel are not tested (`t/77` and `t/73` cover a generation, its content (JSON and PNG), the
       list, the refusals for both models, and a cancel for qwen-image-1). The jobs are in memory (a restart drops them); a limit on the
-      wait of a queued job. A chat request during a 40-step image waits for the device (54 s for a chat completion, against 0.1 s without the image). Accepted as normal (the user, 2026-12-07).
+      wait of a queued job. A chat request during a 40-step image is slowed, not held: the image takes the GPU (54 s for a chat completion, against 0.1 s without the image). Accepted as normal (the user, 2026-12-07). Only MiniMax's image holds the text generations (`mm_defer`).
     - Qwen-Image 1 (served as `qwen-image-1`, `--models-dir/qwen-image-1`: the four ComfyUI files as symlinks): an RGB PNG, sizes
       multiples of 16 from 256 to 2048, 20 steps by default, `cfg` 4 (true CFG; cfg 1 takes one pass) and `negative_prompt` (" " by
       default). The layers: `src/qwenimage1_pipe.h` (`qi1_*`, the background job as 2.1's) and `ROCm::Inference::QwenImage1`. Checks:
@@ -452,7 +452,7 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 
 - 2026-12-07: Qwen4-35B-A3B is finished. The points open at its bring-up are accepted as they stand: the numerics (the logits at 2,314 tokens miss the approved bar by 0.0007; MoE gating, DeltaNet sigmoid gate and layer-2 PLE table are unchecked, with no PyTorch reference, so the fork's graph is the oracle); speculative decoding (the draft head runs only with `--draft` or `ROCM_DRAFT`, one draft is the best measured, the adaptive floor is one for Qwen4 since 2026-12-07 (the other qwen4exp models keep two), and expert sharing across verify tokens stays off; the server sets one draft a pass for this model, by a host rule, 2026-12-07); and the MTP head stays dense attention. The record is under "Finished: Qwen4-35B-A3B".
 
-- 2026-12-07: a chat request during an image job waits for the device (the image takes the device, not a queue): normal, the user's call.
+- 2026-12-07: a chat request during a qwen-image or FLUX.2 job is slowed, not held (the image takes the GPU; there is no queue): normal, the user's call.
 - 2026-12-07: the deployed service check passed (the user's live run; Open items 1 is retired).
 - 2026-12-07: `make regress-full` is retired (Open items 5; the user's call).
 - 2026-12-06: GLM-5.3-Flash's CPU work is dropped (Open items 2 and 3; Tabled); qwen-image-1's speed is not pursued (▶ Next 1).

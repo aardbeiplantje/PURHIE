@@ -374,7 +374,7 @@ Profiling: `QWEN_PROFILE=1` (per-section times), `rocprofv3 --kernel-trace` + `t
 ## 11. The server's per-model settings
 
 Each chat model's `parallel`, `ctx` and `kv_type` come from, in order: its sidecar `NAME.json` beside the model (read at each
-load; an unknown key or a bad value fails the load and names the file), the host rules in `bin/rocm-inference-server`
+load; an unknown key or a bad value fails the load and names the file), the host rules in `perl/ROCm-Inference/bin/rocm-inference-server`
 (`@HOST_RULES`: defaults for this host, gfx1151 with 128 GB unified memory; a Qwen3.5 MoE of 60 GB or more gets `parallel` 1,
 because a second 122B-sized load under `--parallel 2` fails its `hipHostRegister`), then the global flags. `GET /v1/models`
 shows each chat model's `parallel`. A new rule or key is a line in `@HOST_RULES` or `%MODEL_KEY_OK`. `t/71-model-config.t`.
@@ -384,7 +384,7 @@ shows each chat model's `parallel`. A new rule or key is a line in `@HOST_RULES`
 what the server is: `api` (the API's version, 1), `build` (the image's `/version`: the project's commit, the rocm-hip commit and
 date, the submodules), `kinds` (the kinds served), `features` (raw completions, logprobs, `jobs` with `--jobs DIR`) and `limits`
 (the jobs' cache size). Both are under `/rocm/`, so they have the same gate. The limits are the constants at the top of
-`bin/rocm-inference-server` that the requests are checked against. `t/60-server.t` checks both.
+`perl/ROCm-Inference/bin/rocm-inference-server` that the requests are checked against. `t/60-server.t` checks both.
 
 **Live numbers.** A completion's `timings` (in ms: `prompt_n`, `prompt_reused`, `prompt_prefilled`, `prompt_ms`,
 `prompt_per_second`, `predicted_n`, `predicted_ms`, `predicted_per_second`, `ttft_ms`, `total_ms`) comes with the reply, and
@@ -405,7 +405,8 @@ hold the request until the image is made: a pull response, so its JSON or PNG go
 answer at once and take the image's answer from a file in `--files` when it is done: through nginx, `GET .../content` is
 `X-Accel-Redirect` to `/rocm-files/` (the 3D files' route; nginx sends the file with its length), else the bytes with
 their length. The jobs run one at a time, driven by `tick` (`img_drive`), and wait for the device like the synchronous answers.
-They are in memory. `t/` has no test for them: the live check runs the model (see the commit).
+They are in memory (a restart drops them). The routes are checked by `t/73-qwenimage21.t`, `t/75-qwenimage21-cancel.t` and
+`t/77-qwenimage1.t`; section 13 has the device rules that all the jobs share.
 
 ## 12. Image to 3D (TRELLIS.2)
 
@@ -433,3 +434,52 @@ is the model). The stages, each checked against its python oracle (`tests/*_veri
   condition in its cost kernel). `tests/solid_verify.cpp` checks the device against a host reference and the topology.
 - **Files:** the finished models are files in a scratch tmpfs (`--files`), sent by nginx (`X-Accel-Redirect`); a job
   belongs to its user (`X-Remote-User`) and has a random 128-bit id.
+
+## 13. Jobs and the device
+
+One GPU serves every model in one process, so one model's device work runs at a time, and the server's loop moves it along,
+one round at a time (`tick`). A long piece of work is a job: its request answers at once with an id, and the work runs in the
+rounds, between the sockets' turns, so no job holds the server for its whole length.
+
+**Image and audio jobs** (`%IMG_JOB`, `@IMG_ORDER`; `img_drive` in `tick`). `POST /v1/images/jobs` and `POST /v1/audio/jobs` queue
+a job and answer 202. At most 8 are queued or running (`$IMG_OPEN_MAX`; 429 beyond), and 32 finished jobs are kept with their
+answers (`$IMG_KEEP`). Each round `img_drive` polls the running job and starts the next queued one when the device is free.
+There are two kinds of run:
+
+- **Staged runs** (`stage_start`, `stage_drive`, `stage_end`): FLUX.2 (klein 4B, klein 9B, dev), Z-Image-Turbo, sd-turbo,
+  MiniMax-H3-Image and AudioLDM 2. The model's job object gives the run. `stage_start` does the text stage; then each round
+  `stage_drive` runs one sampler step, and after the last one the decode. `stage_end` stores the answer (the PNG, or the WAV of
+  an audio job) with `img_store`. A cancel ends the run at its next round. MiniMax's run is on its own thread (`mm_gen_*`):
+  its step polls that thread, and the lines the thread logged reach the server's log each round.
+- **Model jobs** of qwen-image-2.1 and qwen-image-1 (`%QI21`): the model's background thread makes the image, and `img_drive`
+  polls it.
+
+The device is marked busy by `%QI21` (running, the job, its aux record). A staged run sets it, and sets the aux record's `busy`
+flag when the record exists (Z-Image has none, so its run creates no aux entry). `make_room` evicts only idle records (no queue,
+nothing running, not busy), so a model with a job is never unloaded under it. A synchronous image request answers 429 while
+another image holds the device, and 503 while a 3D generation, a transcription or an OCR run holds it.
+
+Chat generations are not held by another model's image: they share the GPU and are slower while it runs (during a 40-step
+qwen-image, a chat completion took 54 s, against 0.1 s without it). Only a MiniMax-H3-Image run holds them (`mm_defer`).
+
+**OCR jobs** (`%OCRJOB`, `ocr_job_queue`, `ocr_job_drive` in `tick`, before the image jobs). `POST /v1/ocr/jobs` queues a job
+and answers 202. At most 8 are open and 32 finished are kept (429 beyond the open limit). The model's own thread does the
+transcription (the C job `ocr_start`, `ocr_poll`, `ocr_take`, `ocr_cancel`), one at a time, as the synchronous `POST /v1/ocr`
+does. A queued job is cancelled at once; a running one ends after its current token. A job starts only when no image, 3D
+generation or transcription holds the device.
+
+**Transcription** (`$WHISPER_RUN`). `POST /v1/audio/transcriptions` gives the clip to the speech model's thread (`whisper_start`
+decodes the WAV and transcribes it there). The request's answer is deferred: its route runs again once a round until
+`whisper_poll` reports the thread done, and then `whisper_take` gives the text. One transcription runs at a time; a second one
+waits its turn. A transcription cannot be cancelled: `whisper_close` waits for its thread. A failure is kept per thread
+(`g_error` is `thread_local`), so the caller gets its own error. `POST /v1/audio/generations` waits on an audio job the same way.
+
+**Deferred answers** (`Web::Route::defer`). A route that cannot answer yet returns `defer()`. The loop keeps the connection,
+runs the route again in order once a round, and serves the other requests meanwhile. When nothing is open, a round waits at
+most one second for a socket, so the rounds go on while the server is idle. A staged run's step counts as work for the loop,
+so the next round does not wait its idle second; MiniMax's step only polls its thread, so it does not count.
+
+**Checks.** `t/66-whisper-job.t` (the transcription job), `t/64-audio.t` (a version request answered during a transcription),
+`t/74-audioldm2-job.t` (AudioLDM 2, env-gated), `t/73-qwenimage21.t` and `t/75-qwenimage21-cancel.t` (qwen-image-2.1),
+`t/77-qwenimage1.t` (qwen-image-1), `t/78-flux2.t` (klein 4B), `t/68-zimage.t` (Z-Image, env-gated), `t/68-minimax-image.t`
+(MiniMax, env-gated), `t/76-ocr-jobs.t` (the OCR job routes, ungated) and `t/76-ocr.t` (OCR, env-gated; its job checks need the checkpoint).
