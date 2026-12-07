@@ -25,8 +25,10 @@ mkdir $models or die;
 symlink $path, "$models/plain.gguf" or die;
 symlink $path, "$models/one.gguf" or die;
 symlink $path, "$models/bad.gguf" or die;
+symlink $path, "$models/dr.gguf" or die;
 { open my $fh, '>', "$models/one.json" or die; print $fh qq({"parallel": 1}\n) }
 { open my $fh, '>', "$models/bad.json" or die; print $fh qq({"para": 2}\n) }
+{ open my $fh, '>', "$models/dr.json" or die; print $fh qq({"drafts": 4}\n) }
 my $sock = "$dir/cfg.sock";
 my $J = JSON::PP->new->utf8->canonical;
 
@@ -63,6 +65,11 @@ is($st, 200, 'a chat with a model whose sidecar sets parallel 1');
     messages => [ { role => 'user', content => 'Say hi.' } ] });
 is($st, 500, 'a sidecar with an unknown key: the load fails');
 like($r, qr/bad\.json: unknown key 'para'/, 'and the error names the file and the key');
+
+($st, $r) = http(POST => '/v1/chat/completions', { model => 'dr', max_tokens => 4,
+    messages => [ { role => 'user', content => 'Say hi.' } ] });
+is($st, 500, 'a sidecar with a draft count out of range: the load fails');
+like($r, qr/dr\.json: drafts '4' is not allowed/, 'and the error names the file, the key and the value');
 
 kill TERM => $pid;
 close $srv;
