@@ -2150,27 +2150,34 @@ struct SpecPass {
 
 // Adaptive draft count. A pass with k drafts yields 1 + a1 + a1 a2 + ... tokens, a_j the acceptance of draft j
 // given the ones before it accepted, and takes the time of the head's drafts and the k + 1-token verify pass;
-// both are moving averages (SPEC_RATE per observed pass). Of SPEC_MIN_DRAFTS .. SPEC_MAX_DRAFTS, the k with the
-// most tokens per second is used (one draft was never the best: measured on code, chat, prose and Chinese, it is
-// below two). A k not timed yet is estimated from a timed one with a pass of k drafts costing (1 +
-// SPEC_COST_PER_DRAFT k) one-token passes (Qwen3.8: 39 / 49 / 58 ms for k = 1 / 2 / 3). Every SPEC_EXPLORE-th pass
+// both are moving averages (SPEC_RATE per observed pass). Of spec_min_drafts .. SPEC_MAX_DRAFTS (one for
+// Qwen4-35B-A3B, SPEC_MIN_DRAFTS for the other models), the k with the most tokens per second is used. A k not timed
+// yet is estimated from a timed one with a pass of k drafts costing (1 + SPEC_COST_PER_DRAFT k) one-token passes
+// (Qwen3.8: 39 / 49 / 58 ms for k = 1 / 2 / 3). Every SPEC_EXPLORE-th pass
 // drafts the maximum, so that the last position and its cost keep being measured.
 #define SPEC_MIN_DRAFTS 2
 #define SPEC_COST_PER_DRAFT 0.33f
 #define SPEC_RATE 0.1f
 #define SPEC_EXPLORE 16
+// The floor of the adaptive count. Qwen4-35B-A3B (40 decoder layers, width 2048) measured one draft as the best,
+// so its floor is one. The other qwen4exp models keep SPEC_MIN_DRAFTS: Qwen3.8's measurements had one draft below
+// two (code, chat, prose and Chinese), and Qwen3.8-Flash-Next is 48 layers, width 2560.
+static int spec_min_drafts(const inference_model_t* m) {
+    return m->n_embd == 2048 && m->n_layer == 40 ? 1 : SPEC_MIN_DRAFTS;
+}
 static int spec_drafts_for_pass(inference_model_t* m) {
     if (m->spec_drafts > 0) return m->spec_drafts;
     if (++m->spec_passes % SPEC_EXPLORE == 0) return SPEC_MAX_DRAFTS;
     int ref = 0;  // a timed draft count to scale the cost model by (0: none yet)
     for (int k = 1; k <= SPEC_MAX_DRAFTS && !ref; ++k)
         if (m->spec_ms[k - 1] > 0.0f) ref = k;
-    int best = SPEC_MIN_DRAFTS;
+    const int kmin = spec_min_drafts(m);
+    int best = kmin;
     float best_rate = 0.0f, tokens = 1.0f, p = 1.0f;
     for (int k = 1; k <= SPEC_MAX_DRAFTS; ++k) {
         p *= m->spec_acc[k - 1];
         tokens += p;
-        if (k < SPEC_MIN_DRAFTS) continue;
+        if (k < kmin) continue;
         const float model = 1.0f + SPEC_COST_PER_DRAFT * k;
         const float cost = m->spec_ms[k - 1] > 0.0f ? m->spec_ms[k - 1]
                            : ref         ? m->spec_ms[ref - 1] * model / (1.0f + SPEC_COST_PER_DRAFT * ref)
