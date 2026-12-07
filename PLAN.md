@@ -45,10 +45,12 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
   The AI harness (`./aicli.git`, its own repository) has a tool for each generator: `generate_image` takes a `model` argument, and the
   FLUX.2 names are listed in its description by hand (`3b86155`). `run.sh` passes the host's time zone to the container (`TZ`).
 - **Deployment:** the image is built from this repository (`docker-bake.hcl`) from GitHub `main`; the user's watcher restarts the
-  container from each new image; a build starts when `.build-trigger` is touched. Triggered 2026-12-07 from `6acecb0` (its result is in
-  `build-watch.log`); before it, 2026-12-06 20:52 (exit 0), from `7f7526d` (QSA's radix select and DPP reductions, the Q8_0 up fusion).
+  container from each new image; a build starts when `.build-trigger` is touched, and `build-watch.log` has each result. The last one
+  finished 2026-12-07 12:52 (exit 0), from `3eebd05`. Before it, 2026-12-06 20:52 (exit 0), from `7f7526d` (QSA's radix select and
+  DPP reductions, the Q8_0 up fusion).
 - **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since).
-  The 2026-12-07 checks: the rocm-hip suite (`prove`, 43 files, 1573 tests) passes; `t/66-whisper-job.t` 19 of 19, `t/76-ocr-jobs.t` 9 of 9, `t/64-audio.t` 17 of 17.
+  The 2026-12-07 checks: the rocm-hip suite (`prove -I lib -I blib/arch`, 44 files, 1571 tests) passes, with the whisper files on
+  (`ROCM_INFERENCE_TEST_WHISPER`, `ROCM_INFERENCE_TEST_WAV`); `t/66-whisper-list.t` 21 of 21, `t/66-whisper-job.t` 19 of 19, `t/76-ocr-jobs.t` 9 of 9, `t/64-audio.t` 17 of 17.
   The 2026-12-06 checks: the Qwen4-35B suites (Finished: Qwen4-35B-A3B), and `qsa_select_verify`, `qsa_partial_verify` and `hc_up_fused_verify` pass.
   `tests/convert_verify.sh` passed 2026-12-03 (27 comparisons, exit 0). The 3D server test `t/72-trellis2.t`: 53 of 53 (2026-11-26). The
   OCR server test `t/76-ocr.t` (`ROCM_INFERENCE_TEST_OCR`): 20 of 20 (2026-11-29). The FLUX.2 server test `t/78-flux2.t`: 8 checks
