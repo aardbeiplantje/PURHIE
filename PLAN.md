@@ -10,13 +10,27 @@ How the work runs: each open item is a package with its check. The main session 
 
 ## ▶ Next
 
-Refreshed 2026-12-06. Each item names its open part only.
+Refreshed 2026-12-07. Each item names its open part only.
 
 1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s, with similar compute; not profiled).
 2. **GLM-5.3: dropped by the user (2026-12-06).** Its open points are under Tabled.
 3. **Deployment, waiting on the user:** the deployed service check (Open items 1). The user reports Qwen4-35B-A3B listed and working on their server (2026-12-06).
 4. **Open, not scheduled:** `regress-full` (Open items 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30); and the chat stalls while an image runs: 0.1 to 0.2 tok/s during a qwen-image-1 job (2026-12-04, with `linear_f8`'s pieces built). That breaks the rule that the chat stays responsive (AGENTS.md), so it stays open until someone schedules it.
-5. **Qwen4-35B-A3B (served as `qwen4-35b-a3b`; arch `qwen4exp`, `q4_0_rocmfp4_fast`).** The bring-up is done: the converter (`ROCm::Inference::Convert::Qwen4Moe`), the tokenizer, the chat template, the vision tower, QSA sparse attention, batched decode, and the server's listing. Its suites pass: `t/15-qwen4-chat.t` 32, `t/20-chat.t` 17, `t/60-server.t` 124, `t/63-server-image.t` 24, `t/80-seq.t` 21, `t/81-seq-batch.t` 4, `t/82-long-prompt.t` 18. Open:
+5. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**
+   - The image jobs of z-image-turbo, minimax-h3-image and sd: all three are still synchronous.
+   - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not diagnosed.
+   - The HTTP job route for dev and for klein 9B: not run on the GPU (only klein 4B's was). Their jobs run directly at 256 px, and their
+     PNGs equal `generate`'s.
+   - Dev's step time: about 2.7 s a step at 256 px in the 2026-12-05 direct run, against 26 s a step in an older 50-step run (not kept
+     in the repository). Not explained.
+   - The aicli progress bar (aicli `e99f2c3`) is in aicli, its own repository, which its own session owns. It is not in the last
+     deploy (2026-12-05 14:19, from before `e99f2c3`).
+
+## Finished: Qwen4-35B-A3B (2026-12-07)
+
+The user considers this finished (2026-12-07). The points left open at its bring-up are accepted as they stand, and the record below stays as the reference. It is no longer in ▶ Next.
+
+**Qwen4-35B-A3B (served as `qwen4-35b-a3b`; arch `qwen4exp`, `q4_0_rocmfp4_fast`).** The bring-up is done: the converter (`ROCm::Inference::Convert::Qwen4Moe`), the tokenizer, the chat template, the vision tower, QSA sparse attention, batched decode, and the server's listing. Its suites pass: `t/15-qwen4-chat.t` 32, `t/20-chat.t` 17, `t/60-server.t` 124, `t/63-server-image.t` 24, `t/80-seq.t` 21, `t/81-seq-batch.t` 4, `t/82-long-prompt.t` 18. Accepted as they stand:
    - **Speculative decoding (measured 2026-12-06).** The model's own MTP block is the draft head (`--draft` with the model's file). Every
      run gave plain greedy's tokens (the same output hash: `qwen_demo` prints `Output:` with it; 128 tokens each). Generation tok/s with
      plain greedy, then 1, 2, 3 and adaptive drafts (the acceptance of the proposed drafts; tokens a pass):
@@ -27,8 +41,8 @@ Refreshed 2026-12-06. Each item names its open part only.
      A pass with one draft takes about 30 ms against 17 ms for one plain token, and each further draft adds about 9 to 11 ms. So the
      gain is small: 4 to 10% at one draft, and a loss at two or three. The second draft is accepted given the first about 43% of the
      time (prose) and 56% (code). The adaptive rule keeps two drafts on nearly every pass (`SPEC_MIN_DRAFTS` is 2, set from Qwen3.8's
-     measurements) and loses to one draft on both prompts. Open:
-     - The draft count for this model: one draft is the best measured. The floor of two is the user's to change, since it applies to
+     measurements) and loses to one draft on both prompts.
+     - The draft count for this model: one draft is the best measured. The floor of two stays, since it applies to
        Flash too.
      - The verify pass's cost: sharing the experts' reads across a verify's tokens is bit-identical (`expert_share_verify` 48 of 48; `QMATVEC_EXPERT_SHARED=1` turns it on) but slower, so it is off. Same window, shared against per-entry: arch 1 draft 59.4 against 62.5, 3 drafts 43.0 against 46.1; code 1 draft 64.1 against 67.7, 3 drafts 47.6 against 53.5. The rocmfp4 owner kernel (`matvec_q8_idt_q4_0_rocmfp4_fast`, four tokens' accumulators) takes 241 VGPRs against 154 for the per-entry kernel, so 5 waves a SIMD against 9. Capping it at two entries did not lower the count and failed the verifier (23 of 24 rocmfp4 cases); the cause is not found. The head's own cost is not split out yet.
      - Under the server's default `--parallel 2` the head is off (item 9).
@@ -43,15 +57,6 @@ Refreshed 2026-12-06. Each item names its open part only.
    - **Numerics against the fork's oracle (the local `llama.cpp/`, git-ignored; `tests/qwen4exp_verify`).** Short prompts agree to the fork's rounding floor. Longer prompts drift, and the drift starts at a layer-2 router tie that a one-ulp change to the fork's embedding reproduces: the engine's hc gate sits at the int8 rounding floor. At 2,314 tokens the residual passes the verifier's bar (0.250 against the lowest of the fork's own perturbation floors, 0.243) and the logits miss it by 0.0007 (0.965422 against 0.966156; the minimum over the floors, as the user approved). The per-layer check there fails with `qwen_model_run_layers: bad arguments` (the known limit). QSA selection above 2,051 tokens agrees with the fork on 98.8% of each row's positions; the fork's own one-ulp perturbation gives 98.8%. The 9,103-token needle prompt still answers " 7419.".
    - **Not checked numerically:** the MoE gating (the fork uses softmax; the config does not say), the DeltaNet sigmoid gate, and the layer-2 PLE table (the dry run's sizes match). There is no PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`, so the fork's graph is the oracle.
    - The MTP draft head stays dense attention (not QSA).
-6. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**
-   - The image jobs of z-image-turbo, minimax-h3-image and sd: all three are still synchronous.
-   - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not diagnosed.
-   - The HTTP job route for dev and for klein 9B: not run on the GPU (only klein 4B's was). Their jobs run directly at 256 px, and their
-     PNGs equal `generate`'s.
-   - Dev's step time: about 2.7 s a step at 256 px in the 2026-12-05 direct run, against 26 s a step in an older 50-step run (not kept
-     in the repository). Not explained.
-   - The aicli progress bar (aicli `e99f2c3`) is in aicli, its own repository, which its own session owns. It is not in the last
-     deploy (2026-12-05 14:19, from before `e99f2c3`).
 
 ## Status in brief
 
@@ -72,7 +77,7 @@ Refreshed 2026-12-06. Each item names its open part only.
   container from each new image; a build starts when `.build-trigger` is touched. Last completed build: 2026-12-06 20:52 (exit 0), from
   `7f7526d` (QSA's radix select and DPP reductions, the Q8_0 up fusion). Older builds: `build-watch.log`.
 - **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since); `make regress-full` has not been run.
-  The 2026-12-06 checks: the Qwen4-35B suites (▶ Next 5), and `qsa_select_verify`, `qsa_partial_verify` and `hc_up_fused_verify` pass.
+  The 2026-12-06 checks: the Qwen4-35B suites (Finished: Qwen4-35B-A3B), and `qsa_select_verify`, `qsa_partial_verify` and `hc_up_fused_verify` pass.
   `tests/convert_verify.sh` passed 2026-12-03 (27 comparisons, exit 0). The 3D server test `t/72-trellis2.t`: 53 of 53 (2026-11-26). The
   OCR server test `t/76-ocr.t` (`ROCM_INFERENCE_TEST_OCR`): 20 of 20 (2026-11-29). The FLUX.2 server test `t/78-flux2.t`: 8 checks
   (2026-11-30). The FLUX.2 stage checks on 2026-12-05: `flux2_mistral_verify`, `flux2_generate_verify`, `flux2_dit_verify`,
@@ -195,7 +200,7 @@ Refreshed 2026-12-06. Each item names its open part only.
     - The fork's qwen4exp is behind upstream's (`recurrent_layers` as indices, not bool flags): the user's to port.
 
 12. **Watch or table:** Qwen3.8-2.4T-A95B (tabled); the memory measurement of the deployment's GPU pins (tabled: GLM runs on the CPU).
-    - **Qwen4-35B-A3B: served (2026-12-06); scheduled as Next item 5.** The card (`Qwen/Qwen4-35B-A3B`, Apache-2.0; read 2026-12-04): 40
+    - **Qwen4-35B-A3B: served (2026-12-06); finished 2026-12-07 (Finished: Qwen4-35B-A3B above).** The card (`Qwen/Qwen4-35B-A3B`, Apache-2.0; read 2026-12-04): 40
       layers, hidden 2048; 30 Gated DeltaNet and 10 full-attention layers (QSA at layers 3, 7, ..., 39, budget 2048 tokens); 256 experts
       with 8 routed and 1 shared; hyper-connections (4 streams); one MTP layer; a vision encoder; a 10M-row n-gram embedding at layer 2
       (the engine's PLE). The card says 35B total and 3B active; the Hub shows 57B parameters. The card names no GGUF in its repo.
@@ -435,7 +440,7 @@ Speed:
   Share of a 32k prefill in attention: Qwen3-0.6B 84%, Gemma-4-26B 67%, Llama-3.2-1B 63%, Qwen3.6-35B 35%, Qwen3.5-4B 28%,
   Nemotron-Nano 25%, Qwen3.8-27B 20%.
 - MTP verify: read the experts shared by the verified tokens once (about 19% of a 2-token pass's expert bytes). Tried 2026-12-06: the
-  shared reads are bit-identical but slower (▶ Next 5), so they are off. Draft cost 2.7 ms, mostly
+  shared reads are bit-identical but slower (Finished: Qwen4-35B-A3B), so they are off. Draft cost 2.7 ms, mostly
   the head's LM head (a vocabulary cut hurts other scripts; a shortlist from the main model's top logits, or an int8 copy).
 - Decode leftovers on Flash (each under 5%): `moe_router`, `hc_norm`, `deltanet_rule`, `hc_mix`, about 930 launches of about 1.7 us of gaps.
 - Prefill: `deltanet_conv` at about 100 GB/s; the quantizing producers compute both Q8_0 and Q8_K though each consumer reads one; attn_k and
@@ -526,8 +531,10 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 
 ## Decisions by the user
 
+- 2026-12-07: Qwen4-35B-A3B is finished. The points open at its bring-up are accepted as they stand: the numerics (the logits at 2,314 tokens miss the approved bar by 0.0007; MoE gating, DeltaNet sigmoid gate and layer-2 PLE table are unchecked, with no PyTorch reference, so the fork's graph is the oracle); speculative decoding (the draft head runs only with `--draft` or `ROCM_DRAFT`, one draft is the best measured, the floor of two stays, and expert sharing across verify tokens stays off); and the MTP head stays dense attention. The record is under "Finished: Qwen4-35B-A3B".
+
 - 2026-12-06: GLM-5.3-Flash's CPU work is dropped (Open items 2 and 3; Tabled); qwen-image-1's speed is not pursued (▶ Next 1).
-- 2026-12-06: the Qwen4 verifier's residual and logits bars are the minimum over the fork's own perturbation floors (approved; ▶ Next 5).
+- 2026-12-06: the Qwen4 verifier's residual and logits bars are the minimum over the fork's own perturbation floors (approved; Qwen4 finished 2026-12-07).
 - 2026-12-03: MiniMax-H3-Image's default is the exact path; the fast linears stay an option (item 7).
 - 2026-12-04: aicli's vision fallback is Qwen3.5-4B (the 27B and 35B towers cost about 5x the 4B's); confirmed 2026-12-06 (▶ Next 1).
 - 2026-12-04: confirmed again: MiniMax-H3-Image's fast path is not the default; the exact path stays the default.
