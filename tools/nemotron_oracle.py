@@ -10,6 +10,9 @@ from the checkpoint's own Transformers implementation (AutoModelForRNNT, transfo
                         order, and the joined text (the partial hypotheses a live client would show)
   mel.npy               the input features of the whole clip, [frames, mel bins] (the engine's front end is checked against it)
   encoder.npy           the encoder's output for the whole clip, [frames, hidden] (when the model exposes its encoder)
+  chunks_r<R>/          for each right context: mel_000.npy, mel_001.npy, ... the input features of each streamed chunk
+                        ([frames, mel bins]) and enc_000.npy, enc_001.npy, ... the encoder's output for it
+                        ([frames, hidden]), as the engine's per-chunk check compares them
 
 CPU only: the desktop shares the GPU with the engine. The clip must be 16 kHz mono."""
 import json
@@ -59,6 +62,10 @@ dump("offline.json", {"clip": os.path.basename(clip), "text": text})
 print("offline:", text)
 
 # 2. the streamed transcript at each right context (README: the first chunk, then chunks of the configured size)
+# every encoder call of a stream (one per chunk) is captured with its input features, for the engine's per-chunk check
+encoder_outputs, chunk_mels = [], []
+model.get_encoder().register_forward_hook(
+    lambda module, args, output: encoder_outputs.append(output.last_hidden_state[0].float().cpu().numpy()))
 for right in (0, 1, 6, 13):
     processor.set_num_lookahead_tokens(right)
     print(f"right context {right}: streaming latency {processor.streaming_latency_ms} ms")
@@ -66,8 +73,11 @@ for right in (0, 1, 6, 13):
         audio[: processor.num_samples_first_audio_chunk], sampling_rate=rate, is_streaming=True,
         is_first_audio_chunk=True, return_tensors="pt",
     ).to(model.device, dtype=model.dtype)
+    encoder_outputs.clear()
+    chunk_mels.clear()
 
     def features():
+        chunk_mels.append(first.input_features[0, : processor.num_mel_frames_first_audio_chunk].float().cpu().numpy())
         yield first.input_features[:, : processor.num_mel_frames_first_audio_chunk, :]
         mel_idx = processor.num_mel_frames_first_audio_chunk
         hop, n_fft = processor.feature_extractor.hop_length, processor.feature_extractor.n_fft
@@ -82,6 +92,7 @@ for right in (0, 1, 6, 13):
             chunk[lo - start:hi - start] = audio[lo:hi]
             piece = processor(chunk, sampling_rate=rate, is_streaming=True, is_first_audio_chunk=False,
                               return_tensors="pt").to(model.device, dtype=model.dtype)
+            chunk_mels.append(piece.input_features[0].float().cpu().numpy())
             yield piece.input_features
             if end >= audio.shape[0]:
                 break
@@ -107,4 +118,10 @@ for right in (0, 1, 6, 13):
     if errors:
         sys.exit(f"right context {right}: generate failed: {errors[0]!r}")
     dump(f"stream_r{right}.json", {"right_context_frames": right, "pieces": pieces, "text": "".join(pieces)})
-    print(f"  final: {''.join(pieces)}")
+    chunk_dir = os.path.join(out, f"chunks_r{right}")
+    os.makedirs(chunk_dir, exist_ok=True)
+    for i, m in enumerate(chunk_mels):
+        np.save(os.path.join(chunk_dir, f"mel_{i:03d}.npy"), m.astype(np.float32))
+    for i, e in enumerate(encoder_outputs):
+        np.save(os.path.join(chunk_dir, f"enc_{i:03d}.npy"), e.astype(np.float32))
+    print(f"  final: {''.join(pieces)}; {len(chunk_mels)} chunks, {len(encoder_outputs)} encoder calls")

@@ -1,0 +1,755 @@
+// Nemotron speech streaming on the host (PLAN.md item 22, L1): see nemotron_asr.h. The reference is transformers'
+// NemotronAsrStreamingForRNNT (modeling_nemotron_asr_streaming.py, generation_nemotron_asr_streaming.py): the front end
+// (feature_extraction_nemotron_asr_streaming.py), the encoder's streaming caches (NemotronAsrStreamingEncoderCausalConv*,
+// DynamicSlidingWindowLayer, the chunked_limited mask), the relative-position attention (Transformer-XL's rel_shift), the
+// RNN-T decoder and joint, and ParakeetRNNTGenerationMixin's greedy search. Float32 throughout, as the checkpoint.
+#include "nemotron_asr.h"
+
+#include "gguf_mmap.h"
+#include "mel.h"
+
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+// the checkpoint's shapes; open checks the GGUF's nemotron_asr.* keys against them
+constexpr int HIDDEN = 1024, FFN = 4096, HEADS = 8, HEAD_DIM = 128, LAYERS = 24, CONV_K = 9, LEFT_CTX = 70;
+constexpr int SUB_C = 256, SUB_F = 17, SUB_IN = SUB_C * SUB_F, SUB_LAYERS = 2;  // the subsampling's conv layers after conv_in
+constexpr int DEC = 640, DEC_LAYERS = 2, VOCAB = 1025, BLANK = 1024, MAX_SYM = 10, N_MELS = 128, N_FFT = 512, WIN = 400,
+              HOP = 160;
+constexpr float LN_EPS = 1e-5f;
+constexpr float LOG_GUARD = 5.9604644775390625e-08f;  // 2^-24, the processor's LOG_ZERO_GUARD_VALUE
+
+thread_local std::string g_error;
+
+void set_error(const std::string& s) { g_error = s; }
+
+// The weights of one encoder block (the checkpoint's names: encoder.layers.N.*), in the checkpoint's row-major order.
+struct Layer {
+    const float *ff1_ln_w, *ff1_ln_b, *ff1_w1, *ff1_w2;
+    const float *att_ln_w, *att_ln_b, *q_w, *k_w, *v_w, *o_w, *relk_w, *bias_u, *bias_v;
+    const float *conv_ln_w, *conv_ln_b, *pw1_w, *dw_w, *conv_norm_w, *conv_norm_b, *pw2_w;
+    const float *ff2_ln_w, *ff2_ln_b, *ff2_w1, *ff2_w2;
+    const float *out_ln_w, *out_ln_b;
+};
+
+}  // namespace
+
+struct nemotron_asr {
+    gguf_model_t* g = nullptr;
+    int lookaheads[4] = {13, 6, 1, 0};
+    int n_lookaheads = 4;
+    int default_lookahead = 13;
+    float preemph = 0.97f;
+    std::vector<float> filters;  // [128][257]: the Slaney mel filters of the processor
+    std::vector<float> hann;     // [400]: the periodic=False Hann window, centred in the 512-point frame by the STFT
+    // subsampling: conv_in [256][1][3][3], two depthwise [256][1][3][3] and pointwise [256][256][1][1] layers, linear
+    const float *conv_in_w = nullptr, *conv_in_b = nullptr;
+    const float *sub_dw_w[SUB_LAYERS] = {}, *sub_dw_b[SUB_LAYERS] = {};
+    const float *sub_pw_w[SUB_LAYERS] = {}, *sub_pw_b[SUB_LAYERS] = {};
+    const float *sub_lin_w = nullptr, *sub_lin_b = nullptr;
+    std::vector<Layer> layers;
+    const float *enc_proj_w = nullptr, *enc_proj_b = nullptr;  // encoder_projector [640][1024]
+    // the prediction net and the joint
+    const float *emb = nullptr;  // [1025][640]
+    const float *lstm_wih[DEC_LAYERS] = {}, *lstm_whh[DEC_LAYERS] = {}, *lstm_bih[DEC_LAYERS] = {}, *lstm_bhh[DEC_LAYERS] = {};
+    const float *dec_proj_w = nullptr, *dec_proj_b = nullptr;  // decoder_projector [640][640]
+    const float *joint_w = nullptr, *joint_b = nullptr;        // joint.head [1025][640]
+    std::vector<std::string> tokens;                           // the 1024 pieces, by id (the blank, BLANK, has none)
+    std::vector<float> inv_freq;                               // the relative positions: 10000^(-2i / 1024), i < 512
+};
+
+struct nemotron_stream {
+    int look = 13;
+    int chunks = 0;    // chunks encoded so far: the first one has the convolutions' initial pad
+    int kv_len = 0;    // cached attention frames per layer (at most LEFT_CTX)
+    std::vector<float> k_cache, v_cache;   // [LAYERS][LEFT_CTX][HIDDEN]
+    std::vector<float> conv_cache;         // [LAYERS][CONV_K - 1][HIDDEN]: the depthwise convolutions' last frames
+    std::vector<float> sub_cache[3];       // the subsampling convolutions' last freq-padded input row: [C][F + 3]
+};
+
+struct nemotron_decoder {
+    float h[DEC_LAYERS][DEC], c[DEC_LAYERS][DEC];
+    float dec_out[DEC];       // the decoder projector's output for the current prediction
+    int symbols = 0;          // consecutive non-blank emissions at the current frame
+    std::vector<int> tokens;
+};
+
+namespace {
+
+// ---- the arithmetic ----
+
+// the dot product with sixteen partial sums (the compiler vectorises it without fast-math)
+inline float dot(const float* a, const float* b, int n) {
+    float acc[16] = {0};
+    int i = 0;
+    for (; i + 16 <= n; i += 16)
+        for (int k = 0; k < 16; ++k) acc[k] += a[i + k] * b[i + k];
+    float s = 0.f;
+    for (int k = 0; k < 16; ++k) s += acc[k];
+    for (; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+
+// Y[T][out] = X[T][in] W^T + b (W is [out][in], row-major)
+void linear(const float* W, const float* b, int out, int in, const float* X, int T, float* Y) {
+#pragma omp parallel for schedule(static) if ((long)T * out >= 4096)
+    for (int o = 0; o < out; ++o) {
+        const float* w = W + (size_t)o * in;
+        const float bias = b ? b[o] : 0.f;
+        for (int t = 0; t < T; ++t) Y[(size_t)t * out + o] = bias + dot(w, X + (size_t)t * in, in);
+    }
+}
+
+// LayerNorm over each row of X[T][n] (weight and bias of n)
+void layer_norm_rows(const float* w, const float* b, int n, const float* X, int T, float* Y) {
+    for (int t = 0; t < T; ++t) {
+        const float* x = X + (size_t)t * n;
+        float* y = Y + (size_t)t * n;
+        double mean = 0;
+        for (int i = 0; i < n; ++i) mean += x[i];
+        mean /= n;
+        double var = 0;
+        for (int i = 0; i < n; ++i) var += (x[i] - mean) * (x[i] - mean);
+        var /= n;
+        const float inv = 1.0f / std::sqrt((float)var + LN_EPS);
+        for (int i = 0; i < n; ++i) y[i] = ((float)(x[i] - mean)) * inv * w[i] + b[i];
+    }
+}
+
+inline float silu(float v) { return v / (1.0f + std::exp(-v)); }
+inline float sigmoid(float v) { return 1.0f / (1.0f + std::exp(-v)); }
+
+// The feed-forward module: linear2(silu(linear1(x))), no biases (attention_bias is false in the checkpoint)
+void feed_forward(const float* w1, const float* w2, const float* X, int T, std::vector<float>& out) {
+    std::vector<float> h((size_t)T * FFN);
+    linear(w1, nullptr, FFN, HIDDEN, X, T, h.data());
+    for (float& v : h) v = silu(v);
+    out.assign((size_t)T * HIDDEN, 0.f);
+    linear(w2, nullptr, HIDDEN, FFN, h.data(), T, out.data());
+}
+
+// ---- the front end ----
+
+// the Slaney mel filters with the STFT's 257 bins (mel.h's mel_filter_bank: transformers' mel_filter_bank, slaney)
+// and the window: the periodic=False Hann of 400 samples, zero-padded to the 512-point frame's centre
+void fill_front_end(nemotron_asr* m) {
+    m->filters.assign((size_t)N_MELS * (N_FFT / 2 + 1), 0.f);
+    mel_filter_bank(N_MELS, N_FFT, 16000, 0.0, 8000.0, m->filters.data());
+    m->hann.assign(WIN, 0.f);
+    for (int k = 0; k < WIN; ++k) m->hann[k] = (float)(0.5 - 0.5 * std::cos(2.0 * M_PI * k / (WIN - 1)));
+}
+
+// in-place radix-2 FFT of a power-of-two length
+void fft(std::vector<std::complex<double>>& a) {
+    const size_t n = a.size();
+    for (size_t i = 1, j = 0; i < n; ++i) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[i], a[j]);
+    }
+    for (size_t len = 2; len <= n; len <<= 1) {
+        const double ang = -2.0 * M_PI / (double)len;
+        for (size_t i = 0; i < n; i += len)
+            for (size_t k = 0; k < len / 2; ++k) {
+                const std::complex<double> w(std::cos(ang * (double)k), std::sin(ang * (double)k));
+                const std::complex<double> u = a[i + k], v = a[i + k + len / 2] * w;
+                a[i + k] = u + v;
+                a[i + k + len / 2] = u - v;
+            }
+    }
+}
+
+// the preemphasised signal at sample i: zero outside the clip (the processor masks the padding after the filter)
+inline float preemphasised(const float* x, size_t n, float p, long i) {
+    if (i < 0 || (size_t)i >= n) return 0.f;
+    return i == 0 ? x[0] : x[i] - p * x[i - 1];
+}
+
+}  // namespace
+
+// ---- the model ----
+
+namespace {
+
+const float* tensor(const gguf_model_t* g, const std::string& name, size_t count) {
+    size_t bytes = 0;
+    const void* p = gguf_get_tensor_ptr(g, name.c_str(), &bytes);
+    if (!p) { set_error("missing tensor " + name); return nullptr; }
+    if (bytes != count * sizeof(float)) {
+        set_error(name + ": " + std::to_string(bytes) + " bytes, expected " + std::to_string(count * sizeof(float)));
+        return nullptr;
+    }
+    return static_cast<const float*>(p);
+}
+
+// the checkpoint's weights by name; false (set_error) when one is missing or has another size
+bool load_weights(nemotron_asr* m) {
+    const gguf_model_t* g = m->g;
+    const float* p = nullptr;
+#define NEED(dst, name, count) do { p = tensor(g, (name), (count)); if (!p) return false; dst = p; } while (0)
+    NEED(m->conv_in_w, "encoder.subsampling.conv_in.weight", (size_t)SUB_C * 9);
+    NEED(m->conv_in_b, "encoder.subsampling.conv_in.bias", SUB_C);
+    for (int l = 0; l < SUB_LAYERS; ++l) {
+        const std::string s = "encoder.subsampling.layers." + std::to_string(l);
+        NEED(m->sub_dw_w[l], s + ".depthwise_conv.weight", (size_t)SUB_C * 9);
+        NEED(m->sub_dw_b[l], s + ".depthwise_conv.bias", SUB_C);
+        NEED(m->sub_pw_w[l], s + ".pointwise_conv.weight", (size_t)SUB_C * SUB_C);
+        NEED(m->sub_pw_b[l], s + ".pointwise_conv.bias", SUB_C);
+    }
+    NEED(m->sub_lin_w, "encoder.subsampling.linear.weight", (size_t)HIDDEN * SUB_IN);
+    NEED(m->sub_lin_b, "encoder.subsampling.linear.bias", HIDDEN);
+    m->layers.resize(LAYERS);
+    for (int l = 0; l < LAYERS; ++l) {
+        Layer& L = m->layers[l];
+        const std::string b = "encoder.layers." + std::to_string(l) + ".";
+        const size_t HH = (size_t)HIDDEN * HIDDEN, HF = (size_t)FFN * HIDDEN;
+        NEED(L.ff1_ln_w, b + "norm_feed_forward1.weight", HIDDEN);
+        NEED(L.ff1_ln_b, b + "norm_feed_forward1.bias", HIDDEN);
+        NEED(L.ff1_w1, b + "feed_forward1.linear1.weight", HF);
+        NEED(L.ff1_w2, b + "feed_forward1.linear2.weight", HF);
+        NEED(L.att_ln_w, b + "norm_self_att.weight", HIDDEN);
+        NEED(L.att_ln_b, b + "norm_self_att.bias", HIDDEN);
+        NEED(L.q_w, b + "self_attn.q_proj.weight", HH);
+        NEED(L.k_w, b + "self_attn.k_proj.weight", HH);
+        NEED(L.v_w, b + "self_attn.v_proj.weight", HH);
+        NEED(L.o_w, b + "self_attn.o_proj.weight", HH);
+        NEED(L.relk_w, b + "self_attn.relative_k_proj.weight", HH);
+        NEED(L.bias_u, b + "self_attn.bias_u", HIDDEN);
+        NEED(L.bias_v, b + "self_attn.bias_v", HIDDEN);
+        NEED(L.conv_ln_w, b + "norm_conv.weight", HIDDEN);
+        NEED(L.conv_ln_b, b + "norm_conv.bias", HIDDEN);
+        NEED(L.pw1_w, b + "conv.pointwise_conv1.weight", (size_t)2 * HIDDEN * HIDDEN);
+        NEED(L.dw_w, b + "conv.depthwise_conv.weight", (size_t)HIDDEN * CONV_K);
+        NEED(L.conv_norm_w, b + "conv.norm.weight", HIDDEN);
+        NEED(L.conv_norm_b, b + "conv.norm.bias", HIDDEN);
+        NEED(L.pw2_w, b + "conv.pointwise_conv2.weight", HH);
+        NEED(L.ff2_ln_w, b + "norm_feed_forward2.weight", HIDDEN);
+        NEED(L.ff2_ln_b, b + "norm_feed_forward2.bias", HIDDEN);
+        NEED(L.ff2_w1, b + "feed_forward2.linear1.weight", HF);
+        NEED(L.ff2_w2, b + "feed_forward2.linear2.weight", HF);
+        NEED(L.out_ln_w, b + "norm_out.weight", HIDDEN);
+        NEED(L.out_ln_b, b + "norm_out.bias", HIDDEN);
+    }
+    NEED(m->enc_proj_w, "encoder_projector.weight", (size_t)DEC * HIDDEN);
+    NEED(m->enc_proj_b, "encoder_projector.bias", DEC);
+    NEED(m->emb, "decoder.embedding.weight", (size_t)VOCAB * DEC);
+    for (int l = 0; l < DEC_LAYERS; ++l) {
+        const std::string s = "decoder.lstm.";
+        NEED(m->lstm_wih[l], s + "weight_ih_l" + std::to_string(l), (size_t)4 * DEC * DEC);
+        NEED(m->lstm_whh[l], s + "weight_hh_l" + std::to_string(l), (size_t)4 * DEC * DEC);
+        NEED(m->lstm_bih[l], s + "bias_ih_l" + std::to_string(l), (size_t)4 * DEC);
+        NEED(m->lstm_bhh[l], s + "bias_hh_l" + std::to_string(l), (size_t)4 * DEC);
+    }
+    NEED(m->dec_proj_w, "decoder.decoder_projector.weight", (size_t)DEC * DEC);
+    NEED(m->dec_proj_b, "decoder.decoder_projector.bias", DEC);
+    NEED(m->joint_w, "joint.head.weight", (size_t)VOCAB * DEC);
+    NEED(m->joint_b, "joint.head.bias", VOCAB);
+#undef NEED
+    return true;
+}
+
+// the hyperparameters the code is written for: the GGUF must say the same (a checkpoint of another shape is refused)
+bool check_hyperparameters(const gguf_model_t* g) {
+    struct { const char* key; int64_t want; } want[] = {
+        {"n_mels", N_MELS}, {"n_fft", N_FFT}, {"win_length", WIN}, {"hop_length", HOP}, {"sample_rate", 16000},
+        {"n_audio_state", HIDDEN}, {"n_audio_layer", LAYERS}, {"n_audio_head", HEADS}, {"n_audio_ffn", FFN},
+        {"conv_kernel", CONV_K}, {"sliding_window", LEFT_CTX + 1}, {"subsampling_factor", 8},
+        {"subsampling_channels", SUB_C}, {"subsampling_kernel", 3}, {"subsampling_stride", 2},
+        {"decoder_hidden", DEC}, {"decoder_layers", DEC_LAYERS}, {"n_vocab", VOCAB}, {"blank_id", BLANK},
+        {"max_symbols", MAX_SYM}};
+    for (const auto& w : want) {
+        const std::string key = std::string("nemotron_asr.") + w.key;
+        const int64_t have = gguf_arch_int(g, w.key, -1);
+        if (have != w.want) {
+            set_error(key + " is " + std::to_string(have) + ", the code is written for " + std::to_string(w.want));
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+const char* nemotron_asr_last_error(void) { return g_error.c_str(); }
+
+nemotron_asr_t* nemotron_asr_open(const char* gguf_path) {
+    nemotron_asr* m = new nemotron_asr();
+    m->g = gguf_mmap_open(gguf_path);
+    if (!m->g) { set_error(std::string("cannot open ") + gguf_path); delete m; return nullptr; }
+    const char* arch = gguf_arch(m->g);
+    if (!arch || std::strcmp(arch, "nemotron_asr") != 0) {
+        set_error(std::string(gguf_path) + " is not a nemotron_asr GGUF");
+        gguf_mmap_close(m->g);
+        delete m;
+        return nullptr;
+    }
+    if (!check_hyperparameters(m->g)) { gguf_mmap_close(m->g); delete m; return nullptr; }
+    m->preemph = gguf_arch_float(m->g, "preemphasis", 0.97f);
+    m->default_lookahead = (int)gguf_arch_int(m->g, "default_lookahead", 13);
+    {
+        int32_t type = 0;
+        const void* data = nullptr;
+        size_t count = 0;
+        const int32_t GGUF_UINT32 = 4;  // the element type of the GGUF array
+        if (gguf_kv_get_array(m->g, "nemotron_asr.lookaheads", &type, &data, &count) != 0 || type != GGUF_UINT32 || count == 0 ||
+            count > 4) {
+            set_error("nemotron_asr.lookaheads: missing, not U32, or more than four values");
+            gguf_mmap_close(m->g);
+            delete m;
+            return nullptr;
+        }
+        const uint32_t* v = static_cast<const uint32_t*>(data);
+        m->n_lookaheads = (int)count;
+        for (size_t i = 0; i < count; ++i) m->lookaheads[i] = (int)v[i];
+    }
+    {
+        const char** pieces = nullptr;
+        size_t n = 0;
+        // the converter writes the tokenizer's whole table: the BLANK pieces, then <pad> and <blank>, which the joint never
+        // emits (the decoder stops at the blank), so the first BLANK are the model's
+        if (gguf_kv_get_string_array(m->g, "tokenizer.ggml.tokens", &pieces, &n) != 0 || n < (size_t)BLANK) {
+            set_error("tokenizer.ggml.tokens: missing or fewer than the 1024 pieces");
+            gguf_mmap_close(m->g);
+            delete m;
+            return nullptr;
+        }
+        m->tokens.assign(pieces, pieces + BLANK);
+        gguf_free_string_array(pieces, n);
+    }
+    fill_front_end(m);
+    m->inv_freq.resize(HIDDEN / 2);
+    for (int i = 0; i < HIDDEN / 2; ++i) m->inv_freq[i] = (float)std::pow(10000.0, -2.0 * i / HIDDEN);
+    if (!load_weights(m)) { gguf_mmap_close(m->g); delete m; return nullptr; }
+    return m;
+}
+
+void nemotron_asr_close(nemotron_asr_t* m) {
+    if (!m) return;
+    gguf_mmap_close(m->g);
+    delete m;
+}
+
+int nemotron_asr_n_mels(const nemotron_asr_t*) { return N_MELS; }
+int nemotron_asr_vocab(const nemotron_asr_t*) { return VOCAB; }
+int nemotron_asr_blank(const nemotron_asr_t*) { return BLANK; }
+int nemotron_asr_default_lookahead(const nemotron_asr_t* m) { return m->default_lookahead; }
+
+int nemotron_asr_check_lookahead(const nemotron_asr_t* m, int lookahead) {
+    for (int i = 0; i < m->n_lookaheads; ++i)
+        if (m->lookaheads[i] == lookahead) return 1;
+    return 0;
+}
+
+// ---- the front end ----
+
+int nemotron_log_mel(const nemotron_asr_t* m, const float* samples, size_t n, size_t first, size_t n_frames, float* out) {
+    if (!m || (!samples && n > 0) || !out) { set_error("nemotron_log_mel: bad arguments"); return -1; }
+    std::vector<std::complex<double>> buf(N_FFT);
+    for (size_t f = 0; f < n_frames; ++f) {
+        float* row = out + f * N_MELS;
+        // the processor's mask of a centred pass (features_lengths = floor(n / hop)): the frames past the clip's last whole hop
+        if (first + f >= n / (size_t)HOP) {
+            std::fill(row, row + N_MELS, 0.f);
+            continue;
+        }
+        const long start = (long)((first + f) * HOP) - N_FFT / 2;  // the centred frame's first sample
+        for (int k = 0; k < N_FFT; ++k) {
+            // the 400-sample window sits at 56..455 of the 512-point frame (torch.stft zero-pads a shorter window)
+            const int wk = k - (N_FFT - WIN) / 2;
+            const float w = (wk >= 0 && wk < WIN) ? m->hann[wk] : 0.f;
+            buf[k] = w == 0.f ? 0.0 : (double)w * (double)preemphasised(samples, n, m->preemph, start + k);
+        }
+        fft(buf);
+        float power[N_FFT / 2 + 1];
+        for (int k = 0; k <= N_FFT / 2; ++k) power[k] = (float)std::norm(buf[k]);
+        for (int b = 0; b < N_MELS; ++b) {
+            const float* filt = m->filters.data() + (size_t)b * (N_FFT / 2 + 1);
+            float s = 0.f;
+            for (int k = 0; k <= N_FFT / 2; ++k) s += filt[k] * power[k];
+            row[b] = std::log(s + LOG_GUARD);
+        }
+    }
+    return 0;
+}
+
+// ---- the encoder ----
+
+namespace {
+
+// The subsampling's convolution with the stride 2 and the 3 x 3 kernel on X[C][T][F]: Y[C'][To][Fo], To = (T - 3) / 2 + 1.
+// depthwise: output channel c reads input channel c only (its weight is [c][0][3][3]); otherwise all input channels.
+void conv3x3s2(const float* W, const float* b, int cout, int cin, bool depthwise, const float* X, int T, int F,
+               std::vector<float>& Y, int& To, int& Fo) {
+    To = (T - 3) / 2 + 1;
+    Fo = (F - 3) / 2 + 1;
+    Y.assign((size_t)cout * To * Fo, 0.f);
+    for (int co = 0; co < cout; ++co)
+        for (int t = 0; t < To; ++t)
+            for (int f = 0; f < Fo; ++f) {
+                float acc = b[co];
+                if (depthwise) {
+                    for (int kh = 0; kh < 3; ++kh)
+                        for (int kw = 0; kw < 3; ++kw)
+                            acc += W[(co * 3 + kh) * 3 + kw] * X[((size_t)co * T + 2 * t + kh) * F + 2 * f + kw];
+                } else {
+                    for (int ci = 0; ci < cin; ++ci)
+                        for (int kh = 0; kh < 3; ++kh)
+                            for (int kw = 0; kw < 3; ++kw)
+                                acc += W[((co * cin + ci) * 3 + kh) * 3 + kw] *
+                                       X[((size_t)ci * T + 2 * t + kh) * F + 2 * f + kw];
+                }
+                Y[((size_t)co * To + t) * Fo + f] = acc;
+            }
+}
+
+// The 1 x 1 convolution (the pointwise layers) on X[C][T][F] -> Y[C'][T][F]
+void pointwise(const float* W, const float* b, int cout, int cin, const float* X, int T, int F, std::vector<float>& Y) {
+    Y.assign((size_t)cout * T * F, 0.f);
+    for (int co = 0; co < cout; ++co)
+        for (int t = 0; t < T; ++t)
+            for (int f = 0; f < F; ++f) {
+                float acc = b[co];
+                for (int ci = 0; ci < cin; ++ci) acc += W[(size_t)co * cin + ci] * X[((size_t)ci * T + t) * F + f];
+                Y[((size_t)co * T + t) * F + f] = acc;
+            }
+}
+
+// X[C][T][F] padded along the frequency axis: 2 zeros before and 1 after (the kernel 3, stride 2 causal padding)
+std::vector<float> pad_freq(const float* X, int C, int T, int F) {
+    const int Fp = F + 3;
+    std::vector<float> xp((size_t)C * T * Fp, 0.f);
+    for (int c = 0; c < C; ++c)
+        for (int t = 0; t < T; ++t)
+            std::memcpy(&xp[((size_t)c * T + t) * Fp + 2], X + ((size_t)c * T + t) * F, F * sizeof(float));
+    return xp;
+}
+
+// the time axis: pre zero rows, then the cached row (streaming) and the T rows of xp, then suf zero rows
+std::vector<float> pad_time(const std::vector<float>& xp, int C, int T, int Fp, int pre, const float* cache_row, int suf,
+                            int& Tb) {
+    Tb = pre + (cache_row ? 1 : 0) + T + suf;
+    std::vector<float> buf((size_t)C * Tb * Fp, 0.f);
+    for (int c = 0; c < C; ++c) {
+        int r = pre;
+        if (cache_row) {
+            std::memcpy(&buf[((size_t)c * Tb + r) * Fp], cache_row + (size_t)c * Fp, Fp * sizeof(float));
+            ++r;
+        }
+        std::memcpy(&buf[((size_t)c * Tb + r) * Fp], &xp[(size_t)c * T * Fp], (size_t)T * Fp * sizeof(float));
+    }
+    return buf;
+}
+
+// The subsampling (conv_in, two depthwise-separable stages; relu after each): mel[M][128] -> frames [T8][1024].
+// stream: the chunk follows the streaming caches (the initial pad of the first chunk, the cached row); otherwise the
+// offline causal padding of the whole clip (2 zeros before, 1 after, as transformers' non-streaming pass).
+int subsample(const nemotron_asr* m, nemotron_stream* st, bool stream, const float* mel, int M, std::vector<float>& frames) {
+    const bool first = st->chunks == 0;
+    // conv_in: one channel of [M][128]
+    std::vector<float> y, z;
+    int To = 0, Fo = 0;
+    {
+        std::vector<float> xp = pad_freq(mel, 1, M, N_MELS);
+        const int pre = stream ? (first ? 1 : 0) : 2;
+        int Tb = 0;
+        std::vector<float> buf = pad_time(xp, 1, M, N_MELS + 3, pre, stream ? st->sub_cache[0].data() : nullptr,
+                                          stream ? 0 : 1, Tb);
+        if (stream) st->sub_cache[0].assign(xp.end() - (N_MELS + 3), xp.end());  // the last row of this chunk
+        conv3x3s2(m->conv_in_w, m->conv_in_b, SUB_C, 1, false, buf.data(), Tb, N_MELS + 3, y, To, Fo);
+        for (float& v : y) v = v > 0.f ? v : 0.f;
+    }
+    int C = SUB_C, T = To, F = Fo;
+    for (int l = 0; l < SUB_LAYERS; ++l) {
+        std::vector<float> xp = pad_freq(y.data(), C, T, F);
+        const int Fp = F + 3;
+        const int pre = stream ? (first ? 1 : 0) : 2;
+        int Tb = 0;
+        std::vector<float> buf =
+            pad_time(xp, C, T, Fp, pre, stream ? st->sub_cache[l + 1].data() : nullptr, stream ? 0 : 1, Tb);
+        if (stream) {
+            st->sub_cache[l + 1].assign((size_t)C * Fp, 0.f);
+            for (int c = 0; c < C; ++c)
+                std::memcpy(&st->sub_cache[l + 1][(size_t)c * Fp], &xp[((size_t)c * T + (T - 1)) * Fp], Fp * sizeof(float));
+        }
+        int To2 = 0, Fo2 = 0;
+        conv3x3s2(m->sub_dw_w[l], m->sub_dw_b[l], C, 1, true, buf.data(), Tb, Fp, z, To2, Fo2);
+        pointwise(m->sub_pw_w[l], m->sub_pw_b[l], C, C, z.data(), To2, Fo2, y);
+        for (float& v : y) v = v > 0.f ? v : 0.f;
+        T = To2;
+        F = Fo2;
+    }
+    if (F != SUB_F || C != SUB_C) return -1;
+    // [C][T][F] to frames [T][C * F] (transformers' transpose and reshape), then the linear to the encoder's width
+    std::vector<float> flat((size_t)T * SUB_IN);
+    for (int t = 0; t < T; ++t)
+        for (int c = 0; c < C; ++c)
+            for (int f = 0; f < F; ++f) flat[(size_t)t * SUB_IN + c * F + f] = y[((size_t)c * T + t) * F + f];
+    frames.assign((size_t)T * HIDDEN, 0.f);
+    linear(m->sub_lin_w, m->sub_lin_b, HIDDEN, SUB_IN, flat.data(), T, frames.data());
+    return T;
+}
+
+// The encoder's blocks over x[T][1024] for a chunk of T frames after P cached ones (the mask and the relative positions
+// of a chunk: P + T keys, the query i at position P + i in the cache's frame; each query sees the keys of its own
+// chunk and the LEFT_CTX / (look + 1) chunks before it, the chunks being look + 1 frames long).
+void encode_blocks(const nemotron_asr* m, nemotron_stream* st, int look, int T, std::vector<float>& x, float* out) {
+    const int P = st->kv_len;
+    const int S = P + T;
+    const int Pp = 2 * S - 1;  // the relative positions: S - 1 down to -(S - 1)
+    const int c = look + 1;    // the chunk length of the mask
+    const int Lc = LEFT_CTX / c;
+    const float scaling = 1.0f / std::sqrt((float)HEAD_DIM);
+    std::vector<float> pos((size_t)Pp * HIDDEN);
+    for (int k = 0; k < Pp; ++k) {
+        const double p = (double)(S - 1 - k);
+        for (int i = 0; i < HIDDEN / 2; ++i) {
+            const double ang = p * (double)m->inv_freq[i];
+            pos[(size_t)k * HIDDEN + 2 * i] = (float)std::sin(ang);
+            pos[(size_t)k * HIDDEN + 2 * i + 1] = (float)std::cos(ang);
+        }
+    }
+    const int keep = S < LEFT_CTX ? S : LEFT_CTX;
+    std::vector<float> ln((size_t)T * HIDDEN), tmp((size_t)T * HIDDEN), Q((size_t)T * HIDDEN), Kn((size_t)T * HIDDEN),
+        Vn((size_t)T * HIDDEN), Kf((size_t)S * HIDDEN), Vf((size_t)S * HIDDEN), RK((size_t)Pp * HIDDEN),
+        ctx((size_t)T * HIDDEN), BDR((size_t)T * Pp), G((size_t)T * HIDDEN), A((size_t)T * 2 * HIDDEN);
+    std::vector<float> score(S), D((size_t)T * HIDDEN);
+    std::vector<float> qu(HEAD_DIM), qv(HEAD_DIM);
+
+    for (int l = 0; l < LAYERS; ++l) {
+        const Layer& L = m->layers[l];
+        // the first feed-forward (half step)
+        layer_norm_rows(L.ff1_ln_w, L.ff1_ln_b, HIDDEN, x.data(), T, ln.data());
+        feed_forward(L.ff1_w1, L.ff1_w2, ln.data(), T, tmp);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += 0.5f * tmp[i];
+
+        // the self-attention with the cache of the last keys and values
+        layer_norm_rows(L.att_ln_w, L.att_ln_b, HIDDEN, x.data(), T, ln.data());
+        linear(L.q_w, nullptr, HIDDEN, HIDDEN, ln.data(), T, Q.data());
+        linear(L.k_w, nullptr, HIDDEN, HIDDEN, ln.data(), T, Kn.data());
+        linear(L.v_w, nullptr, HIDDEN, HIDDEN, ln.data(), T, Vn.data());
+        if (P) {
+            std::memcpy(Kf.data(), &st->k_cache[(size_t)l * LEFT_CTX * HIDDEN], (size_t)P * HIDDEN * sizeof(float));
+            std::memcpy(Vf.data(), &st->v_cache[(size_t)l * LEFT_CTX * HIDDEN], (size_t)P * HIDDEN * sizeof(float));
+        }
+        std::memcpy(&Kf[(size_t)P * HIDDEN], Kn.data(), (size_t)T * HIDDEN * sizeof(float));
+        std::memcpy(&Vf[(size_t)P * HIDDEN], Vn.data(), (size_t)T * HIDDEN * sizeof(float));
+        linear(L.relk_w, nullptr, HIDDEN, HIDDEN, pos.data(), Pp, RK.data());
+        // the cache for the next chunk: the last LEFT_CTX keys and values of this layer
+        std::memcpy(&st->k_cache[(size_t)l * LEFT_CTX * HIDDEN], &Kf[(size_t)(S - keep) * HIDDEN], (size_t)keep * HIDDEN * sizeof(float));
+        std::memcpy(&st->v_cache[(size_t)l * LEFT_CTX * HIDDEN], &Vf[(size_t)(S - keep) * HIDDEN], (size_t)keep * HIDDEN * sizeof(float));
+
+        std::fill(ctx.begin(), ctx.end(), 0.f);
+        for (int h = 0; h < HEADS; ++h) {
+            const int ho = h * HEAD_DIM;
+            // the positional term for every query: BDR[i][p] = (q_i + bias_v) . RK[p]
+            for (int i = 0; i < T; ++i) {
+                for (int d = 0; d < HEAD_DIM; ++d) qv[d] = Q[(size_t)i * HIDDEN + ho + d] + L.bias_v[ho + d];
+                for (int p = 0; p < Pp; ++p) BDR[(size_t)i * Pp + p] = dot(qv.data(), &RK[(size_t)p * HIDDEN + ho], HEAD_DIM);
+            }
+            for (int i = 0; i < T; ++i) {
+                for (int d = 0; d < HEAD_DIM; ++d) qu[d] = Q[(size_t)i * HIDDEN + ho + d] + L.bias_u[ho + d];
+                for (int j = 0; j < S; ++j) {
+                    const float ac = dot(qu.data(), &Kf[(size_t)j * HIDDEN + ho], HEAD_DIM);
+                    // transformers' _rel_shift: row i of the (Q, P) matrix is read from the padded (Q, P + 1) one's flat
+                    // order, so the element (i, j) comes from query i2 and position c2 - 1 of the flat index e
+                    const long mi = (long)i * Pp + j;
+                    const long r = mi / T, col = mi % T;
+                    const long e = (r + 1) * T + col;
+                    const long i2 = e / (Pp + 1), c2 = e % (Pp + 1);
+                    const float bd = c2 == 0 ? 0.f : BDR[(size_t)i2 * Pp + (c2 - 1)];
+                    // the chunked_limited mask: the query's chunk less the key's chunk, 0 .. Lc
+                    const long qc = (long)(P + i) / c, kc = (long)j / c;
+                    const long dc = qc - kc;
+                    const bool allowed = dc >= 0 && dc <= Lc;
+                    score[j] = allowed ? scaling * (ac + bd) : -INFINITY;
+                }
+                float mx = -INFINITY;
+                for (int j = 0; j < S; ++j) mx = score[j] > mx ? score[j] : mx;
+                float sum = 0.f;
+                for (int j = 0; j < S; ++j) {
+                    score[j] = std::exp(score[j] - mx);
+                    sum += score[j];
+                }
+                for (int j = 0; j < S; ++j) score[j] /= sum;
+                for (int d = 0; d < HEAD_DIM; ++d) {
+                    float acc = 0.f;
+                    for (int j = 0; j < S; ++j) acc += score[j] * Vf[(size_t)j * HIDDEN + ho + d];
+                    ctx[(size_t)i * HIDDEN + ho + d] = acc;
+                }
+            }
+        }
+        linear(L.o_w, nullptr, HIDDEN, HIDDEN, ctx.data(), T, tmp.data());
+        for (size_t i = 0; i < x.size(); ++i) x[i] += tmp[i];
+
+        // the convolution module: pointwise (GLU), causal depthwise with its cache, norm, silu, pointwise
+        layer_norm_rows(L.conv_ln_w, L.conv_ln_b, HIDDEN, x.data(), T, ln.data());
+        linear(L.pw1_w, nullptr, 2 * HIDDEN, HIDDEN, ln.data(), T, A.data());
+        for (int t = 0; t < T; ++t)
+            for (int ch = 0; ch < HIDDEN; ++ch)
+                G[(size_t)t * HIDDEN + ch] = A[(size_t)t * 2 * HIDDEN + ch] * sigmoid(A[(size_t)t * 2 * HIDDEN + HIDDEN + ch]);
+        // the padded rows: the layer's cache (the previous CONV_K - 1 frames), then this chunk's
+        std::vector<float> padded((size_t)(CONV_K - 1 + T) * HIDDEN);
+        float* cache = &st->conv_cache[(size_t)l * (CONV_K - 1) * HIDDEN];
+        std::memcpy(padded.data(), cache, (size_t)(CONV_K - 1) * HIDDEN * sizeof(float));
+        std::memcpy(&padded[(size_t)(CONV_K - 1) * HIDDEN], G.data(), (size_t)T * HIDDEN * sizeof(float));
+        for (int t = 0; t < T; ++t)
+            for (int ch = 0; ch < HIDDEN; ++ch) {
+                float acc = 0.f;
+                for (int k = 0; k < CONV_K; ++k) acc += L.dw_w[ch * CONV_K + k] * padded[(size_t)(t + k) * HIDDEN + ch];
+                D[(size_t)t * HIDDEN + ch] = acc;
+            }
+        std::memcpy(cache, &padded[(size_t)T * HIDDEN], (size_t)(CONV_K - 1) * HIDDEN * sizeof(float));
+        layer_norm_rows(L.conv_norm_w, L.conv_norm_b, HIDDEN, D.data(), T, tmp.data());
+        for (float& v : tmp) v = silu(v);
+        linear(L.pw2_w, nullptr, HIDDEN, HIDDEN, tmp.data(), T, ln.data());
+        for (size_t i = 0; i < x.size(); ++i) x[i] += ln[i];
+
+        // the second feed-forward (half step) and the block's output norm
+        layer_norm_rows(L.ff2_ln_w, L.ff2_ln_b, HIDDEN, x.data(), T, ln.data());
+        feed_forward(L.ff2_w1, L.ff2_w2, ln.data(), T, tmp);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += 0.5f * tmp[i];
+        layer_norm_rows(L.out_ln_w, L.out_ln_b, HIDDEN, x.data(), T, ln.data());
+        x.swap(ln);
+    }
+    st->kv_len = keep;
+    std::memcpy(out, x.data(), (size_t)T * HIDDEN * sizeof(float));
+}
+
+// the greedy RNN-T step: the prediction net on one token (the LSTM's two layers, the decoder projector)
+void prediction_step(const nemotron_asr* m, nemotron_decoder* d, int token) {
+    std::vector<float> x(DEC);
+    std::memcpy(x.data(), m->emb + (size_t)token * DEC, DEC * sizeof(float));
+    for (int l = 0; l < DEC_LAYERS; ++l) {
+        std::vector<float> gates(4 * DEC);
+        for (int g = 0; g < 4 * DEC; ++g)
+            gates[g] = m->lstm_bih[l][g] + m->lstm_bhh[l][g] + dot(m->lstm_wih[l] + (size_t)g * DEC, x.data(), DEC) +
+                       dot(m->lstm_whh[l] + (size_t)g * DEC, d->h[l], DEC);
+        for (int k = 0; k < DEC; ++k) {
+            const float i = sigmoid(gates[k]), f = sigmoid(gates[DEC + k]);
+            const float gg = std::tanh(gates[2 * DEC + k]), o = sigmoid(gates[3 * DEC + k]);
+            d->c[l][k] = f * d->c[l][k] + i * gg;
+            d->h[l][k] = o * std::tanh(d->c[l][k]);
+        }
+        std::memcpy(x.data(), d->h[l], DEC * sizeof(float));
+    }
+    for (int k = 0; k < DEC; ++k) d->dec_out[k] = m->dec_proj_b[k] + dot(m->dec_proj_w + (size_t)k * DEC, d->h[DEC_LAYERS - 1], DEC);
+}
+
+}  // namespace
+
+int nemotron_encode_offline(nemotron_asr_t* m, const float* mel, int n_frames, float* out) {
+    if (!m || !mel || !out || n_frames < 1) { set_error("nemotron_encode_offline: bad arguments"); return -1; }
+    nemotron_stream* st = nemotron_stream_new(m, m->default_lookahead);
+    if (!st) return -1;
+    std::vector<float> frames;
+    const int T = subsample(m, st, false, mel, n_frames, frames);
+    if (T < 1) { nemotron_stream_free(st); set_error("nemotron_encode_offline: the clip is too short"); return -1; }
+    encode_blocks(m, st, m->default_lookahead, T, frames, out);
+    nemotron_stream_free(st);
+    return T;
+}
+
+nemotron_stream_t* nemotron_stream_new(nemotron_asr_t* m, int lookahead) {
+    if (!m || !nemotron_asr_check_lookahead(m, lookahead)) {
+        set_error("nemotron_stream_new: the lookahead is not one the checkpoint supports (0, 1, 6 or 13)");
+        return nullptr;
+    }
+    nemotron_stream* st = new nemotron_stream();
+    st->look = lookahead;
+    st->k_cache.assign((size_t)LAYERS * LEFT_CTX * HIDDEN, 0.f);
+    st->v_cache.assign((size_t)LAYERS * LEFT_CTX * HIDDEN, 0.f);
+    st->conv_cache.assign((size_t)LAYERS * (CONV_K - 1) * HIDDEN, 0.f);
+    st->sub_cache[0].assign(N_MELS + 3, 0.f);               // conv_in's input: 1 channel, 128 + 3 freq
+    st->sub_cache[1].assign((size_t)SUB_C * (65 + 3), 0.f);  // layer 0's input: 256 channels, 65 + 3 freq
+    st->sub_cache[2].assign((size_t)SUB_C * (33 + 3), 0.f);  // layer 1's input: 256 channels, 33 + 3 freq
+    return st;
+}
+
+void nemotron_stream_free(nemotron_stream_t* s) { delete s; }
+
+int nemotron_encode_chunk(nemotron_asr_t* m, nemotron_stream_t* s, const float* mel, int n_frames, float* out) {
+    if (!m || !s || !mel || !out || n_frames < 1) { set_error("nemotron_encode_chunk: bad arguments"); return -1; }
+    std::vector<float> frames;
+    const int T = subsample(m, s, true, mel, n_frames, frames);
+    if (T < 1) { set_error("nemotron_encode_chunk: the chunk is too short"); return -1; }
+    encode_blocks(m, s, s->look, T, frames, out);
+    s->chunks += 1;
+    return T;
+}
+
+// ---- the decoder ----
+
+nemotron_decoder_t* nemotron_decoder_new(nemotron_asr_t* m) {
+    if (!m) return nullptr;
+    nemotron_decoder* d = new nemotron_decoder();
+    std::memset(d->h, 0, sizeof d->h);
+    std::memset(d->c, 0, sizeof d->c);
+    prediction_step(m, d, BLANK);  // the blank is the transducer's first input
+    return d;
+}
+
+void nemotron_decoder_free(nemotron_decoder_t* d) { delete d; }
+
+int nemotron_decode_frames(nemotron_asr_t* m, nemotron_decoder_t* d, const float* frames, int n_frames) {
+    if (!m || !d || (!frames && n_frames > 0)) { set_error("nemotron_decode_frames: bad arguments"); return -1; }
+    int emitted = 0;
+    std::vector<float> enc(DEC), joint(DEC), logits(VOCAB);
+    for (int t = 0; t < n_frames; ++t) {
+        const float* f = frames + (size_t)t * HIDDEN;
+        for (int k = 0; k < DEC; ++k) enc[k] = m->enc_proj_b[k] + dot(m->enc_proj_w + (size_t)k * HIDDEN, f, HIDDEN);
+        d->symbols = 0;
+        for (;;) {
+            for (int k = 0; k < DEC; ++k) {
+                const float v = enc[k] + d->dec_out[k];
+                joint[k] = v > 0.f ? v : 0.f;  // the joint's activation is relu
+            }
+            int best = 0;
+            float bv = -INFINITY;
+            for (int v = 0; v < VOCAB; ++v) {
+                logits[v] = m->joint_b[v] + dot(m->joint_w + (size_t)v * DEC, joint.data(), DEC);
+                if (logits[v] > bv) { bv = logits[v]; best = v; }
+            }
+            if (best == BLANK) break;  // a blank: the next frame
+            d->tokens.push_back(best);
+            ++emitted;
+            prediction_step(m, d, best);
+            if (++d->symbols >= MAX_SYM) break;  // the guard: after MAX_SYM symbols the frame is done
+        }
+        d->symbols = 0;
+    }
+    return emitted;
+}
+
+int nemotron_decoder_n_tokens(const nemotron_decoder_t* d) { return d ? (int)d->tokens.size() : 0; }
+const int* nemotron_decoder_tokens(const nemotron_decoder_t* d) { return d ? d->tokens.data() : nullptr; }
+
+int nemotron_decoder_text(const nemotron_asr_t* m, const nemotron_decoder_t* d, char* text, size_t text_len) {
+    if (!m || !d || !text || text_len == 0) { set_error("nemotron_decoder_text: bad arguments"); return -1; }
+    std::string out;
+    for (int id : d->tokens) {
+        const std::string& piece = m->tokens[id];
+        if (piece == "<unk>" || piece == "<pad>" || piece == "<blank>") continue;  // skip_special_tokens
+        if (piece.size() == 6 && piece.compare(0, 3, "<0x") == 0 && piece[5] == '>') {  // a byte-fallback piece
+            out.push_back((char)std::stoi(piece.substr(3, 2), nullptr, 16));
+            continue;
+        }
+        for (size_t i = 0; i < piece.size();) {  // the Metaspace marker "▁" (U+2581) is a space
+            if (piece.compare(i, 3, "\xe2\x96\x81") == 0) { out.push_back(' '); i += 3; }
+            else out.push_back(piece[i++]);
+        }
+    }
+    if (!out.empty() && out[0] == ' ') out.erase(0, 1);  // the leading space of the first piece (prepend_scheme always)
+    if (out.size() + 1 > text_len) { set_error("nemotron_decoder_text: the text does not fit"); return -1; }
+    std::memcpy(text, out.data(), out.size());
+    text[out.size()] = '\0';
+    return (int)out.size();
+}

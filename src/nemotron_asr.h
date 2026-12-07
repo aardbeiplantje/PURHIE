@@ -1,0 +1,73 @@
+/* Nemotron speech streaming (nvidia/nemotron-speech-streaming-en-0.6b, PLAN.md item 22, L1): the log-mel front end, the
+ * cache-aware FastConformer encoder, the RNN-T prediction net and joint, and greedy decoding, on the host in float32 from
+ * the GGUF of rocm-convert (its nemotron_asr.* keys and the checkpoint's tensors, F32). The order of operations is
+ * transformers' NemotronAsrStreamingForRNNT (tools/nemotron_oracle.py is its reference: the per-chunk features and encoder
+ * outputs, the transcripts).
+ *
+ * A stream is fed chunks of log-mel frames. A chunk has 1 + 8 * R frames first and then 8 * (R + 1) (R: the right
+ * context, one of 0, 1, 6, 13 in encoder frames of 80 ms; the frames are 10 ms). Its encoder output is 1 + R frames first,
+ * then R + 1 (the subsampling by 8). The caches are the subsampling convolutions' one frame, the depthwise convolutions'
+ * eight frames, and the attention's last 70 keys and values per layer. */
+#ifndef NEMOTRON_ASR_H
+#define NEMOTRON_ASR_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct nemotron_asr nemotron_asr_t;        /* the weights (mapped in place) and the hyperparameters */
+typedef struct nemotron_stream nemotron_stream_t;  /* one stream's encoder caches */
+typedef struct nemotron_decoder nemotron_decoder_t; /* one stream's RNN-T state and the tokens it has emitted */
+
+#define NEMOTRON_N_MELS 128
+#define NEMOTRON_HIDDEN 1024   /* the encoder's width (the encoder output); the joint works at 640 */
+
+nemotron_asr_t* nemotron_asr_open(const char* gguf_path);  /* NULL on failure: nemotron_asr_last_error */
+void nemotron_asr_close(nemotron_asr_t* m);
+const char* nemotron_asr_last_error(void);
+
+int nemotron_asr_n_mels(const nemotron_asr_t* m);           /* 128 */
+int nemotron_asr_vocab(const nemotron_asr_t* m);            /* 1025: 1024 pieces and the blank */
+int nemotron_asr_blank(const nemotron_asr_t* m);            /* 1024 */
+int nemotron_asr_default_lookahead(const nemotron_asr_t* m); /* 13: the offline pass's right context */
+int nemotron_asr_check_lookahead(const nemotron_asr_t* m, int lookahead);  /* 1 if the checkpoint supports it */
+
+/* The log-mel frames [first, first + n_frames) of a clip (16 kHz mono, float in [-1, 1]), centred as the processor's
+ * torch.stft(center=True): frame f is the window of the preemphasised samples [160 f - 256, 160 f + 256), zero outside the
+ * clip. The frames at or past n / 160 are zero: the processor's mask of a centred pass (floor(n / hop) valid frames). out is
+ * [n_frames][128]. Returns 0, or -1 (bad arguments). */
+int nemotron_log_mel(const nemotron_asr_t* m, const float* samples, size_t n, size_t first, size_t n_frames, float* out);
+
+/* The encoder over a whole clip in one pass (no caches; the attention's right context is the default lookahead):
+ * mel [n_frames][128] to out [encoded][1024], encoded about n_frames / 8 + 1 (the frames the subsampling gives).
+ * Returns encoded, or -1. */
+int nemotron_encode_offline(nemotron_asr_t* m, const float* mel, int n_frames, float* out);
+
+/* A stream's encoder state: lookahead is the right context (0, 1, 6 or 13, supported by the checkpoint). NULL on failure. */
+nemotron_stream_t* nemotron_stream_new(nemotron_asr_t* m, int lookahead);
+void nemotron_stream_free(nemotron_stream_t* s);
+
+/* The next chunk of mel frames (mel [n_frames][128]: 1 + 8 R for the first chunk, 8 (R + 1) after) to out [frames][1024].
+ * Returns the number of encoder frames written (out must hold n_frames / 8 + 1 of them), or -1. */
+int nemotron_encode_chunk(nemotron_asr_t* m, nemotron_stream_t* s, const float* mel, int n_frames, float* out);
+
+/* The RNN-T decoder: a new one (the blank as the first input, as the transducer's start) and the greedy search over encoder
+ * frames [frames][1024]: each frame emits symbols until a blank (at most max_symbols per frame, then the next frame).
+ * The emitted pieces are kept in the decoder; nemotron_decoder_tokens gives them, nemotron_decoder_text the text (the
+ * pieces with their spaces, the leading one dropped: the processor's decode with skip_special_tokens). Returns the count
+ * of the frame's emitted tokens, or -1. */
+nemotron_decoder_t* nemotron_decoder_new(nemotron_asr_t* m);
+void nemotron_decoder_free(nemotron_decoder_t* d);
+int nemotron_decode_frames(nemotron_asr_t* m, nemotron_decoder_t* d, const float* frames, int n_frames);
+int nemotron_decoder_n_tokens(const nemotron_decoder_t* d);
+const int* nemotron_decoder_tokens(const nemotron_decoder_t* d);
+/* The text of the decoder's tokens into text (NUL-terminated, at most text_len bytes). Returns its length, or -1. */
+int nemotron_decoder_text(const nemotron_asr_t* m, const nemotron_decoder_t* d, char* text, size_t text_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NEMOTRON_ASR_H */

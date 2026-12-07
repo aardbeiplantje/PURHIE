@@ -83,7 +83,9 @@ sub open_model {
         $rp{original_max_position_embeddings} //= $omp if defined $omp;
     }
     $self->{rope} = \%rp;
+    # (an architecture whose layers are in a sub-config names them in its layer_count, when the top level has none)
     $self->{block_count} = $self->find(qw(n_layers num_hidden_layers n_layer num_layers))
+        // ($self->can('layer_count') ? $self->layer_count : undef)
         // croak "$dir: no layer count";
     $self->init if $self->can('init');
     return $self;
@@ -2681,6 +2683,88 @@ sub convert {
         my $g = gname($name) // croak "$name: no whisper tensor name (a tensor the engine does not know)";
         my $t = $self->t($name);
         push @specs, {name => $g, ne => [reverse @{$t->{shape}}], f32 => 1,
+                      type => ROCm::Inference::Convert::gguf_type_id('f32'), from => lc $t->{dtype},
+                      in_bytes => $t->{bytes}, uses => [$t], data => sub { pack 'f<*', $self->floats($t) }};
+    }
+    croak 'no tensors in ' . $self->{dir} unless @specs;
+    return ROCm::Inference::Convert::write_file($out, \@kv, \@specs, 32, %a, reader => $self);
+}
+
+
+# Nemotron speech streaming (nvidia/nemotron-speech-streaming-en-0.6b: NemotronAsrStreamingForRNNT, PLAN.md item 22, L1):
+# the cache-aware FastConformer encoder, the RNN-T prediction net and the joint. F32 only (the checkpoint is F32, 2.4 GB:
+# no quantization policy yet). The tensors keep the checkpoint's names and values (src/nemotron_asr.cpp reads them by
+# those names, in the checkpoint's row-major order). The hyperparameters are nemotron_asr.* keys, the front end's
+# constants (the feature extractor of processor_config.json: mel bins, FFT and window, hop, rate, preemphasis) too. The
+# vocabulary as tokenizer.ggml.* (the engine decodes the pieces; a SentencePiece-style byte-fallback BPE, where the
+# piece "▁" marks a space: its scores are not the checkpoint's, the engine only decodes with it).
+package ROCm::Inference::Convert::NemotronASR;
+use strict;
+use warnings;
+use Carp qw(croak);
+use File::Basename qw(basename);
+use File::Spec;
+our @ISA = ('ROCm::Inference::Convert');
+__PACKAGE__->register('NemotronAsrStreamingForRNNT');
+
+sub arch { 'nemotron_asr' }
+
+sub layer_count { $_[0]{config}{encoder_config}{num_hidden_layers} }
+
+sub convert {
+    my ($self, $out, %a) = @_;
+    croak 'nemotron_asr: F32 only (the checkpoint is F32; no quantization policy)' if $a{quant};
+    my $cfg = $self->{config};
+    my $ec = $cfg->{encoder_config} // croak 'config: no encoder_config';
+    my $pc = ROCm::Inference::Convert::json_file(File::Spec->catfile($self->{dir}, 'processor_config.json'))
+        // croak "$self->{dir}: no processor_config.json";
+    my $fe = $pc->{feature_extractor} // croak 'processor_config.json: no feature_extractor';
+    my $U32 = ROCm::Inference::Convert::U32;
+    my $STR = ROCm::Inference::Convert::STR;
+    my $F32 = ROCm::Inference::Convert::F32;
+    my $ARR = ROCm::Inference::Convert::ARR;
+    my @kv = (
+        ['general.architecture', $STR, 'nemotron_asr'],
+        ['general.type', $STR, 'model'],
+        ['general.name', $STR, $a{name} // ROCm::Inference::Convert::_model_name(basename($self->{dir}))],
+        ['general.file_type', $U32, 0],
+        ['nemotron_asr.n_mels', $U32, $fe->{feature_size} // croak 'processor_config.json: no feature_size'],
+        ['nemotron_asr.n_fft', $U32, $fe->{n_fft} // croak 'processor_config.json: no n_fft'],
+        ['nemotron_asr.win_length', $U32, $fe->{win_length} // croak 'processor_config.json: no win_length'],
+        ['nemotron_asr.hop_length', $U32, $fe->{hop_length} // croak 'processor_config.json: no hop_length'],
+        ['nemotron_asr.sample_rate', $U32, $fe->{sampling_rate} // croak 'processor_config.json: no sampling_rate'],
+        ['nemotron_asr.preemphasis', $F32, 0 + ($fe->{preemphasis} // 0)],
+        ['nemotron_asr.n_audio_state', $U32, $ec->{hidden_size} // croak 'config: no encoder hidden_size'],
+        ['nemotron_asr.n_audio_layer', $U32, $ec->{num_hidden_layers} // croak 'config: no num_hidden_layers'],
+        ['nemotron_asr.n_audio_head', $U32, $ec->{num_attention_heads} // croak 'config: no num_attention_heads'],
+        ['nemotron_asr.n_audio_ffn', $U32, $ec->{intermediate_size} // croak 'config: no intermediate_size'],
+        ['nemotron_asr.conv_kernel', $U32, $ec->{conv_kernel_size} // croak 'config: no conv_kernel_size'],
+        ['nemotron_asr.sliding_window', $U32, $ec->{sliding_window} // croak 'config: no sliding_window'],
+        ['nemotron_asr.default_lookahead', $U32, $ec->{default_num_lookahead_tokens} // croak 'config: no lookahead'],
+        ['nemotron_asr.lookaheads', $ARR, [$U32, [map { int $_ } @{$ec->{supported_num_lookahead_tokens} // []}]]],
+        ['nemotron_asr.subsampling_factor', $U32, $ec->{subsampling_factor} // croak 'config: no subsampling_factor'],
+        ['nemotron_asr.subsampling_channels', $U32, $ec->{subsampling_conv_channels} // croak 'config: no subsampling channels'],
+        ['nemotron_asr.subsampling_kernel', $U32, $ec->{subsampling_conv_kernel_size} // croak 'config: no subsampling kernel'],
+        ['nemotron_asr.subsampling_stride', $U32, $ec->{subsampling_conv_stride} // croak 'config: no subsampling stride'],
+        ['nemotron_asr.encoder_act', $STR, $ec->{hidden_act} // croak 'config: no encoder hidden_act'],
+        ['nemotron_asr.decoder_hidden', $U32, $cfg->{decoder_hidden_size} // croak 'config: no decoder_hidden_size'],
+        ['nemotron_asr.decoder_layers', $U32, $cfg->{num_decoder_layers} // croak 'config: no num_decoder_layers'],
+        ['nemotron_asr.n_vocab', $U32, $cfg->{vocab_size} // croak 'config: no vocab_size'],
+        ['nemotron_asr.blank_id', $U32, $cfg->{blank_token_id} // croak 'config: no blank_token_id'],
+        ['nemotron_asr.max_symbols', $U32, $cfg->{max_symbols_per_step} // croak 'config: no max_symbols_per_step'],
+        ['nemotron_asr.joint_act', $STR, $cfg->{hidden_act} // croak 'config: no joint hidden_act'],
+    );
+    # the vocabulary (tokenizer.ggml.*: the pieces by id; the HF table's <pad> and <blank> follow the 1024 model pieces, and
+    # the engine reads the first 1024)
+    $self->{kv} = [];
+    $self->{kv_at} = {};
+    $self->vocab_llama_hf(model => 'llama');
+    push @kv, @{$self->{kv}};
+    my @specs;
+    for my $name (@{$self->st->{order}}) {
+        my $t = $self->t($name);
+        croak "$name: not F32 (the engine reads F32 only)" unless lc $t->{dtype} eq 'f32';
+        push @specs, {name => $name, ne => [reverse @{$t->{shape}}], f32 => 1,
                       type => ROCm::Inference::Convert::gguf_type_id('f32'), from => lc $t->{dtype},
                       in_bytes => $t->{bytes}, uses => [$t], data => sub { pack 'f<*', $self->floats($t) }};
     }
