@@ -46,6 +46,18 @@ int sd_generate(sd_model_t* model, const char* prompt, const float* init, int h,
 int sd_random_latents(uint64_t seed, int h, int w, float* out);
 int sd_init_sigma(sd_model_t* model, float* sigma);  /* the noise level of the one step (14.61 for sd-turbo) */
 
+/* One image by stages (the server's image jobs): sd_gen_begin encodes the prompt and takes the initial latents (init as in
+ * sd_generate: [4][h/8][w/8]), sd_gen_step is the one UNet step (sd-turbo has one step: sd_gen_steps is 1), sd_gen_finish decodes
+ * to rgb once it has run. The bytes are sd_generate's with the same init. The model must outlive the generator; free it with
+ * sd_gen_free. sd_gen_begin returns NULL on an error (sd_last_error); sd_gen_step and sd_gen_finish return 0, or -1. */
+typedef struct sd_gen sd_gen_t;
+sd_gen_t* sd_gen_begin(sd_model_t* model, const char* prompt, const float* init, int h, int w);
+int sd_gen_steps(const sd_gen_t* g);
+int sd_gen_done(const sd_gen_t* g);
+int sd_gen_step(sd_gen_t* g);
+int sd_gen_finish(sd_gen_t* g, uint8_t* rgb);
+void sd_gen_free(sd_gen_t* g);
+
 /* PNG (RGB, 8 bits, zlib): *out is malloc'd (sd_free_png). Returns 0, or -1. */
 int sd_encode_png(const uint8_t* rgb, int w, int h, uint8_t** out, size_t* n);
 void sd_free_png(uint8_t* png);

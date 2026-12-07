@@ -2272,33 +2272,70 @@ _qi21_take(h)
   OUTPUT:
     RETVAL
 
-SV*
-_sd_generate_png(h, prompt, seed, width, height)
+IV
+_sd_gen_begin(h, prompt, seed, width, height)
     IV h
     SV* prompt
     UV seed
     int width
     int height
   CODE:
-    /* the PNG bytes of one image: seeded latents, the initial scale of the scheduler, one step */
+    /* an image of sd-turbo by stages: the seeded latents times the scheduler's init sigma (the endpoint's noise), then the text stage */
     sd_model_t* m = INT2PTR(sd_model_t*, h);
     const size_t nl = (size_t)4 * (height / 8) * (width / 8);
     float* lat = (float*)malloc(sizeof(float) * nl);
-    uint8_t* rgb = (uint8_t*)malloc((size_t)3 * width * height);
-    uint8_t* png = NULL;
-    size_t n = 0;
-    if (!lat || !rgb) { free(lat); free(rgb); croak("ROCm::Inference: out of memory"); }
     float sigma = 0.0f;
+    sd_gen_t* g;
+    if (!lat) croak("ROCm::Inference: out of memory");
     if (sd_random_latents((uint64_t)seed, height, width, lat) != 0 || sd_init_sigma(m, &sigma) != 0) {
-        free(lat); free(rgb);
+        free(lat);
         croak("ROCm::Inference: sd latents: %s", sd_last_error());
     }
     for (size_t i = 0; i < nl; ++i) lat[i] *= sigma;
-    if (sd_generate(m, SvPV_nolen(prompt), lat, height, width, rgb) != 0) {
-        free(lat); free(rgb);
-        croak("ROCm::Inference: sd_generate: %s", sd_last_error());
-    }
+    g = sd_gen_begin(m, SvPV_nolen(prompt), lat, height, width);
     free(lat);
+    if (!g) croak("ROCm::Inference: sd_gen_begin: %s", sd_last_error());
+    RETVAL = PTR2IV(g);
+  OUTPUT:
+    RETVAL
+
+int
+_sd_gen_steps(g)
+    IV g
+  CODE:
+    RETVAL = sd_gen_steps(INT2PTR(const sd_gen_t*, g));
+  OUTPUT:
+    RETVAL
+
+int
+_sd_gen_done(g)
+    IV g
+  CODE:
+    RETVAL = sd_gen_done(INT2PTR(const sd_gen_t*, g));
+  OUTPUT:
+    RETVAL
+
+void
+_sd_gen_step(g)
+    IV g
+  CODE:
+    if (sd_gen_step(INT2PTR(sd_gen_t*, g)) != 0) croak("ROCm::Inference: sd_gen_step: %s", sd_last_error());
+
+SV*
+_sd_gen_finish_png(g, width, height)
+    IV g
+    int width
+    int height
+  CODE:
+    /* the decoder's 8-bit RGB once the step has run, as PNG bytes */
+    unsigned char* rgb = (unsigned char*)malloc((size_t)3 * width * height);
+    uint8_t* png = NULL;
+    size_t n = 0;
+    if (!rgb) croak("ROCm::Inference: out of memory");
+    if (sd_gen_finish(INT2PTR(sd_gen_t*, g), rgb) != 0) {
+        free(rgb);
+        croak("ROCm::Inference: sd_gen_finish: %s", sd_last_error());
+    }
     if (sd_encode_png(rgb, width, height, &png, &n) != 0) {
         free(rgb);
         croak("ROCm::Inference: sd_encode_png: %s", sd_last_error());
@@ -2308,6 +2345,12 @@ _sd_generate_png(h, prompt, seed, width, height)
     sd_free_png(png);
   OUTPUT:
     RETVAL
+
+void
+_sd_gen_free(g)
+    IV g
+  CODE:
+    sd_gen_free(INT2PTR(sd_gen_t*, g));
 
 IV
 _t2_open(dir, ss_dec, dinov3, birefnet)

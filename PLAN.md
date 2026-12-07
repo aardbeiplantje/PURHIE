@@ -17,16 +17,23 @@ Refreshed 2026-12-07. Each item names its open part only.
 3. **Deployment, waiting on the user:** the deployed service check (Open items 1). The user reports Qwen4-35B-A3B listed and working on their server (2026-12-06).
 4. **Open, not scheduled:** `regress-full` (Open items 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30); and the chat stalls while an image runs: 0.1 to 0.2 tok/s during a qwen-image-1 job (2026-12-04, with `linear_f8`'s pieces built). That breaks the rule that the chat stays responsive (AGENTS.md), so it stays open until someone schedules it.
 5. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**
-   - The image jobs of minimax-h3-image and sd: still synchronous. z-image-turbo is a job (2026-12-07, below).
-   - **z-image-turbo as an image job (2026-12-07).** `zi_gen_begin/step/done/finish` (src/zimage_pipe.h) run the sampler one DiT pass
-     at a time; the one-call `zi_generate_steps` is built on them. `tests/zimage_job_verify` (in `make all`): the stepwise bytes equal
-     the one-call bytes (0 of 196608 differ at 256 px, 4 steps), and the progress guards refuse an early finish and a step after the
-     last. Through the server on a private instance (127.0.0.1:18477, `--zimage`, 256 px, 8 steps, seed 1): the job completes in 9 s
-     in nine rounds, its PNG equals the synchronous one (131021 bytes each); a synchronous request during the job answers 503 (as
-     FLUX.2's); a cancel ends the job at its next round. The FLUX.2 route, regression run on klein 4B (256 px, 4 steps): the job's PNG
-     equals the synchronous one (109864 bytes). `t/68-zimage.t` runs the job API (env-gated, passes against the ComfyUI files).
-     The server's staged route is generic now: `stage_start/stage_drive/stage_end` for both kinds (`stage_model`: the Z-Image
-     pipeline is eager, so it has no aux record and no LRU entry).
+   - The image job of minimax-h3-image: still synchronous. z-image-turbo and sd-turbo are jobs (2026-12-07, below).
+   - **z-image-turbo as an image job (2026-12-07, 847934f).** `zi_gen_begin/step/done/finish` (src/zimage_pipe.h) run the sampler one
+     DiT pass at a time; the one-call `zi_generate_steps` is built on them, so `tests/zimage_job_verify` (in `make all`) compares the
+     two by construction (0 of 196608 bytes differ at 256 px, 4 steps). The numbers are checked against the reference by
+     `zimage_pipe_verify`; the job test checks the progress guards (an early finish and a step after the last are refused). Through the
+     server on a private instance (127.0.0.1:18477, `--zimage`, 256 px, 8 steps, seed 1): the job completes in 9 s in nine rounds, its
+     PNG equals the synchronous one (131021 bytes each); a synchronous request during the job answers 503 (as FLUX.2's); a cancel ends
+     the job at its next round. The FLUX.2 route, regression run on klein 4B (256 px, 4 steps): the job's PNG equals the synchronous
+     one (109864 bytes). `t/68-zimage.t` runs the job API (env-gated, passes against the ComfyUI files).
+   - **sd-turbo as an image job (2026-12-07).** `sd_gen_begin/step/done/finish` (src/sd.h) run the one UNet step as its own stages;
+     unlike the Z-Image one, `sd_generate` is not rebuilt on them, so `tests/sd_job_verify` compares two separate code paths: 0 of
+     196608 bytes differ (256 px, seed 5). Through the server (`--sd`, 512 px, one step, seed 1): the job completes in 3 s; its PNG
+     equals the synchronous one (622448 bytes each); the busy answer is 503 as above. `stage_size_check` covers sd's multiples of 8
+     (64 to 1024). sd's `Image->generate` is the job's loop now; the XS `_sd_generate_png` is gone.
+   - **The server's staged route** is generic: `stage_start/stage_drive/stage_end` serve the Z-Image pipeline (`stage_model`: eager, so
+     no aux record and no LRU entry) and the FLUX.2 and sd aux records (`aux_get`). The `busy` flag is set on an aux record only when
+     one exists, so a Z-Image job cannot create an `%AUX` entry by accident.
    - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not diagnosed.
    - The HTTP job route for dev and for klein 9B: run on the GPU 2026-12-07, a private server on 127.0.0.1:18477 (256 px, 4 steps,
      seed 1): dev's job completes in 20 s, klein 9B NVFP4 in 18 s, klein 9B BF16 in 30 s, and each job's PNG equals its synchronous
@@ -86,7 +93,7 @@ The user considers this finished (2026-12-07). The points left open at its bring
   image to 3D (item 15) with BiRefNet for background removal.
 - **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
 - **Image jobs (`/v1/images/jobs`):** FLUX.2 (klein 4B, klein 9B, dev) by stage (item 18), and Qwen-Image 1 and 2.1. z-image-turbo,
-  minimax-h3-image and sd are still synchronous (z-image-turbo is a job since 2026-12-07).
+  minimax-h3-image is still synchronous (z-image-turbo and sd-turbo are jobs since 2026-12-07).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
   (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs; `--models-dir`, `--parallel`), and `bin/rocm-convert`.
   The AI harness (`./aicli.git`, its own repository) has a tool for each generator: `generate_image` takes a `model` argument, and the
@@ -367,7 +374,7 @@ The user considers this finished (2026-12-07). The points left open at its bring
       - The klein 9B's stage bar for the BF16 file must be the measured floor, not 1e-2: the engine's image attention at the first double
         block is 6.3e-4 from float64 (the float32 oracle 4.6e-5). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's own).
       - The default memory margin with a chat model loaded beside the three klein models: not measured (`--models-margin 90` was).
-    - **Not yet as jobs:** minimax-h3-image and sd (see item 6); z-image-turbo is one since 2026-12-07. The aicli progress bar is in aicli (`e99f2c3`).
+    - **Not yet as jobs:** minimax-h3-image (see item 6); z-image-turbo and sd-turbo are jobs since 2026-12-07. The aicli progress bar is in aicli (`e99f2c3`).
 
 19. **CAD and PCB design (investigated 2026-11-26, not started).** A working object (a whistle: a windway, a chamber, an edge) is CAD, not
     a generated mesh. The field's answer: a model writes CAD code (CadQuery, build123d or OpenSCAD) that a kernel runs into an exact

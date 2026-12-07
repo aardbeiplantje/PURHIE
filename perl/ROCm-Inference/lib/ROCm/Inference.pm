@@ -944,7 +944,9 @@ sub new {
     return bless { h => $h, path => $path }, $class;
 }
 
-sub generate {
+# $img->job($prompt, size => 'WIDTHxHEIGHT', seed => N): a ROCm::Inference::Image::Job (the text stage has run; the one UNet step is next).
+# sd-turbo has one step, so the steps are not an option here. The size: multiples of 8 from 64 to 1024 (512 x 512 by default).
+sub job {
     my ($img, $prompt, %o) = @_;
     my ($w, $h) = (512, 512);
     if (defined $o{size}) {
@@ -952,13 +954,73 @@ sub generate {
     }
     die "size: multiples of 8 between 64 and 1024\n"
         unless $w % 8 == 0 && $h % 8 == 0 && $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024;
-    return ROCm::Inference::_sd_generate_png($img->{h}, $prompt, $o{seed} // 0, $w, $h);
+    my $handle = ROCm::Inference::_sd_gen_begin($img->{h}, $prompt, $o{seed} // 0, $w, $h);
+    return ROCm::Inference::Image::Job->new(pipe => $img, handle => $handle, width => $w, height => $h);
+}
+
+# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N): PNG bytes (512 x 512 by default)
+sub generate {
+    my ($img, $prompt, %o) = @_;
+    my $job = $img->job($prompt, %o);
+    $job->step while $job->done < $job->steps;
+    return $job->png;
 }
 
 sub DESTROY {
     my ($img) = @_;
     ROCm::Inference::_sd_close($img->{h}) if $img->{h};
     $img->{h} = 0;
+}
+
+# an sd-turbo run by stages (Image->job), for the server's job driver: the job exists when the text stage has run (5%), step() is the
+# one UNet step (90%), png() decodes once it has run (5%). The job holds its model, so the model stays open while the job lives.
+package ROCm::Inference::Image::Job;
+
+sub new {
+    my ($class, %o) = @_;
+    return bless { finished => 0, %o }, $class;
+}
+
+sub steps {
+    my ($job) = @_;
+    return ROCm::Inference::_sd_gen_steps($job->{handle});
+}
+
+sub done {
+    my ($job) = @_;
+    return ROCm::Inference::_sd_gen_done($job->{handle});
+}
+
+# runs the next step; returns the steps run so far
+sub step {
+    my ($job) = @_;
+    die "sd job: every step has run\n" if $job->done >= $job->steps;
+    ROCm::Inference::_sd_gen_step($job->{handle});
+    return $job->done;
+}
+
+# the image as PNG bytes, once the step has run
+sub png {
+    my ($job) = @_;
+    die "sd job: the steps have not all run\n" if $job->done < $job->steps;
+    die "sd job: the image is taken already\n" if $job->{finished};
+    my $png = ROCm::Inference::_sd_gen_finish_png($job->{handle}, $job->{width}, $job->{height});
+    $job->{finished} = 1;
+    return $png;
+}
+
+# the run's percent for a progress display: the text stage is done when the job exists (5), the step takes 5 to 95, the decode 95 to 100
+sub percent {
+    my ($job) = @_;
+    return 100 if $job->{finished};
+    return 5 + 90 * $job->done / $job->steps;
+}
+
+sub DESTROY {
+    my ($job) = @_;
+    return unless $job->{handle};
+    ROCm::Inference::_sd_gen_free($job->{handle});
+    $job->{handle} = 0;
 }
 
 # MiniMax-H3-Image (text to image): the four GGUFs of a directory (text-encoder-bf16.gguf, dit-bf16.gguf, pdd-heads.gguf,

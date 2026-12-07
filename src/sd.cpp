@@ -1062,6 +1062,81 @@ int sd_generate(sd_model_t* m, const char* prompt, const float* init, int h, int
     }
 }
 
+/* an image by stages (sd.h sd_gen_*): the text stage and the initial latents at begin, the one UNet step, the decode; the same
+ * arithmetic as sd_generate, step by step */
+struct sd_gen {
+    sd_model_t* m = nullptr;
+    int h = 0, w = 0, done = 0;
+    std::vector<float> ctx;  /* the prompt's text [te_ctx][te_dim] */
+    std::vector<float> x;    /* the latent [4][h/8][w/8]: the sampler's state */
+};
+
+sd_gen_t* sd_gen_begin(sd_model_t* m, const char* prompt, const float* init, int h, int w) {
+    if (!m || !prompt || !init || h <= 0 || w <= 0 || h % 8 || w % 8) { g_error = "sd_gen_begin: bad arguments"; return nullptr; }
+    try {
+        std::lock_guard<std::recursive_mutex> lock(sddev::run_mutex());
+        std::unique_ptr<sd_gen_t> g(new sd_gen_t);
+        g->m = m;
+        g->h = h;
+        g->w = w;
+        g->ctx.resize((size_t)m->te_ctx * m->te_dim);
+        if (sd_encode_prompt(m, prompt, g->ctx.data()) != 0) throw std::runtime_error(g_error);
+        g->x.assign(init, init + (size_t)4 * (h / 8) * (w / 8));
+        return g.release();
+    } catch (const std::exception& e) {
+        g_error = e.what();
+        return nullptr;
+    }
+}
+
+int sd_gen_steps(const sd_gen_t*) { return 1; }
+
+int sd_gen_done(const sd_gen_t* g) { return g->done; }
+
+int sd_gen_step(sd_gen_t* g) {
+    if (g->done >= 1) { g_error = "sd_gen_step: the step has run"; return -1; }
+    try {
+        std::lock_guard<std::recursive_mutex> lock(sddev::run_mutex());
+        const int lh = g->h / 8, lw = g->w / 8;
+        // the model input is x / sqrt(sigma^2 + 1); the UNet's epsilon at t = sched_train - 1; the Euler step to sigma 0
+        const double sigma = sigma_at(g->m, g->m->sched_train - 1);
+        std::vector<float> in(g->x.size()), eps(g->x.size());
+        for (size_t i = 0; i < g->x.size(); ++i) in[i] = (float)(g->x[i] / std::sqrt(sigma * sigma + 1.0));
+        if (unet_call(g->m, in.data(), lh, lw, (float)(g->m->sched_train - 1), g->ctx.data(), eps.data()) != 0)
+            throw std::runtime_error(g_error);
+        for (size_t i = 0; i < g->x.size(); ++i) g->x[i] = (float)(g->x[i] - sigma * eps[i]);
+        g->done = 1;
+        return 0;
+    } catch (const std::exception& e) {
+        g_error = e.what();
+        return -1;
+    }
+}
+
+int sd_gen_finish(sd_gen_t* g, uint8_t* rgb) {
+    if (g->done < 1) { g_error = "sd_gen_finish: the step has not run"; return -1; }
+    try {
+        std::lock_guard<std::recursive_mutex> lock(sddev::run_mutex());
+        const int h = g->h, w = g->w;
+        // the VAE, then diffusers' postprocess: (v / 2 + 0.5) clamped to [0, 1], times 255, rounded
+        std::vector<float> img((size_t)3 * h * w);
+        if (sd_vae_decode(g->m, g->x.data(), h / 8, w / 8, img.data()) != 0) throw std::runtime_error(g_error);
+        for (int y = 0; y < h; ++y)
+            for (int xx = 0; xx < w; ++xx)
+                for (int c = 0; c < 3; ++c) {
+                    float v = img[((size_t)c * h + y) * w + xx] / 2.0f + 0.5f;
+                    v = std::min(1.0f, std::max(0.0f, v));
+                    rgb[((size_t)y * w + xx) * 3 + c] = (uint8_t)std::lround(v * 255.0f);
+                }
+        return 0;
+    } catch (const std::exception& e) {
+        g_error = e.what();
+        return -1;
+    }
+}
+
+void sd_gen_free(sd_gen_t* g) { delete g; }
+
 int sd_encode_png(const uint8_t* rgb, int w, int h, uint8_t** out, size_t* n) {
     if (!rgb || !out || !n || w <= 0 || h <= 0) { g_error = "sd_encode_png: bad arguments"; return -1; }
     try {
