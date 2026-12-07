@@ -33,6 +33,19 @@ int zi_generate_noise_steps(zi_pipe_t* pipe, const char* prompt, int height, int
 /* the same with the initial noise given: 256 x 256 (latent [16][32][32] floats; the reference's noise in the checks). Returns 0, or -1. */
 int zi_generate_with_noise(zi_pipe_t* pipe, const char* prompt, const float* noise, unsigned char* rgb);
 
+/* One image one sampler step at a time (the server's image jobs): zi_gen_begin encodes the prompt and draws the noise from the seed
+ * (the text stage), zi_gen_step runs the next DiT pass (the Euler step), zi_gen_finish decodes the latent to the 8-bit RGB once every
+ * step has run. The bytes are those of zi_generate_steps with the same arguments. height and width: multiples of 16 from 64; steps
+ * 1 to 50. The pipe must outlive the generator; free it with zi_gen_free. zi_gen_begin returns NULL on an error (zi_last_error);
+ * zi_gen_step and zi_gen_finish return 0, or -1. */
+typedef struct zi_gen zi_gen_t;
+zi_gen_t* zi_gen_begin(zi_pipe_t* pipe, const char* prompt, int height, int width, int steps, unsigned long long seed);
+int zi_gen_steps(const zi_gen_t* g);
+int zi_gen_done(const zi_gen_t* g);
+int zi_gen_step(zi_gen_t* g);
+int zi_gen_finish(zi_gen_t* g, unsigned char* rgb);
+void zi_gen_free(zi_gen_t* g);
+
 #ifdef __cplusplus
 }
 #endif

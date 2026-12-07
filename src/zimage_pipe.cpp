@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,6 +36,16 @@ struct zi_pipe {
     zimage::SafeTensors dit, vae, te;
     tokenizer_t* tok = nullptr;
     zi_pipe(const std::string& d, const std::string& v, const std::string& t) : dit(d), vae(v), te(t) {}
+};
+
+/* a generator (zi_gen_t): the sampler's state between its steps */
+struct zi_gen {
+    zi_pipe_t* pipe = nullptr;
+    int height = 0, width = 0, steps = 0, L = 0, done = 0;
+    std::vector<float> cap;  /* the prompt's text stack [L][2560] */
+    std::vector<float> x;    /* the latent [16][height / 8][width / 8]: the sampler's state, then the decoder's input */
+    std::vector<float> vel;  /* the DiT's output for the step */
+    std::vector<double> sig; /* the sigmas: steps + 1 (the last is 0) */
 };
 
 extern "C" {
@@ -70,55 +81,102 @@ void zi_close(zi_pipe_t* pipe) {
 
 const char* zi_last_error(void) { return g_error.c_str(); }
 
-/* the pipeline with the noise given (the latent [16][H/8][W/8]: the reference's noise in the checks) */
-static int run(zi_pipe_t* pipe, const char* prompt, int height, int width, int steps, const float* noise_in, unsigned char* rgb) {
-    try {
-        /* the ids: <|im_start|> user\n + prompt + <|im_end|> \n <|im_start|> assistant\n (the markers as special ids) */
-        std::vector<int> ids;
-        auto enc = [&](const std::string& text) {
-            std::vector<int> buf(text.size() + 8);
-            int n = tokenizer_encode(pipe->tok, text.c_str(), buf.data(), (int)buf.size());
-            if (n < 0) throw std::runtime_error("the prompt does not tokenize");
-            ids.insert(ids.end(), buf.begin(), buf.begin() + n);
-        };
-        ids.push_back(kImStart);
-        enc("user\n" + std::string(prompt));
-        ids.push_back(kImEnd);
-        enc("\n");
-        ids.push_back(kImStart);
-        enc("assistant\n");
-        const int L = (int)ids.size();
+}  // extern "C"
 
-        std::vector<float> cap((size_t)L * 2560);
-        if (!zimage::dev_text_encode(pipe->te, ids.data(), L, cap.data())) throw std::runtime_error("the text encoder failed");
+namespace {
 
-        const int gh = height / 16, gw = width / 16, LH = 2 * gh, LW = 2 * gw;
-        std::vector<float> lat((size_t)16 * LH * LW), pix((size_t)3 * height * width);
-        if (!zimage::dev_sample(pipe->dit, noise_in, cap.data(), L, steps, kShift, lat.data(), gh, gw))
-            throw std::runtime_error("the sampler failed");
-        /* ZI_DUMP_LATENT=path: the sampler's latent [16][LH][LW] (float32, before the VAE) for a comparison with ComfyUI's */
-        if (const char* dump = std::getenv("ZI_DUMP_LATENT")) {
-            if (FILE* df = std::fopen(dump, "wb")) {
-                std::fwrite(lat.data(), sizeof(float), lat.size(), df);
-                std::fclose(df);
-            }
+/* the prompt's ids: <|im_start|> user\n + prompt + <|im_end|> \n <|im_start|> assistant\n (the markers as special ids); throws */
+std::vector<int> prompt_ids(zi_pipe_t* pipe, const char* prompt) {
+    std::vector<int> ids;
+    auto enc = [&](const std::string& text) {
+        std::vector<int> buf(text.size() + 8);
+        int n = tokenizer_encode(pipe->tok, text.c_str(), buf.data(), (int)buf.size());
+        if (n < 0) throw std::runtime_error("the prompt does not tokenize");
+        ids.insert(ids.end(), buf.begin(), buf.begin() + n);
+    };
+    ids.push_back(kImStart);
+    enc("user\n" + std::string(prompt));
+    ids.push_back(kImEnd);
+    enc("\n");
+    ids.push_back(kImStart);
+    enc("assistant\n");
+    return ids;
+}
+
+/* the text stage and the sampler's state, from the start noise (the latent [16][height / 8][width / 8]); throws */
+zi_gen* gen_begin(zi_pipe_t* pipe, const char* prompt, int height, int width, int steps, const float* noise) {
+    std::unique_ptr<zi_gen> g(new zi_gen);
+    g->pipe = pipe;
+    g->height = height;
+    g->width = width;
+    g->steps = steps;
+    const std::vector<int> ids = prompt_ids(pipe, prompt);
+    g->L = (int)ids.size();
+    g->cap.resize((size_t)g->L * 2560);
+    if (!zimage::dev_text_encode(pipe->te, ids.data(), g->L, g->cap.data())) throw std::runtime_error("the text encoder failed");
+    /* the sigmas: linspace(1, 1/steps, steps), shifted (shift * s / (1 + (shift - 1) s)), then 0 (as zimage::dev_sample) */
+    g->sig.assign((size_t)steps + 1, 0.0);
+    for (int i = 0; i < steps; ++i) {
+        const double s0 = steps == 1 ? 1.0 : 1.0 + (1.0 / steps - 1.0) * i / (steps - 1);
+        g->sig[i] = kShift * s0 / (1.0 + (kShift - 1.0) * s0);
+    }
+    const size_t nlat = (size_t)16 * (height / 8) * (width / 8);
+    g->x.assign(noise, noise + nlat);
+    g->vel.assign(nlat, 0.0f);
+    return g.release();
+}
+
+/* the next sampler step: the DiT at sigma (the model's timestep is 1 - sigma), then the Euler update; throws */
+void gen_step(zi_gen* g) {
+    if (g->done >= g->steps) throw std::runtime_error("every step has run");
+    const int i = g->done;
+    if (!zimage::dev_dit_forward(g->pipe->dit, g->x.data(), g->cap.data(), g->L, (float)(1.0 - g->sig[i]), g->vel.data(), g->height / 16,
+                                 g->width / 16))
+        throw std::runtime_error("the sampler failed");
+    const float dt = (float)(g->sig[i + 1] - g->sig[i]);
+    for (size_t k = 0; k < g->x.size(); ++k) g->x[k] += dt * (-g->vel[k]);  /* the pipeline negates the output */
+    ++g->done;
+}
+
+/* the VAE decoder and the 8-bit RGB (height * width * 3, channel-last); throws */
+void gen_finish(zi_gen* g, unsigned char* rgb) {
+    if (g->done < g->steps) throw std::runtime_error("the steps have not all run");
+    const int height = g->height, width = g->width, LH = 2 * (height / 16), LW = 2 * (width / 16);
+    /* ZI_DUMP_LATENT=path: the sampler's latent [16][LH][LW] (float32, before the VAE) for a comparison with ComfyUI's */
+    if (const char* dump = std::getenv("ZI_DUMP_LATENT")) {
+        if (FILE* df = std::fopen(dump, "wb")) {
+            std::fwrite(g->x.data(), sizeof(float), g->x.size(), df);
+            std::fclose(df);
         }
-        if (!zimage::dev_vae_decode(pipe->vae, lat.data(), pix.data(), LH, LW)) throw std::runtime_error("the decoder failed");
+    }
+    std::vector<float> pix((size_t)3 * height * width);
+    if (!zimage::dev_vae_decode(g->pipe->vae, g->x.data(), pix.data(), LH, LW)) throw std::runtime_error("the decoder failed");
+    /* [-1, 1] floats (channel-major) to 8-bit HWC, rounded and clamped */
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            for (int c = 0; c < 3; ++c) {
+                float v = (pix[((size_t)c * height + y) * width + x] + 1.0f) * 127.5f;
+                int q = (int)std::lrint(v);
+                rgb[((size_t)y * width + x) * 3 + c] = (unsigned char)(q < 0 ? 0 : q > 255 ? 255 : q);
+            }
+}
 
-        /* [-1, 1] floats (channel-major) to 8-bit HWC, rounded and clamped */
-        for (int y = 0; y < height; ++y)
-            for (int x = 0; x < width; ++x)
-                for (int c = 0; c < 3; ++c) {
-                    float v = (pix[((size_t)c * height + y) * width + x] + 1.0f) * 127.5f;
-                    int q = (int)std::lrint(v);
-                    rgb[((size_t)y * width + x) * 3 + c] = (unsigned char)(q < 0 ? 0 : q > 255 ? 255 : q);
-                }
+/* the whole pipeline from the start noise (the latent [16][H/8][W/8]: the reference's noise in the checks) */
+int run(zi_pipe_t* pipe, const char* prompt, int height, int width, int steps, const float* noise_in, unsigned char* rgb) {
+    try {
+        std::unique_ptr<zi_gen> g(gen_begin(pipe, prompt, height, width, steps, noise_in));
+        while (g->done < g->steps) gen_step(g.get());
+        gen_finish(g.get(), rgb);
     } catch (const std::exception& e) {
         g_error = std::string("zimage: ") + e.what();
         return -1;
     }
     return 0;
 }
+
+}  // namespace
+
+extern "C" {
 
 int zi_generate_steps(zi_pipe_t* pipe, const char* prompt, int height, int width, int steps, unsigned long long seed, unsigned char* rgb) {
     g_error.clear();
@@ -147,5 +205,46 @@ int zi_generate_with_noise(zi_pipe_t* pipe, const char* prompt, const float* noi
     if (!pipe || !prompt || !noise || !rgb) { g_error = "zimage: a pipeline, a prompt, a noise and an output are needed"; return -1; }
     return run(pipe, prompt, 256, 256, kSteps, noise, rgb);
 }
+
+zi_gen_t* zi_gen_begin(zi_pipe_t* pipe, const char* prompt, int height, int width, int steps, unsigned long long seed) {
+    g_error.clear();
+    if (!pipe || !prompt) { g_error = "zimage: a pipeline and a prompt are needed"; return nullptr; }
+    if (height < 64 || width < 64 || height % 16 || width % 16) { g_error = "zimage: height and width: multiples of 16 from 64"; return nullptr; }
+    if (steps < 1 || steps > 50) { g_error = "zimage: steps 1 to 50"; return nullptr; }
+    try {
+        std::vector<float> noise((size_t)16 * (height / 8) * (width / 8));
+        torch_randn(seed, noise.data(), noise.size());
+        return gen_begin(pipe, prompt, height, width, steps, noise.data());
+    } catch (const std::exception& e) {
+        g_error = std::string("zimage: ") + e.what();
+        return nullptr;
+    }
+}
+
+int zi_gen_steps(const zi_gen_t* g) { return g->steps; }
+
+int zi_gen_done(const zi_gen_t* g) { return g->done; }
+
+int zi_gen_step(zi_gen_t* g) {
+    try {
+        gen_step(g);
+    } catch (const std::exception& e) {
+        g_error = std::string("zimage: ") + e.what();
+        return -1;
+    }
+    return 0;
+}
+
+int zi_gen_finish(zi_gen_t* g, unsigned char* rgb) {
+    try {
+        gen_finish(g, rgb);
+    } catch (const std::exception& e) {
+        g_error = std::string("zimage: ") + e.what();
+        return -1;
+    }
+    return 0;
+}
+
+void zi_gen_free(zi_gen_t* g) { delete g; }
 
 }  // extern "C"

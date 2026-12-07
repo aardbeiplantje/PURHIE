@@ -1116,10 +1116,10 @@ sub _tokenizer {
     return (\@vocab, \@merges);
 }
 
-# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N): PNG bytes. The size: multiples of 16 from 64 to 1024
-# (1024 x 1024 by default); the steps: 1 to 50 (9 by default: the ComfyUI workflow the engine matches). The seed: torch's
-# randn for the seed (ComfyUI's noise).
-sub generate {
+# $img->job($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N): a ROCm::Inference::ZImage::Job (the text stage has run; the start
+# noise is the seed's). The size: multiples of 16 from 64 to 1024 (1024 x 1024 by default); the steps: 1 to 50 (9 by default: the ComfyUI
+# workflow the engine matches). The seed: torch's randn for the seed (ComfyUI's noise).
+sub job {
     my ($img, $prompt, %o) = @_;
     my ($w, $h) = (1024, 1024);
     if (defined $o{size}) {
@@ -1129,13 +1129,74 @@ sub generate {
         unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % 16 == 0 && $h % 16 == 0;
     my $steps = $o{steps} // 9;
     die "steps: 1 to 50, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
-    return ROCm::Inference::_zi_generate_png($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps);
+    my $handle = ROCm::Inference::_zi_gen_begin($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps);
+    return ROCm::Inference::ZImage::Job->new(pipe => $img, handle => $handle, width => $w, height => $h);
+}
+
+# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N): PNG bytes (1024 x 1024 and nine steps by default)
+sub generate {
+    my ($img, $prompt, %o) = @_;
+    my $job = $img->job($prompt, %o);
+    $job->step while $job->done < $job->steps;
+    return $job->png;
 }
 
 sub DESTROY {
     my ($img) = @_;
     ROCm::Inference::_zi_close($img->{h}) if $img->{h};
     $img->{h} = 0;
+}
+
+# a Z-Image-Turbo run by stages (ZImage->job), for a caller that reports progress between the steps (the server's job driver): the job
+# exists when the text stage has run (5%), each step() is one sampler step (the steps share 90%), png() decodes once every step has run
+# (5%). The job holds its pipeline, so the pipeline stays open while the job lives.
+package ROCm::Inference::ZImage::Job;
+
+sub new {
+    my ($class, %o) = @_;
+    return bless { finished => 0, %o }, $class;
+}
+
+sub steps {
+    my ($job) = @_;
+    return ROCm::Inference::_zi_gen_steps($job->{handle});
+}
+
+sub done {
+    my ($job) = @_;
+    return ROCm::Inference::_zi_gen_done($job->{handle});
+}
+
+# runs the next sampler step; returns the steps run so far
+sub step {
+    my ($job) = @_;
+    die "zimage job: every step has run\n" if $job->done >= $job->steps;
+    ROCm::Inference::_zi_gen_step($job->{handle});
+    return $job->done;
+}
+
+# the image as PNG bytes, once every step has run
+sub png {
+    my ($job) = @_;
+    die "zimage job: the steps have not all run\n" if $job->done < $job->steps;
+    die "zimage job: the image is taken already\n" if $job->{finished};
+    my $png = ROCm::Inference::_zi_gen_finish_png($job->{handle}, $job->{width}, $job->{height});
+    $job->{finished} = 1;
+    return $png;
+}
+
+# the run's percent for a progress display: the text stage is done when the job exists (5), the steps take 5 to 95, the decode 95 to 100
+sub percent {
+    my ($job) = @_;
+    return 100 if $job->{finished};
+    return 5 + 90 * $job->done / $job->steps;
+}
+
+sub DESTROY {
+    my ($job) = @_;
+    return unless $job->{handle};
+    ROCm::Inference::_zi_gen_free($job->{handle});
+    $job->{handle} = 0;
 }
 
 # Qwen-Image 2.1 (text to image, RGBA PNG) from a ComfyUI models directory, read in place: the diffusion model

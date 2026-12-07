@@ -1913,8 +1913,8 @@ _zi_close(h)
   CODE:
     zi_close(INT2PTR(zi_pipe_t*, h));
 
-SV*
-_zi_generate_png(h, prompt, seed, width, height, steps)
+IV
+_zi_gen_begin(h, prompt, seed, width, height, steps)
     IV h
     SV* prompt
     UV seed
@@ -1922,14 +1922,49 @@ _zi_generate_png(h, prompt, seed, width, height, steps)
     int height
     int steps
   CODE:
-    /* one image of the Z-Image-Turbo pipeline, as PNG bytes (steps: the sampler's steps, 9 for the workflow the MVE matches) */
+    /* a Z-Image-Turbo generator by stages (zimage_pipe.h): the text stage and the start noise (the seed's); NULL is an error */
+    zi_gen_t* g = zi_gen_begin(INT2PTR(zi_pipe_t*, h), SvPV_nolen(prompt), height, width, steps, (unsigned long long)seed);
+    if (!g) croak("ROCm::Inference: zi_gen_begin: %s", zi_last_error());
+    RETVAL = PTR2IV(g);
+  OUTPUT:
+    RETVAL
+
+int
+_zi_gen_steps(g)
+    IV g
+  CODE:
+    RETVAL = zi_gen_steps(INT2PTR(const zi_gen_t*, g));
+  OUTPUT:
+    RETVAL
+
+int
+_zi_gen_done(g)
+    IV g
+  CODE:
+    RETVAL = zi_gen_done(INT2PTR(const zi_gen_t*, g));
+  OUTPUT:
+    RETVAL
+
+void
+_zi_gen_step(g)
+    IV g
+  CODE:
+    if (zi_gen_step(INT2PTR(zi_gen_t*, g)) != 0) croak("ROCm::Inference: zi_gen_step: %s", zi_last_error());
+
+SV*
+_zi_gen_finish_png(g, width, height)
+    IV g
+    int width
+    int height
+  CODE:
+    /* the decoder's 8-bit RGB once every step has run, as PNG bytes */
     unsigned char* rgb = (unsigned char*)malloc((size_t)3 * width * height);
     uint8_t* png = NULL;
     size_t n = 0;
     if (!rgb) croak("ROCm::Inference: out of memory");
-    if (zi_generate_steps(INT2PTR(zi_pipe_t*, h), SvPV_nolen(prompt), height, width, steps, (unsigned long long)seed, rgb) != 0) {
+    if (zi_gen_finish(INT2PTR(zi_gen_t*, g), rgb) != 0) {
         free(rgb);
-        croak("ROCm::Inference: zi_generate: %s", zi_last_error());
+        croak("ROCm::Inference: zi_gen_finish: %s", zi_last_error());
     }
     if (sd_encode_png(rgb, width, height, &png, &n) != 0) {
         free(rgb);
@@ -1940,6 +1975,12 @@ _zi_generate_png(h, prompt, seed, width, height, steps)
     sd_free_png(png);
   OUTPUT:
     RETVAL
+
+void
+_zi_gen_free(g)
+    IV g
+  CODE:
+    zi_gen_free(INT2PTR(zi_gen_t*, g));
 
 IV
 _qi21_open(dit, vae, te, vocab, merges)

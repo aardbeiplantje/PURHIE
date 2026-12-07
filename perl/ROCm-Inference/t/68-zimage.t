@@ -1,6 +1,7 @@
 # Z-Image-Turbo (text to image, PLAN.md Z-Image): the PNG of an image at 256 x 256, the same seed the same bytes, another seed
-# another image. Env-gated: ROCM_INFERENCE_TEST_ZIMAGE names a directory in ComfyUI's layout (diffusion_models/, vae/,
-# text_encoders/qwen_3_4b.safetensors); ROCM_INFERENCE_TEST_ZIMAGE_TOKENIZER names the Qwen3 tokenizer.json (ComfyUI ships none).
+# another image; the job by stages gives the same PNG as generate, and its progress guards. Env-gated: ROCM_INFERENCE_TEST_ZIMAGE
+# names a directory in ComfyUI's layout (diffusion_models/, vae/, text_encoders/qwen_3_4b.safetensors);
+# ROCM_INFERENCE_TEST_ZIMAGE_TOKENIZER names the Qwen3 tokenizer.json (ComfyUI ships none).
 use strict;
 use warnings;
 use Test::More;
@@ -22,7 +23,24 @@ my $again = $img->generate($prompt, size => '256x256', seed => 0);
 is($again, $png, 'the same seed, the same bytes');
 my $other = $img->generate($prompt, size => '256x256', seed => 1);
 isnt($other, $png, 'another seed, another image');
-eval { $img->generate($prompt, size => '128x128') };
-like($@, qr/256x256 only/, 'another size is refused for now');
+eval { $img->generate($prompt, size => '100x100') };
+like($@, qr/multiples of 16/, 'a size that is not a multiple of 16 is refused');
+
+# the job by stages (the server's image jobs): the same PNG as generate with the same arguments, the progress counts the steps
+my $job = $img->job($prompt, size => '256x256', seed => 0, steps => 4);
+is($job->steps, 4, 'the job has its steps');
+is($job->done, 0, 'no step has run yet');
+eval { $job->png };
+like($@, qr/have not all run/, 'the image before the steps is refused');
+$job->step while $job->done < $job->steps;
+is($job->done, 4, 'every step has run');
+eval { $job->step };
+like($@, qr/every step has run/, 'a step after the last is refused');
+is($job->percent, 95, 'the percent once the steps have run');
+my $job_png = $job->png;
+is($job->percent, 100, 'the percent once the image is taken');
+eval { $job->png };
+like($@, qr/taken already/, 'the image is taken once');
+is($job_png, $img->generate($prompt, size => '256x256', seed => 0, steps => 4), 'the job PNG is the generate PNG');
 
 done_testing;
