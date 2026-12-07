@@ -129,6 +129,13 @@ int main(int argc, char** argv) {
         fails += !compare(name + " (" + std::to_string(T) + " tokens, in " + std::to_string(in) + ", out " + std::to_string(out) + ")",
                           got, want);
 
+        // the same layer on the matrix units (linear_fp4_mx): the same criterion against the same oracle
+        sddev::Floats Ym((size_t)T * out);
+        sddev::linear_fp4_mx(X.data(), T, W, S, s2, in, out, nullptr, 0, Ym.data());
+        sddev::wait_device();
+        const std::vector<float> got_mx(Ym.data(), Ym.data() + (size_t)T * out);
+        fails += !compare(name + " matrix units (" + std::to_string(T) + " tokens)", got_mx, want);
+
         if (name == names.front()) {
             // the time at the image's sequence length, device only (the same inputs for every run)
             const int TT = 4608;
@@ -143,6 +150,14 @@ int main(int argc, char** argv) {
             }
             printf("time %s at %d tokens: %.1f ms (best of 3; %d launches of up to 256 rows)\n", name.c_str(), TT, best * 1e3,
                    (TT + 255) / 256);
+            double best_mx = 1e30;
+            for (int run = 0; run < 3; ++run) {
+                const auto t0 = std::chrono::steady_clock::now();
+                sddev::linear_fp4_mx(XT.data(), TT, W, S, s2, in, out, nullptr, 0, YT.data());
+                sddev::wait_device();
+                best_mx = std::min(best_mx, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            }
+            printf("time %s matrix units at %d tokens: %.1f ms (best of 3)\n", name.c_str(), TT, best_mx * 1e3);
         }
     }
 

@@ -114,6 +114,10 @@ void linear_f8_mx(const float* x, int T, const uint8_t* W, float wscale, int in,
 // y[t][o] = sum_i x[t][i] fp4(W[o][i]) e4m3(S[o][i / 16]) s2 + b[o]
 void linear_fp4(const float* x, int T, const uint8_t* W, const uint8_t* S, float s2, int in, int out, const void* b, int bias_kind,
                 float* y);
+// The NVFP4 linear on the matrix units (sd_gpu.hip qi_linear_fp4_wmma): the same product as linear_fp4 with the activations as two BF16
+// parts (about 16 significant bits), so its output matches linear_fp4 to float32 accumulation error. The shapes it does not take go to linear_fp4.
+void linear_fp4_mx(const float* x, int T, const uint8_t* W, const uint8_t* S, float s2, int in, int out, const void* b, int bias_kind,
+                   float* y);
 // Qwen-Image's norms and elementwise ops (sd_gpu.hip): the RMS norm with E4M3 weights; x[t][c] = x[t][c] (1 + s[c]) + b[c] in
 // place; GELU (tanh approximation) in place
 void rms_norm_f8(const float* x, int T, int C, const uint8_t* w, float eps, float* y);

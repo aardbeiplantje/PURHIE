@@ -1779,6 +1779,116 @@ qi_linear_fp4(const float* __restrict__ x, int T, const uint8_t* __restrict__ W,
     }
 }
 
+// fp32 -> two BF16 parts: hi = bf16(x), lo = bf16(x - hi). The NVFP4 matrix-unit linear multiplies by both, so its activations keep about
+// 16 significant bits. The weights need no such split: fp4 times e4m3 has at most six significant bits, so it is exact in BF16.
+extern "C" __global__ void __launch_bounds__(256) fp4_split_bf16(const float* x, long n, uint16_t* hi, uint16_t* lo) {
+    const long i = (long)blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const uint16_t h = f2bf(x[i]);
+    hi[i] = h;
+    lo[i] = f2bf(x[i] - __uint_as_float((uint32_t)h << 16));
+}
+
+// One k tile's operands of qi_linear_fp4_wmma into registers: the 16 packed weight bytes of output row gm (4-byte loads) and the 4 block
+// scales of the tile (one word: the 4 scales of a 64-input tile share one 4-column tile of the blocked layout), and the activations of
+// token gn as two BF16 parts (16-byte loads); zeros past the edges.
+__device__ __forceinline__ void fetch_fp4_tile(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const uint16_t* __restrict__ xh,
+                                               const uint16_t* __restrict__ xl, int T, int in, int out, int gm, int gn, int hf, int tile_cols,
+                                               int k0, uint32_t (&wv)[4], uint32_t& sv, u32x4_t (&vh)[4], u32x4_t (&vl)[4]) {
+    for (int i = 0; i < 4; ++i) wv[i] = 0u;
+    sv = 0u;
+    if (gm < out) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(W + (long)gm * (in / 2) + k0 / 2 + hf / 2);
+        for (int i = 0; i < 4; ++i) wv[i] = p[i];
+        const long sidx = ((long)(gm >> 7) * tile_cols + (k0 >> 6)) * 512 + (gm & 31) * 16 + ((gm >> 5) & 3) * 4;
+        sv = *reinterpret_cast<const uint32_t*>(S + sidx);
+    }
+    for (int j = 0; j < 4; ++j) {
+        vh[j] = u32x4_t{0u, 0u, 0u, 0u};
+        vl[j] = u32x4_t{0u, 0u, 0u, 0u};
+    }
+    if (gn < T)
+        for (int j = 0; j < 4; ++j) {
+            vh[j] = *reinterpret_cast<const u32x4_t*>(xh + (long)gn * in + k0 + hf + 8 * j);
+            vl[j] = *reinterpret_cast<const u32x4_t*>(xl + (long)gn * in + k0 + hf + 8 * j);
+        }
+}
+
+// The NVFP4 linear on the matrix units: the same 128 x 128 tile, waves and k tile of 64 as qi_linear_f8_wmma. The weights decode to BF16 in
+// LDS as fp4(code) * e4m3(scale) (exact); the activations come as the two BF16 parts of fp4_split_bf16, so each k step runs two WMMA
+// products per tile. The output is s2 times the sum, plus the bias (bias_kind 2: BF16 bits, 3: F32, as qi_linear_fp4). in % 64 == 0;
+// W and S 4-byte aligned; blocks of 256 threads; LDS 3 x 18 KB.
+extern "C" __global__ void __launch_bounds__(256)
+qi_linear_fp4_wmma(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const uint16_t* __restrict__ xh,
+                   const uint16_t* __restrict__ xl, int T, int in, int out, float s2, const void* __restrict__ bias, int bias_kind,
+                   float* __restrict__ y) {
+    __shared__ __attribute__((aligned(16))) uint16_t As[128][72];
+    __shared__ __attribute__((aligned(16))) uint16_t Bh[128][72];
+    __shared__ __attribute__((aligned(16))) uint16_t Bl[128][72];
+    const int t = threadIdx.x, w = t >> 5, l = t & 31;
+    const int wm = w >> 1, wn = w & 1;  // wm 0..3 (32 output rows each), wn 0..1 (64 tokens each)
+    const int bm = blockIdx.y * 128, bn = blockIdx.x * 128;
+    f32x8_t acc[2][4];
+    for (int a = 0; a < 2; ++a)
+        for (int b = 0; b < 4; ++b)
+            for (int i = 0; i < 8; ++i) acc[a][b][i] = 0.0f;
+    const int r = t >> 1, hf = (t & 1) * 32, gm = bm + r, gn = bn + r;
+    const int tile_cols = in / 64;
+    uint32_t wv[4], sv;
+    u32x4_t vh[4], vl[4];
+    fetch_fp4_tile(W, S, xh, xl, T, in, out, gm, gn, hf, tile_cols, 0, wv, sv, vh, vl);
+    for (int k0 = 0; k0 < in; k0 += 64) {
+        {  // the registers to LDS: the weights decoded to BF16 (an even input is the high nibble), the activations as they are
+            uint16_t q[32];
+            for (int e = 0; e < 32; ++e) {
+                const uint32_t byte = (wv[e >> 3] >> (8 * ((e >> 1) & 3))) & 0xFFu;
+                const uint32_t code = (e & 1) ? (byte & 15u) : (byte >> 4);
+                const uint32_t g = 2 * (t & 1) + (e >> 4);  // the block scale of this input within the tile
+                const float v = fp4_e2m1(code) * qi_e4m3((uint8_t)((sv >> (8 * g)) & 0xFFu));
+                q[e] = (uint16_t)(__float_as_uint(v) >> 16);  // exact: the product has at most six significant bits
+            }
+            for (int j = 0; j < 4; ++j) {
+                uint4 v;
+                __builtin_memcpy(&v, &q[8 * j], sizeof v);
+                *reinterpret_cast<uint4*>(&As[r][hf + 8 * j]) = v;
+                *reinterpret_cast<u32x4_t*>(&Bh[r][hf + 8 * j]) = vh[j];
+                *reinterpret_cast<u32x4_t*>(&Bl[r][hf + 8 * j]) = vl[j];
+            }
+        }
+        __syncthreads();
+        if (k0 + 64 < in) fetch_fp4_tile(W, S, xh, xl, T, in, out, gm, gn, hf, tile_cols, k0 + 64, wv, sv, vh, vl);
+        for (int ks = 0; ks < 4; ++ks) {
+            bf16x16_t af[2], bhf[4], blf[4];
+            for (int mt = 0; mt < 2; ++mt) {
+                const int row = wm * 32 + mt * 16 + (l & 15);
+                __builtin_memcpy(&af[mt], &As[row][ks * 16], sizeof(bf16x16_t));
+            }
+            for (int nt = 0; nt < 4; ++nt) {
+                const int col = wn * 64 + nt * 16 + (l & 15);
+                __builtin_memcpy(&bhf[nt], &Bh[col][ks * 16], sizeof(bf16x16_t));
+                __builtin_memcpy(&blf[nt], &Bl[col][ks * 16], sizeof(bf16x16_t));
+            }
+            for (int mt = 0; mt < 2; ++mt)
+                for (int nt = 0; nt < 4; ++nt) {
+                    acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af[mt], bhf[nt], acc[mt][nt]);
+                    acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af[mt], blf[nt], acc[mt][nt]);
+                }
+        }
+        __syncthreads();
+    }
+    for (int mt = 0; mt < 2; ++mt)
+        for (int nt = 0; nt < 4; ++nt)
+            for (int i = 0; i < 8; ++i) {
+                const int o = bm + wm * 32 + mt * 16 + 2 * i + (l >> 4);
+                const int tok = bn + wn * 64 + nt * 16 + (l & 15);
+                if (o >= out || tok >= T) continue;
+                float bv = 0.0f;
+                if (bias_kind == 2) bv = __uint_as_float((uint32_t)static_cast<const uint16_t*>(bias)[o] << 16);
+                else if (bias_kind == 3) bv = static_cast<const float*>(bias)[o];
+                y[(long)tok * out + o] = s2 * acc[mt][nt][i] + bv;
+            }
+}
+
 // Qwen-Image's RMS norm with E4M3 weights (the q/k norms of 128, the text norm of 3584; no scale): one block per row of x [T][C]
 extern "C" __global__ void __launch_bounds__(SD_THREADS) qi_rms_norm_f8(const float* x, int C, const uint8_t* w, float eps, float* y) {
     __shared__ float red[SD_THREADS];

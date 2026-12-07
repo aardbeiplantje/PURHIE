@@ -91,7 +91,7 @@ void apply(const float* x, int T, const Lin& L, int in, int out, const float* ze
     switch (L.q) {
         case Q::BF16: sddev::linear_bf16(x, T, static_cast<const uint16_t*>(L.w), in, out, zeros, y); break;
         case Q::F8: sddev::linear_f8_mx(x, T, static_cast<const uint8_t*>(L.w), L.scale, in, out, nullptr, 0, y); break;
-        case Q::FP4: sddev::linear_fp4(x, T, static_cast<const uint8_t*>(L.w), L.bs, L.scale, in, out, nullptr, 0, y); break;
+        case Q::FP4: sddev::linear_fp4_mx(x, T, static_cast<const uint8_t*>(L.w), L.bs, L.scale, in, out, nullptr, 0, y); break;
     }
 }
 

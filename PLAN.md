@@ -322,7 +322,15 @@ The user considers this finished (2026-12-07). The points left open at its bring
         5 steps, no other job): NVFP4 143 s (28.7 s a step, decode 4.2 s); BF16 windowed 84 s (first step 28.7 s for the block
         registration, then 13.8 s a step; decode 4.3 s). So the server's time was either a cold read of the 5.7 or 18 GB transformer
         and the 16 GB text encoder, or GPU load from another job. Next: the server log for that request (its `load` and `job` lines).
-        Also new: NVFP4 is about twice BF16's step time at 1024 px (as at 256 px), which the FP4 path should not be.
+        NVFP4 was about twice BF16's step time because its linears were a scalar FP32 tile (`qi_linear_fp4`: each weight decoded
+        once per 64 tokens, no matrix units). 2026-12-07: `qi_linear_fp4_wmma` runs them on the matrix units, the same 128 x 128
+        tile as the FP8 linear, with the activations split into two BF16 parts (`fp4_split_bf16`; the weights are exact in BF16).
+        Now 13.4 s a step at 1024 px (67 s for five steps, decode 4.1 s), the same as BF16's 13.8 s. `linear_fp4_mx` is the DiT's
+        path (`linear_fp4` stays the scalar reference). Checks: `flux2_nvfp4_verify` RMS 1.3e-5 and 5.5e-5 against the 1e-4
+        bar (the second is the wider layer, in 16384: about half the bar); the first layer at 4608 tokens 459 ms scalar, 172 ms
+        matrix units. `flux2_dit_verify` (klein 9B, full depth) passes every stage on both paths; its final velocity RMS is 9.2e-3
+        on the matrix units against 7.9e-3 scalar (the oracle's float32 inputs for these layers; the split is not exact).
+        Not tried: the 256-token tile (as linear_f8_mx takes for in <= 8192), which may be faster still.
       - Dev's step time: 2.7 s a step at 256 px in the direct run, against 26 s in an older 50-step run. Not explained.
       - Dev at its 50-step default through the server: not run (about 23 minutes at 256 px at the old speed; now faster). At 1024 px a
         DiT step is about 19.5 s (`dev_time`, 2026-12-05), and the VAE decode 2.6 s.
