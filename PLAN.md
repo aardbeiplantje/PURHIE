@@ -22,7 +22,7 @@ Refreshed 2026-12-07. Each item names its open part only.
    - The HTTP job route for dev and for klein 9B: not run on the GPU (only klein 4B's was). Their jobs run directly at 256 px, and their
      PNGs equal `generate`'s.
    - Dev's step time: about 2.7 s a step at 256 px in the 2026-12-05 direct run, against 26 s a step in an older 50-step run (not kept
-     in the repository). Not explained.
+     in the repository); the older run predates the matrix-unit linears. Re-run blocked on 2026-12-07 by the GPU's resident-memory limit.
    - The aicli progress bar (aicli `e99f2c3`) is in aicli, its own repository, which its own session owns. It is not in the last
      deploy (2026-12-05 14:19, from before `e99f2c3`).
 
@@ -331,8 +331,20 @@ The user considers this finished (2026-12-07). The points left open at its bring
         bar (the second is the wider layer, in 16384: about half the bar); the first layer at 4608 tokens 459 ms scalar, 172 ms
         matrix units. `flux2_dit_verify` (klein 9B, full depth) passes every stage on both paths; its final velocity RMS is 9.2e-3
         on the matrix units against 7.9e-3 scalar (the oracle's float32 inputs for these layers; the split is not exact).
-        Not tried: the 256-token tile (as linear_f8_mx takes for in <= 8192), which may be faster still.
-      - Dev's step time: 2.7 s a step at 256 px in the direct run, against 26 s in an older 50-step run. Not explained.
+        The server's log (`purhie.log`, 2026-12-07, 4 steps at 1024 px): NVFP4 57.5 s sampled (14.0 to 15.0 s a step), decode 3.9 s,
+        done in 61.5 s; BF16 59.3 s sampled (12.4 to 16.8 s a step), decode 2.8 s, done in 62.6 s. The two are at parity. The log has no
+        442 s job.
+        Tried and dropped (2026-12-07): the 256-token tile for the narrow inputs (512 threads, two BF16 parts, a 32-input k tile so the
+        LDS fits in 50 KB). Per linear it is faster in `flux2_nvfp4_verify` (the first layer at 4608 tokens 131 to 140 ms against 170),
+        but in the full klein step it is slower: 15.1 to 15.5 s a step against 13.3 to 13.6 s on the 128-token tile (alternating A/B,
+        two runs each). Reverted; the patch was kept only in the scratchpad. The cause is not measured (the 32-wide k tile doubles
+        the syncs, and the 512-thread block is less resident).
+      - Dev's step time: 2.7 s a step at 256 px in the direct run (2026-12-05, 11:53), against 26 s a step in the 50-step run of
+        2026-12-05 01:02 (1305.7 s in total, the text stage and decode included). That run predates the FP8 matrix-unit linears
+        (cdde1c0, 08:49) and the BF16 flash attention (c4876a4, 09:57), so the change is the likely cause; not confirmed. The re-run of
+        2026-12-07 is blocked: the whole-file registration of the transformer and the text encoder (71 GB) fails, and so does the
+        windowed run, with amdgpu's "SVM mapping failed, exceeds resident system memory limit" (dmesg). The other GPU users (the
+        server on this GPU) hold the resident memory that the limit counts.
       - Dev at its 50-step default through the server: not run (about 23 minutes at 256 px at the old speed; now faster). At 1024 px a
         DiT step is about 19.5 s (`dev_time`, 2026-12-05), and the VAE decode 2.6 s.
       - Dev's scheduler config is gated (klein's is assumed); its LoRA (`Flux_2-Turbo-LoRA`) is not used, and its role is not checked.

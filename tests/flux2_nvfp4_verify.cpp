@@ -2,7 +2,8 @@
 // their blocked E4M3 block scales and the F32 per-tensor scale) against the checkpoint's dequantisation (tools/flux2_nvfp4_linear_oracle.py:
 // W = flux2_nvfp4_decode.dequantize of the checkpoint, y = x W^T in float64 for the same float32 inputs). Both sides multiply the same values, so
 // the only difference is float32 accumulation; the criterion is the RMS relative error below 1e-4 per layer.
-// Then the time of the first layer at 4608 tokens (the 1024 x 1024 image's tokens with its text), device only, best of 3.
+// Then each layer at 4608 tokens (the 1024 x 1024 image's tokens with its text), device only, best of 3: the scalar and the matrix-unit
+// linears, and the matrix units against the scalar path on those tokens (the same criterion).
 // Usage: flux2_nvfp4_verify [REF] [WEIGHTS] [NAME...]
 //   REF      the oracle's directory (NAME/x.f32, NAME/y.f32, NAME/meta.txt; default /data/flux2-nvfp4-ref-blocked)
 //   WEIGHTS  the NVFP4 checkpoint (default /models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors)
@@ -136,15 +137,18 @@ int main(int argc, char** argv) {
         const std::vector<float> got_mx(Ym.data(), Ym.data() + (size_t)T * out);
         fails += !compare(name + " matrix units (" + std::to_string(T) + " tokens)", got_mx, want);
 
-        if (name == names.front()) {
-            // the time at the image's sequence length, device only (the same inputs for every run)
+        {
+            // the time at the image's sequence length, device only (the same inputs for every run: the oracle's inputs repeated), and the
+            // matrix units against the scalar path on every token of it (the same criterion as above)
             const int TT = 4608;
             sddev::Floats XT((size_t)TT * in);
-            sddev::Floats YT((size_t)TT * out);
+            float* xt = XT.data();
+            for (size_t i = 0; i < (size_t)TT * in; ++i) xt[i] = x[i % x.size()];
+            sddev::Floats YT((size_t)TT * out), YS((size_t)TT * out);
             double best = 1e30;
             for (int run = 0; run < 3; ++run) {
                 const auto t0 = std::chrono::steady_clock::now();
-                sddev::linear_fp4(XT.data(), TT, W, S, s2, in, out, nullptr, 0, YT.data());
+                sddev::linear_fp4(XT.data(), TT, W, S, s2, in, out, nullptr, 0, YS.data());
                 sddev::wait_device();
                 best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             }
@@ -158,6 +162,17 @@ int main(int argc, char** argv) {
                 best_mx = std::min(best_mx, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             }
             printf("time %s matrix units at %d tokens: %.1f ms (best of 3)\n", name.c_str(), TT, best_mx * 1e3);
+            double sq_diff = 0.0, sq_ref = 0.0;
+            for (size_t i = 0; i < (size_t)TT * out; ++i) {
+                const double d = (double)YT.data()[i] - (double)YS.data()[i];
+                sq_diff += d * d;
+                sq_ref += (double)YS.data()[i] * (double)YS.data()[i];
+            }
+            const double rms = sq_ref > 0.0 ? std::sqrt(sq_diff / sq_ref) : INFINITY;
+            const bool ok = std::isfinite(rms) && rms < 1e-4;
+            printf("[%s] %s matrix units against the scalar path at %d tokens: RMS relative %.2e\n", ok ? "PASS" : "FAIL", name.c_str(), TT,
+                   rms);
+            fails += !ok;
         }
     }
 
