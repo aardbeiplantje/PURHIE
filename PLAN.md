@@ -67,12 +67,18 @@ Refreshed 2026-12-07. Each item names its open part only.
    `ROCM_INFERENCE_TEST_AUDIOLDM2`) passes 23 of 23. `tick` now counts a staged run with a device step as work, so the loop does not
    wait its idle second between rounds: this applies to the FLUX.2, Z-Image and sd jobs (a code-level change; their timings are not
    re-measured). MiniMax-H3-Image is left out: its step only polls its thread.
-   - **Is audio the last slow generator? Not quite.** The synchronous generators are now jobs or waits on a job (images, 3D, audio).
-     Still open: OCR (`POST /v1/ocr`) answers through a pull with no job id, and its decode is 77 ms a token, so a long page can outlast
-     the proxy's timeout, the reason the images became jobs; and transcription (`POST /v1/audio/transcriptions`) calls
-     `$W->transcribe` synchronously, which holds the loop for the whole clip. Speech (`/v1/audio/speech`) streams its pieces, so the
-     proxy sees bytes. Neither is scheduled. aicli still calls the synchronous audio route: it works unchanged, but moving it to the
-     job route is a change in aicli (not made; ask first).
+   - **Is audio the last slow generator? Not quite, and the two others are done (2026-12-07).** OCR: `POST /v1/ocr/jobs` (202;
+     `GET /v1/ocr/jobs[/ID[/content]]`; `DELETE` cancels a queued job, or a running one after its current token) runs on the model's
+     thread (the C job `ocr_start/poll/take`), one at a time with the synchronous `POST /v1/ocr` (kept), and waits for the device as the
+     image jobs do. Transcription: `POST /v1/audio/transcriptions` runs on the speech model's thread (`whisper_start/poll/take` in
+     `src/whisper.{h,cpp}`; the WAV is decoded there too; `g_error` is per thread), and the answer is deferred, so the loop serves the
+     others. Checked against whisper-tiny: `t/66-whisper-job.t` (new) 19 of 19; `t/64-audio.t` 17 of 17 (a `GET /v1/version` sent after a
+     transcription answers first; a second transcription waits its turn). Not run here: the live OCR job checks in `t/76-ocr.t` (env-gated:
+     no Nanonets checkpoint in this sandbox). `t/76-ocr-jobs.t` (ungated: 503 without the model, 404, the empty list) passes 9 of 9.
+     Speech (`/v1/audio/speech`) streams its pieces, so the proxy sees bytes.
+   - **aicli takes the audio job route** (in aicli's `main`; not deployed): `generate_audio` posts to `/v1/audio/jobs` and follows the job
+     (its state polled, the WAV at `.../content`, through the image job's code with `jobs`, `env` and `accept`); `t/146_generate_audio.t`
+     51 of 51; `tools/ui-check/fake-services.py` answers jobs too.
 
 ## Finished: Qwen4-35B-A3B (2026-12-07)
 

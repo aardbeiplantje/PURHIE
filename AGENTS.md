@@ -15,6 +15,9 @@ See `ARCHITECTURE.md` for how it is built. See `PLAN.md` for current status and 
   z-image-turbo, minimax-h3-image and sd.
 - **Audio jobs:** AudioLDM 2 runs one DDIM step per round (`POST /v1/audio/jobs`; its stages are `aud_gen_*` in
   `src/audioldm2_api.h`, and `ROCm::Inference::AudioLDM2::Job` is the Perl side). `POST /v1/audio/generations` waits on such a job.
+- **OCR jobs:** `POST /v1/ocr/jobs` (Nanonets-OCR2-3B, `--ocr`) runs its transcription on the model's thread, one at a time, as the
+  synchronous `POST /v1/ocr` does. Transcription (`POST /v1/audio/transcriptions`) runs on the speech model's thread too
+  (`whisper_start/poll/take`), so it does not hold the event loop.
 - **Qwen4-35B-A3B** (`qwen4exp`, served as `qwen4-35b-a3b`): its trunk attention is sparse (QSA, `src/qsa.hip`), and its MTP block
   is the draft head (`--draft`, `inference_set_draft_model`).
 - **Open work, decisions and measured dead ends** are in `PLAN.md`: start at `▶ Next`.

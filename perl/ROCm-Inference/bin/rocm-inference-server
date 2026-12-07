@@ -83,7 +83,7 @@ my %OCR;   # the transcription being made (see ocr_request)
 my %ENDPOINTS = (chat => ["/v1/chat/completions", "/v1/completions"], embedding => ["/v1/embeddings"],
                  transcription => ["/v1/audio/transcriptions"], speech => ["/v1/audio/speech", "/v1/audio/voices"],
                  image => ["/v1/images/generations"], audio => ["/v1/audio/generations", "/v1/audio/jobs"], '3d' => ["/v1/3d/generations"],
-                 ocr => ["/v1/ocr"]);
+                 ocr => ["/v1/ocr", "/v1/ocr/jobs"]);
 my %AUX_KIND = (whisper => "transcription", tts => "speech", sd => "image", trellis2 => "3d", qwenimage21 => "image", ocr => "ocr",
                 'flux2-4b' => "image", 'flux2-9b-nvfp4' => "image", 'flux2-9b' => "image", 'flux2-dev' => "image", qwenimage1 => "image");
 # the limits the requests are checked against: GET /v1/models lists each model's (model_limits), GET /v1/version the server's
@@ -1197,6 +1197,7 @@ route::get '/v1/version' => sub {
             image_jobs      => ($AUX{qwenimage21} || $AUX{qwenimage1} || $ZIMAGE || $MINIMAX || $AUX{sd} || grep { $_->{aux} =~ /\Aflux2-/ } values %AUX)
                                ? JSON::PP::true : JSON::PP::false, # POST /v1/images/jobs (qwen-image-2.1, qwen-image-1, and the staged models)
             audio_jobs      => $AUDIOLDM2 ? JSON::PP::true : JSON::PP::false, # POST /v1/audio/jobs (AudioLDM 2)
+            ocr_jobs        => $AUX{ocr} ? JSON::PP::true : JSON::PP::false, # POST /v1/ocr/jobs (Nanonets-OCR2-3B, --ocr)
         },
         limits   => {
             (defined $JOBS3D ? (jobs_cache_max_bytes => $JOBS3D_CACHE_MAX) : ()),
@@ -1761,8 +1762,11 @@ sub access_line {
 
 # OpenAI's transcription: a multipart/form-data body with the audio file (a WAV: PCM 8 to 32 bits or float, any length),
 # optional language (a code, default en) and response_format (json, the default, or text). 'model' is accepted and
-# ignored: a server has one speech model (--whisper)
-route::post '/v1/audio/transcriptions' => sub {
+# ignored: a server has one speech model (--whisper). The transcription runs on the model's background thread (the WAV decoded
+# there too): the answer waits (the request is deferred, and the loop serves the others meanwhile). One transcription at a time: the
+# others wait in order. $WHISPER_RUN: the state of the transcription on the thread, or undef.
+my $WHISPER_RUN;
+sub whisper_options {  # the request's body checked: the state of its transcription (waiting; see the route)
     my ($req) = @_;
     audio_rescan();
     my $ct = $req->{headers}{'content-type'} // '';
@@ -1778,13 +1782,35 @@ route::post '/v1/audio/transcriptions' => sub {
     error(400, "response_format: json or text, not '$fmt'") unless $fmt =~ /\A(?:json|text)\z/;
     my $task = $field->('task') // 'transcribe';
     error(400, "task: transcribe or translate, not '$task'") unless $task =~ /\A(?:transcribe|translate)\z/;
-    my $W = eval { aux_get('whisper') } or error(500, 'speech recognition: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
-    my ($text) = eval { $W->transcribe($file->{data}, language => $lang, task => $task) };
+    error(400, 'the audio file is empty') unless length $file->{data};
+    return { fmt => $fmt, lang => $lang, task => $task, data => $file->{data}, bytes => length $file->{data}, state => 'waiting' };
+}
+
+route::post '/v1/audio/transcriptions' => sub {
+    my ($req) = @_;
+    my $t = $req->{transcription} //= whisper_options($req);
+    if ($t->{state} eq 'waiting') {  # its turn: the clip goes to the model's thread (its WAV decoded there: a bad one is a 400 below)
+        return Web::Route::defer() if $WHISPER_RUN;
+        my $W = eval { aux_get('whisper') } or error(500, 'speech recognition: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
+        my $started = eval { $W->start(delete $t->{data}, language => $t->{lang}, task => $t->{task}) };
+        error(500, 'speech recognition: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) unless defined $started;
+        return Web::Route::defer() unless $started;
+        @$t{qw(W state t0)} = ($W, 'running', Time::HiRes::time());
+        $WHISPER_RUN = $t;
+        $AUX{whisper}{busy} = 1;
+        $AUX{whisper}{used} = ++$stamp;
+        return Web::Route::defer();
+    }
+    return Web::Route::defer() if $t->{W}->poll == 0;  # running: the answer waits for the thread
+    $WHISPER_RUN = undef;
+    $AUX{whisper}{busy} = 0;
+    $AUX{whisper}{used} = ++$stamp;
+    my ($text) = eval { $t->{W}->take };
     error(400, $@ =~ s/ at \S+ line \d+\.?\n?\z//r) if $@;
     $text =~ s/\A\s+|\s+\z//g;
     $LOG->info('request', event => 'transcription', msg => sprintf('%s: %d bytes, language %s, task %s, %d chars of text',
-                                                               $AUX{whisper}{id}, length $file->{data}, $lang, $task, length $text));
-    return text($text) if $fmt eq 'text';
+                                                               $AUX{whisper}{id}, $t->{bytes}, $t->{lang}, $t->{task}, length $text));
+    return text($text) if $t->{fmt} eq 'text';
     return { text => $text };
 };
 
@@ -3072,10 +3098,10 @@ sub ocr_reap {  # a transcription whose client left: taken and dropped when it i
 
 # POST /v1/ocr: the transcription of a picture by nanonets-ocr2-3b (--ocr DIR): a JSON body with the picture in base64 (PNG or JPEG, or a
 # data URL), the optional prompt (the OCR prompt by default) and max_tokens (512 by default, 2048 at most). The answer is
-# {object: "ocr", model, text}. One at a time: 429 while one is made, 503 while an image or a 3D job holds the device.
-route::post '/v1/ocr' => sub {
-    my ($req) = @_;
-    my $p = $req->{json};
+# {object: "ocr", model, text}. One at a time: 429 while one is made, 503 while an image or a 3D job holds the device. The OCR jobs
+# (POST /v1/ocr/jobs, below) take the same options and share the model's thread.
+sub ocr_options {  # the request's JSON body checked: {image (the picture's bytes), prompt, max (max_tokens)}
+    my ($p) = @_;
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
     error(503, 'no OCR model: start the server with --ocr DIR', 'server_error') unless $AUX{ocr};
     my $model = $p->{model} // $AUX{ocr}{id};
@@ -3091,6 +3117,12 @@ route::post '/v1/ocr' => sub {
     error(400, 'prompt: at most 1000 characters') if defined $prompt && length $prompt > 1000;
     my $max = $p->{max_tokens} // 512;
     error(400, 'max_tokens: a whole number from 1 to 2048') unless $max =~ /\A\d+\z/ && $max >= 1 && $max <= 2048;
+    return { image => $image, prompt => $prompt, max => $max };
+}
+route::post '/v1/ocr' => sub {
+    my ($req) = @_;
+    my $o = ocr_options($req->{json});
+    my ($image, $prompt, $max) = @$o{qw(image prompt max)};
     job3d_reap();
     error(503, 'the device is busy with a 3D generation' . job3d_running_note($req) . ': try again when it completes', 'server_error')
         if defined $JOB3D_RUN;
@@ -3130,6 +3162,151 @@ route::post '/v1/ocr' => sub {
         $O->cancel;
         $LOG->info('request', event => 'ocr', msg => 'nanonets-ocr2-3b: the client left: cancelled');
     });
+};
+
+# ---- OCR jobs: POST /v1/ocr/jobs queues a picture (the body of POST /v1/ocr) and answers 202 with the job's state, at once; GET
+# /v1/ocr/jobs/ID/content is the answer ({object: "ocr", model, created, text}) once the state is completed. GET /v1/ocr/jobs lists the
+# user's jobs, GET /v1/ocr/jobs/ID is a job's state and DELETE /v1/ocr/jobs/ID cancels it (a queued one at once, a running one after its
+# current token). The jobs and the synchronous route share the model's thread: one transcription at a time, and a job waits for the
+# device as the image jobs do (ocr_job_drive, in the tick).
+my (%OCRJOB, @OCRJOB_ORDER, $OCRJOB_SEQ);
+my $OCRJOB_OPEN_MAX = 8;  # queued and running at once
+my $OCRJOB_KEEP = 32;     # finished jobs kept (their answers with them)
+
+sub ocr_job_entry {
+    my ($j) = @_;
+    my $secs = $j->{t0} ? ($j->{ended} // Time::HiRes::time()) - $j->{t0} : 0;
+    my @q = grep { $OCRJOB{$_}{status} eq 'queued' } @OCRJOB_ORDER;
+    my ($at) = grep { $q[$_] eq $j->{id} } 0 .. $#q;
+    return { id => $j->{id}, object => 'ocr.job', model => $j->{model}, created => $j->{created}, status => $j->{status},
+             options => $j->{options}, seconds => 0 + sprintf('%.1f', $secs),
+             ($j->{status} eq 'queued' && defined $at ? (position => $at + 1) : ()),
+             ($j->{status} eq 'completed' ? (content => "/v1/ocr/jobs/$j->{id}/content") : ()),
+             ($j->{status} =~ /\A(?:failed|cancelled)\z/ ? (error => $j->{error}) : ()) };
+}
+
+sub ocr_job_prune {  # the finished jobs beyond OCRJOB_KEEP go, the oldest first (their answers with them)
+    my @done = grep { $OCRJOB{$_}{status} !~ /\A(?:queued|in_progress)\z/ } @OCRJOB_ORDER;
+    while (@OCRJOB_ORDER > $OCRJOB_KEEP && @done) {
+        my $id = shift @done;
+        delete $OCRJOB{$id};
+        @OCRJOB_ORDER = grep { $_ ne $id } @OCRJOB_ORDER;
+    }
+}
+
+sub ocr_job_of {  # the job of the request's id when it is the request's user's, else 404
+    my ($req) = @_;
+    my $j = $OCRJOB{ $req->{params}{id} };
+    error(404, "no OCR job '$req->{params}{id}'", 'not_found_error') unless $j && $j->{user} eq img_user($req);
+    return $j;
+}
+
+sub ocr_job_queue {  # the job of an OCR request's options: its picture waits until the model's thread takes it
+    my ($req, $o) = @_;
+    my $open = grep { $OCRJOB{$_}{status} =~ /\A(?:queued|in_progress)\z/ } @OCRJOB_ORDER;
+    error(429, "$open OCR jobs are queued or running (at most $OCRJOB_OPEN_MAX): try again when one is done", 'rate_limit_error')
+        if $open >= $OCRJOB_OPEN_MAX;
+    my $id = sprintf 'ocr_%x_%d', time, ++$OCRJOB_SEQ;
+    my $j = $OCRJOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $AUX{ocr}{id},
+                             picture => $o->{image}, prompt => $o->{prompt}, max => $o->{max}, options => { max_tokens => $o->{max} } };
+    push @OCRJOB_ORDER, $id;
+    $LOG->info('request', event => 'ocr', msg => sprintf('%s: queued (%d bytes of picture, %d tokens at most)', $id, length $o->{image}, $o->{max}));
+    ocr_job_drive();
+    ocr_job_prune();
+    return $j;
+}
+
+sub ocr_job_drive {  # the OCR jobs, once a round (the tick) and when one is queued: the running one is polled (its text or its failure
+    # kept), then the next queued one starts when the device is free (no image, 3D or synchronous transcription holds it)
+    if (defined $OCR{job}) {
+        my $j = $OCRJOB{ $OCR{job} };
+        my $O = $AUX{ocr} && $AUX{ocr}{m};
+        return if !$O || $O->poll == 0;
+        my $text = eval { $O->take };
+        my $why = $@;
+        %OCR = ();
+        $AUX{ocr}{busy} = 0;
+        $AUX{ocr}{used} = ++$stamp;
+        if ($j) {
+            $j->{ended} = Time::HiRes::time();
+            if ($j->{cancel}) {
+                @$j{qw(status error)} = ('cancelled', 'cancelled');
+                $LOG->info('request', event => 'ocr', msg => "$j->{id}: cancelled");
+            } elsif (defined $text) {
+                @$j{qw(status text)} = ('completed', $text);
+                $LOG->info('request', event => 'ocr', msg => sprintf('%s: %.1f s, %d characters', $j->{id}, $j->{ended} - $j->{t0}, length $text));
+            } else {
+                $why =~ s/ at \S+ line \d+\.?\n?\z//;
+                @$j{qw(status error)} = ('failed', $why);
+                $LOG->error(event => 'ocr', msg => "$j->{id}: $why");
+            }
+        }
+    }
+    return if $OCR{running} || $QI21{running} || defined $JOB3D_RUN;
+    my ($next) = grep { $OCRJOB{$_}{status} eq 'queued' } @OCRJOB_ORDER;
+    return unless defined $next;
+    my $j = $OCRJOB{$next};
+    my $O = eval { aux_get('ocr') };
+    my $started = $O && eval { $O->start($j->{picture}, prompt => $j->{prompt}, max_tokens => $j->{max}) };
+    my $why = $@;
+    delete $j->{picture};  # (the thread has its copy, or the job fails here)
+    if (!$started) {
+        $why = $why ? ($why =~ s/ at \S+ line \d+\.?\n?\z//r) : 'the transcription could not start';
+        @$j{qw(status error ended)} = ('failed', $why, Time::HiRes::time());
+        $LOG->error(event => 'ocr', msg => "$j->{id}: $why");
+        return;
+    }
+    @$j{qw(status t0)} = ('in_progress', Time::HiRes::time());
+    %OCR = (running => 1, t0 => $j->{t0}, job => $next);
+    $AUX{ocr}{busy} = 1;
+    $AUX{ocr}{used} = ++$stamp;
+    $LOG->info('request', event => 'ocr', msg => sprintf('%s: nanonets-ocr2-3b started, %d tokens at most', $next, $j->{max}));
+}
+
+sub ocr_job_cancel {  # DELETE: a queued job at once; a running one stops after its current token (it ends as cancelled)
+    my ($j) = @_;
+    if ($j->{status} eq 'queued') {
+        @$j{qw(status error ended)} = ('cancelled', 'cancelled', Time::HiRes::time());
+        delete $j->{picture};
+        $LOG->info('request', event => 'ocr', msg => "$j->{id}: cancelled (queued)");
+        return ocr_job_entry($j);
+    }
+    error(409, "OCR job '$j->{id}' is $j->{status}: only a queued or running one is cancelled", 'invalid_request_error')
+        unless $j->{status} eq 'in_progress';
+    $j->{cancel} = 1;
+    my $O = $AUX{ocr} && $AUX{ocr}{m};
+    $O->cancel if $O && defined $OCR{job} && $OCR{job} eq $j->{id};
+    $LOG->info('request', event => 'ocr', msg => "$j->{id}: cancel requested");
+    return ocr_job_entry($j);
+}
+
+route::post '/v1/ocr/jobs' => sub {
+    my ($req) = @_;
+    return json(ocr_job_entry(ocr_job_queue($req, ocr_options($req->{json}))), 202);
+};
+
+route::get '/v1/ocr/jobs' => sub {  # the user's OCR jobs, the newest first
+    my ($req) = @_;
+    my $u = img_user($req);
+    return { object => 'list', data => [ map { ocr_job_entry($OCRJOB{$_}) } grep { $OCRJOB{$_}{user} eq $u } reverse @OCRJOB_ORDER ] };
+};
+
+route::get '/v1/ocr/jobs/:id' => sub {
+    my ($req) = @_;
+    return ocr_job_entry(ocr_job_of($req));
+};
+
+route::delete '/v1/ocr/jobs/:id' => sub {
+    my ($req) = @_;
+    return ocr_job_cancel(ocr_job_of($req));
+};
+
+route::get '/v1/ocr/jobs/:id/content' => sub {
+    my ($req) = @_;
+    my $j = ocr_job_of($req);
+    error(409, "OCR job '$j->{id}' is $j->{status}" . ($j->{error} ? ": $j->{error}" : ''), 'invalid_request_error')
+        unless $j->{status} eq 'completed';
+    return { object => 'ocr', model => $j->{model}, created => $j->{created}, text => $j->{text} };
 };
 
 sub job3d_entry {
@@ -3857,6 +4034,7 @@ sub job_error {
 # waits (free sequences), then one token for each of its running jobs
 sub tick {
     job3d_reap() if defined $JOB3D_RUN;
+    ocr_job_drive();  # (the OCR jobs: a poll, and the next one when the device is free; before the image jobs, which wait for it)
     img_drive();  # (the image jobs: a poll, and the next one when the device is free)
     mm_idle_release();  # (the MiniMax DiT stays open between images, and is released after a while without one)
     my $n = 0;
@@ -4124,6 +4302,11 @@ transcription, with the checkpoint's chat template and the prompt (the OCR promp
 holds the checkpoint's two safetensors files and F<tokenizer.json>. The answer is C<{object: "ocr", model, text}>. Loaded by its first
 request (about 7 GB of files, a unit of the memory policy); one transcription at a time (429 while one runs; 503 while an image or a 3D job
 holds the device). Greedy decoding; a picture with more than 8192 patches of 14 x 14 (about 4000 merged tokens) is refused.
+C<POST /v1/ocr/jobs> (with C<--ocr>) takes the same body and answers 202 with the job's state at once, as the image jobs do:
+C<GET /v1/ocr/jobs> lists the user's OCR jobs, C<GET /v1/ocr/jobs/ID> is a job's state, C<DELETE /v1/ocr/jobs/ID> cancels a queued
+job at once and a running one after its current token (state C<cancelled>), and C<GET /v1/ocr/jobs/ID/content> is the answer
+(C<{object: "ocr", model, created, text}>) once the state is C<completed>. The jobs run one at a time, when the device is free (an
+image or a 3D job holds it first), and at most 8 are open at once (429); 32 finished jobs are kept in memory.
 
 =item --minimax-fast, --no-minimax-fast
 
@@ -4350,7 +4533,9 @@ C<POST /v1/audio/transcriptions> (with C<--whisper>): a C<multipart/form-data> b
 (a WAV: PCM 8, 16, 24 or 32 bits, or 32-bit float, any channels and rate; any length: clips over 30 s are transcribed in
 windows, seek at the last complete segment, each window conditioned on the text so far), and the parts C<language> (a code such as C<en>, the default; the model's languages),
 C<task> (C<transcribe>, the default, or C<translate>: into English) and C<response_format> (C<json>, the default,
-C<{"text": ...}>; or C<text>, the plain text). C<model> is accepted and ignored. The text has no leading or trailing space.
+C<{"text": ...}>; or C<text>, the plain text). C<model> is accepted and ignored. The text has no leading or trailing space. The
+transcription runs on the speech model's background thread (its WAV is decoded there too, a bad one is a 400): the answer waits,
+and the loop serves the other requests meanwhile. One transcription runs at a time; the others wait in order.
 
 C<GET /health>, C<GET /v1/models>, C<GET /v1/models/{id}> and C<POST /v1/chat/completions>, as OpenAI's:
 C<messages> (text content, images as C<image_url> parts with a data: URL with C<--mmproj>; tool calls and tool

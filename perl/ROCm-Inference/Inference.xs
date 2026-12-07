@@ -1602,6 +1602,51 @@ _whisper_transcribe(wm, wav, language, task)
     PUSHs(sv_2mortal(out));
     PUSHs(sv_2mortal(newSViv(k)));
 
+int
+_whisper_start(wm, wav, language, task)
+    IV wm
+    SV* wav
+    SV* language
+    SV* task
+  CODE:
+    /* the transcription on the model's background thread (the WAV is copied and decoded there): 0 started, 1 one is running */
+    STRLEN len = 0;
+    const unsigned char* data = (const unsigned char*)SvPV(wav, len);
+    const char* lang = SvOK(language) ? SvPV_nolen(language) : NULL;
+    const char* tsk = SvOK(task) ? SvPV_nolen(task) : NULL;
+    const int r = whisper_start(INT2PTR(whisper_model_t*, wm), data, (size_t)len, lang, tsk);
+    if (r < 0) croak("ROCm::Inference: %s", whisper_last_error());
+    RETVAL = r;
+  OUTPUT:
+    RETVAL
+
+int
+_whisper_poll(wm)
+    IV wm
+  CODE:
+    RETVAL = whisper_poll(INT2PTR(whisper_model_t*, wm));
+  OUTPUT:
+    RETVAL
+
+void
+_whisper_take(wm)
+    IV wm
+  PPCODE:
+    /* (text, tokens) of the finished job; croaks on its failure, or when none is finished */
+    char* text = (char*)malloc(65536);
+    int k = 0;
+    if (!text) croak("ROCm::Inference: out of memory");
+    if (whisper_take(INT2PTR(whisper_model_t*, wm), text, 65536, &k) != 0) {
+        free(text);
+        croak("ROCm::Inference: %s", whisper_last_error());
+    }
+    SV* out = newSVpv(text, 0);
+    free(text);
+    SvUTF8_on(out);
+    EXTEND(SP, 2);
+    PUSHs(sv_2mortal(out));
+    PUSHs(sv_2mortal(newSViv(k)));
+
 # ---- Speech (Qwen3-TTS: the talker, the codec; src/qwen3tts_speech.{h,cpp}). A handle is the talker and the codec.
 
 IV

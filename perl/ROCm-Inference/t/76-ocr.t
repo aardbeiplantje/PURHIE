@@ -54,7 +54,7 @@ my ($st, $body) = http(GET => '/v1/models');
 my ($m) = grep { $_->{id} eq 'nanonets-ocr2-3b' } eval { @{ $J->decode($body)->{data} } };
 ok($m, 'nanonets-ocr2-3b is listed') or diag $body;
 is($m && $m->{kind}, 'ocr', 'its kind is ocr');
-is_deeply($m && $m->{endpoints}, ['/v1/ocr'], 'its endpoint');
+is_deeply($m && $m->{endpoints}, ['/v1/ocr', '/v1/ocr/jobs'], 'its endpoints');
 is($m && $m->{status}{value}, 'unloaded', 'unloaded until its first request');
 
 ($st, $body) = http(POST => '/v1/ocr', { model => 'nanonets-ocr2-3b' });
@@ -105,6 +105,50 @@ ok(length($ans3->{text} // '') > 0 && length($ans3->{text}) < length($want), 'th
     my $ansl = eval { $J->decode($bodyl) } || {};
     is($ansl->{text}, $want_long, 'the long answer (382 tokens) is the oracle\'s') or diag substr($ansl->{text} // '', 0, 200);
 }
+
+# the OCR jobs: queued (202), the same text as the synchronous route; a finished job is not cancelled (409); a second job runs while the
+# synchronous route is refused (429), and it is cancelled while it runs (it ends at its next token)
+my ($jst, $jbody) = http(POST => '/v1/ocr/jobs', { model => 'nanonets-ocr2-3b', image => encode_base64($picture, '') });
+is($jst, 202, 'an OCR job is queued: 202') or diag $jbody;
+my $job = eval { $J->decode($jbody) } || {};
+is($job->{object}, 'ocr.job', 'its object is an OCR job');
+my $jid = $job->{id};
+my $state = $job->{status} // 'queued';
+for (1 .. 600) {
+    last if $state =~ /\A(?:completed|failed|cancelled)\z/;
+    sleep 0.2;
+    $state = $J->decode((http(GET => "/v1/ocr/jobs/$jid"))[1])->{status};
+}
+is($state, 'completed', 'the job completes') or diag $state;
+my ($cst, $cbody) = http(GET => "/v1/ocr/jobs/$jid/content");
+is($cst, 200, 'its answer: 200') or diag $cbody;
+my $cans = eval { $J->decode($cbody) } || {};
+is($cans->{object}, 'ocr', 'the answer is an ocr object');
+is($cans->{text}, $want, 'the job text is the oracle\'s answer (294 tokens)') or diag substr($cans->{text} // '', 0, 200);
+($cst, $cbody) = http(DELETE => "/v1/ocr/jobs/$jid");
+is($cst, 409, 'a finished job is not cancelled: 409');
+
+($jst, $jbody) = http(POST => '/v1/ocr/jobs', { model => 'nanonets-ocr2-3b', image => encode_base64($picture, '') });
+is($jst, 202, 'a second OCR job is queued') or diag $jbody;
+my $second = eval { $J->decode($jbody)->{id} } // '';
+my $run = 'queued';
+for (1 .. 100) {
+    $run = $J->decode((http(GET => "/v1/ocr/jobs/$second"))[1])->{status};
+    last if $run ne 'queued';
+    sleep 0.1;
+}
+is($run, 'in_progress', 'it runs') or diag $run;
+my ($sst, $sbody) = http(POST => '/v1/ocr', { model => 'nanonets-ocr2-3b', image => encode_base64($picture, ''), max_tokens => 8 });
+is($sst, 429, 'the synchronous route is refused while a job runs: 429') or diag $sbody;
+my ($dst, $dbody) = http(DELETE => "/v1/ocr/jobs/$second");
+is($dst, 200, 'a running job is cancelled: 200') or diag $dbody;
+my $cend = 'in_progress';
+for (1 .. 400) {
+    $cend = $J->decode((http(GET => "/v1/ocr/jobs/$second"))[1])->{status};
+    last unless $cend eq 'in_progress';
+    sleep 0.1;
+}
+is($cend, 'cancelled', 'it ends cancelled at its next token');
 
 kill 'TERM', $pid;
 close $srv;

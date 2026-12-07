@@ -54,6 +54,17 @@ int whisper_transcribe(whisper_model_t* model, const float* samples, size_t n, c
 int whisper_transcribe_task(whisper_model_t* model, const float* samples, size_t n, const char* language, const char* task,
                             char* text, size_t text_len);
 
+/* The background transcription (the server's, so that the loop serves the others meanwhile): whisper_start takes a WAV file's bytes
+ * (copied; decoded on the job's thread) with the language and task of whisper_transcribe_task (NULL: English, transcribe). Returns
+ * 0 started, 1 a transcription is running (one at a time), or -1 (whisper_last_error: the arguments). whisper_poll: 0 running, 1
+ * done, -1 failed, 2 none. whisper_take: the finished job's text into text (NUL-terminated, at most text_len bytes) and its token
+ * count into tokens (may be NULL): 0; or -1 (whisper_last_error: the job's failure; the job is cleared), or -1 with
+ * "no finished transcription" while it runs or none is started. A job cannot be cancelled; whisper_close waits for a running one.
+ * whisper_last_error is per thread. */
+int whisper_start(whisper_model_t* model, const unsigned char* wav, size_t n, const char* language, const char* task);
+int whisper_poll(whisper_model_t* model);
+int whisper_take(whisper_model_t* model, char* text, size_t text_len, int* tokens);
+
 /* The long form's temperature fallback (per window): a window whose text compresses above compression_ratio_max (zlib)
  * or whose average log-probability is below avg_logprob_min is decoded again at the temperatures 0.2, 0.4, 0.6, 0.8,
  * 1.0 (sampled, deterministically); the first attempt that passes is taken. When every attempt fails, keep_last 0 (the

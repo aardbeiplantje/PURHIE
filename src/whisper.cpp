@@ -17,8 +17,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -27,7 +29,8 @@
 
 namespace {
 
-std::string g_error;
+// per thread: the background transcription (whisper_start) fails on its own thread, and its message is taken on the caller's
+thread_local std::string g_error;
 
 struct Lin {
     const float* w = nullptr;  // [out][in], row-major (the checkpoint's layout)
@@ -138,6 +141,13 @@ struct whisper_model {
     float fallback_cr_max = 2.4f, fallback_lp_min = -1.0f;  // the long form's temperature fallback (whisper_set_fallback)
     int fallback_keep_last = 0;                              // 1: keep the last attempt when all fail (the reference's rule)
     int attempts = 0;                                        // the decoder passes of the last long-form call
+    // the background transcription (whisper_start): its thread, and its state under job_mu (job_status: 0 running, 1 done,
+    // -1 failed, 2 none: a finished job is taken once)
+    std::mutex job_mu;
+    std::thread job_th;
+    int job_status = 2;
+    std::string job_text, job_error;
+    int job_tokens = 0;
     ~whisper_model() {
         if (tok) tokenizer_free(tok);
         if (g) gguf_mmap_close(g);
@@ -417,6 +427,40 @@ uint64_t fallback_seed(size_t seek, int attempt) {
     return 0x5EED7E3F00DF00D5ull ^ ((uint64_t)seek * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)(attempt + 1) << 48);
 }
 
+// The background transcription's thread (whisper_start): the WAV decoded and the clip transcribed, the text or the failure kept in
+// the model's job. The messages are read on this thread (whisper_last_error is per thread) and kept for whisper_take.
+constexpr size_t kJobTextBytes = 65536;  // the text of a job (an hour of speech is about this many bytes)
+
+void run_transcription(whisper_model_t* m, std::vector<unsigned char> wav, std::string language, std::string task) {
+    std::string text, error;
+    int tokens = 0;
+    int status = 1;
+    float* samples = nullptr;
+    size_t n = 0;
+    if (whisper_decode_wav(wav.data(), wav.size(), &samples, &n) != 0) {
+        status = -1;
+        error = whisper_last_error();
+    } else {
+        std::vector<char> buf(kJobTextBytes);
+        const int k = whisper_transcribe_task(m, samples, n, language.empty() ? nullptr : language.c_str(),
+                                              task.empty() ? nullptr : task.c_str(), buf.data(), buf.size());
+        whisper_free_samples(samples);
+        if (k < 0) {
+            status = -1;
+            error = whisper_last_error();
+        } else {
+            text = buf.data();
+            tokens = k;
+        }
+    }
+    if (status < 0 && error.empty()) error = "whisper: the transcription failed";
+    std::lock_guard<std::mutex> lock(m->job_mu);
+    m->job_text = std::move(text);
+    m->job_error = std::move(error);
+    m->job_tokens = tokens;
+    m->job_status = status;
+}
+
 }  // namespace
 
 extern "C" {
@@ -540,7 +584,12 @@ whisper_model_t* whisper_open(const char* gguf_path) {
     }
 }
 
-void whisper_close(whisper_model_t* model) { delete model; }
+void whisper_close(whisper_model_t* model) {
+    if (!model) return;
+    // a background transcription reads the model: it ends first (the server keeps the model busy while one runs)
+    if (model->job_th.joinable()) model->job_th.join();
+    delete model;
+}
 
 int whisper_decode_wav(const unsigned char* d, size_t n, float** samples_out, size_t* count_out) {
     // (16 kHz mono: the audio module's WAV decode through its band-limited resampler, audio.h)
@@ -845,6 +894,61 @@ int whisper_transcribe_task(whisper_model_t* m, const float* samples, size_t n, 
 int whisper_transcribe(whisper_model_t* m, const float* samples, size_t n, const char* language, char* text,
                        size_t text_len) {
     return whisper_transcribe_task(m, samples, n, language, "transcribe", text, text_len);
+}
+
+int whisper_start(whisper_model_t* m, const unsigned char* wav, size_t n, const char* language, const char* task) {
+    if (!m || (!wav && n > 0)) { g_error = "whisper_start: bad arguments"; return -1; }
+    if (task && std::string(task) != "transcribe" && std::string(task) != "translate") {
+        g_error = "whisper_start: task transcribe or translate";
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(m->job_mu);
+    if (m->job_status == 0) return 1;
+    try {
+        if (m->job_th.joinable()) m->job_th.join();  // a finished job's thread: its status is set, so it ends at once
+        std::thread th(run_transcription, m, std::vector<unsigned char>(wav, wav + n), language ? language : "",
+                       task ? task : "");
+        m->job_th = std::move(th);
+    } catch (const std::exception& e) {
+        g_error = std::string("whisper_start: ") + e.what();
+        return -1;
+    }
+    m->job_text.clear();
+    m->job_error.clear();
+    m->job_tokens = 0;
+    m->job_status = 0;  // (set under the lock: the thread's own status comes after it)
+    return 0;
+}
+
+int whisper_poll(whisper_model_t* m) {
+    if (!m) return 2;
+    std::lock_guard<std::mutex> lock(m->job_mu);
+    return m->job_status;
+}
+
+int whisper_take(whisper_model_t* m, char* text, size_t text_len, int* tokens) {
+    if (!m || !text || text_len == 0) { g_error = "whisper_take: bad arguments"; return -1; }
+    std::lock_guard<std::mutex> lock(m->job_mu);
+    if (m->job_status == 0 || m->job_status == 2) { g_error = "whisper_take: no finished transcription"; return -1; }
+    const int status = m->job_status;
+    if (m->job_th.joinable()) m->job_th.join();  // (its status is set: the thread ends at once)
+    m->job_status = 2;
+    if (status < 0) {
+        g_error = m->job_error;
+        m->job_error.clear();
+        m->job_text.clear();
+        return -1;
+    }
+    if (m->job_text.size() + 1 > text_len) {
+        g_error = "whisper_take: the text does not fit";
+        m->job_text.clear();
+        return -1;
+    }
+    std::memcpy(text, m->job_text.data(), m->job_text.size());
+    text[m->job_text.size()] = 0;
+    if (tokens) *tokens = m->job_tokens;
+    m->job_text.clear();
+    return 0;
 }
 
 }  // extern "C"

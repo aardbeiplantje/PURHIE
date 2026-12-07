@@ -726,6 +726,23 @@ sub transcribe {
     return wantarray ? ($text, $n) : $text;
 }
 
+# $w->start($wav, language => 'en', task => ...): the same transcription on the model's background thread (the WAV is decoded there
+# too): 1 when it started, 0 while another runs. poll: 0 running, 1 done, -1 failed, 2 none. take: the finished text (and in list
+# context its token count); it dies on a failure, or when no transcription is finished. A transcription cannot be cancelled.
+sub start {
+    my ($w, $wav, %o) = @_;
+    die "whisper: the audio is empty\n" unless defined $wav && length $wav;
+    return ROCm::Inference::_whisper_start($w->{h}, $wav, $o{language}, $o{task}) == 0 ? 1 : 0;
+}
+
+sub poll { ROCm::Inference::_whisper_poll($_[0]{h}) }
+
+sub take {
+    my ($w) = @_;
+    my ($text, $n) = ROCm::Inference::_whisper_take($w->{h});
+    return wantarray ? ($text, $n) : $text;
+}
+
 sub DESTROY {
     my ($w) = @_;
     ROCm::Inference::_whisper_close($w->{h}) if $w->{h};

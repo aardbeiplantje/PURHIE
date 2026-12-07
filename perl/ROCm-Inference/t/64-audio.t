@@ -3,6 +3,7 @@ use warnings;
 use Test::More;
 
 use File::Temp qw(tempdir);
+use IO::Select;
 use IO::Socket::UNIX;
 use Socket qw(SOCK_STREAM);
 use JSON::PP ();
@@ -75,6 +76,38 @@ is($st, 400, 'a language that is not a code: refused');
 
 ($st, $body) = http(POST => '/v1/audio/transcriptions', $ct, multipart($b, [file => $audio, 'clip.wav'], [response_format => 'srt']));
 is($st, 400, 'srt is not offered');
+
+# the transcription runs on the model's thread: the loop serves the others meanwhile. A version request sent after a transcription answers
+# first, and a second transcription waits its turn and answers the same text
+sub send_only {
+    my ($method, $target, $ctype, $data) = @_;
+    my $c = IO::Socket::UNIX->new(Peer => $sock, Type => SOCK_STREAM) or die "connect: $!";
+    print $c "$method $target HTTP/1.1\r\nHost: x\r\nContent-Type: $ctype\r\nContent-Length: " . length($data) . "\r\n\r\n$data";
+    return $c;
+}
+sub read_res {  # (status, body) of a connection, read to its end
+    my ($c) = @_;
+    local $/;
+    my ($head, $rest) = split /\r\n\r\n/, <$c>, 2;
+    my ($status) = ($head // '') =~ m{^HTTP/1\.1 (\d+)};
+    return ($status, $rest // '');
+}
+{
+    my $clip = multipart($b, [file => $audio, 'clip.wav'], [language => 'en']);
+    my $ta = send_only(POST => '/v1/audio/transcriptions', $ct, $clip);
+    my $tb = send_only(POST => '/v1/audio/transcriptions', $ct, $clip);
+    my $tv = send_only(GET => '/v1/version', 'application/json', '');
+    my ($first) = IO::Select->new($ta, $tv)->can_read(30);
+    is($first, $tv, 'the version answers before the transcription sent before it') or diag 'the transcription answered first';
+    my ($sv) = read_res($tv);
+    is($sv, 200, 'the version: 200');
+    my ($sa, $ba) = read_res($ta);
+    is($sa, 200, 'the first transcription: 200');
+    is($J->decode($ba)->{text}, $want, 'and its text');
+    my ($sb, $bb) = read_res($tb);
+    is($sb, 200, 'the second transcription waited its turn: 200');
+    is($J->decode($bb)->{text}, $want, 'and its text is the same');
+}
 
 kill TERM => $pid;
 close $srv;

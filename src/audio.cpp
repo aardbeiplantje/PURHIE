@@ -14,7 +14,8 @@
 
 namespace {
 
-std::string g_error;
+// per thread: a decode on a background thread (whisper_start) fails on its own, and the message is read there
+thread_local std::string g_error;
 
 // the filter: the passband to 0.913 of the Nyquist rate and the stop band at it, as soxr's high quality (librosa's default)
 // is designed: the cutoff at 0.9565 of the lower Nyquist, 90 zero crossings, a Kaiser beta of 12.4 (about 120 dB)
