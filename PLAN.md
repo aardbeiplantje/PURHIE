@@ -318,7 +318,11 @@ The user considers this finished (2026-12-07). The points left open at its bring
       not the quality.
     - **Open.**
       - The HTTP job route for dev and for klein 9B: not run (item 6).
-      - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not diagnosed.
+      - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not reproduced directly (2026-12-07, warm page cache,
+        5 steps, no other job): NVFP4 143 s (28.7 s a step, decode 4.2 s); BF16 windowed 84 s (first step 28.7 s for the block
+        registration, then 13.8 s a step; decode 4.3 s). So the server's time was either a cold read of the 5.7 or 18 GB transformer
+        and the 16 GB text encoder, or GPU load from another job. Next: the server log for that request (its `load` and `job` lines).
+        Also new: NVFP4 is about twice BF16's step time at 1024 px (as at 256 px), which the FP4 path should not be.
       - Dev's step time: 2.7 s a step at 256 px in the direct run, against 26 s in an older 50-step run. Not explained.
       - Dev at its 50-step default through the server: not run (about 23 minutes at 256 px at the old speed; now faster). At 1024 px a
         DiT step is about 19.5 s (`dev_time`, 2026-12-05), and the VAE decode 2.6 s.
