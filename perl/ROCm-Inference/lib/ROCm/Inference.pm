@@ -1191,7 +1191,9 @@ sub new {
 }
 
 # generate($prompt, seconds => 5, steps => 100, guidance => 3.5, seed => 0, negative => ''): a mono 16-bit WAV (16 kHz) of the audio
-sub generate {
+# $aud->job($prompt, seconds => 5, steps => 100, guidance => 3.5, seed => 0, negative => ''): a ROCm::Inference::AudioLDM2::Job (the text
+# stage has run; the initial latent is the seed's). The server's audio jobs run it one sampler step a round.
+sub job {
     my ($self, $prompt, %o) = @_;
     die "audioldm2: the prompt is required\n" unless defined $prompt && length $prompt;
     my $seconds = $o{seconds} // 5;
@@ -1199,14 +1201,72 @@ sub generate {
     my $guidance = $o{guidance} // 3.5;
     my $seed = $o{seed} // 0;
     my $negative = $o{negative} // '';
-    my $samples = ROCm::Inference::_aud_generate($self->{h}, $prompt, $negative, $seconds, $steps, $guidance, $seed);
-    return ROCm::Inference::speech_wav16($samples, 16000);
+    my $handle = ROCm::Inference::_aud_gen_begin($self->{h}, $prompt, $negative, $seconds, $steps, $guidance, $seed);
+    return ROCm::Inference::AudioLDM2::Job->new(pipe => $self, handle => $handle, steps => $steps);
+}
+
+# generate($prompt, seconds => 5, steps => 100, guidance => 3.5, seed => 0, negative => ''): a mono 16-bit WAV (16 kHz) of the audio,
+# the job's steps run in turn
+sub generate {
+    my ($self, $prompt, %o) = @_;
+    my $job = $self->job($prompt, %o);
+    $job->step while $job->done < $job->steps;
+    return $job->wav;
 }
 
 sub DESTROY {
     my ($self) = @_;
     ROCm::Inference::_aud_close($self->{h}) if $self->{h};
     $self->{h} = 0;
+}
+
+# an AudioLDM 2 clip by stages (AudioLDM2->job, for a caller that reports progress between the steps: the server's audio jobs): step()
+# is one sampler step, wav() the WAV file once every step has run (its decode, the last 5%). The job holds its pipeline, so the pipeline
+# stays open while the job lives.
+package ROCm::Inference::AudioLDM2::Job;
+
+sub new {
+    my ($class, %o) = @_;
+    return bless { %o }, $class;
+}
+
+sub steps {
+    my ($job) = @_;
+    return $job->{steps};
+}
+
+sub done {
+    my ($job) = @_;
+    return ROCm::Inference::_aud_gen_done($job->{handle});
+}
+
+# runs the next sampler step; returns the steps run so far
+sub step {
+    my ($job) = @_;
+    die "audioldm2 job: every step has run\n" if $job->done >= $job->steps;
+    ROCm::Inference::_aud_gen_step($job->{handle});
+    return $job->done;
+}
+
+# the run's percent for a progress display: the text stage is done when the job exists (5), the steps take 5 to 95, the decode 95 to 100
+sub percent {
+    my ($job) = @_;
+    return 100 if defined $job->{wav};
+    return 5 + 90 * $job->done / $job->steps;
+}
+
+# the WAV file's bytes (mono, 16 kHz, 16 bit) once every step has run: the decode runs here, once
+sub wav {
+    my ($job) = @_;
+    die "audioldm2 job: the steps have not all run\n" if $job->done < $job->steps;
+    $job->{wav} //= ROCm::Inference::speech_wav16(ROCm::Inference::_aud_gen_finish($job->{handle}), 16000);
+    return $job->{wav};
+}
+
+sub DESTROY {
+    my ($job) = @_;
+    ROCm::Inference::_aud_gen_free($job->{handle}) if $job->{handle};
+    $job->{handle} = 0;
 }
 
 1;

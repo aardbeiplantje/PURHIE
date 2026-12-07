@@ -1481,6 +1481,68 @@ _aud_generate(h, prompt, negative, seconds, steps, guidance, seed)
   OUTPUT:
     RETVAL
 
+# ---- AudioLDM 2 by stages (the server's audio jobs): _aud_gen_begin runs the text stage and draws the initial latent (its handle),
+# _aud_gen_step runs one sampler step, _aud_gen_finish returns the samples (float32, as _aud_generate) once every step has run
+
+IV
+_aud_gen_begin(h, prompt, negative, seconds, steps, guidance, seed)
+    IV h
+    SV* prompt
+    SV* negative
+    NV seconds
+    int steps
+    NV guidance
+    UV seed
+  CODE:
+    /* a generator by stages (audioldm2_api.h): NULL is an error */
+    aud_gen_t* g = aud_gen_begin(INT2PTR(aud_pipe_t*, h), SvPV_nolen(prompt), SvOK(negative) ? SvPV_nolen(negative) : "", (float)seconds,
+                                 steps, (float)guidance, (unsigned long long)seed);
+    if (!g) croak("ROCm::Inference: aud_gen_begin: %s", aud_last_error());
+    RETVAL = PTR2IV(g);
+  OUTPUT:
+    RETVAL
+
+int
+_aud_gen_steps(g)
+    IV g
+  CODE:
+    RETVAL = aud_gen_steps(INT2PTR(const aud_gen_t*, g));
+  OUTPUT:
+    RETVAL
+
+int
+_aud_gen_done(g)
+    IV g
+  CODE:
+    RETVAL = aud_gen_done(INT2PTR(const aud_gen_t*, g));
+  OUTPUT:
+    RETVAL
+
+void
+_aud_gen_step(g)
+    IV g
+  CODE:
+    if (aud_gen_step(INT2PTR(aud_gen_t*, g)) != 0) croak("ROCm::Inference: aud_gen_step: %s", aud_last_error());
+
+SV*
+_aud_gen_finish(g)
+    IV g
+  CODE:
+    /* the samples once every step has run: float32, 16 kHz, mono (the Perl side writes the WAV) */
+    float* wav = NULL;
+    size_t n = 0;
+    if (aud_gen_finish(INT2PTR(aud_gen_t*, g), &wav, &n) != 0) croak("ROCm::Inference: aud_gen_finish: %s", aud_last_error());
+    RETVAL = newSVpvn((const char*)wav, (STRLEN)(n * sizeof(float)));
+    aud_free(wav);
+  OUTPUT:
+    RETVAL
+
+void
+_aud_gen_free(g)
+    IV g
+  CODE:
+    aud_gen_free(INT2PTR(aud_gen_t*, g));
+
 MODULE = ROCm::Inference    PACKAGE = ROCm::Inference::Model
 
 void

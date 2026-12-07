@@ -126,6 +126,7 @@ ZIMAGE_PIPE_VERIFY = $(BINDIR)/zimage_pipe_verify  # Z-Image-Turbo from the prom
 ZIMAGE_JOB_VERIFY = $(BINDIR)/zimage_job_verify  # Z-Image-Turbo's stepwise generator (the server's image jobs): the bytes equal the one-call run's, the progress guards (tests/zimage_job_verify.cpp; run from build/co)
 SD_GEMM_BENCH = $(BINDIR)/sd_gemm_bench  # the BF16 linears at the Z-Image DiT shapes: time, TFLOPS, error (tests/sd_gemm_bench.cpp)
 AUDIOLDM2_PIPELINE_VERIFY = $(BINDIR)/audioldm2_pipeline_verify  # the whole AudioLDM 2 pipeline against diffusers (ref_ocean.wav)
+AUDIOLDM2_GEN_VERIFY = $(BINDIR)/audioldm2_gen_verify  # the AudioLDM 2 pipeline by stages (the server's audio jobs) equals the whole run (/data/audioldm2-stages)
 AUDIOLDM2_VOCODER_VERIFY = $(BINDIR)/audioldm2_vocoder_verify  # the vocoder stage check (/data/audioldm2-stages)
 AUDIOLDM2_VAE_VERIFY = $(BINDIR)/audioldm2_vae_verify  # the VAE decoder stage check (/data/audioldm2-stages)
 AUDIOLDM2_UNET_VERIFY = $(BINDIR)/audioldm2_unet_verify  # the UNet stage check (/data/audioldm2-stages)
@@ -561,6 +562,9 @@ $(ZIMAGE_1024_VERIFY): $(TESTSDIR)/zimage_1024_verify.cpp $(SRCDIR)/zimage_pipe.
 
 $(AUDIOLDM2_PIPELINE_VERIFY): $(TESTSDIR)/audioldm2_pipeline_verify.cpp $(SRCDIR)/audioldm2_pipeline.cpp $(SRCDIR)/audioldm2_pipeline.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/audioldm2_pipeline_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
+
+$(AUDIOLDM2_GEN_VERIFY): $(TESTSDIR)/audioldm2_gen_verify.cpp $(SRCDIR)/audioldm2_pipeline.cpp $(SRCDIR)/audioldm2_pipeline.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/audioldm2_gen_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
 $(AUDIOLDM2_VOCODER_VERIFY): $(TESTSDIR)/audioldm2_vocoder_verify.cpp $(SRCDIR)/audioldm2_vocoder.cpp $(SRCDIR)/audioldm2_vocoder.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/audioldm2_vocoder_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@

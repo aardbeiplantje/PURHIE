@@ -82,7 +82,8 @@ my %OCR;   # the transcription being made (see ocr_request)
 # The kinds of the models in GET /v1/models and the endpoints each one is served at (the client routes by these)
 my %ENDPOINTS = (chat => ["/v1/chat/completions", "/v1/completions"], embedding => ["/v1/embeddings"],
                  transcription => ["/v1/audio/transcriptions"], speech => ["/v1/audio/speech", "/v1/audio/voices"],
-                 image => ["/v1/images/generations"], audio => ["/v1/audio/generations"], '3d' => ["/v1/3d/generations"], ocr => ["/v1/ocr"]);
+                 image => ["/v1/images/generations"], audio => ["/v1/audio/generations", "/v1/audio/jobs"], '3d' => ["/v1/3d/generations"],
+                 ocr => ["/v1/ocr"]);
 my %AUX_KIND = (whisper => "transcription", tts => "speech", sd => "image", trellis2 => "3d", qwenimage21 => "image", ocr => "ocr",
                 'flux2-4b' => "image", 'flux2-9b-nvfp4' => "image", 'flux2-9b' => "image", 'flux2-dev' => "image", qwenimage1 => "image");
 # the limits the requests are checked against: GET /v1/models lists each model's (model_limits), GET /v1/version the server's
@@ -1195,6 +1196,7 @@ route::get '/v1/version' => sub {
             jobs            => defined $JOBS3D ? JSON::PP::true : JSON::PP::false, # --jobs DIR: the 3D jobs are kept across restarts
             image_jobs      => ($AUX{qwenimage21} || $AUX{qwenimage1} || $ZIMAGE || $MINIMAX || $AUX{sd} || grep { $_->{aux} =~ /\Aflux2-/ } values %AUX)
                                ? JSON::PP::true : JSON::PP::false, # POST /v1/images/jobs (qwen-image-2.1, qwen-image-1, and the staged models)
+            audio_jobs      => $AUDIOLDM2 ? JSON::PP::true : JSON::PP::false, # POST /v1/audio/jobs (AudioLDM 2)
         },
         limits   => {
             (defined $JOBS3D ? (jobs_cache_max_bytes => $JOBS3D_CACHE_MAX) : ()),
@@ -2449,8 +2451,10 @@ sub qi21_reap {  # an image whose client left: taken and dropped when it is done
 
 # the busy answers of the Qwen-Image models, and the options of a qwen-image-1 request beyond qi21_options' (cfg: the true CFG scale,
 # 1 to 20, 4 by default; negative_prompt: the text, absent: " "), checked as the answers check them
-sub qi_busy_text { "the device is busy with an image of $QI21{model}: try again when it is done" }
-sub qi_being_made { my ($name) = @_; "an image of $name is being made: try again when it is done" }
+sub qi_busy_text { ($QI21{aux} // '') eq 'audioldm2' ? "the device is busy with an audio clip: try again when it is done"
+                                                     : "the device is busy with an image of $QI21{model}: try again when it is done" }
+sub qi_being_made { my ($name) = @_; ($QI21{aux} // '') eq 'audioldm2' ? "an audio clip is being made: try again when it is done"
+                                                                       : "an image of $name is being made: try again when it is done" }
 sub qi1_extra {
     my ($p) = @_;
     my $cfg = $p->{cfg} // 4.0;
@@ -2563,10 +2567,13 @@ my (%IMG_JOB, @IMG_ORDER, $IMG_SEQ);
 my $IMG_OPEN_MAX = 8;  # queued and running at once
 my $IMG_KEEP = 32;     # finished jobs kept (their answers with them)
 sub img_user { my ($req) = @_; return $req->{headers}{'x-remote-user'} // '' }
-sub img_of {  # the job of the request's id when it is the request's user's, else 404
-    my ($req) = @_;
+sub img_audio { return ($_[0]{kind} // '') eq 'audioldm2' ? 1 : 0 }  # an audio job (AudioLDM 2) of the queue, not an image job
+sub img_of {  # the job of the request's id when it is the request's user's (an image job; an audio job with $audio), else 404.
+              # A synchronous request's job is not addressed by id
+    my ($req, $audio) = @_;
     my $j = $IMG_JOB{ $req->{params}{id} };
-    error(404, "no image job '$req->{params}{id}'", 'not_found_error') unless $j && $j->{user} eq img_user($req);
+    error(404, ($audio ? 'no audio job' : 'no image job') . " '$req->{params}{id}'", 'not_found_error')
+        unless $j && $j->{user} eq img_user($req) && !$j->{sync} && img_audio($j) == ($audio ? 1 : 0);
     return $j;
 }
 sub img_entry {
@@ -2574,12 +2581,13 @@ sub img_entry {
     my $secs = $j->{t0} ? ($j->{ended} // Time::HiRes::time()) - $j->{t0} : 0;
     my @q = grep { $IMG_JOB{$_}{status} eq 'queued' } @IMG_ORDER;
     my ($at) = grep { $q[$_] eq $j->{id} } 0 .. $#q;
-    return { id => $j->{id}, object => 'image.job', model => $j->{model}, created => $j->{created}, status => $j->{status},
-             options => $j->{options}, seconds => 0 + sprintf('%.1f', $secs),
+    my $base = img_audio($j) ? '/v1/audio/jobs' : '/v1/images/jobs';
+    return { id => $j->{id}, object => img_audio($j) ? 'audio.job' : 'image.job', model => $j->{model}, created => $j->{created},
+             status => $j->{status}, options => $j->{options}, seconds => 0 + sprintf('%.1f', $secs),
              ($j->{status} eq 'queued' && defined $at ? (position => $at + 1) : ()),
              ($j->{status} eq 'in_progress' ? (progress => { step => $j->{step}, steps => $j->{steps_total},
                  ($j->{staged} ? (stage => $j->{stage}, percent => 0 + sprintf('%.1f', $j->{percent})) : ()) }) : ()),
-             ($j->{status} eq 'completed' ? (bytes => $j->{bytes}, content => "/v1/images/jobs/$j->{id}/content") : ()),
+             ($j->{status} eq 'completed' ? (bytes => $j->{bytes}, content => "$base/$j->{id}/content") : ()),
              ($j->{status} =~ /\A(?:failed|cancelled)\z/ ? (error => $j->{error}) : ()) };
 }
 sub img_fail {  # the job ends with $why (its picture goes)
@@ -2630,13 +2638,23 @@ sub img_store {
     @$j{qw(ended)} = (Time::HiRes::time());
     delete $j->{image};
     if (!defined $png) {
+        my $ev = img_audio($j) ? 'audio' : 'image';
         if ($j->{cancel}) {
             @$j{qw(status error)} = ('cancelled', 'cancelled');
-            $LOG->info('request', event => 'image', msg => "$j->{id}: cancelled");
+            $LOG->info('request', event => $ev, msg => "$j->{id}: cancelled");
         } else {
             @$j{qw(status error)} = ('failed', $why // 'failed');
-            $LOG->error(event => 'image', msg => "$j->{id}: $j->{error}");
+            $LOG->error(event => $ev, msg => "$j->{id}: $j->{error}");
         }
+        return;
+    }
+    if (img_audio($j)) {  # an audio job's answer: its WAV (a file of the files directory, else in memory: a synchronous request's)
+        @$j{qw(ctype bytes)} = ('audio/wav', length $png);
+        $j->{file} = $j->{sync} ? undef : file_put($j->{id} . '.wav', $png);
+        $j->{body} = $png unless defined $j->{file};
+        $j->{status} = 'completed';
+        $LOG->info('request', event => 'audio', msg => sprintf('%s: done, %.1f s, %d bytes%s', $j->{id}, $j->{ended} - $j->{t0},
+            $j->{bytes}, defined $j->{file} ? " in $j->{file}" : ' (in memory)'));
         return;
     }
     require MIME::Base64;
@@ -2749,13 +2767,14 @@ sub stage_model {  # the model of a staged kind: the Z-Image or MiniMax pipeline
     my ($kind) = @_;
     return $ZIMAGE if $kind eq 'zimage';
     return $MINIMAX if $kind eq 'minimax';
+    return $AUDIOLDM2 if $kind eq 'audioldm2';  # (AudioLDM 2: eager, loaded at the start, as the Z-Image pipeline)
     return aux_get($kind);
 }
 sub stage_start {
     my ($j) = @_;
     my $F = eval { stage_model($j->{kind}) } or return img_fail($j, "$j->{model}: " . (($@ // 'not loaded') =~ s/ at \S+ line \d+\.?\n?\z//r));
     my $o = $j->{options};
-    my %g = map { $_ => $o->{$_} } grep { defined $o->{$_} } qw(size seed steps guidance fast);  # (the model's defaults for the rest)
+    my %g = map { $_ => $o->{$_} } grep { defined $o->{$_} } qw(size seed steps guidance fast seconds negative);  # (the model's defaults for the rest)
     my $run = eval { $F->job($j->{prompt}, %g) } or return img_fail($j, "$j->{model}: " . (($@ // 'no run') =~ s/ at \S+ line \d+\.?\n?\z//r));
     @$j{qw(status t0 run step steps_total stage percent)} = ('in_progress', Time::HiRes::time(), $run, 0, $run->steps, 'sampling', $run->percent);
     delete $j->{image};
@@ -2764,8 +2783,8 @@ sub stage_start {
         $a->{busy} = 1;
         $a->{used} = ++$stamp;
     }
-    $LOG->info('request', event => 'image', msg => sprintf('%s: %s started, %s, %d steps', $j->{id}, $j->{model}, $o->{size} // '1024x1024',
-        $run->steps));
+    $LOG->info('request', event => img_audio($j) ? 'audio' : 'image', msg => sprintf('%s: %s started, %s, %d steps', $j->{id}, $j->{model},
+        img_audio($j) ? "$o->{seconds} s" : $o->{size} // '1024x1024', $run->steps));
     return 1;
 }
 # stage_drive($j): one round of the running job: a cancelled one ends; else its next sampler step; once every step has run, its decode
@@ -2782,12 +2801,13 @@ sub stage_drive {
         @$j{qw(step percent stage)} = ($run->done, $run->percent, $run->done < $run->steps ? 'sampling' : 'decode');
         return 1;
     }
-    my $png = eval { $run->png };
-    return stage_end($j, $png, defined $png ? undef : ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
+    my $out = eval { img_audio($j) ? $run->wav : $run->png };  # (the answer: the clip's WAV, or the image's PNG)
+    return stage_end($j, $out, defined $out ? undef : ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
 }
-# stage_end($j, $png, $why): the job's end: the device is free again, its answer stored (img_store). Returns 0.
+# stage_end($j, $out, $why): the job's end: the device is free again, its answer ($out: the image's PNG or the audio's WAV bytes) stored
+# (img_store). Returns 0.
 sub stage_end {
-    my ($j, $png, $why) = @_;
+    my ($j, $out, $why) = @_;
     delete $j->{run};  # (the run's device job is freed with it)
     my $a = $AUX{ $j->{kind} };
     if ($a) {
@@ -2796,7 +2816,7 @@ sub stage_end {
     }
     %QI21 = () if defined $QI21{job} && $QI21{job} eq $j->{id};
     $MM_LAST = Time::HiRes::time() if $j->{kind} eq 'minimax';  # (mm_idle_release: the DiT is released after a while without an image)
-    img_store($j, $png, $why);
+    img_store($j, $out, $why);
     delete $IMG_JOB{ $j->{id} } if $j->{sync} && $j->{gone};  # (a synchronous request that left: nobody takes its answer)
     return 0;
 }
@@ -2911,10 +2931,11 @@ route::post '/v1/images/jobs' => sub {
     return json(img_entry($j), 202);
 };
 
-route::get '/v1/images/jobs' => sub {  # the user's jobs, the newest first
+route::get '/v1/images/jobs' => sub {  # the user's image jobs, the newest first (the audio jobs: GET /v1/audio/jobs)
     my ($req) = @_;
     my $u = img_user($req);
-    return { object => 'list', data => [ map { img_entry($IMG_JOB{$_}) } grep { $IMG_JOB{$_}{user} eq $u } reverse @IMG_ORDER ] };
+    return { object => 'list', data => [ map { img_entry($IMG_JOB{$_}) }
+        grep { my $j = $IMG_JOB{$_}; $j->{user} eq $u && !img_audio($j) } reverse @IMG_ORDER ] };
 };
 
 route::get '/v1/images/jobs/:id' => sub {
@@ -2922,36 +2943,120 @@ route::get '/v1/images/jobs/:id' => sub {
     return img_entry(img_of($req));
 };
 
-# DELETE /v1/images/jobs/ID: a queued job ends now; a running one ends at its next step (its state: cancelled). 409 otherwise.
-route::delete '/v1/images/jobs/:id' => sub {
-    my ($req) = @_;
-    my $j = img_of($req);
+# img_cancel($j): DELETE's answer: a queued job ends now; a running one ends at its next step (its state: cancelled). 409 otherwise.
+sub img_cancel {
+    my ($j) = @_;
+    my $ev = img_audio($j) ? 'audio' : 'image';
     if ($j->{status} eq 'queued') {
         @$j{qw(status error ended)} = ('cancelled', 'cancelled', Time::HiRes::time());
         delete $j->{image};
-        $LOG->info('request', event => 'image', msg => "$j->{id}: cancelled (queued)");
+        $LOG->info('request', event => $ev, msg => "$j->{id}: cancelled (queued)");
         return img_entry($j);
     }
-    error(409, "image job '$j->{id}' is $j->{status}: only a queued or running one is cancelled", 'invalid_request_error')
+    error(409, "$ev job '$j->{id}' is $j->{status}: only a queued or running one is cancelled", 'invalid_request_error')
         unless $j->{status} eq 'in_progress';
     $j->{cancel} = 1;
     my $a = $AUX{ $j->{kind} };
     my $Q = $a && $a->{m};
     $Q->cancel if $Q && !$j->{staged} && defined $QI21{job} && $QI21{job} eq $j->{id};  # (a staged run ends at its next round)
-    $LOG->info('request', event => 'image', msg => "$j->{id}: cancel requested");
+    $LOG->info('request', event => $ev, msg => "$j->{id}: cancel requested");
     return img_entry($j);
-};
+}
 
-# GET /v1/images/jobs/ID/content: the answer of a completed job: nginx's file (X-Accel-Redirect) when it is the file, else
-# the bytes with their length
-route::get '/v1/images/jobs/:id/content' => sub {
-    my ($req) = @_;
-    my $j = img_of($req);
-    error(409, "image job '$j->{id}' is $j->{status}" . ($j->{error} ? ": $j->{error}" : ''), 'invalid_request_error')
-        unless $j->{status} eq 'completed';
+# img_content($req, $j): the answer of a completed job: nginx's file (X-Accel-Redirect) when it is the file, else the bytes with their length
+sub img_content {
+    my ($req, $j) = @_;
+    error(409, (img_audio($j) ? 'audio' : 'image') . " job '$j->{id}' is $j->{status}" . ($j->{error} ? ": $j->{error}" : ''),
+          'invalid_request_error') unless $j->{status} eq 'completed';
     my @h = ('Content-Type' => $j->{ctype});
     return file_response($req, $j->{file}, @h) if defined $j->{file};
     return [200, \@h, $j->{body}];
+}
+
+# DELETE /v1/images/jobs/ID: see img_cancel. GET /v1/images/jobs/ID/content: see img_content
+route::delete '/v1/images/jobs/:id' => sub {
+    my ($req) = @_;
+    return img_cancel(img_of($req));
+};
+
+route::get '/v1/images/jobs/:id/content' => sub {
+    my ($req) = @_;
+    return img_content($req, img_of($req));
+};
+
+# ---- AudioLDM 2 (text to audio) as audio jobs: POST /v1/audio/jobs queues a clip (the body of POST /v1/audio/generations, below) and answers
+# 202 with the job's state; GET /v1/audio/jobs/ID/content is its WAV (mono, 16 kHz, 16 bit) once the state is completed. GET /v1/audio/jobs
+# lists the user's jobs, GET /v1/audio/jobs/ID is a job's state and DELETE /v1/audio/jobs/ID cancels it (as the image jobs). The audio jobs
+# are in the image jobs' queue (img_drive): one device job at a time, one sampler step a round.
+sub aud_options {  # the options of a request (its JSON body) for AudioLDM 2: prompt, negative_prompt, seconds (1 to 10), steps (1 to 200),
+                   # guidance_scale (0 to 20) and seed, checked as the answers check them
+    my ($p) = @_;
+    error(503, 'no audio model: start the server with --audioldm2 DIR', 'server_error') unless $AUDIOLDM2;
+    my $model = $p->{model} // 'audioldm2';
+    error(400, "model: '$model' is not served (this server has audioldm2)") unless $model eq 'audioldm2';
+    my $prompt = $p->{prompt};
+    error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
+    error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
+    my $negative = $p->{negative_prompt} // '';
+    error(400, 'negative_prompt: a string of at most 1000 characters') if ref $negative || length $negative > 1000;
+    my $seconds = $p->{seconds} // 5;
+    error(400, 'seconds: from 1 to 10') unless "$seconds" =~ /\A\d+(?:\.\d+)?\z/ && $seconds >= 1 && $seconds <= 10;
+    my $steps = $p->{steps} // 100;
+    error(400, 'steps: a whole number from 1 to 200') unless "$steps" =~ /\A\d+\z/ && $steps >= 1 && $steps <= 200;
+    my $guidance = $p->{guidance_scale} // 3.5;
+    error(400, 'guidance_scale: a number from 0 to 20') unless "$guidance" =~ /\A\d+(?:\.\d+)?\z/ && $guidance <= 20;
+    my $seed = $p->{seed} // 0;
+    error(400, 'seed: a whole number') unless "$seed" =~ /\A\d+\z/;
+    return { prompt => $prompt, negative => $negative, seconds => 0 + $seconds, steps => 0 + $steps, guidance => 0 + $guidance,
+             seed => 0 + $seed };
+}
+
+# aud_queue($req, $o, $sync): the audio job of the options $o (aud_options), queued behind the image jobs (429 when the queue is full).
+# $sync: the job of a synchronous request, which is not listed. Returns the job.
+sub aud_queue {
+    my ($req, $o, $sync) = @_;
+    img_drive();
+    my $open = grep { $IMG_JOB{$_}{status} =~ /\A(?:queued|in_progress)\z/ } @IMG_ORDER;
+    error(429, "$open image jobs are queued or running (at most $IMG_OPEN_MAX): try again when one is done", 'rate_limit_error')
+        if $open >= $IMG_OPEN_MAX;
+    my $id = sprintf 'aud_%x_%d', time, ++$IMG_SEQ;
+    my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => 'audioldm2', kind => 'audioldm2',
+                              staged => 1, prompt => $o->{prompt},
+                              options => { map { $_ => $o->{$_} } qw(seconds steps guidance seed negative) }, ($sync ? (sync => 1) : ()) };
+    push @IMG_ORDER, $id;
+    $LOG->info('request', event => 'audio', msg => "$id: audioldm2 queued ($o->{seconds} s, $o->{steps} steps)");
+    img_drive();
+    img_prune();
+    return $j;
+}
+
+route::post '/v1/audio/jobs' => sub {
+    my ($req) = @_;
+    my $p = $req->{json};
+    ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
+    return json(img_entry(aud_queue($req, aud_options($p))), 202);
+};
+
+route::get '/v1/audio/jobs' => sub {  # the user's audio jobs, the newest first
+    my ($req) = @_;
+    my $u = img_user($req);
+    return { object => 'list', data => [ map { img_entry($IMG_JOB{$_}) }
+        grep { my $j = $IMG_JOB{$_}; $j->{user} eq $u && img_audio($j) && !$j->{sync} } reverse @IMG_ORDER ] };
+};
+
+route::get '/v1/audio/jobs/:id' => sub {
+    my ($req) = @_;
+    return img_entry(img_of($req, 1));
+};
+
+route::delete '/v1/audio/jobs/:id' => sub {
+    my ($req) = @_;
+    return img_cancel(img_of($req, 1));
+};
+
+route::get '/v1/audio/jobs/:id/content' => sub {
+    my ($req) = @_;
+    return img_content($req, img_of($req, 1));
 };
 
 # ---- OCR: one transcription at a time on the model's background thread; the request's answer is a pull response that waits for it (the
@@ -3200,39 +3305,27 @@ route::get '/v1/3d/generations/:id/content' => sub {
     return [200, \@h, $j->{glb}];
 };
 
-# AudioLDM 2 (text to audio): a JSON body with the prompt, negative_prompt (optional), seconds (1 to 10: the clip's length,
-# 5 by default), steps (1 to 200: the sampler's, 100 by default), guidance_scale (0 to 20, 3.5 by default) and seed (0 by
-# default). The reply is the clip as a WAV file (mono, 16 kHz, 16 bit). One clip at a time, on the device (about 40 s for
-# 5 s at 100 steps).
+# AudioLDM 2 (text to audio), synchronous: the body of POST /v1/audio/jobs (aud_options: prompt, negative_prompt, seconds, steps,
+# guidance_scale, seed). The reply is the clip as a WAV file (mono, 16 kHz, 16 bit). The clip is made as a job of its own (aud_queue): the
+# request waits for it, one round a request, so the loop serves the others meanwhile (a clip of about 40 s at 100 steps used to hold
+# the loop). 503 while a 3D generation, a transcription or an image holds the device, as before. The request's job is $req->{aud_job}:
+# the route runs again each round until the job has ended, and answers then.
 route::post '/v1/audio/generations' => sub {
     my ($req) = @_;
+    if (defined $req->{aud_job}) {
+        my $id = $req->{aud_job};
+        my $j = $IMG_JOB{$id} or error(500, 'the audio job is gone', 'server_error');
+        return Web::Route::defer() if $j->{status} =~ /\A(?:queued|in_progress)\z/;
+        delete $IMG_JOB{$id};
+        @IMG_ORDER = grep { $_ ne $id } @IMG_ORDER;
+        error(500, $j->{error} // 'failed', 'server_error') unless $j->{status} eq 'completed';
+        return [200, ['Content-Type' => 'audio/wav'], $j->{body}];
+    }
     job3d_busy($req);
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
-    error(503, 'no audio model: start the server with --audioldm2 DIR', 'server_error') unless $AUDIOLDM2;
-    my $model = $p->{model} // 'audioldm2';
-    error(400, "model: '$model' is not served (this server has audioldm2)") unless $model eq 'audioldm2';
-    my $prompt = $p->{prompt};
-    error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
-    error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
-    my $negative = $p->{negative_prompt} // '';
-    error(400, 'negative_prompt: a string of at most 1000 characters') if ref $negative || length $negative > 1000;
-    my $seconds = $p->{seconds} // 5;
-    error(400, 'seconds: from 1 to 10') unless "$seconds" =~ /\A\d+(?:\.\d+)?\z/ && $seconds >= 1 && $seconds <= 10;
-    my $steps = $p->{steps} // 100;
-    error(400, 'steps: a whole number from 1 to 200') unless "$steps" =~ /\A\d+\z/ && $steps >= 1 && $steps <= 200;
-    my $guidance = $p->{guidance_scale} // 3.5;
-    error(400, 'guidance_scale: a number from 0 to 20') unless "$guidance" =~ /\A\d+(?:\.\d+)?\z/ && $guidance <= 20;
-    my $seed = $p->{seed} // 0;
-    error(400, 'seed: a whole number') unless "$seed" =~ /\A\d+\z/;
-    my $t0 = Time::HiRes::time();
-    my $wav = eval { $AUDIOLDM2->generate($prompt, seconds => $seconds, steps => $steps, guidance => $guidance, seed => $seed,
-                                          negative => $negative) };
-    error(500, $@ =~ s/ at \S+ line \d+\.?\n?\z//r, 'server_error') if $@;
-    my $secs = Time::HiRes::time() - $t0;
-    $LOG->info('request', event => 'audio', msg => sprintf('%s: %s s, %d steps, guidance %s, seed %s, %.1f s to make, %d bytes of WAV',
-        $model, $seconds, $steps, $guidance, $seed, $secs, length $wav));
-    return [200, ['Content-Type' => 'audio/wav'], $wav];
+    $req->{aud_job} = aud_queue($req, aud_options($p), 1)->{id};
+    return Web::Route::defer();
 };
 
 route::post '/v1/chat/completions' => sub {
@@ -3817,6 +3910,9 @@ sub tick {
         }
         $n += @{ $r->{running} };
     }
+    # a staged run whose step is a sampler step on the device (its steps run in the tick, one a round: about 0.3 to 0.5 s) is work too,
+    # so the loop does not wait for the next round. Not MiniMax-H3-Image: its step only polls its own thread, which would spin the loop
+    $n++ if defined $QI21{job} && ($IMG_JOB{ $QI21{job} } // {})->{staged} && ($QI21{aux} // '') ne 'minimax';
     return $n;
 }
 
@@ -4293,6 +4389,15 @@ C<GET /metrics>, C<GET /v1/status> and C<GET /health> between its tokens; other 
 C<POST /v1/audio/generations> (with C<--audioldm2>): a JSON body with the C<prompt> (text to audio: the clip is made
 from it), C<negative_prompt> (optional), C<seconds> (1 to 10, 5 by default), C<steps> (1 to 200, 100 by default),
 C<guidance_scale> (3.5 by default) and C<seed> (0 by default). The reply is the clip as a WAV file (mono, 16 kHz, 16 bit).
+The clip is made as a job of its own, and the request waits for it: the loop serves the other requests meanwhile (one
+sampler step a round, about 0.4 s a step for 5 s of audio), and a 503 answers while a 3D generation, a transcription or an
+image holds the device.
+
+C<POST /v1/audio/jobs> (with C<--audioldm2>) takes the same body and answers 202 with the job's state at once, as the
+image jobs do: C<GET /v1/audio/jobs> lists the user's audio jobs, C<GET /v1/audio/jobs/ID> is a job's state (C<progress>
+with its step, while it runs), C<DELETE /v1/audio/jobs/ID> cancels it (at its next step, when it runs), and C<GET
+/v1/audio/jobs/ID/content> is the WAV once the state is C<completed>. The audio jobs share the image jobs' queue and device
+(one at a time: an audio job waits behind an image, and the other way round), and the image routes do not list them.
 
 C<POST /v1/3d/generations> (with C<--trellis2>): an image to a textured 3D model. A JSON body with the C<image> in base64
 (PNG, JPEG, their EXIF orientation applied; WebP and the rest through ffmpeg) or as a data URL, or C<multipart/form-data> with the image file in the part

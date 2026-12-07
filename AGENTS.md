@@ -7,12 +7,14 @@ only: it is git-ignored and not part of the repository.
 
 See `ARCHITECTURE.md` for how it is built. See `PLAN.md` for current status and roadmap. **On any request involving progress, next steps, or work planning, read `PLAN.md` first** to understand what is done and what remains. Do not read it for git maintenance or one-off code changes that don't affect the project trajectory.
 
-## State (2026-12-06)
+## State (2026-12-07)
 
 - **Image jobs:** FLUX.2 klein 4B, klein 9B (NVFP4 and BF16) and dev run as image jobs (`POST /v1/images/jobs`). The server drives
   one sampler step per round and answers between rounds, with no callback. The job API is `f2_job_*` (klein, `src/flux2_api.h`),
-  `f2dev_job_*` (dev, `src/flux2_dev_api.h`) and `ROCm::Inference::Flux2::Job`. Qwen-Image 1 and 2.1 are jobs too.
-  z-image-turbo, minimax-h3-image and sd are still synchronous.
+  `f2dev_job_*` (dev, `src/flux2_dev_api.h`) and `ROCm::Inference::Flux2::Job`. Qwen-Image 1 and 2.1 are jobs too, and so are
+  z-image-turbo, minimax-h3-image and sd.
+- **Audio jobs:** AudioLDM 2 runs one DDIM step per round (`POST /v1/audio/jobs`; its stages are `aud_gen_*` in
+  `src/audioldm2_api.h`, and `ROCm::Inference::AudioLDM2::Job` is the Perl side). `POST /v1/audio/generations` waits on such a job.
 - **Qwen4-35B-A3B** (`qwen4exp`, served as `qwen4-35b-a3b`): its trunk attention is sparse (QSA, `src/qsa.hip`), and its MTP block
   is the draft head (`--draft`, `inference_set_draft_model`).
 - **Open work, decisions and measured dead ends** are in `PLAN.md`: start at `▶ Next`.

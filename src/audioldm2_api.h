@@ -23,6 +23,20 @@ int aud_generate(aud_pipe_t* p, const char* prompt, const char* negative, float 
                  unsigned long long seed, float** out, size_t* n);
 void aud_free(float* samples);
 
+/* One clip one sampler step at a time (the server's audio jobs): aud_gen_begin runs the text stage and draws the initial latent from the
+ * seed, aud_gen_step runs the next DDIM step (two UNet passes), aud_gen_finish decodes the waveform once every step has run (*out is
+ * malloc'ed, free it with aud_free). The samples are those of aud_generate with the same arguments. The pipe must outlive the generator;
+ * free the generator with aud_gen_free. aud_gen_begin returns NULL on an error (aud_last_error); aud_gen_step and aud_gen_finish return
+ * 0, or -1. */
+typedef struct aud_gen aud_gen_t;
+aud_gen_t* aud_gen_begin(aud_pipe_t* p, const char* prompt, const char* negative, float seconds, int steps, float guidance,
+                         unsigned long long seed);
+int aud_gen_steps(const aud_gen_t* g);
+int aud_gen_done(const aud_gen_t* g);
+int aud_gen_step(aud_gen_t* g);
+int aud_gen_finish(aud_gen_t* g, float** out, size_t* n);
+void aud_gen_free(aud_gen_t* g);
+
 #ifdef __cplusplus
 }
 #endif

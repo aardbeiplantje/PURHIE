@@ -54,6 +54,26 @@ Refreshed 2026-12-07. Each item names its open part only.
    - The aicli progress bar (aicli `e99f2c3`) is in aicli, its own repository, which its own session owns. It is not in the last
      deploy (2026-12-05 14:19, from before `e99f2c3`).
 
+6. **AudioLDM 2 as an audio job (2026-12-07).** `aud_gen_begin/step/finish` (src/audioldm2_api.h) run the clip by stages: one DDIM
+   step (two UNet passes) a call. `audioldm2::Pipeline::generate` is begin, the steps and finish, so `tests/audioldm2_gen_verify`
+   (`build/audioldm2_gen_verify`) gets the stages' samples equal to the whole run's, bit for bit (16000 of 16000, 1 s at 8 steps; the
+   guards hold). The server's audio jobs are staged runs in the image queue and on the device (`stage_start/drive/end`, kind
+   `audioldm2`, `%QI21` marks the device): `POST /v1/audio/jobs` (202), `GET /v1/audio/jobs[/ID[/content]]` (the WAV),
+   `DELETE /v1/audio/jobs/ID` (a running one ends at its next round). `POST /v1/audio/generations` is a job the request waits for
+   (`Web::Route::defer`), so the loop no longer holds for the whole clip. Live (private server, `--audioldm2 /data/audioldm2`): a 5 s
+   clip at 100 steps completes in 39.9 s, one round a step (about 0.37 s); `GET /v1/version` answered in 0.27 s on average, 0.38 s at
+   most, while it ran (the old route held the loop for about 48 s); the job's WAV equals the synchronous one's bytes; a cancel ends the
+   job within a round. An audio job queued behind a FLUX.2 image starts when the image ends. `t/74-audioldm2-job.t` (env-gated by
+   `ROCM_INFERENCE_TEST_AUDIOLDM2`) passes 23 of 23. `tick` now counts a staged run with a device step as work, so the loop does not
+   wait its idle second between rounds: this applies to the FLUX.2, Z-Image and sd jobs (a code-level change; their timings are not
+   re-measured). MiniMax-H3-Image is left out: its step only polls its thread.
+   - **Is audio the last slow generator? Not quite.** The synchronous generators are now jobs or waits on a job (images, 3D, audio).
+     Still open: OCR (`POST /v1/ocr`) answers through a pull with no job id, and its decode is 77 ms a token, so a long page can outlast
+     the proxy's timeout, the reason the images became jobs; and transcription (`POST /v1/audio/transcriptions`) calls
+     `$W->transcribe` synchronously, which holds the loop for the whole clip. Speech (`/v1/audio/speech`) streams its pieces, so the
+     proxy sees bytes. Neither is scheduled. aicli still calls the synchronous audio route: it works unchanged, but moving it to the
+     job route is a change in aicli (not made; ask first).
+
 ## Finished: Qwen4-35B-A3B (2026-12-07)
 
 The user considers this finished (2026-12-07). The points left open at its bring-up are accepted as they stand, and the record below stays as the reference. It is no longer in ▶ Next.
@@ -449,7 +469,7 @@ The user considers this finished (2026-12-07). The points left open at its bring
 | **Speech input, large-v3-turbo** (not started: [openai/whisper-large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo)) | Only Whisper tiny is served today. Open: converting the large-v3-turbo weights (not checked yet), checking its encoder and decoder against the reference, and its speed (not measured) |
 | **Speech recognition, VibeVoice-ASR** (not started: [microsoft/VibeVoice-ASR](https://huggingface.co/microsoft/VibeVoice-ASR)) | No VibeVoice path in the engine yet. Open: its weights' format and conversion (not checked), its architecture against a reference, and its speed (not measured) |
 | **Speech model, s2-pro** (not started: [fishaudio/s2-pro](https://huggingface.co/fishaudio/s2-pro)) | No path in the engine yet. Open: its weights' format and conversion (not checked), its architecture against a reference, and its speed (not measured) |
-| **Text to audio, AudioLDM 2** | One clip at a time (about 48 s for 5 s at 100 steps); only that setting is checked against diffusers; the T5 tokenizer is the engine's own unigram Viterbi, not SentencePiece |
+| **Text to audio, AudioLDM 2** | An audio job since 2026-12-07 (▶ Next 6); one clip on the device at a time (39.9 s for 5 s at 100 steps); only that setting is checked against diffusers; the T5 tokenizer is the engine's own unigram Viterbi, not SentencePiece |
 | **Vision** (`image_url` in chat) | The tower runs on the GPU (`vision_encode_device`, `src/vision_gpu.cpp`); the host reference is kept for checks (`build/vision_gpu_verify`). Attention is the tensor-core kernel `attn_wmma_d64` (relative error 1e-3 on the output; threshold 2e-3). Warm: 4096 patches 1.2 s; 47524 patches (a 12 MP photo at native size) 81 s, 70 s of it attention; the linears are FP32 (about 1.3 TFLOPS). The 4B is checked only against the host reference, not transformers; the store does not share image sequences. On the deployed service (2026-12-01) no served model lists `vision`, and the data-URL form and a vision answer are not checked there |
 | **sd-turbo** | One image at a time; the seeded noise is not torch's; only the one-step sampler |
 | **MiniMax-H3-Image** | Item 7 |

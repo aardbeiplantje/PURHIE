@@ -4,15 +4,33 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 std::string g_error;
+
+/* the samples as the C side hands them out: a malloc'ed copy (aud_free) of the waveform */
+int hand_out(const std::vector<float>& wav, float** out, size_t* n, const char* what) {
+    float* buf = static_cast<float*>(std::malloc(sizeof(float) * (wav.empty() ? 1 : wav.size())));
+    if (!buf) { g_error = std::string(what) + ": out of memory"; return -1; }
+    if (!wav.empty()) std::memcpy(buf, wav.data(), sizeof(float) * wav.size());
+    *out = buf;
+    *n = wav.size();
+    g_error.clear();
+    return 0;
+}
 }
 
 struct aud_pipe {
     audioldm2::Pipeline pipe;
     explicit aud_pipe(const std::string& dir) : pipe(dir) {}
+};
+
+struct aud_gen {
+    aud_pipe_t* p;
+    std::unique_ptr<audioldm2::Gen> g;
 };
 
 extern "C" {
@@ -54,17 +72,50 @@ int aud_generate(aud_pipe_t* p, const char* prompt, const char* negative, float 
         g_error = "aud_generate: the pipeline failed (see the log)";
         return -1;
     }
-    float* buf = static_cast<float*>(std::malloc(sizeof(float) * (wav.empty() ? 1 : wav.size())));
-    if (!buf) { g_error = "aud_generate: out of memory"; return -1; }
-    if (!wav.empty()) std::memcpy(buf, wav.data(), sizeof(float) * wav.size());
-    *out = buf;
-    *n = wav.size();
-    g_error.clear();
-    return 0;
+    return hand_out(wav, out, n, "aud_generate");
 }
 
 void aud_free(float* samples) {
     std::free(samples);
+}
+
+aud_gen_t* aud_gen_begin(aud_pipe_t* p, const char* prompt, const char* negative, float seconds, int steps, float guidance,
+                         unsigned long long seed) {
+    if (!p || !prompt) { g_error = "aud_gen_begin: a pipeline and a prompt are needed"; return nullptr; }
+    std::unique_ptr<audioldm2::Gen> g = p->pipe.begin_text(prompt, negative ? negative : "", seconds, steps, guidance, (uint64_t)seed);
+    if (!g) {
+        g_error = "aud_gen_begin: the pipeline failed (see the log)";
+        return nullptr;
+    }
+    g_error.clear();
+    return new aud_gen{p, std::move(g)};
+}
+
+int aud_gen_steps(const aud_gen_t* g) { return g->g->steps; }
+
+int aud_gen_done(const aud_gen_t* g) { return g->g->done; }
+
+int aud_gen_step(aud_gen_t* g) {
+    if (!g || !g->p->pipe.step(*g->g)) {
+        g_error = "aud_gen_step: the pipeline failed (see the log)";
+        return -1;
+    }
+    g_error.clear();
+    return 0;
+}
+
+int aud_gen_finish(aud_gen_t* g, float** out, size_t* n) {
+    if (!g || !out || !n) { g_error = "aud_gen_finish: missing arguments"; return -1; }
+    std::vector<float> wav;
+    if (!g->p->pipe.finish(*g->g, wav)) {
+        g_error = "aud_gen_finish: the steps have not all run, or the decode failed (see the log)";
+        return -1;
+    }
+    return hand_out(wav, out, n, "aud_gen_finish");
+}
+
+void aud_gen_free(aud_gen_t* g) {
+    delete g;
 }
 
 }  // extern "C"
