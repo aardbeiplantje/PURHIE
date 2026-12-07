@@ -21,8 +21,8 @@ Refreshed 2026-12-07. Each item names its open part only.
    - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not diagnosed.
    - The HTTP job route for dev and for klein 9B: not run on the GPU (only klein 4B's was). Their jobs run directly at 256 px, and their
      PNGs equal `generate`'s.
-   - Dev's step time: about 2.7 s a step at 256 px in the 2026-12-05 direct run, against 26 s a step in an older 50-step run (not kept
-     in the repository); the older run predates the matrix-unit linears. Re-run blocked on 2026-12-07 by the GPU's resident-memory limit.
+   - Dev's step time: settled 2026-12-07. The full pipeline at 256 px, 50 steps, takes 145.9 s (2.92 s a step with the text stage
+     and the decode; the sampler 141.2 s). The older 50-step run's 1305.7 s (26 s a step) predates the matrix-unit linears.
    - The aicli progress bar (aicli `e99f2c3`) is in aicli, its own repository, which its own session owns. It is not in the last
      deploy (2026-12-05 14:19, from before `e99f2c3`).
 
@@ -339,12 +339,11 @@ The user considers this finished (2026-12-07). The points left open at its bring
         but in the full klein step it is slower: 15.1 to 15.5 s a step against 13.3 to 13.6 s on the 128-token tile (alternating A/B,
         two runs each). Reverted; the patch was kept only in the scratchpad. The cause is not measured (the 32-wide k tile doubles
         the syncs, and the 512-thread block is less resident).
-      - Dev's step time: 2.7 s a step at 256 px in the direct run (2026-12-05, 11:53), against 26 s a step in the 50-step run of
-        2026-12-05 01:02 (1305.7 s in total, the text stage and decode included). That run predates the FP8 matrix-unit linears
-        (cdde1c0, 08:49) and the BF16 flash attention (c4876a4, 09:57), so the change is the likely cause; not confirmed. The re-run of
-        2026-12-07 is blocked: the whole-file registration of the transformer and the text encoder (71 GB) fails, and so does the
-        windowed run, with amdgpu's "SVM mapping failed, exceeds resident system memory limit" (dmesg). The other GPU users (the
-        server on this GPU) hold the resident memory that the limit counts.
+      - Dev's step time, settled 2026-12-07 (the user had restarted the server, so the GPU's memory was free): `flux2_dev_run` at
+        256 px, 50 steps, seed 0, takes 145.9 s in total (the text stage and decode included; the sampler 141.2 s, 2.92 s a step
+        overall). The 2026-12-05 01:02 run's 1305.7 s (26 s a step) predates the FP8 matrix-unit linears (cdde1c0, 08:49) and the BF16
+        flash attention (c4876a4, 09:57), which is the cause. The run's image is a red fox in snow. The same day, the registrations
+        failed while the server held the GPU's memory: amdgpu's "SVM mapping failed, exceeds resident system memory limit" (dmesg).
       - Dev at its 50-step default through the server: not run (about 23 minutes at 256 px at the old speed; now faster). At 1024 px a
         DiT step is about 19.5 s (`dev_time`, 2026-12-05), and the VAE decode 2.6 s.
       - Dev's scheduler config is gated (klein's is assumed); its LoRA (`Flux_2-Turbo-LoRA`) is not used, and its role is not checked.
