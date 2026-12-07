@@ -94,8 +94,22 @@ my $SPEECH_MAX_TEXT = 20000;  # characters of the text a speech request sends
 my $JOBS3D;                      # DIR/3d (undef: the jobs live in memory only)
 my $JOBS3D_CACHE_MAX = 4 << 30;  # the stage files kept (the least recently written go first)
 my ($AUDIO_DIR_SIG);   # the last signature of --models-dir's GGUF files
+# The capabilities of a Whisper model, as GET /v1/models lists them: transcription, and long_form (a clip of any length is
+# transcribed in windows of 30 s). Only a multilingual model translates: its vocabulary has the <|translate|> marker, and an
+# English-only one has none. Read from the GGUF header, so the model is not loaded to list it.
+sub whisper_caps {
+    my ($path) = @_;
+    my $g = eval { gguf_read($path) } or return ['transcription', 'long_form'];
+    my $i = $g->{kv_index}{'tokenizer.ggml.tokens'};
+    my $v = defined $i ? $g->{kv}[$i][2] : undef;  # an array value: [element type, [values]]
+    my $tokens = ref $v eq 'ARRAY' && ref $v->[1] eq 'ARRAY' ? $v->[1] : [];
+    my $translates = grep { $_ eq '<|translate|>' } @$tokens;
+    return ['transcription', ($translates ? ('translation') : ()), 'long_form'];
+}
+
 # a record: id (the name a request gives), path, codec (tts), info {bytes} (its files), m (the model when loaded), used
-# (for the least recently used), queue / running (no job on it: idle), and dir (it is a unit of the memory policy)
+# (for the least recently used), queue / running (no job on it: idle), dir (it is a unit of the memory policy), and caps
+# (a Whisper model's capabilities, whisper_caps)
 sub aux_record {
     my ($kind, $path, $codec) = @_;
     my $bytes = 0;
@@ -107,7 +121,8 @@ sub aux_record {
         $o{voices} = $v if -d $v || mkdir $v;
     }
     return { id => basename($path) =~ s/\.gguf\z//r, aux => $kind, path => $path, codec => $codec, info => { bytes => $bytes },
-             dir => 1, m => undef, used => 0, queue => [], running => [] };
+             dir => 1, m => undef, used => 0, queue => [], running => [],
+             caps => $kind eq 'whisper' ? whisper_caps($path) : undef };
 }
 for my $kind (qw(whisper tts sd)) {
     my ($path, $codec) = $kind eq 'whisper' ? ($o{whisper}) : $kind eq 'tts' ? ($o{tts}, $o{'tts-codec'}) : ($o{sd});
@@ -1002,7 +1017,7 @@ sub aux_entry {
     my ($a) = @_;
     my $kind = $AUX_KIND{ $a->{aux} };
     return { id => $a->{id}, object => 'model', created => $created, owned_by => 'rocm-inference',
-             status => { value => $a->{m} ? 'loaded' : 'unloaded' }, kind => $kind, arch => undef, endpoints => $ENDPOINTS{$kind}, capabilities => [$kind], limits => model_limits($kind),
+             status => { value => $a->{m} ? 'loaded' : 'unloaded' }, kind => $kind, arch => undef, endpoints => $ENDPOINTS{$kind}, capabilities => $a->{caps} // [$kind], limits => model_limits($kind),
              context_length => undef, n_ctx_train => undef, bytes => $a->{info}{bytes} };
 }
 # What each image model is for and how to call it (GET /v1/models lists these with the model; GET /v1/models?kind=image
@@ -1782,6 +1797,8 @@ sub whisper_options {  # the request's body checked: the state of its transcript
     error(400, "response_format: json or text, not '$fmt'") unless $fmt =~ /\A(?:json|text)\z/;
     my $task = $field->('task') // 'transcribe';
     error(400, "task: transcribe or translate, not '$task'") unless $task =~ /\A(?:transcribe|translate)\z/;
+    error(400, "task translate: this speech model does not translate (its vocabulary has no <|translate|>)")
+        if $task eq 'translate' && !grep { $_ eq 'translation' } @{ $AUX{whisper}{caps} };
     error(400, 'the audio file is empty') unless length $file->{data};
     return { fmt => $fmt, lang => $lang, task => $task, data => $file->{data}, bytes => length $file->{data}, state => 'waiting' };
 }

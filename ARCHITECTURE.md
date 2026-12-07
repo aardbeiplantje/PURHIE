@@ -380,7 +380,10 @@ because a second 122B-sized load under `--parallel 2` fails its `hipHostRegister
 shows each chat model's `parallel`. A new rule or key is a line in `@HOST_RULES` or `%MODEL_KEY_OK`. `t/71-model-config.t`.
 
 **Metadata.** `GET /v1/models` lists each model with its `kind`, `capabilities`, `endpoints`, `context_length`, `parallel` and
-`limits`: a chat model's `logprobs_max` (5) and `prompts_max` (20), a speech model's `input_chars_max`. `GET /v1/version` says
+`limits`: a chat model's `logprobs_max` (5) and `prompts_max` (20), a speech model's `input_chars_max`. A transcription model's
+`capabilities` are `transcription` and `long_form`, plus `translation` when its vocabulary has `<|translate|>` (read from the
+GGUF header by `whisper_caps`; an English-only model has none, and the `translate` task is refused for it).
+`t/66-whisper-list.t`. `GET /v1/version` says
 what the server is: `api` (the API's version, 1), `build` (the image's `/version`: the project's commit, the rocm-hip commit and
 date, the submodules), `kinds` (the kinds served), `features` (raw completions, logprobs, `jobs` with `--jobs DIR`) and `limits`
 (the jobs' cache size). Both are under `/rocm/`, so they have the same gate. The limits are the constants at the top of
