@@ -325,7 +325,8 @@ The user considers this finished (2026-12-07). The points left open at its bring
         NVFP4 was about twice BF16's step time because its linears were a scalar FP32 tile (`qi_linear_fp4`: each weight decoded
         once per 64 tokens, no matrix units). 2026-12-07: `qi_linear_fp4_wmma` runs them on the matrix units, the same 128 x 128
         tile as the FP8 linear, with the activations split into two BF16 parts (`fp4_split_bf16`; the weights are exact in BF16).
-        Now 13.4 s a step at 1024 px (67 s for five steps, decode 4.1 s), the same as BF16's 13.8 s. `linear_fp4_mx` is the DiT's
+        Now 13.4 s a step at 1024 px (67 s for five steps, decode 4.1 s), the same as BF16's 13.8 s; the user's regular image
+        (commit 2b54777) gives 65 s for five steps. `linear_fp4_mx` is the DiT's
         path (`linear_fp4` stays the scalar reference). Checks: `flux2_nvfp4_verify` RMS 1.3e-5 and 5.5e-5 against the 1e-4
         bar (the second is the wider layer, in 16384: about half the bar); the first layer at 4608 tokens 459 ms scalar, 172 ms
         matrix units. `flux2_dit_verify` (klein 9B, full depth) passes every stage on both paths; its final velocity RMS is 9.2e-3
