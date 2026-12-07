@@ -19,8 +19,11 @@ Refreshed 2026-12-07. Each item names its open part only.
 5. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**
    - The image jobs of z-image-turbo, minimax-h3-image and sd: all three are still synchronous.
    - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not diagnosed.
-   - The HTTP job route for dev and for klein 9B: not run on the GPU (only klein 4B's was). Their jobs run directly at 256 px, and their
-     PNGs equal `generate`'s.
+   - The HTTP job route for dev and for klein 9B: run on the GPU 2026-12-07, a private server on 127.0.0.1:18477 (256 px, 4 steps,
+     seed 1): dev's job completes in 20 s, klein 9B NVFP4 in 18 s, klein 9B BF16 in 30 s, and each job's PNG equals its synchronous
+     request's (`flux2_http_test.sh`, scratchpad). A synchronous request during a job answers 503 ("the device is busy with an image of
+     MODEL: try again when it is done"). The BF16 job's first step (24.5 s, the block registration) outlasts the client's 10 s poll, so
+     two polls got no answer, then the job went on. The server answers between rounds, so a long first step delays polls.
    - Dev's step time: settled 2026-12-07. The full pipeline at 256 px, 50 steps, takes 145.9 s (2.92 s a step with the text stage
      and the decode; the sampler 141.2 s). The older 50-step run's 1305.7 s (26 s a step) predates the matrix-unit linears.
    - The aicli progress bar (aicli `e99f2c3`) is in aicli, its own repository, which its own session owns. It is not in the last
@@ -317,7 +320,7 @@ The user considers this finished (2026-12-07). The points left open at its bring
       block registration). The 2-step dev image is a blurred red blob on grey and white, as expected at 2 steps; it checks the pipeline,
       not the quality.
     - **Open.**
-      - The HTTP job route for dev and for klein 9B: not run (item 6).
+      - The HTTP job route for dev and for klein 9B: run 2026-12-07 (▶ Next 5): each job's PNG equals its synchronous request's.
       - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not reproduced directly (2026-12-07, warm page cache,
         5 steps, no other job): NVFP4 143 s (28.7 s a step, decode 4.2 s); BF16 windowed 84 s (first step 28.7 s for the block
         registration, then 13.8 s a step; decode 4.3 s). So the server's time was either a cold read of the 5.7 or 18 GB transformer
