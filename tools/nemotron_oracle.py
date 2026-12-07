@@ -72,15 +72,19 @@ for right in (0, 1, 6, 13):
         mel_idx = processor.num_mel_frames_first_audio_chunk
         hop, n_fft = processor.feature_extractor.hop_length, processor.feature_extractor.n_fft
         start = mel_idx * hop - n_fft // 2
-        while (end := start + processor.num_samples_per_audio_chunk) < audio.shape[0]:
-            # a chunk that starts before the clip (right context 0: the first frame's window reaches back n_fft // 2
-            # samples) is zero-padded at its start, as the centred STFT pads
-            chunk = audio[max(start, 0):end]
-            if start < 0:
-                chunk = np.concatenate([np.zeros(-start, dtype=audio.dtype), chunk])
+        while True:
+            end = start + processor.num_samples_per_audio_chunk
+            # a window outside the clip is zero-padded: before its start (right context 0: the first frame's window
+            # reaches back n_fft // 2 samples, as the centred STFT pads) and after its end (the last window, so the
+            # final words get their right context, as an end of stream sends it)
+            chunk = np.zeros(end - start, dtype=audio.dtype)
+            lo, hi = max(start, 0), min(end, audio.shape[0])
+            chunk[lo - start:hi - start] = audio[lo:hi]
             piece = processor(chunk, sampling_rate=rate, is_streaming=True, is_first_audio_chunk=False,
                               return_tensors="pt").to(model.device, dtype=model.dtype)
             yield piece.input_features
+            if end >= audio.shape[0]:
+                break
             mel_idx += processor.num_mel_frames_per_audio_chunk
             start = mel_idx * hop - n_fft // 2
 
