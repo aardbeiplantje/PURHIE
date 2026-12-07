@@ -1,8 +1,8 @@
 # Project Plan: rocm-hip (Strix Halo, gfx1151)
 
-State as of 2026-12-06. This file holds open work only: the next steps, the open items with what is known about them, the leads, the
+State as of 2026-12-07. This file holds open work only: the next steps, the open items with what is known about them, the leads, the
 decisions that still matter, and the measured dead ends. Finished work is in git: the commits name what was checked. The file before
-the 2026-12-06 pruning is at `7f7526d`, before the 2026-12-05 pruning at `30c68be`, and before the 2026-12-04 pruning at `a2ff341`. Item numbers are kept from those files, because
+the 2026-12-07 pruning is at `6acecb0`, before the 2026-12-06 pruning at `7f7526d`, before the 2026-12-05 pruning at `30c68be`, and before the 2026-12-04 pruning at `a2ff341`. Item numbers are kept from those files, because
 code comments cite them. Design: ARCHITECTURE.md.
 
 How the work runs: each open item is a package with its check. The main session briefs it, reviews the commit, reruns the check on
@@ -12,111 +12,22 @@ How the work runs: each open item is a package with its check. The main session 
 
 Refreshed 2026-12-07. Each item names its open part only.
 
-1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s, with similar compute; not profiled).
+1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s; not profiled).
 2. **GLM-5.3: dropped by the user (2026-12-06).** Its open points are under Tabled.
-3. **Deployment, waiting on the user:** the deployed service check (Open items 1). The user reports Qwen4-35B-A3B listed and working on their server (2026-12-06).
-4. **Open, not scheduled:** `regress-full` (Open items 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30); and the chat stalls while an image runs: 0.1 to 0.2 tok/s during a qwen-image-1 job (2026-12-04, with `linear_f8`'s pieces built). That breaks the rule that the chat stays responsive (AGENTS.md), so it stays open until someone schedules it.
-5. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**
-   - The image jobs of z-image-turbo, sd-turbo and minimax-h3-image are in (2026-12-07, below); minimax-h3-image's live check passed.
-   - **z-image-turbo as an image job (2026-12-07, 847934f).** `zi_gen_begin/step/done/finish` (src/zimage_pipe.h) run the sampler one
-     DiT pass at a time; the one-call `zi_generate_steps` is built on them, so `tests/zimage_job_verify` (in `make all`) compares the
-     two by construction (0 of 196608 bytes differ at 256 px, 4 steps). The numbers are checked against the reference by
-     `zimage_pipe_verify`; the job test checks the progress guards (an early finish and a step after the last are refused). Through the
-     server on a private instance (127.0.0.1:18477, `--zimage`, 256 px, 8 steps, seed 1): the job completes in 9 s in nine rounds, its
-     PNG equals the synchronous one (131021 bytes each); a synchronous request during the job answers 503 (as FLUX.2's); a cancel ends
-     the job at its next round. The FLUX.2 route, regression run on klein 4B (256 px, 4 steps): the job's PNG equals the synchronous
-     one (109864 bytes). `t/68-zimage.t` runs the job API (env-gated, passes against the ComfyUI files).
-   - **sd-turbo as an image job (2026-12-07).** `sd_gen_begin/step/done/finish` (src/sd.h) run the one UNet step as its own stages;
-     unlike the Z-Image one, `sd_generate` is not rebuilt on them, so `tests/sd_job_verify` compares two separate code paths: 0 of
-     196608 bytes differ (256 px, seed 5). Through the server (`--sd`, 512 px, one step, seed 1): the job completes in 3 s; its PNG
-     equals the synchronous one (622448 bytes each); the busy answer is 503 as above. `stage_size_check` covers sd's multiples of 8
-     (64 to 1024). sd's `Image->generate` is the job's loop now; the XS `_sd_generate_png` is gone.
-   - **minimax-h3-image as an image job (2026-12-07).** Its image is made on its own thread (`mm_gen_*`); the server's staged route
-     serves it as one stage: `ROCm::Inference::MiniMaxImage::Run` polls the thread, cancels it after 30 minutes and hands its log lines
-     to the server each round. The device marker is `%QI21` (aux `minimax`), so the chats wait for it as before (`mm_busy`). The
-     synchronous request and `POST /v1/images/jobs` both go through `stage_start/stage_drive/stage_end`; the job route expands the
-     prompt as the synchronous route does. The image-job size default for sd-turbo is now 512 x 512 (it was 1024 in the job route only).
-     `t/68-minimax-image.t` (env-gated, 256 px) runs the synchronous image, then the same as a job, and checks the two PNGs are equal.
-     Live run 2026-12-07 (real weights, `/models/minimax-h3`, `ROCM_INFERENCE_TEST_MINIMAX`): `t/68-minimax-image.t` passes 8 of 8.
-     The synchronous 256 px image is a PNG; the same request as a job is queued (202), completes, and its PNG equals the synchronous
-     one (the same seed). The whole test took 830 s of wall time: two images and the server's start (the images' times are not split out).
-   - **The server's staged route** is generic: `stage_start/stage_drive/stage_end` serve the Z-Image pipeline (`stage_model`: eager, so
-     no aux record and no LRU entry) and the FLUX.2 and sd aux records (`aux_get`). The `busy` flag is set on an aux record only when
-     one exists, so a Z-Image job cannot create an `%AUX` entry by accident.
-   - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not diagnosed.
-   - The HTTP job route for dev and for klein 9B: run on the GPU 2026-12-07, a private server on 127.0.0.1:18477 (256 px, 4 steps,
-     seed 1): dev's job completes in 20 s, klein 9B NVFP4 in 18 s, klein 9B BF16 in 30 s, and each job's PNG equals its synchronous
-     request's (`flux2_http_test.sh`, scratchpad). A synchronous request during a job answers 503 ("the device is busy with an image of
-     MODEL: try again when it is done"). The BF16 job's first step (24.5 s, the block registration) outlasts the client's 10 s poll, so
-     two polls got no answer, then the job went on. The server answers between rounds, so a long first step delays polls.
-   - Dev's step time: settled 2026-12-07. The full pipeline at 256 px, 50 steps, takes 145.9 s (2.92 s a step with the text stage
-     and the decode; the sampler 141.2 s). The older 50-step run's 1305.7 s (26 s a step) predates the matrix-unit linears.
-   - The aicli progress bar (aicli `e99f2c3`) is in aicli, its own repository, which its own session owns. It is not in the last
-     deploy (2026-12-05 14:19, from before `e99f2c3`).
-
-6. **AudioLDM 2 as an audio job (2026-12-07).** `aud_gen_begin/step/finish` (src/audioldm2_api.h) run the clip by stages: one DDIM
-   step (two UNet passes) a call. `audioldm2::Pipeline::generate` is begin, the steps and finish, so `tests/audioldm2_gen_verify`
-   (`build/audioldm2_gen_verify`) gets the stages' samples equal to the whole run's, bit for bit (16000 of 16000, 1 s at 8 steps; the
-   guards hold). The server's audio jobs are staged runs in the image queue and on the device (`stage_start/drive/end`, kind
-   `audioldm2`, `%QI21` marks the device): `POST /v1/audio/jobs` (202), `GET /v1/audio/jobs[/ID[/content]]` (the WAV),
-   `DELETE /v1/audio/jobs/ID` (a running one ends at its next round). `POST /v1/audio/generations` is a job the request waits for
-   (`Web::Route::defer`), so the loop no longer holds for the whole clip. Live (private server, `--audioldm2 /data/audioldm2`): a 5 s
-   clip at 100 steps completes in 39.9 s, one round a step (about 0.37 s); `GET /v1/version` answered in 0.27 s on average, 0.38 s at
-   most, while it ran (the old route held the loop for about 48 s); the job's WAV equals the synchronous one's bytes; a cancel ends the
-   job within a round. An audio job queued behind a FLUX.2 image starts when the image ends. `t/74-audioldm2-job.t` (env-gated by
-   `ROCM_INFERENCE_TEST_AUDIOLDM2`) passes 23 of 23. `tick` now counts a staged run with a device step as work, so the loop does not
-   wait its idle second between rounds: this applies to the FLUX.2, Z-Image and sd jobs (a code-level change; their timings are not
-   re-measured). MiniMax-H3-Image is left out: its step only polls its thread.
-   - **Is audio the last slow generator? Not quite, and the two others are done (2026-12-07).** OCR: `POST /v1/ocr/jobs` (202;
-     `GET /v1/ocr/jobs[/ID[/content]]`; `DELETE` cancels a queued job, or a running one after its current token) runs on the model's
-     thread (the C job `ocr_start/poll/take`), one at a time with the synchronous `POST /v1/ocr` (kept), and waits for the device as the
-     image jobs do. Transcription: `POST /v1/audio/transcriptions` runs on the speech model's thread (`whisper_start/poll/take` in
-     `src/whisper.{h,cpp}`; the WAV is decoded there too; `g_error` is per thread), and the answer is deferred, so the loop serves the
-     others. Checked against whisper-tiny: `t/66-whisper-job.t` (new) 19 of 19; `t/64-audio.t` 17 of 17 (a `GET /v1/version` sent after a
-     transcription answers first; a second transcription waits its turn). Not run here: the live OCR job checks in `t/76-ocr.t` (env-gated:
-     no Nanonets checkpoint in this sandbox). `t/76-ocr-jobs.t` (ungated: 503 without the model, 404, the empty list) passes 9 of 9.
-     Speech (`/v1/audio/speech`) streams its pieces, so the proxy sees bytes.
-   - **aicli takes the audio job route** (in aicli's `main`; not deployed): `generate_audio` posts to `/v1/audio/jobs` and follows the job
-     (its state polled, the WAV at `.../content`, through the image job's code with `jobs`, `env` and `accept`); `t/146_generate_audio.t`
-     51 of 51; `tools/ui-check/fake-services.py` answers jobs too.
+3. **Open, not scheduled:** OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30).
+4. **FLUX.2 and the image jobs (item 18; MiniMax is item 7).** The open parts are listed under item 18. Next: dev's 50-step default through the server (not run; at 256 px, 50 steps take 145.9 s, 2026-12-07), and the deploy of the aicli progress bar (aicli `e99f2c3`; not in the 2026-12-05 deploy).
+5. **Audio and OCR jobs (2026-12-07).** AudioLDM 2 is an audio job (`POST /v1/audio/jobs`, one DDIM step a round; `POST /v1/audio/generations` waits on it). OCR (`POST /v1/ocr/jobs`) and transcription run on their model's thread (`ocr_*`, `whisper_*`). Open:
+   - The live OCR job checks in `t/76-ocr.t` (its job section) are not run: no Nanonets checkpoint in this sandbox. `t/76-ocr-jobs.t` (ungated) passes 9 of 9.
+   - aicli takes the audio job route in its `main` (`6654131`); not deployed. Its suite runs 4069 tests in 103 files: seven auth files need `Crypt::OpenSSL::RSA` (not installed in this container), and `t/160_highlight.t` fails at its HEAD too.
+   - A synchronous audio request still runs to completion if its client leaves (defer has no on_close); a whisper job cannot be cancelled (close waits for it).
 
 ## Finished: Qwen4-35B-A3B (2026-12-07)
 
-The user considers this finished (2026-12-07). The points left open at its bring-up are accepted as they stand, and the record below stays as the reference. It is no longer in ▶ Next.
-
-**Qwen4-35B-A3B (served as `qwen4-35b-a3b`; arch `qwen4exp`, `q4_0_rocmfp4_fast`).** The bring-up is done: the converter (`ROCm::Inference::Convert::Qwen4Moe`), the tokenizer, the chat template, the vision tower, QSA sparse attention, batched decode, and the server's listing. Its suites pass: `t/15-qwen4-chat.t` 32, `t/20-chat.t` 17, `t/60-server.t` 124, `t/63-server-image.t` 24, `t/80-seq.t` 21, `t/81-seq-batch.t` 4, `t/82-long-prompt.t` 18. Accepted as they stand:
-   - **Speculative decoding (measured 2026-12-06).** The model's own MTP block is the draft head (`--draft` with the model's file). Every
-     run gave plain greedy's tokens (the same output hash: `qwen_demo` prints `Output:` with it; 128 tokens each). Generation tok/s with
-     plain greedy, then 1, 2, 3 and adaptive drafts (the acceptance of the proposed drafts; tokens a pass):
-     - prose (`ARCHITECTURE.md`'s first 3 kB, 834 tokens): 58.4; 60.7 (82.6%; 1.83), 53.8 (57.8%; 2.16), 44.4 (39.8%; 2.19), 54.5 adaptive.
-     - code (`src/qsa.hip`'s first 3 kB, 1,034 tokens): 60.5; 66.2 (95.4%; 1.95), 62.0 (73.5%; 2.47), 51.9 (51.3%; 2.54), 64.3 adaptive.
-     - repetitive (the fox text, 2,051 tokens): 62.6; 68.2 at one draft (100%; 2.00), 68.8 at three (78.1%; 3.34).
-
-     A pass with one draft takes about 30 ms against 17 ms for one plain token, and each further draft adds about 9 to 11 ms. So the
-     gain is small: 4 to 10% at one draft, and a loss at two or three. The second draft is accepted given the first about 43% of the
-     time (prose) and 56% (code). With the floor at two (Qwen3.8's `SPEC_MIN_DRAFTS`), the adaptive rule kept two drafts on nearly
-     every pass and lost to one draft on both prompts.
-     - 2026-12-07: the adaptive floor is `spec_min_drafts`: one for Qwen4-35B-A3B (40 decoder layers, width 2048), two for other
-       qwen4exp models (Flash-Next). With one as the floor, the adaptive rule picks one draft on most passes of the prose prompt
-       but two or three on others (the France prompt, and some code passes). Single runs: prose adaptive 57.1 tok/s against 62.0
-       at `--drafts 1`; code adaptive 36.1 and 62.7 (the first run was GPU contention: its prefill was also slower) against 67.6
-       at one draft. The greedy hashes match in every mode. So one draft a pass is the setting for this model: the server sets it (the host rule
-       for the id `qwen4-35b-a3b`, 2026-12-07; a NAME.json `drafts` key overrides it, 0 adaptive or 1 to 3 fixed). Served that way,
-       every draft pass proposed one draft (`t/71-model-config.t` 10 of 10; the rejection of `drafts: 4` is tested).
-       The deployed server needs an image build for this.
-     - The verify pass's cost: sharing the experts' reads across a verify's tokens is bit-identical (`expert_share_verify` 48 of 48; `QMATVEC_EXPERT_SHARED=1` turns it on) but slower, so it is off. Same window, shared against per-entry: arch 1 draft 59.4 against 62.5, 3 drafts 43.0 against 46.1; code 1 draft 64.1 against 67.7, 3 drafts 47.6 against 53.5. The rocmfp4 owner kernel (`matvec_q8_idt_q4_0_rocmfp4_fast`, four tokens' accumulators) takes 241 VGPRs against 154 for the per-entry kernel, so 5 waves a SIMD against 9. Capping it at two entries did not lower the count and failed the verifier (23 of 24 rocmfp4 cases); the cause is not found. The head's own cost is not split out yet.
-     - Under the server's default `--parallel 2` the head is off (item 9).
-   - **Speed.** Decode 62.7 tok/s at 2k and 62.4 at 8k (128 greedy). A decode token is about 15.9 ms: MoE about 4.2 ms, DeltaNet 3.4, hyper-connections 2.7 (`hc_norm` is 406 launches a token), the LM head 2.3, QSA about 0.66. Measured 2026-12-06: a decode token is 812 dispatches in a 16.2 ms window, of which 14.3 ms is kernel time and 1.9 ms is idle between dispatches (about 2.3 µs a dispatch; a dependent tiny kernel costs the same on `hipMalloc`, coherent host memory and `/dev/shm`). The cold QSA partial is about seven serialized memory round trips on 18 workgroups; a 128-position decode chunk would double the workgroups, but it changes `qsa_nch` and the partial buffers. Prefill's QSA looks bound by the selected rows' reads (an estimate: 8.6 GB of K and V per 2048 rows at about 250 GB/s); rows that select the same positions could share a read. 2026-12-06: `qsa_score` (the indexer's block scores, quadratic in the prompt) read its key rows as scalar halves and its queries from global memory; now it reads 16-byte vectors and stages the queries in LDS, with the same dot-product order (bit-identical: the 8K, 32K, arch and code outputs keep their hashes). At 32K it drops from 2,527 to 496 ms of kernel time (the 32K prefill from 0.80 to 0.70 ms a token); at 8K from 57 to 25 ms. The rest of the 32K prefill (kernel time 22.1 s): expert matmuls 3.3 s, `qsa_attn_part` 3.2 s, `hc_norm` 2.6 s, DeltaNet rule 1.5 s, `hc_mix` 1.1 s.
-  Investigated 2026-12-06:
-  - `qsa_attn_part` (0.72 s at 8K, 3.2 s at 32K) is arithmetic-bound, not memory-bound. Timing-only experiments at 8K, each removed afterwards: no query loads saves 44 ms; no value multiply-adds saves 206 ms; no score multiply-adds (with their shuffles) saves 261 ms. What remains is about 130 ms of fixed work (softmax, barriers, partial writes) and about 77 ms of real K and V traffic. Making each group of 8 rows read one shared selection (about 8x less unique data) saved only 12%. Every chunk runs its full multiply-add work, including slots past a row's count, so chunks past the count are wasted (about 10% at 8K). Built: a chunk past its row's count returns at once with the empty partial it would have written (bit-identical; the 8K and 32K hashes hold). Its traces, 663 ms at 8K and 3,190 ms at 32K, are within the run-to-run noise of about 8%, so there is no measured gain. Open: move the two products onto the matrix units (fp16 operands change the rounding; split precision keeps fp32-level error). The earlier reading that this kernel is limited by memory requests was wrong, so multi-row sharing would not help it. Chunk-major launch order cut DRAM fetch by 14% with no change in time.
-  - `hc_norm` and `hc_mix` move 186 KB per token-call: `hc_norm` reads 40 KB and writes 72 KB, of which 32 KB is the normed float streams (`y`), and `hc_mix` reads 64 KB and writes 10 KB. Both run at DRAM speed (about 130 GB/s and 185 GB/s). `hc_mix` reads `y` as floats, so `y` cannot be dropped, but a fused `hc_norm` + `hc_mix` per token would remove its write and read: 34% of the bytes, with the same arithmetic.
-  - Decode dispatches (2026-12-06, a 129-token trace): hyper-connections 324 (`hc_norm` 82, `hc_mix` 81, the up and down matvecs 161), MoE 240 (`matvec_f32` router, `moe_router`, expert gate|up, `swiglu`, expert down, `moe_combine`: 40 each), DeltaNet 150 (qkv|z|beta|alpha, `deltanet_pre`, `deltanet_rule`, `deltanet_norm`, ssm_out), attention and QSA about 100. The ROCmFP4 matvecs run at 171 GB/s in `matvec_bench` (cold), the Q8_0 LM head at 231, the f32 router at 155. Tried and dropped: 16-byte loads for the quads (no change); the input staged in LDS for the plain matvecs (ROCmFP4 171 to 165 GB/s); the decode arithmetic removed (+3%, so not ALU-bound). Kept: four loads in flight for Q8_0 rows of four or more pairs a lane (the hyper-connection down, K = 8192: 13.8 to 13.0 µs a call; the hashes hold). Fusions, not built. The upper bound of each is the trace's kernel time plus its idle gap, with the consumer's added cost counted as zero (so the real gain is lower): `swiglu` and `moe_combine` (80 dispatches, 0.40 ms, 2.5% of a token together; the next `hc_norm` would read nine slots of 2,048 floats a workgroup, and the expert down would quantize its own input); `deltanet_norm` into `deltanet_rule` (30 dispatches, 0.16 ms, 1.0%; the rule would then run 32 workgroups, not 256); `hc_norm` into the hyper-connection down matvec (82 dispatches, 0.63 ms, 3.9%; each down workgroup would recompute the row's norm); `hc_mix` into the up matvec (81 dispatches, 0.41 ms, 2.6%; the up matvec's rows are split across workgroups by stream, so the mix needs a different row layout).
-  - Measured ceilings (2026-12-06, a scratch benchmark not kept in the repository): streaming read 242.9 GB/s (256 spec-derived),
-    FP32 FMA 18.6 TFLOP/s (29.7 spec-derived), fp16 WMMA 50.8 TFLOP/s (59.4 spec-derived). Decode moves 2.3 GB a token at about 61
-    tok/s (140 GB/s, 58% of streaming); prefill attention runs at about 1.9 TFLOP/s; the prefill matmuls at roughly 17% of the WMMA rate (a rough count of the dense and expert matmuls).
-   - **Numerics against the fork's oracle (the local `llama.cpp/`, git-ignored; `tests/qwen4exp_verify`).** Short prompts agree to the fork's rounding floor. Longer prompts drift, and the drift starts at a layer-2 router tie that a one-ulp change to the fork's embedding reproduces: the engine's hc gate sits at the int8 rounding floor. At 2,314 tokens the residual passes the verifier's bar (0.250 against the lowest of the fork's own perturbation floors, 0.243) and the logits miss it by 0.0007 (0.965422 against 0.966156; the minimum over the floors, as the user approved). The per-layer check there fails with `qwen_model_run_layers: bad arguments` (the known limit). QSA selection above 2,051 tokens agrees with the fork on 98.8% of each row's positions; the fork's own one-ulp perturbation gives 98.8%. The 9,103-token needle prompt still answers " 7419.".
-   - **Not checked numerically:** the MoE gating (the fork uses softmax; the config does not say), the DeltaNet sigmoid gate, and the layer-2 PLE table (the dry run's sizes match). There is no PyTorch reference: transformers 5.5.1 has no qwen4 model and `config.json` has no `auto_map`, so the fork's graph is the oracle.
-   - The MTP draft head stays dense attention (not QSA).
+Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finished it on 2026-12-07. Its suites pass: `t/15-qwen4-chat.t` 32, `t/20-chat.t` 17, `t/60-server.t` 124, `t/63-server-image.t` 24, `t/80-seq.t` 21, `t/81-seq-batch.t` 4, `t/82-long-prompt.t` 18. The points accepted as they stand are under Decisions by the user (2026-12-07). What remains open:
+   - **Speculative decoding.** The model's MTP block is the draft head (`--draft`), and every mode gives plain greedy's tokens. One draft is the best measured (2026-12-06; the 2026-12-07 reruns agree on one draft over adaptive): prose 58.4 tok/s greedy, 60.7 at one draft, 53.8 at two, 44.4 at three; code 60.5 greedy, 66.2 at one, 62.0 at two, 51.9 at three. The server sets one draft a pass for this model by a host rule (a NAME.json `drafts` key overrides it: 0 adaptive, or 1 to 3 fixed). The rule needs the image built from `6acecb0` (triggered 2026-12-07).
+   - **Numerics.** The logits at 2,314 tokens miss the verifier's bar by 0.0007 (the minimum over the fork's perturbation floors, as the user approved). Longer prompts drift from a layer-2 router tie. QSA selection above 2,051 tokens agrees with the fork on 98.8% of each row's positions, the same as the fork's own one-ulp perturbation. MoE gating, the DeltaNet sigmoid gate and the layer-2 PLE table are not checked: there is no PyTorch reference (transformers 5.5.1 has no qwen4 model), so the fork's graph is the oracle.
+   - **Speed.** Decode is 62.7 tok/s at 2k and 62.4 at 8k; a token is about 15.9 ms. The leads are under Open leads and the dead ends under Tried and rejected.
+   - The MTP head stays dense attention (not QSA). Under the server's default `--parallel 2` the head is off (item 9).
 
 ## Status in brief
 
@@ -128,15 +39,16 @@ The user considers this finished (2026-12-07). The points left open at its bring
   image to 3D (item 15) with BiRefNet for background removal.
 - **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
 - **Image jobs (`/v1/images/jobs`):** FLUX.2 (klein 4B, klein 9B, dev) by stage (item 18), and Qwen-Image 1 and 2.1. z-image-turbo,
-  sd-turbo and minimax-h3-image are jobs too (2026-12-07; the MiniMax live check passed, ▶ Next 5).
+  sd-turbo and minimax-h3-image are jobs too (2026-12-07; the MiniMax live check passed, ▶ Next 4).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
   (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs; `--models-dir`, `--parallel`), and `bin/rocm-convert`.
   The AI harness (`./aicli.git`, its own repository) has a tool for each generator: `generate_image` takes a `model` argument, and the
   FLUX.2 names are listed in its description by hand (`3b86155`). `run.sh` passes the host's time zone to the container (`TZ`).
 - **Deployment:** the image is built from this repository (`docker-bake.hcl`) from GitHub `main`; the user's watcher restarts the
-  container from each new image; a build starts when `.build-trigger` is touched. Last completed build: 2026-12-06 20:52 (exit 0), from
-  `7f7526d` (QSA's radix select and DPP reductions, the Q8_0 up fusion). Older builds: `build-watch.log`.
-- **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since); `make regress-full` has not been run.
+  container from each new image; a build starts when `.build-trigger` is touched. Triggered 2026-12-07 from `6acecb0` (its result is in
+  `build-watch.log`); before it, 2026-12-06 20:52 (exit 0), from `7f7526d` (QSA's radix select and DPP reductions, the Q8_0 up fusion).
+- **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since).
+  The 2026-12-07 checks: the rocm-hip suite (`prove`, 43 files, 1573 tests) passes; `t/66-whisper-job.t` 19 of 19, `t/76-ocr-jobs.t` 9 of 9, `t/64-audio.t` 17 of 17.
   The 2026-12-06 checks: the Qwen4-35B suites (Finished: Qwen4-35B-A3B), and `qsa_select_verify`, `qsa_partial_verify` and `hc_up_fused_verify` pass.
   `tests/convert_verify.sh` passed 2026-12-03 (27 comparisons, exit 0). The 3D server test `t/72-trellis2.t`: 53 of 53 (2026-11-26). The
   OCR server test `t/76-ocr.t` (`ROCM_INFERENCE_TEST_OCR`): 20 of 20 (2026-11-29). The FLUX.2 server test `t/78-flux2.t`: 8 checks
@@ -145,56 +57,26 @@ The user considers this finished (2026-12-07). The points left open at its bring
 
 ## Open items
 
-1. **Deployed service check (on the user's host).** `GET /rocm/v1/models`, one short chat through `/rocm/` (the fixup: `conv_id` and
-   `id_slot` added), one short speech request. The 3D route works through nginx and the harness (the user, 2026-11-26). This session
-   cannot reach the service.
+1. **Retired 2026-12-07:** the deployed service check (`/rocm/v1/models`, a chat and a speech request through nginx). The user ran it, and it passed.
 
-2. **Retired 2026-12-06 (the user dropped GLM-5.3's CPU work):** the KV snapshots during prompt processing for the large CPU-only models
-   (done for GLM on the CPU pass: `5071860`, `e227e8a`, `bf8f737`; measured 2026-11-30 through the server: a 1321-token prompt cold in
-   15 min 11 s, and 50 s with 1280 tokens reused from the store, the same reply), and the GLM CPU measurement in the deployment. Their
-   open points are under Tabled.
+2. **Retired 2026-12-06 (the user dropped GLM-5.3's CPU work):** the KV snapshots and the CPU measurement. Their open points are under Tabled.
 
 3. **Retired 2026-12-06:** the GLM-5.3 CPU measurement (item 2).
 
 4. **Retired 2026-12-04:** `tests/convert_verify.sh` passes in full (`4779d8a`). Nothing open.
 
-5. **The full regression tier (`make regress-full`).** It has perplexity rows for models not run here (Flash, the 122B and 120B files)
-   that need `tests/regress.sh --update` on those rows.
+5. **Retired 2026-12-07 (the user's call):** `make regress-full`. Its perplexity rows for models not run here (Flash, the 122B and 120B files) still need `tests/regress.sh --update`.
 
 6. **ComfyUI backend: the component API and the node package.** On hold until the engine supports the models; see "ComfyUI".
 
-7. **MiniMax-H3-Image.** Served as `minimax-h3-image`. The exact path is the default (the user's decision, 2026-12-03). The fast
-   linears (`--minimax-fast`, a request's `"fast": true`) differ from the exact image. The 2026-12-04 pair (1024 x 1024, seed 42, the
-   default prompt): PSNR 26.09 dB, largest difference 248 levels; the fox matches and the background differs (the user: "pretty good").
-   Speed, earlier and warm at 1024 x 1024: sampler 159 s exact, 82 s fast; the synchronous image 218 s and 143 s. Open:
-   - Fidelity against the released pipeline: the timestep convention (t = 1 - sigma) and the PDD heads' role. The engine's arithmetic is
-     checked (the reference chain matches); whether the released model is reproduced is not. In the 2026-12-04 pair, 95.8% of pixels
-     differ, and the mean difference is largest in the upper-left and left-middle tiles (20 to 56 levels). Not measured: the denoising
-     step where the two start to differ (it needs per-step latents). `build/mm_pipe_verify` with `MM_FAST` 0 or 1 renders one.
+7. **MiniMax-H3-Image.** Served as `minimax-h3-image`, a job of its own since 2026-12-07 (its live check passed: `t/68-minimax-image.t` 8 of 8). The exact path is the default (the user's decision, 2026-12-03). The fast linears (`--minimax-fast`, a request's `"fast": true`) differ from the exact image. The 2026-12-04 pair (1024 x 1024, seed 42, the default prompt): PSNR 26.09 dB, largest difference 248 levels; the fox matches and the background differs (the user: "pretty good"). Speed, earlier and warm at 1024 x 1024: sampler 159 s exact, 82 s fast; the synchronous image 218 s and 143 s. Open:
+   - Fidelity against the released pipeline: the timestep convention (t = 1 - sigma) and the PDD heads' role. The engine's arithmetic is checked (the reference chain matches); whether the released model is reproduced is not. In the 2026-12-04 pair, 95.8% of pixels differ, and the mean difference is largest in the upper-left and left-middle tiles (20 to 56 levels). Not measured: the denoising step where the two start to differ (it needs per-step latents). `build/mm_pipe_verify` with `MM_FAST` 0 or 1 renders one.
    - FP8 as a weight type: not measured (the engine has no FP8 weight type to write; it needs an encoder and its operand path).
    - DiT drift from block 30 (the engine's error grows against the fp32 chain). Not chased.
-   - Prompt expansion (the card's step): `serve.sh` passes `--expander Qwen3.5-4B-ROCMFP4` (thinking off by default:
-     `--expander-thinking` 0), with `--expander-prompts /models/expander-prompts` when the release's `task_prompt.txt` is in
-     `MODELS_DIR/expander-prompts`; `EXPANDER=` turns it off. aicli's `expand` argument (true, false or empty) names the caption in its
-     result. Not tested with a model yet. Open: the 27B expander (the closer match: a Qwen3.8-27B fine-tune), which the 4B probe did not
-     run. The PE model itself is NVFP4 safetensors (18 GB) that `rocm-convert` does not read; only needed if the PE is wanted.
-   - The 504s of 2026-12-02 (chat requests while an image runs): nginx's `proxy_send_timeout` fired, because the single server takes no
-     connection during a synchronous MiniMax image (195 s at 2048 x 2048). The quick fix is done: 300 s in `nginx.conf` (`ba378eb`).
-     The fix is in the server (2026-12-07, ▶ Next 5; its live check passed): the image on its own thread (`mm_gen_*` in
-     `minimax_pipe.cpp`, as qwen's `qi21_*`), the request held as the staged jobs' (the status at once, the body when made, cancelled
-     when the client leaves), and the text generations wait (`Web::Route::defer`) until it is done. To check on the GPU: the thread's PNG equals the synchronous one
-     for the same seed, chat and the image's log lines flow meanwhile, and a client that leaves stops the image before its next step.
-     The first 504 (2026-12-02, 10:13Z) is still unexplained: `nginx.conf`'s `/rocm/` had `proxy_read_timeout 900s` (3600 s since
-     `af31e32`, 2026-12-04); the `sum=` suffix is aicli's (ai.pm).
-   - Cost: a 1024 request is rendered on the 2048 x 2048 canvas (the released pipeline's `canvas_size`), so it costs about what a 2048
-     request does; the canvas stays as the release has it. A new prompt loads the text encoder (about 18 s) and opens the DiT (about 20 s;
-     66 GB pinned while it is open, released after 300 s without an image: `mm_release`).
-   - Next steps, in order: (1) read the per-phase times from the logging build (triggered 2026-12-02); (2) a hand-written photographic
-     description of a cat at the same settings, to confirm the prompt sets the style; (3) the expander with a local chat model under the
-     card's system prompt and task template; (4) MiniMax as an image job, as qwen-image-2.1 has: `tests/mm_job_verify.cpp` checks the
-     job's PNGs against the synchronous pipeline (equal at 1024 and at 2048) and a cancel (ends at -2); what runs on the server, and the
-     cancel when the client leaves, are open with the thread fix above; (5) the released edit mode (`edit.py`: reference images), not
-     started.
+   - Prompt expansion (the card's step): `serve.sh` passes `--expander Qwen3.5-4B-ROCMFP4` (thinking off by default: `--expander-thinking` 0), with `--expander-prompts /models/expander-prompts` when the release's `task_prompt.txt` is in `MODELS_DIR/expander-prompts`; `EXPANDER=` turns it off. aicli's `expand` argument (true, false or empty) names the caption in its result. Not tested with a model yet. Open: the 27B expander (the closer match: a Qwen3.8-27B fine-tune), which the 4B probe did not run. The PE model itself is NVFP4 safetensors (18 GB) that `rocm-convert` does not read; only needed if the PE is wanted.
+   - The 504s of 2026-12-02 (chat requests while an image runs) came from nginx's `proxy_send_timeout` during a synchronous MiniMax image (195 s at 2048 x 2048). The quick fix is in (300 s in `nginx.conf`, `ba378eb`), and the server's fix is in (2026-12-07: the image on its own thread, `mm_gen_*`; its live check passed). The first 504 (2026-12-02, 10:13Z) is still unexplained: `nginx.conf`'s `/rocm/` had `proxy_read_timeout 900s` (3600 s since `af31e32`, 2026-12-04); the `sum=` suffix is aicli's (ai.pm).
+   - Cost: a 1024 request is rendered on the 2048 x 2048 canvas (the released pipeline's `canvas_size`), so it costs about what a 2048 request does; the canvas stays as the release has it. A new prompt loads the text encoder (about 18 s) and opens the DiT (about 20 s; 66 GB pinned while it is open, released after 300 s without an image: `mm_release`).
+   - Next steps, in order: (1) read the per-phase times from the logging build (triggered 2026-12-02); (2) a hand-written photographic description of a cat at the same settings, to confirm the prompt sets the style; (3) the expander with a local chat model under the card's system prompt and task template; (4) the released edit mode (`edit.py`: reference images), not started.
 
 8. **Alpamayo 2 (Edge and Super).** Licence: OpenMDW-1.1 weights (gated on Hugging Face), Apache-2.0 code. Code: `NVlabs/alpamayo2`
    (Super, `src/alpamayo2_super`) and `NVlabs/alpamayo2-edge` (Edge). Two clones are attached read only and untracked here:
@@ -260,10 +142,7 @@ The user considers this finished (2026-12-07). The points left open at its bring
     - The fork's qwen4exp is behind upstream's (`recurrent_layers` as indices, not bool flags): the user's to port.
 
 12. **Watch or table:** Qwen3.8-2.4T-A95B (tabled); the memory measurement of the deployment's GPU pins (tabled: GLM runs on the CPU).
-    - **Qwen4-35B-A3B: served (2026-12-06); finished 2026-12-07 (Finished: Qwen4-35B-A3B above).** The card (`Qwen/Qwen4-35B-A3B`, Apache-2.0; read 2026-12-04): 40
-      layers, hidden 2048; 30 Gated DeltaNet and 10 full-attention layers (QSA at layers 3, 7, ..., 39, budget 2048 tokens); 256 experts
-      with 8 routed and 1 shared; hyper-connections (4 streams); one MTP layer; a vision encoder; a 10M-row n-gram embedding at layer 2
-      (the engine's PLE). The card says 35B total and 3B active; the Hub shows 57B parameters. The card names no GGUF in its repo.
+    - **Qwen4-35B-A3B: finished 2026-12-07.** Its record is under "Finished: Qwen4-35B-A3B"; the points accepted as they stand are under Decisions by the user.
 
 13. **The Perl suite on the 122B.** `t/10` and `t/15` fail with `hipHostRegister failed (-3)` on an in-process load of the 122B (the
     server's load of the same file works); `t/65-models-dir` hung once (killed); `t/70-stage` ran for hours (killed). Cause (2026-11-27,
@@ -318,8 +197,7 @@ The user considers this finished (2026-12-07). The points left open at its bring
       CFG 1 (its own sigmas: not checked).
     - Open, server: a 2.1 edit job and a 2.1 cancel are not tested (`t/77` and `t/73` cover a generation, its content (JSON and PNG), the
       list, the refusals for both models, and a cancel for qwen-image-1). The jobs are in memory (a restart drops them); a limit on the
-      wait of a queued job. A chat completion during a 40-step image took 54 s (against 0.1 s without one): the image takes the device,
-      not a queue.
+      wait of a queued job. A chat request during a 40-step image waits for the device (54 s for a chat completion, against 0.1 s without the image). Accepted as normal (the user, 2026-12-07).
     - Qwen-Image 1 (served as `qwen-image-1`, `--models-dir/qwen-image-1`: the four ComfyUI files as symlinks): an RGB PNG, sizes
       multiples of 16 from 256 to 2048, 20 steps by default, `cfg` 4 (true CFG; cfg 1 takes one pass) and `negative_prompt` (" " by
       default). The layers: `src/qwenimage1_pipe.h` (`qi1_*`, the background job as 2.1's) and `ROCm::Inference::QwenImage1`. Checks:
@@ -347,69 +225,20 @@ The user considers this finished (2026-12-07). The points left open at its bring
     - Unexplained: the BF16 chain and the `SD_ROUND_OUT=1` experiment should match and differ by 1.1 dB (likely the algorithm the tuner
       picked; not proved).
     - `sd_gemm_wmma128` faults on the VAE's conv shape (K 1152, cs_m 1, cs_n = HW): not used, not investigated.
-    - Not yet: the memory policy for the pipeline (it stays loaded for the server's life); the image job (item 6).
+    - Not yet: the memory policy for the pipeline (it stays loaded for the server's life). Its image job is in (2026-12-07, ▶ Next 4).
 
 18. **FLUX.2 klein 4B, klein 9B and dev (served; jobs).**
-    - **Served.** Klein 4B (`flux2-klein-4b`, four steps, no guidance, 1024 x 1024 by default). Klein 9B: NVFP4 (`flux2-klein-9b-nvfp4`,
-      from `/models/FLUX.2-klein-9b-nvfp4/`) and BF16 (`flux2-klein-9b`, from `/models/FLUX.2-klein-9b/`, run windowed by the server). The
-      9B pair's text encoder is Qwen3-8B (`/models/Qwen3-8B`); the VAE is ComfyUI's, under `--zimage`. Dev (`flux2-dev`): FP8 transformer
-      (`diffusion_models/flux2_dev_fp8mixed.safetensors`), the Mistral-Small-3.1 text encoder on the engine (`flux2::dev_mistral_stack`),
-      guidance 4 and 50 steps by default. All are aux records found in `--models-dir` (the 9B pair also needs `Qwen3-8B/`), loaded by their
-      first request, and unloaded (LRU, `make_room`) when another model needs the room. The flags (`--flux2 DIR`, `--flux2-9b-nvfp4 FILE`,
-      `--flux2-9b FILE`, `--flux2-dev FILE`, `--flux2-dev-text FILE`, `--flux2-dev-tokenizer FILE`, `--flux2-vae FILE`) give the same models
-      at other paths. Dev's tokenizer and prompt are checked (`tests/tokenizer_hf_verify`, `tests/flux2_prompt_verify`). The memory policy
-      counts dev as 71.4 GB.
-    - **Image jobs (2026-12-05; `30c68be`, `6fe8fd7`).** All four names run as image jobs by stage: the text stage (5% of a run), one
-      sampler step a round (90%), the decode (5%). The server answers between rounds, with no callback. The C API: `f2_job_*` in
-      `src/flux2_api.h` (klein) and `f2dev_job_*` in `src/flux2_dev_api.h` (dev); the Perl class `ROCm::Inference::Flux2::Job`. A
-      synchronous request for a FLUX.2 model is a job of its own, and is refused while the device is busy. The per-step line on stderr
-      is a log, separate from the progress.
-    - **Checked on the GPU (2026-12-05).** Through the server, klein 4B at 256 px, four steps: the job's PNG equals the synchronous one; the
-      progress runs 5, 27.5, 50, 72.5, 95, 100; a cancel ends the job at its next round. Directly (Perl, not in the repository), at 256 px:
-      dev (two steps, guidance 4), klein 9B NVFP4 (four steps) and klein 9B BF16 (four steps, windowed): the job's PNG equals `generate`'s
-      byte for byte in all three. Step times: dev about 2.7 s, NVFP4 about 2.4 s, BF16 about 1 to 1.5 s after a first step of 14 s (the
-      block registration). The 2-step dev image is a blurred red blob on grey and white, as expected at 2 steps; it checks the pipeline,
-      not the quality.
+    - **Served.** Klein 4B (`flux2-klein-4b`, four steps, no guidance, 1024 x 1024 by default). Klein 9B: NVFP4 (`flux2-klein-9b-nvfp4`, from `/models/FLUX.2-klein-9b-nvfp4/`) and BF16 (`flux2-klein-9b`, from `/models/FLUX.2-klein-9b/`, run windowed by the server). The 9B pair's text encoder is Qwen3-8B (`/models/Qwen3-8B`); the VAE is ComfyUI's, under `--zimage`. Dev (`flux2-dev`): FP8 transformer (`diffusion_models/flux2_dev_fp8mixed.safetensors`), the Mistral-Small-3.1 text encoder on the engine (`flux2::dev_mistral_stack`), guidance 4 and 50 steps by default. All are aux records found in `--models-dir` (the 9B pair also needs `Qwen3-8B/`), loaded by their first request, and unloaded (LRU, `make_room`) when another model needs the room. The flags (`--flux2 DIR`, `--flux2-9b-nvfp4 FILE`, `--flux2-9b FILE`, `--flux2-dev FILE`, `--flux2-dev-text FILE`, `--flux2-dev-tokenizer FILE`, `--flux2-vae FILE`) give the same models at other paths. Dev's tokenizer and prompt are checked (`tests/tokenizer_hf_verify`, `tests/flux2_prompt_verify`). The memory policy counts dev as 71.4 GB.
+    - **Image jobs (2026-12-05; `30c68be`, `6fe8fd7`).** All four names run as image jobs by stage: the text stage (5% of a run), one sampler step a round (90%), the decode (5%). The server answers between rounds, with no callback. The C API is `f2_job_*` (`src/flux2_api.h`, klein) and `f2dev_job_*` (`src/flux2_dev_api.h`, dev); the Perl class is `ROCm::Inference::Flux2::Job`. A synchronous request for a FLUX.2 model is refused (503) while the device is busy.
+    - **Checked on the GPU** (2026-12-05 and 12-07): each job's PNG equals its synchronous request's (klein 4B at 256 px, dev, klein 9B NVFP4 and BF16).
     - **Open.**
-      - The HTTP job route for dev and for klein 9B: run 2026-12-07 (▶ Next 5): each job's PNG equals its synchronous request's.
-      - The klein 9B slowdown: 442 s for 5 steps at 1024 px on the server. Not reproduced directly (2026-12-07, warm page cache,
-        5 steps, no other job): NVFP4 143 s (28.7 s a step, decode 4.2 s); BF16 windowed 84 s (first step 28.7 s for the block
-        registration, then 13.8 s a step; decode 4.3 s). So the server's time was either a cold read of the 5.7 or 18 GB transformer
-        and the 16 GB text encoder, or GPU load from another job. Next: the server log for that request (its `load` and `job` lines).
-        NVFP4 was about twice BF16's step time because its linears were a scalar FP32 tile (`qi_linear_fp4`: each weight decoded
-        once per 64 tokens, no matrix units). 2026-12-07: `qi_linear_fp4_wmma` runs them on the matrix units, the same 128 x 128
-        tile as the FP8 linear, with the activations split into two BF16 parts (`fp4_split_bf16`; the weights are exact in BF16).
-        Now 13.4 s a step at 1024 px (67 s for five steps, decode 4.1 s), the same as BF16's 13.8 s; the user's regular image
-        (commit 2b54777) gives 65 s for five steps. `linear_fp4_mx` is the DiT's
-        path (`linear_fp4` stays the scalar reference). Checks: `flux2_nvfp4_verify` RMS 1.3e-5 and 5.5e-5 against the 1e-4
-        bar (the second is the wider layer, in 16384: about half the bar); the first layer at 4608 tokens 459 ms scalar, 172 ms
-        matrix units. `flux2_dit_verify` (klein 9B, full depth) passes every stage on both paths; its final velocity RMS is 9.2e-3
-        on the matrix units against 7.9e-3 scalar (the oracle's float32 inputs for these layers; the split is not exact).
-        The server's log (`purhie.log`, 2026-12-07, 4 steps at 1024 px): NVFP4 57.5 s sampled (14.0 to 15.0 s a step), decode 3.9 s,
-        done in 61.5 s; BF16 59.3 s sampled (12.4 to 16.8 s a step), decode 2.8 s, done in 62.6 s. The two are at parity. The log has no
-        442 s job.
-        Tried and dropped (2026-12-07): the 256-token tile for the narrow inputs (512 threads, two BF16 parts, a 32-input k tile so the
-        LDS fits in 50 KB). Per linear it is faster in `flux2_nvfp4_verify` (the first layer at 4608 tokens 131 to 140 ms against 170),
-        but in the full klein step it is slower: 15.1 to 15.5 s a step against 13.3 to 13.6 s on the 128-token tile (alternating A/B,
-        two runs each). Reverted; the patch was kept only in the scratchpad. The cause is not measured (the 32-wide k tile doubles
-        the syncs, and the 512-thread block is less resident).
-      - Dev's step time, settled 2026-12-07 (the user had restarted the server, so the GPU's memory was free): `flux2_dev_run` at
-        256 px, 50 steps, seed 0, takes 145.9 s in total (the text stage and decode included; the sampler 141.2 s, 2.92 s a step
-        overall). The 2026-12-05 01:02 run's 1305.7 s (26 s a step) predates the FP8 matrix-unit linears (cdde1c0, 08:49) and the BF16
-        flash attention (c4876a4, 09:57), which is the cause. The run's image is a red fox in snow. The same day, the registrations
-        failed while the server held the GPU's memory: amdgpu's "SVM mapping failed, exceeds resident system memory limit" (dmesg).
-      - Dev at its 50-step default through the server: not run (about 23 minutes at 256 px at the old speed; now faster). At 1024 px a
-        DiT step is about 19.5 s (`dev_time`, 2026-12-05), and the VAE decode 2.6 s.
+      - Dev at its 50-step default through the server: not run. At 256 px, 50 steps take 145.9 s (2.92 s a step, 2026-12-07); the 1305.7 s run of 2026-12-05 predates the FP8 matrix-unit linears (`cdde1c0`) and the BF16 flash attention (`c4876a4`).
       - Dev's scheduler config is gated (klein's is assumed); its LoRA (`Flux_2-Turbo-LoRA`) is not used, and its role is not checked.
-      - FLUX.2's own tokenizer folder is gated, so two things are not settled: (a) the pre-tokenizer regex (the file's is the one Mistral's
-        Hub discussion #84 calls wrong; `tekken.json`'s fixes it, and BFL's reference loads the public repo without the fix, which is what
-        this file gives; they differ on 29 of 331 stress prompts and on none of the 12 FLUX prompts); (b) the chat template (the FLUX.2
-        folder's `chat_template.jinja` is 2.67 kB, the public Mistral one 14.8 kB; the rendering is not checked against the FLUX.2 folder).
+      - FLUX.2's own tokenizer folder is gated, so two things are not settled: (a) the pre-tokenizer regex (the file's is the one Mistral's Hub discussion #84 calls wrong; `tekken.json`'s fixes it, and BFL's reference loads the public repo without the fix, which is what this file gives; they differ on 29 of 331 stress prompts and on none of the 12 FLUX prompts); (b) the chat template (the FLUX.2 folder's `chat_template.jinja` is 2.67 kB, the public Mistral one 14.8 kB; the rendering is not checked against the FLUX.2 folder).
       - Klein's float path for bit-level parity with diffusers is tabled (see Tabled).
-      - The klein 9B's stage bar for the BF16 file must be the measured floor, not 1e-2: the engine's image attention at the first double
-        block is 6.3e-4 from float64 (the float32 oracle 4.6e-5). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's own).
+      - The klein 9B's stage bar for the BF16 file must be the measured floor, not 1e-2: the engine's image attention at the first double block is 6.3e-4 from float64 (the float32 oracle 4.6e-5). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's own).
       - The default memory margin with a chat model loaded beside the three klein models: not measured (`--models-margin 90` was).
-    - **Not yet as jobs:** none; minimax-h3-image joined on 2026-12-07 (▶ Next 5). The aicli progress bar is in aicli (`e99f2c3`).
+      - The aicli progress bar (aicli `e99f2c3`) is not in the last deploy (2026-12-05 14:19, from before `e99f2c3`).
 
 19. **CAD and PCB design (investigated 2026-11-26, not started).** A working object (a whistle: a windway, a chamber, an edge) is CAD, not
     a generated mesh. The field's answer: a model writes CAD code (CadQuery, build123d or OpenSCAD) that a kernel runs into an exact
@@ -475,13 +304,13 @@ The user considers this finished (2026-12-07). The points left open at its bring
 | **Speech input, large-v3-turbo** (not started: [openai/whisper-large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo)) | Only Whisper tiny is served today. Open: converting the large-v3-turbo weights (not checked yet), checking its encoder and decoder against the reference, and its speed (not measured) |
 | **Speech recognition, VibeVoice-ASR** (not started: [microsoft/VibeVoice-ASR](https://huggingface.co/microsoft/VibeVoice-ASR)) | No VibeVoice path in the engine yet. Open: its weights' format and conversion (not checked), its architecture against a reference, and its speed (not measured) |
 | **Speech model, s2-pro** (not started: [fishaudio/s2-pro](https://huggingface.co/fishaudio/s2-pro)) | No path in the engine yet. Open: its weights' format and conversion (not checked), its architecture against a reference, and its speed (not measured) |
-| **Text to audio, AudioLDM 2** | An audio job since 2026-12-07 (▶ Next 6); one clip on the device at a time (39.9 s for 5 s at 100 steps); only that setting is checked against diffusers; the T5 tokenizer is the engine's own unigram Viterbi, not SentencePiece |
+| **Text to audio, AudioLDM 2** | An audio job since 2026-12-07 (▶ Next 5); one clip on the device at a time (39.9 s for 5 s at 100 steps); only that setting is checked against diffusers; the T5 tokenizer is the engine's own unigram Viterbi, not SentencePiece |
 | **Vision** (`image_url` in chat) | The tower runs on the GPU (`vision_encode_device`, `src/vision_gpu.cpp`); the host reference is kept for checks (`build/vision_gpu_verify`). Attention is the tensor-core kernel `attn_wmma_d64` (relative error 1e-3 on the output; threshold 2e-3). Warm: 4096 patches 1.2 s; 47524 patches (a 12 MP photo at native size) 81 s, 70 s of it attention; the linears are FP32 (about 1.3 TFLOPS). The 4B is checked only against the host reference, not transformers; the store does not share image sequences. On the deployed service (2026-12-01) no served model lists `vision`, and the data-URL form and a vision answer are not checked there |
 | **sd-turbo** | One image at a time; the seeded noise is not torch's; only the one-step sampler |
 | **MiniMax-H3-Image** | Item 7 |
 | **Z-Image-Turbo, Qwen-Image, TRELLIS.2** | Items 17, 16, 15 |
 | **OCR** (`POST /v1/ocr`, Nanonets-OCR2-3B) | Decode 77 ms a token (item 20); the pixels within one 8-bit level of torch's; a cap of 8192 patches |
-| **FLUX.2 klein 4B and 9B, dev** (`/v1/images/generations`, `/v1/images/jobs`) | Served and on the jobs path; the open part is item 18 and item 6 |
+| **FLUX.2 klein 4B and 9B, dev** (`/v1/images/generations`, `/v1/images/jobs`) | Served and on the jobs path; the open part is item 18 and ▶ Next 4 |
 
 Not on this host, or not checked: the 4B vision tower; the Whisper GPU path (only whisper-tiny is here); ffmpeg's encoders on any host
 other than the image.
@@ -503,7 +332,7 @@ Not re-tested for this summary. A blank means no open item is recorded.
   rule, rocprofv3, 2026-12-04): at 24 MP the longest were the GELU at 17 ms (one launch per layer, now in 16M-value launches: 0.75 ms,
   `f976d9e`), attention at 14 ms and the GEMM at 12 ms. Open: attention's 128-row floor makes its launch grow with the patch count
   (about 14 ms x N / 94k), so it passes 50 ms near 85 MP (an estimate, not measured).
-- **Qwen3.6-35B:** the full regression's perplexity baselines are not recorded (item 5). The MoE decode streams its experts at about
+- **Qwen3.6-35B:** the full regression's perplexity baselines are not recorded (Open items 5, retired). The MoE decode streams its experts at about
   125 GB/s against about 200 for dense layers (latency-bound launches). Its Q4_0 forward_verify drifts to cos 0.989 at layer 21 (smooth; the
   next token equals llama.cpp's); the suite's row uses min cos 0.985.
 - **Qwen3.8-27B (dense, ROCmFP4_FAST):** compute-bound on `matmul_wmma_q4_0_rocmfp4_fast` (about 26 of 59 TOPS, 70% of a 32k prefill). The
@@ -549,6 +378,9 @@ Speed:
   (`-Rpass-analysis=kernel-resource-usage`); about 12 TFLOPS. A kernel under the limit is the lever, worth about 0.5 s a step at 1024. The
   next-tile prefetch is in (bit-identical). FLUX.2 uses the same kind of kernel (`sd_flash_attn`, 38 ms a call at 4608 tokens, about 14
   TFLOPS): the spills and the score tile's registers are the same lever (see Tried for what did not help).
+- Qwen4-35B-A3B (2026-12-06): `qsa_attn_part` is arithmetic-bound (3.2 s of a 32k prefill). Its two products on the matrix units would change the rounding (fp16 operands; split precision keeps fp32-level error).
+- Qwen4 decode fusions, not built. Their upper bounds (the trace's kernel time plus its gap, the consumer's added cost counted as zero): `swiglu` into `moe_combine` 2.5% of a token; `deltanet_norm` into `deltanet_rule` 1.0%; `hc_norm` into the hyper-connection down matvec 3.9%; `hc_mix` into the up matvec 2.6%. A fused `hc_norm` and `hc_mix` per token removes 34% of their bytes.
+- Qwen4 measured ceilings (2026-12-06, a scratch benchmark not kept): streaming read 242.9 GB/s, FP32 FMA 18.6 TFLOP/s, fp16 WMMA 50.8 TFLOP/s. Decode moves 2.3 GB a token at about 61 tok/s (140 GB/s, 58% of streaming).
 
 Speech:
 - Matvec kernels at 175 to 206 GB/s (the predictor stack: about 905 us against a floor of about 760 at 256 GB/s; fewer launches and the
@@ -620,6 +452,9 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 
 - 2026-12-07: Qwen4-35B-A3B is finished. The points open at its bring-up are accepted as they stand: the numerics (the logits at 2,314 tokens miss the approved bar by 0.0007; MoE gating, DeltaNet sigmoid gate and layer-2 PLE table are unchecked, with no PyTorch reference, so the fork's graph is the oracle); speculative decoding (the draft head runs only with `--draft` or `ROCM_DRAFT`, one draft is the best measured, the adaptive floor is one for Qwen4 since 2026-12-07 (the other qwen4exp models keep two), and expert sharing across verify tokens stays off; the server sets one draft a pass for this model, by a host rule, 2026-12-07); and the MTP head stays dense attention. The record is under "Finished: Qwen4-35B-A3B".
 
+- 2026-12-07: a chat request during an image job waits for the device (the image takes the device, not a queue): normal, the user's call.
+- 2026-12-07: the deployed service check passed (the user's live run; Open items 1 is retired).
+- 2026-12-07: `make regress-full` is retired (Open items 5; the user's call).
 - 2026-12-06: GLM-5.3-Flash's CPU work is dropped (Open items 2 and 3; Tabled); qwen-image-1's speed is not pursued (▶ Next 1).
 - 2026-12-06: the Qwen4 verifier's residual and logits bars are the minimum over the fork's own perturbation floors (approved; Qwen4 finished 2026-12-07).
 - 2026-12-03: MiniMax-H3-Image's default is the exact path; the fast linears stay an option (item 7).
@@ -725,3 +560,8 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
   (6 s a step) and shipped at the 1.5e11 cap, where it is 2 to 3 s a step faster.
 - FLUX.2 VAE decode (2026-12-05): the BF16 convolution route (`conv2d_f32`'s non-exact path, the BF16 patches) fails the oracle: max
   difference 0.0221 on an image range of 0.936 (rel 2.4e-2) against a 1e-3 tolerance. The FP32 route is kept.
+- Qwen4 MTP verify, expert sharing (2026-12-06): `QMATVEC_EXPERT_SHARED=1` reads each expert once across a verify's tokens. Bit-identical (`expert_share_verify` 48 of 48) but slower: arch 1 draft 59.4 against 62.5, 3 drafts 43.0 against 46.1; code 1 draft 64.1 against 67.7. The owner kernel takes 241 VGPRs against 154 for the per-entry kernel (5 waves a SIMD against 9); capping it at two entries failed the verifier (23 of 24 rocmfp4 cases). Off.
+- Qwen4 adaptive draft floor of two (2026-12-07): the rule kept two drafts on nearly every pass and lost to one draft on both prompts (prose 57.1 tok/s adaptive against 62.0 at one draft; code 62.7 against 67.6, with a first code run of 36.1 under GPU contention). The floor is one for Qwen4.
+- Qwen4 `qsa_attn_part` (2026-12-06, 8K): removing the query loads saved 44 ms, the value multiply-adds 206 ms and the score multiply-adds 261 ms, of 663 ms, so the kernel is arithmetic-bound, not memory-bound. Sharing one selection across each group of 8 rows saved 12%. A chunk past its row's count now returns early (bit-identical, within the ~8% run-to-run noise, no measured gain). Chunk-major launch order cut DRAM fetch by 14% with no change in time.
+- Qwen4 decode (2026-12-06): 16-byte loads for the quads (no change); the input staged in LDS for the plain matvecs (ROCmFP4 171 to 165 GB/s); the decode arithmetic removed (+3%, so not ALU-bound).
+- FLUX.2 klein 9B NVFP4 with a 256-token tile for the narrow inputs (2026-12-07): faster per linear (the first layer at 4608 tokens 131 to 140 ms against 170), but slower in the full step, 15.1 to 15.5 s a step against 13.3 to 13.6 on the 128-token tile. Reverted; the cause is not measured.

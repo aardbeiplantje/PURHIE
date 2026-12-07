@@ -50,7 +50,7 @@ All binaries use the same zero-copy approach:
 - **Host (CPU) code is reference-only.** A CPU implementation exists to check the device path against an oracle (for
   example `src/zimage_dit.cpp` with `tests/zimage_dit_verify.cpp`). It is not a serving path. A new model's device path
   must pass the same stage checks before it is served.
-- **One service:** the server (`bin/rocm-inference-server`) serves every model kind (chat, embeddings, speech, images)
+- **One service:** the server (`perl/ROCm-Inference/bin/rocm-inference-server`) serves every model kind (chat, embeddings, speech, images)
   from one process, with per-model settings (`NAME.json`, host rules) and least-recently-used eviction under the memory
   check (`make_room`). New model kinds join that policy; they do not get their own process.
 
