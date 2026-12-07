@@ -1046,7 +1046,21 @@ sub start {
     my ($img, $prompt, %o) = @_;
     my ($w, $h) = split /x/, $o{size} // '1024x1024';
     my $g = ROCm::Inference::_mm_gen_start($img->{h}, $prompt, $h, $w, $o{seed} // 0, $o{fast} // 0);
+    die "MiniMax-H3-Image: the job did not start (the sizes: multiples of 32)\n" unless $g;  # (a null handle would crash the poll)
     return bless { g => $g, w => $w, h => $h }, 'ROCm::Inference::MiniMaxJob';
+}
+
+# $img->job($prompt, size => 'WxH', seed => n, fast => 0|1): a ROCm::Inference::MiniMaxImage::Run (the image on its own thread, by stages
+# as the server's job driver polls it); the sizes: multiples of 32 from 256 to 2048 (1024 x 1024 by default)
+sub job {
+    my ($img, $prompt, %o) = @_;
+    my ($w, $h) = (1024, 1024);
+    if (defined $o{size}) {
+        ($w, $h) = $o{size} =~ /\A(\d+)x(\d+)\z/ or die "size: WIDTHxHEIGHT, not '$o{size}'\n";
+    }
+    die "size: multiples of 32 between 256 and 2048\n"
+        unless $w % 32 == 0 && $h % 32 == 0 && $w >= 256 && $h >= 256 && $w <= 2048 && $h <= 2048;
+    return ROCm::Inference::MiniMaxImage::Run->new(job => $img->start($prompt, size => "${w}x$h", seed => $o{seed} // 0, fast => $o{fast} // 0));
 }
 
 package ROCm::Inference::MiniMaxJob;
@@ -1067,6 +1081,55 @@ sub DESTROY {  # the job is cancelled and joined when it is dropped (a client le
     ROCm::Inference::_mm_gen_free($j->{g}) if $j->{g};
     $j->{g} = 0;
 }
+
+# A MiniMax-H3-Image run by stages (MiniMaxImage->job). The image is made on the job's thread, so the run has no stages of its own: step()
+# is the poll (a run past 30 minutes is cancelled), done() is true once the thread has ended, png() is the image (it dies when the run
+# failed or was cancelled), logs() the pipeline's lines since the last call. percent() is 5 while it runs and 95 once it has ended.
+# Freeing the run frees the job, which cancels and joins the thread when it still runs.
+package ROCm::Inference::MiniMaxImage::Run;
+
+use Time::HiRes ();
+
+sub new {
+    my ($class, %o) = @_;
+    return bless { t0 => Time::HiRes::time(), timed_out => 0, %o }, $class;
+}
+
+sub steps { 1 }
+
+sub done {
+    my ($run) = @_;
+    return $run->{job}->poll ? 1 : 0;  # poll: 0 running, 1 done, -1 failed, -2 cancelled
+}
+
+sub step {
+    my ($run) = @_;
+    if (!$run->done && Time::HiRes::time() - $run->{t0} > 1800) {
+        $run->{timed_out} = 1;
+        $run->{job}->cancel;
+    }
+    return $run->done;
+}
+
+sub png {
+    my ($run) = @_;
+    die "the image is not made yet" unless $run->done;
+    die "no end after 30 minutes: cancelled" if $run->{timed_out};
+    my $st = $run->{job}->poll;
+    die "cancelled" if $st == -2;
+    if ($st == -1) {
+        (my $why = $run->{job}->error) =~ s/\s+\z//;
+        die(length $why ? "$why" : "no image");
+    }
+    return $run->{job}->png;
+}
+
+sub percent {
+    my ($run) = @_;
+    return $run->done ? 95 : 5;
+}
+
+sub logs { $_[0]{job}->logs }
 
 package ROCm::Inference::MiniMaxImage;
 

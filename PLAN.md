@@ -17,7 +17,7 @@ Refreshed 2026-12-07. Each item names its open part only.
 3. **Deployment, waiting on the user:** the deployed service check (Open items 1). The user reports Qwen4-35B-A3B listed and working on their server (2026-12-06).
 4. **Open, not scheduled:** `regress-full` (Open items 5); OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30); and the chat stalls while an image runs: 0.1 to 0.2 tok/s during a qwen-image-1 job (2026-12-04, with `linear_f8`'s pieces built). That breaks the rule that the chat stays responsive (AGENTS.md), so it stays open until someone schedules it.
 5. **FLUX.2 (item 18): served; all three klein models and dev run as image jobs (2026-12-05). The open part:**
-   - The image job of minimax-h3-image: still synchronous. z-image-turbo and sd-turbo are jobs (2026-12-07, below).
+   - The image jobs of z-image-turbo, sd-turbo and minimax-h3-image are in (2026-12-07, below); minimax-h3-image's live check is pending.
    - **z-image-turbo as an image job (2026-12-07, 847934f).** `zi_gen_begin/step/done/finish` (src/zimage_pipe.h) run the sampler one
      DiT pass at a time; the one-call `zi_generate_steps` is built on them, so `tests/zimage_job_verify` (in `make all`) compares the
      two by construction (0 of 196608 bytes differ at 256 px, 4 steps). The numbers are checked against the reference by
@@ -31,6 +31,13 @@ Refreshed 2026-12-07. Each item names its open part only.
      196608 bytes differ (256 px, seed 5). Through the server (`--sd`, 512 px, one step, seed 1): the job completes in 3 s; its PNG
      equals the synchronous one (622448 bytes each); the busy answer is 503 as above. `stage_size_check` covers sd's multiples of 8
      (64 to 1024). sd's `Image->generate` is the job's loop now; the XS `_sd_generate_png` is gone.
+   - **minimax-h3-image as an image job (2026-12-07).** Its image is made on its own thread (`mm_gen_*`); the server's staged route
+     serves it as one stage: `ROCm::Inference::MiniMaxImage::Run` polls the thread, cancels it after 30 minutes and hands its log lines
+     to the server each round. The device marker is `%QI21` (aux `minimax`), so the chats wait for it as before (`mm_busy`). The
+     synchronous request and `POST /v1/images/jobs` both go through `stage_start/stage_drive/stage_end`; the job route expands the
+     prompt as the synchronous route does. The image-job size default for sd-turbo is now 512 x 512 (it was 1024 in the job route only).
+     `t/68-minimax-image.t` (env-gated, 256 px) runs the synchronous image, then the same as a job, and checks the two PNGs are equal.
+     The live run of this code is not recorded yet; its numbers go here when it has run.
    - **The server's staged route** is generic: `stage_start/stage_drive/stage_end` serve the Z-Image pipeline (`stage_model`: eager, so
      no aux record and no LRU entry) and the FLUX.2 and sd aux records (`aux_get`). The `busy` flag is set on an aux record only when
      one exists, so a Z-Image job cannot create an `%AUX` entry by accident.
@@ -93,7 +100,7 @@ The user considers this finished (2026-12-07). The points left open at its bring
   image to 3D (item 15) with BiRefNet for background removal.
 - **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
 - **Image jobs (`/v1/images/jobs`):** FLUX.2 (klein 4B, klein 9B, dev) by stage (item 18), and Qwen-Image 1 and 2.1. z-image-turbo,
-  minimax-h3-image is still synchronous (z-image-turbo and sd-turbo are jobs since 2026-12-07).
+  sd-turbo and minimax-h3-image are jobs too (2026-12-07; the MiniMax live check is pending, ▶ Next 5).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
   (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs; `--models-dir`, `--parallel`), and `bin/rocm-convert`.
   The AI harness (`./aicli.git`, its own repository) has a tool for each generator: `generate_image` takes a `model` argument, and the
@@ -145,9 +152,9 @@ The user considers this finished (2026-12-07). The points left open at its bring
      run. The PE model itself is NVFP4 safetensors (18 GB) that `rocm-convert` does not read; only needed if the PE is wanted.
    - The 504s of 2026-12-02 (chat requests while an image runs): nginx's `proxy_send_timeout` fired, because the single server takes no
      connection during a synchronous MiniMax image (195 s at 2048 x 2048). The quick fix is done: 300 s in `nginx.conf` (`ba378eb`).
-     The proper fix is written and not run on the GPU: the image on its own thread (`mm_gen_*` in `minimax_pipe.cpp`, as qwen's
-     `qi21_*`), the request held as qwen's (`mm_image_pull`: the status at once, the body when made, cancelled when the client leaves),
-     and the text generations wait (`Web::Route::defer`) until it is done. To check on the GPU: the thread's PNG equals the synchronous one
+     The fix is in the server (2026-12-07, ▶ Next 5; its live check is pending): the image on its own thread (`mm_gen_*` in
+     `minimax_pipe.cpp`, as qwen's `qi21_*`), the request held as the staged jobs' (the status at once, the body when made, cancelled
+     when the client leaves), and the text generations wait (`Web::Route::defer`) until it is done. To check on the GPU: the thread's PNG equals the synchronous one
      for the same seed, chat and the image's log lines flow meanwhile, and a client that leaves stops the image before its next step.
      The first 504 (2026-12-02, 10:13Z) is still unexplained: `nginx.conf`'s `/rocm/` had `proxy_read_timeout 900s` (3600 s since
      `af31e32`, 2026-12-04); the `sum=` suffix is aicli's (ai.pm).
@@ -374,7 +381,7 @@ The user considers this finished (2026-12-07). The points left open at its bring
       - The klein 9B's stage bar for the BF16 file must be the measured floor, not 1e-2: the engine's image attention at the first double
         block is 6.3e-4 from float64 (the float32 oracle 4.6e-5). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's own).
       - The default memory margin with a chat model loaded beside the three klein models: not measured (`--models-margin 90` was).
-    - **Not yet as jobs:** minimax-h3-image (see item 6); z-image-turbo and sd-turbo are jobs since 2026-12-07. The aicli progress bar is in aicli (`e99f2c3`).
+    - **Not yet as jobs:** none; minimax-h3-image joined on 2026-12-07 (▶ Next 5). The aicli progress bar is in aicli (`e99f2c3`).
 
 19. **CAD and PCB design (investigated 2026-11-26, not started).** A working object (a whistle: a windway, a chamber, an edge) is CAD, not
     a generated mesh. The field's answer: a model writes CAD code (CadQuery, build123d or OpenSCAD) that a kernel runs into an exact

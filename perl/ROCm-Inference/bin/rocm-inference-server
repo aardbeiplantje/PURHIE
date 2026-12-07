@@ -78,7 +78,6 @@ die "--voices: no directory $o{voices}\n" if $o{voices} && !-d $o{voices};
 die "--sd: no file $o{sd}\n" if $o{sd} && !-f $o{sd};
 my (%AUX, %AUX_FLAG);  # kind (whisper, tts, sd) -> its record; the kinds given by flags
 my %QI21;  # the image of qwen-image-2.1 or qwen-image-1 being made (see qi21_request): model (its name), aux (its kind), running, gone, t0
-my %MM;    # the minimax-h3-image being made (see mm_image_pull): its job and its start; the text generations wait while it is set
 my %OCR;   # the transcription being made (see ocr_request)
 # The kinds of the models in GET /v1/models and the endpoints each one is served at (the client routes by these)
 my %ENDPOINTS = (chat => ["/v1/chat/completions", "/v1/completions"], embedding => ["/v1/embeddings"],
@@ -498,6 +497,8 @@ my $ZIMAGE = $o{zimage} ? eval { ROCm::Inference::ZImage->new($o{zimage}) } : un
 die "--zimage $o{zimage}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $o{zimage} && !$ZIMAGE;
 # Z-Image-Turbo as a staged model (see stage_start): its descriptor, with the kind zimage (the pipeline is eager: no aux record, no LRU)
 my $ZIMAGE_DESC = $ZIMAGE ? { id => 'z-image-turbo', aux => 'zimage' } : undef;
+# MiniMax-H3-Image as a staged model too (see stage_start): its descriptor, with the kind minimax (the pipeline is loaded at the start)
+my $MINIMAX_DESC = $MINIMAX ? { id => 'minimax-h3-image', aux => 'minimax' } : undef;
 # FLUX.2 klein (see scan_flux2 above): the flags' models are checked here, and the models directory's are found; each loads on its
 # first request. The 9B pair runs with Z-Image and the 4B in one process too (measured on gfx1151: about 58 GB of files together).
 for my $kind (sort keys %FLUX2_OPT) {
@@ -1192,7 +1193,8 @@ route::get '/v1/version' => sub {
             raw_completions => JSON::PP::true,
             logprobs        => JSON::PP::true,
             jobs            => defined $JOBS3D ? JSON::PP::true : JSON::PP::false, # --jobs DIR: the 3D jobs are kept across restarts
-            image_jobs      => ($AUX{qwenimage21} || $AUX{qwenimage1}) ? JSON::PP::true : JSON::PP::false, # POST /v1/images/jobs (qwen-image-2.1, qwen-image-1)
+            image_jobs      => ($AUX{qwenimage21} || $AUX{qwenimage1} || $ZIMAGE || $MINIMAX || $AUX{sd} || grep { $_->{aux} =~ /\Aflux2-/ } values %AUX)
+                               ? JSON::PP::true : JSON::PP::false, # POST /v1/images/jobs (qwen-image-2.1, qwen-image-1, and the staged models)
         },
         limits   => {
             (defined $JOBS3D ? (jobs_cache_max_bytes => $JOBS3D_CACHE_MAX) : ()),
@@ -2090,15 +2092,15 @@ route::post '/v1/images/generations' => sub {
     return qi21_request($req, $p) if $AUX{qwenimage21} && defined $model && $model eq 'qwen-image-2.1';
     return qi21_request($req, $p, undef, 'qwenimage1') if $AUX{qwenimage1} && defined $model && $model eq 'qwen-image-1';
     job3d_busy($req);
-    my ($backend, $staged);
+    my $staged;
     my @flux = sort { $a->{id} cmp $b->{id} } grep { $_->{aux} =~ /\Aflux2-/ } values %AUX;  # the FLUX.2 models (scan_flux2)
-    if ($MINIMAX && $model eq 'minimax-h3-image') { $backend = $MINIMAX; $model = 'minimax-h3-image' }
-    elsif ($ZIMAGE && $model eq 'z-image-turbo') { $backend = $staged = $ZIMAGE_DESC }  # (a job of its own, as the FLUX.2 models are)
+    if ($MINIMAX && $model eq 'minimax-h3-image') { $staged = $MINIMAX_DESC }  # (a job of its own, as the others are)
+    elsif ($ZIMAGE && $model eq 'z-image-turbo') { $staged = $ZIMAGE_DESC }  # (a job of its own, as the FLUX.2 models are)
     elsif (defined $model && (my ($f) = grep { $_->{id} eq $model } @flux)) {
         # (a job of its own, stage_request: its model is loaded by it when it is not, and the other models make room)
-        $backend = $staged = $f;
+        $staged = $f;
     }
-    elsif ($AUX{sd} && $model eq $sd_name) { $backend = $staged = { id => $sd_name, aux => 'sd' } }  # (a job of its own: its model is loaded by it)
+    elsif ($AUX{sd} && $model eq $sd_name) { $staged = { id => $sd_name, aux => 'sd' } }  # (a job of its own: its model is loaded by it)
     else {
         error(503, 'no image model: start the server with --sd FILE.gguf, --minimax DIR, --zimage DIR, --qwen-image DIR, or FLUX.2 klein or dev files or Qwen-Image 1 files (qwen-image-1) in --models-dir', 'server_error')
             unless $AUX{sd} || $MINIMAX || $ZIMAGE || $AUX{qwenimage21} || $AUX{qwenimage1} || @flux;
@@ -2109,7 +2111,7 @@ route::post '/v1/images/generations' => sub {
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
     # MiniMax-H3-Image takes up to 4096 tokens as the released API does (its text encoder truncates to them); the others 1000 characters
-    my $max_prompt = defined $MINIMAX && $backend == $MINIMAX ? 16384 : 1000;
+    my $max_prompt = $staged && $staged->{aux} eq 'minimax' ? 16384 : 1000;
     error(400, "prompt: at most $max_prompt characters") if length $prompt > $max_prompt;
     my $n = $p->{n} // 1;
     error(400, 'n: 1 (one image per request)') unless $n =~ /\A1\z/;
@@ -2117,18 +2119,11 @@ route::post '/v1/images/generations' => sub {
     # aspect ratio sizes the image when the request gives no size
     error(400, 'expand: true needs --expander (for minimax-h3-image)') if $p->{expand} && !($EXP && $model eq 'minimax-h3-image');
     my ($revised, $ratio);
-    if ($EXP && $model eq 'minimax-h3-image' && ($p->{expand} // 1)) {
-        if (my $e = expand_prompt($model, $prompt)) { $prompt = $revised = $e->{caption}; $ratio = $e->{ratio} }
-    }
+    ($prompt, $revised, $ratio) = minimax_expand($p, $prompt) if $model eq 'minimax-h3-image';
     my $size = $p->{size} // ($ratio ? ROCm::Inference::Expand::ratio_size($ratio)
                 : $model eq 'minimax-h3-image' ? '1024x1024' : $model eq 'z-image-turbo' || $model eq 'flux2-klein-4b' || $model eq 'flux2-klein-9b-nvfp4' || $model eq 'flux2-klein-9b' || $model eq 'flux2-dev' ? '1024x1024' : '512x512');
     error(400, "size: WIDTHxHEIGHT, not '$size'") unless $size =~ /\A\d+x\d+\z/;
-    stage_size_check($staged, $size) if $staged;
-    if (defined $MINIMAX && $backend == $MINIMAX) {  # the pipeline: multiples of 32, 256 to 2048 a side (its canvas is 2048 x 2048 at most)
-        my ($sw, $sh) = split /x/, $size;
-        error(400, "size: minimax-h3-image takes multiples of 32 from 256 to 2048 each side, at most 2048 x 2048 pixels, not $size")
-            unless $sw % 32 == 0 && $sh % 32 == 0 && $sw >= 256 && $sh >= 256 && $sw <= 2048 && $sh <= 2048;
-    }
+    stage_size_check($staged, $size);
     my $fmt = $p->{response_format} // 'b64_json';
     error(400, "response_format: b64_json or png, not '$fmt'") unless $fmt =~ /\A(?:b64_json|png)\z/;
     my $seed = $p->{seed} // 0;
@@ -2142,39 +2137,24 @@ route::post '/v1/images/generations' => sub {
     my $guidance = $p->{guidance};
     error(400, 'guidance: a number from 0 to 20') if defined $guidance && !($guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20);
     error(400, 'guidance: FLUX.2 dev only') if defined $guidance && $staged && $staged->{aux} =~ /\Aflux2-/ && $model ne 'flux2-dev';
-    return stage_request($req, $staged, $prompt, $size, $seed, $steps, $guidance, $fmt) if $staged;
-    $LOG->info('request', model => $model, event => 'image', msg => "started: $size, seed $seed" . (defined $steps ? ", $steps steps" : ''));
-    if (defined $MINIMAX && $backend == $MINIMAX) {
-        my $f = $p->{fast};  # JSON true or false (or 1 or 0); null or absent: the server's default
-        error(400, 'fast: true or false') if defined $f && !(ref $f eq 'JSON::PP::Boolean' || (!ref $f && $f =~ /\A[01]\z/));
-        my $fast = defined $f ? ($f ? 1 : 0) : $MM_FAST;
-        return mm_image_pull($model, $backend, $prompt, $size, $seed, $fmt, $revised, $fast);
-    }
-    error(500, "image model $model has no route");  # (every model but MiniMax is staged above, and MiniMax answered above)
+    # MiniMax-H3-Image's options: its linears (minimax_fast) and the expanded prompt's caption (the revised prompt of its answer)
+    my $x = $staged->{aux} eq 'minimax' ? { fast => minimax_fast($p), revised => $revised } : undef;
+    return stage_request($req, $staged, $prompt, $size, $seed, $steps, $guidance, $fmt, $x);  # (every model is staged: see the dispatch above)
 };
 
 # The MiniMax DiT stays open between images (the next image of the same prompt then skips its 20 s open), and is released after
 # this many seconds without an image: it is 66 GB pinned while it is open, which the chat models' memory check does not count.
 my $MM_IDLE = 300;
 
-# mm_busy(): a minimax-h3-image is being made. A job that has ended (its answer never taken: the pull died, say) no longer
-# counts, so the chats do not wait for it for ever; a job running for 30 minutes is cancelled.
-sub mm_busy {
-    return 0 unless $MM{job};
-    my $st = $MM{job}->poll;
-    if ($st == 0 && Time::HiRes::time() - $MM{t0} > 1800) {
-        $LOG->error(model => 'minimax-h3-image', event => 'image', msg => 'no end after 30 minutes: cancelled');
-        $MM{job}->cancel;
-        return 0;
-    }
-    return $st == 0 ? 1 : 0;
-}
+# mm_busy(): a minimax-h3-image is being made: its staged run holds the device (%QI21, aux minimax). The text generations wait for it.
+# (Its 30-minute limit is Run::step's: the run is cancelled at its driver's round, see stage_drive.)
+sub mm_busy { return $QI21{running} && ($QI21{aux} // '') eq 'minimax' ? 1 : 0 }
 
 # mm_defer($req): a text generation waits for the image (the same request, once a round; logged once)
 sub mm_defer {
     my ($req) = @_;
     unless ($req->{mm_waiting_logged}++) {
-        $LOG->info('request', model => $MM{model} // 'minimax-h3-image', event => 'wait', msg => 'waits until the minimax-h3-image is done');
+        $LOG->info('request', model => 'minimax-h3-image', event => 'wait', msg => 'waits until the minimax-h3-image is done');
     }
     return Web::Route::defer();
 }
@@ -2187,61 +2167,22 @@ sub mm_idle_release {
     $LOG->info('model', model => 'minimax-h3-image', event => 'release', msg => "the DiT is released after $MM_IDLE s without an image");
 }
 
-# mm_image_pull($model, $backend, $prompt, $size, $seed, $fmt, $revised, $fast): a minimax-h3-image on its own thread (a job), its answer
-# a chunked pull as qwen's: the status goes out at once and the body when the image is made. The loop serves the other requests
-# meanwhile; the text generations wait (defer) until it is done. Its phases and steps are logged as they come, from the pull.
-sub mm_image_pull {
-    my ($model, $backend, $prompt, $size, $seed, $fmt, $revised, $fast) = @_;
-    error(429, 'an image of minimax-h3-image is being made: try again when it is done', 'rate_limit_error') if mm_busy();
-    error(429, qi_busy_text(), 'rate_limit_error') if $QI21{running};
-    my $job = eval { $backend->start($prompt, size => $size, seed => $seed, fast => $fast) };
-    error(500, 'minimax-h3-image: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error') unless $job;
-    my ($w, $h) = split /x/, $size;
-    %MM = (job => $job, t0 => Time::HiRes::time());
-    my ($done, $answer);
-    return pull(200, ['Content-Type' => $fmt eq 'png' ? 'image/png' : 'application/json'], sub {
-        for my $l ($job->logs) { $LOG->info('model', model => $model, event => $l->[0], msg => $l->[1]) }
-        return body_send($answer) if $answer;
-        return undef if $done;
-        my $st = $job->poll;
-        return '' if $st == 0;
-        $done = 1;
-        my $secs = Time::HiRes::time() - $MM{t0};
-        %MM = ();
-        $MM_LAST = Time::HiRes::time();
-        my ($png, $why);
-        if ($st == 1) {
-            $png = eval { $job->png };
-            $why = ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) if $@;
-        } else {
-            $why = $st == -2 ? 'cancelled' : $job->error;
-        }
-        if (!defined $png) {
-            $why = 'no image' unless defined $why && length $why;
-            $why =~ s/\s+\z//;
-            $LOG->error(model => $model, event => 'image', msg => sprintf('failed after %.1f s: %s', $secs, $why));
-            $answer = { body => $J->encode({ error => { message => $why, type => 'server_error' } }), off => 0 };
-            return body_send($answer);
-        }
-        my ($cw, $ch) = ROCm::Inference::MiniMaxImage::canvas($w, $h);
-        $LOG->info('request', model => $model, event => 'image', msg => sprintf('done: %s, canvas %dx%d, seed %d, %.1f s, %d bytes of PNG',
-                   $size, $cw, $ch, $seed, $secs, length $png));
-        if ($fmt eq 'png') {
-            $answer = { body => $png, off => 0 };
-            return body_send($answer);
-        }
-        require MIME::Base64;
-        my %item = (b64_json => MIME::Base64::encode_base64($png, ''));
-        $item{revised_prompt} = $revised if defined $revised;  # (the expanded prompt, when the expansion ran)
-        $answer = { body => $J->encode({ created => time, size => $size, data => [\%item] }), off => 0 };
-        return body_send($answer);
-    }, chunked => 1, on_close => sub {  # the client left: nobody wants the image, so it is cancelled
-        return unless $MM{job} && $MM{job} == $job;
-        $job->cancel;
-        %MM = ();
-        $MM_LAST = Time::HiRes::time();
-        $LOG->info('request', model => $model, event => 'image', msg => 'the client left: cancelled');
-    });
+# minimax_fast($p): a request's "fast" (JSON true or false, or 1 or 0): the fast linears (hipBLASLt, BF16 output) or the exact path; absent
+# or null: the server's default (--minimax-fast). The synchronous route and the job route both read it here.
+sub minimax_fast {
+    my ($p) = @_;
+    my $f = $p->{fast};
+    error(400, 'fast: true or false') if defined $f && !(ref $f eq 'JSON::PP::Boolean' || (!ref $f && $f =~ /\A[01]\z/));
+    return defined $f ? ($f ? 1 : 0) : $MM_FAST;
+}
+# minimax_expand($p, $prompt): the prompt as the expansion (--expander, on by default; "expand": false sends it as it is) writes it:
+# ($prompt, $revised, $ratio), the caption and its aspect ratio (the image's size when the request gives none). The prompt as it is when
+# the expansion does not run or fails (logged by expand_prompt). Both routes expand here.
+sub minimax_expand {
+    my ($p, $prompt) = @_;
+    return ($prompt) unless $EXP && ($p->{expand} // 1);
+    my $e = expand_prompt('minimax-h3-image', $prompt) or return ($prompt);
+    return ($e->{caption}, $e->{caption}, $e->{ratio});
 }
 
 # The expansions of this process, by prompt (the expander samples: a repeat of a prompt would give another caption, and the text
@@ -2700,7 +2641,9 @@ sub img_store {
     }
     require MIME::Base64;
     my $as_png = $j->{options}{response_format} eq 'png';
-    my $body = $as_png ? $png : $J->encode({ created => time, data => [{ b64_json => MIME::Base64::encode_base64($png, '') }] });
+    my %item = (b64_json => MIME::Base64::encode_base64($png, ''));
+    $item{revised_prompt} = $j->{revised} if defined $j->{revised};  # (MiniMax-H3-Image: the expanded prompt)
+    my $body = $as_png ? $png : $J->encode({ created => time, data => [\%item] });
     @$j{qw(ctype bytes)} = ($as_png ? 'image/png' : 'application/json', length $body);
     $j->{file} = $j->{sync} ? undef : file_put($j->{id} . ($as_png ? '.png' : '.json'), $body);
     $j->{body} = $body unless defined $j->{file};
@@ -2753,53 +2696,66 @@ sub img_prune {
     }
 }
 
-# ---- Staged images: FLUX.2 (klein and dev) and Z-Image-Turbo as image jobs: a run by stages (ROCm::Inference::Flux2::Job,
-# ROCm::Inference::ZImage::Job): its text stage when it starts (5% of the run), one sampler step a round (90%), its decode after the
+# ---- Staged images: FLUX.2 (klein and dev), Z-Image-Turbo, sd-turbo and MiniMax-H3-Image as image jobs: a run by stages (the
+# models' job methods: ROCm::Inference::Flux2::Job, ROCm::Inference::ZImage::Job, sd_gen_*, ROCm::Inference::MiniMaxImage::Run). Its
+# text stage when it starts (5% of the run), one sampler step a round (90%), its decode after the
 # last step (5%). The job takes the device as the qwen-image jobs do (one image at a time, img_drive starts and drives it). A
 # synchronous request for one of them is a job of its own, not queued: it needs the device free (429 else), and its answer is a pull
 # that waits for the job, so the loop serves the others meanwhile. A staged model's descriptor is { id, aux }: its FLUX.2 record (%AUX,
-# aux flux2-*) or $ZIMAGE_DESC (aux zimage: the Z-Image pipeline is eager, not an aux record, so the LRU does not unload it).
-# stage_size_check($f, $size): Z-Image-Turbo's sizes (multiples of 16 from 64 to 1024); the FLUX.2 engines check theirs.
+# aux flux2-*), $ZIMAGE_DESC (aux zimage: the Z-Image pipeline is eager, not an aux record, so the LRU does not unload it) or
+# $MINIMAX_DESC (aux minimax: the same, its pipeline loaded at the start; its run is one step, its image made on its own thread).
+# stage_size_check($f, $size): the sizes of the staged models (Z-Image-Turbo: multiples of 16 from 64 to 1024; MiniMax-H3-Image:
+# multiples of 32 from 256 to 2048 a side; sd-turbo: multiples of 8 from 64 to 1024); the FLUX.2 engines check theirs.
 sub stage_size_check {
     my ($f, $size) = @_;
+    my ($w, $h) = split /x/, $size;
+    if ($f->{aux} eq 'minimax') {  # (its canvas is 2048 x 2048 at most)
+        error(400, "size: minimax-h3-image takes multiples of 32 from 256 to 2048 each side, at most 2048 x 2048 pixels, not $size")
+            unless $w % 32 == 0 && $h % 32 == 0 && $w >= 256 && $h >= 256 && $w <= 2048 && $h <= 2048;
+        return;
+    }
     my %mult = (zimage => 16, sd => 8);  # the multiples of the sizes (the FLUX.2 engines check theirs)
     my $m = $mult{ $f->{aux} } or return;
-    my ($w, $h) = split /x/, $size;
     error(400, "size: multiples of $m from 64 to 1024, not $size")
         unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % $m == 0 && $h % $m == 0;
 }
-# stage_options($p, $f): the options of a request for the staged model $f (size 1024 x 1024; steps 4 for klein, 9 for Z-Image-Turbo,
-# 50 for dev; seed; guidance for dev only; response_format), checked as the answers check them.
+# stage_options($p, $f, $ratio): the options of a request for the staged model $f: the size (1024 x 1024; 512 x 512 for sd-turbo, as the
+# synchronous route's default; for MiniMax-H3-Image the expanded prompt's aspect ratio when the request gives none), the seed and the
+# response_format; the steps (4 for klein, 9 for Z-Image-Turbo, 50 for dev, one for sd-turbo) and the guidance (dev only) for the others;
+# for MiniMax-H3-Image neither (its pipeline has its own), but its fast linears (see minimax_fast). Checked as the answers check them.
 sub stage_options {
-    my ($p, $f) = @_;
+    my ($p, $f, $ratio) = @_;
     my $dev = $f->{id} eq 'flux2-dev';
-    my $size = $p->{size} // '1024x1024';
+    my $mm = $f->{aux} eq 'minimax';
+    my $size = $p->{size} // ($mm && $ratio ? ROCm::Inference::Expand::ratio_size($ratio) : $f->{aux} eq 'sd' ? '512x512' : '1024x1024');
     error(400, "size: WIDTHxHEIGHT, not '$size'") unless $size =~ /\A\d+x\d+\z/;
     stage_size_check($f, $size);
-    my $steps = $f->{aux} eq 'sd' ? 1 : ($p->{steps} // ($dev ? 50 : $f->{aux} eq 'zimage' ? 9 : 4));  # (sd-turbo: one step)
-    error(400, 'steps: a whole number from 1 to 50') unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
     my $seed = $p->{seed} // 0;
     error(400, 'seed: a whole number') unless $seed =~ /\A\d+\z/;
+    my $fmt = $p->{response_format} // 'b64_json';
+    error(400, "response_format: b64_json or png, not '$fmt'") unless $fmt =~ /\A(?:b64_json|png)\z/;
+    return { size => $size, seed => 0 + $seed, response_format => $fmt, fast => minimax_fast($p) } if $mm;
+    my $steps = $f->{aux} eq 'sd' ? 1 : ($p->{steps} // ($dev ? 50 : $f->{aux} eq 'zimage' ? 9 : 4));  # (sd-turbo: one step)
+    error(400, 'steps: a whole number from 1 to 50') unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
     my $guidance = $p->{guidance};
     error(400, 'guidance: a number from 0 to 20') if defined $guidance && !($guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20);
     error(400, 'guidance: FLUX.2 dev only') if defined $guidance && !$dev;
-    my $fmt = $p->{response_format} // 'b64_json';
-    error(400, "response_format: b64_json or png, not '$fmt'") unless $fmt =~ /\A(?:b64_json|png)\z/;
     return { size => $size, steps => 0 + $steps, seed => 0 + $seed, response_format => $fmt,
              (defined $guidance ? (guidance => 0 + $guidance) : ()) };
 }
 # stage_start($j): the job's model (loaded now when it is not; the Z-Image pipeline is loaded) and its run, the text stage here; 1 when
 # it runs, 0 when it failed (its status says). The device is busy from here until stage_end.
-sub stage_model {  # the model of a staged kind: the Z-Image pipeline, else the aux record's (loaded when it is not)
+sub stage_model {  # the model of a staged kind: the Z-Image or MiniMax pipeline (loaded at the start), else the aux record's (loaded when it is not)
     my ($kind) = @_;
     return $ZIMAGE if $kind eq 'zimage';
+    return $MINIMAX if $kind eq 'minimax';
     return aux_get($kind);
 }
 sub stage_start {
     my ($j) = @_;
     my $F = eval { stage_model($j->{kind}) } or return img_fail($j, "$j->{model}: " . (($@ // 'not loaded') =~ s/ at \S+ line \d+\.?\n?\z//r));
     my $o = $j->{options};
-    my %g = map { $_ => $o->{$_} } grep { defined $o->{$_} } qw(size seed steps guidance);  # (the model's defaults for the rest)
+    my %g = map { $_ => $o->{$_} } grep { defined $o->{$_} } qw(size seed steps guidance fast);  # (the model's defaults for the rest)
     my $run = eval { $F->job($j->{prompt}, %g) } or return img_fail($j, "$j->{model}: " . (($@ // 'no run') =~ s/ at \S+ line \d+\.?\n?\z//r));
     @$j{qw(status t0 run step steps_total stage percent)} = ('in_progress', Time::HiRes::time(), $run, 0, $run->steps, 'sampling', $run->percent);
     delete $j->{image};
@@ -2818,6 +2774,9 @@ sub stage_drive {
     my ($j) = @_;
     return stage_end($j, undef, undef) if $j->{cancel};
     my $run = $j->{run};
+    if ($run->can('logs')) {  # (MiniMax-H3-Image: the lines its thread wrote since the last round: its phases and steps, as they come)
+        $LOG->info('model', model => $j->{model}, event => $_->[0], msg => $_->[1]) for $run->logs;
+    }
     if ($run->done < $run->steps) {
         eval { $run->step; 1 } or return stage_end($j, undef, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
         @$j{qw(step percent stage)} = ($run->done, $run->percent, $run->done < $run->steps ? 'sampling' : 'decode');
@@ -2836,22 +2795,25 @@ sub stage_end {
         $a->{used} = ++$stamp;
     }
     %QI21 = () if defined $QI21{job} && $QI21{job} eq $j->{id};
+    $MM_LAST = Time::HiRes::time() if $j->{kind} eq 'minimax';  # (mm_idle_release: the DiT is released after a while without an image)
     img_store($j, $png, $why);
     delete $IMG_JOB{ $j->{id} } if $j->{sync} && $j->{gone};  # (a synchronous request that left: nobody takes its answer)
     return 0;
 }
-# a FLUX.2 image for a synchronous request (see above): its answer is the job's, as the queued job's would be
+# a staged model's image for a synchronous request (see above): its answer is the job's, as the queued job's would be. $x: MiniMax-H3-Image's
+# options, { fast, revised } (its linears and the expanded prompt's caption); undef for the others
 sub stage_request {
-    my ($req, $f, $prompt, $size, $seed, $steps, $guidance, $fmt) = @_;
+    my ($req, $f, $prompt, $size, $seed, $steps, $guidance, $fmt, $x) = @_;
     qi21_reap();
     error(429, qi_being_made($QI21{model}), 'rate_limit_error') if $QI21{running};
     ocr_reap();
     error(503, 'the device is busy with a transcription: try again when it is done', 'server_error') if $OCR{running};
     my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
     my %options = (size => $size, seed => 0 + $seed, response_format => $fmt, (defined $steps ? (steps => 0 + $steps) : ()),
-                   (defined $guidance ? (guidance => 0 + $guidance) : ()));
+                   (defined $guidance ? (guidance => 0 + $guidance) : ()), (defined $x && defined $x->{fast} ? (fast => $x->{fast}) : ()));
     my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $f->{id}, kind => $f->{aux},
                               staged => 1, sync => 1, prompt => $prompt, options => \%options };
+    $j->{revised} = $x->{revised} if defined $x && defined $x->{revised};
     if (!stage_start($j)) {
         my $why = $j->{error};
         delete $IMG_JOB{$id};
@@ -2874,22 +2836,30 @@ sub stage_request {
         $LOG->info('request', event => 'image', msg => "$id: the client left: cancelled");
     });
 }
-# POST /v1/images/jobs for a FLUX.2 model: queued as the qwen-image jobs are, img_drive runs it when the device is free
+# POST /v1/images/jobs for a staged model: queued as the qwen-image jobs are, img_drive runs it when the device is free. MiniMax-H3-Image's
+# prompt is expanded here as the synchronous route expands it (the caption is the job's revised prompt, its ratio sizes the image)
 sub stage_job {
     my ($req, $p, $f) = @_;
+    my $mm = $f->{aux} eq 'minimax';
+    my $max = $mm ? 16384 : 1000;  # (MiniMax-H3-Image takes up to 4096 tokens, as the released API does: see the synchronous route)
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
-    error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
-    my $options = stage_options($p, $f);
+    error(400, "prompt: at most $max characters") if length $prompt > $max;
+    error(400, 'expand: true needs --expander (for minimax-h3-image)') if $p->{expand} && !($EXP && $mm);
     img_drive();
     my $open = grep { $IMG_JOB{$_}{status} =~ /\A(?:queued|in_progress)\z/ } @IMG_ORDER;
     error(429, "$open image jobs are queued or running (at most $IMG_OPEN_MAX): try again when one is done", 'rate_limit_error')
         if $open >= $IMG_OPEN_MAX;
+    my ($revised, $ratio);
+    ($prompt, $revised, $ratio) = minimax_expand($p, $prompt) if $mm;
+    my $options = stage_options($p, $f, $ratio);
     my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
     my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $f->{id}, kind => $f->{aux},
                               staged => 1, prompt => $prompt, options => $options };
+    $j->{revised} = $revised if defined $revised;
     push @IMG_ORDER, $id;
-    $LOG->info('request', event => 'image', msg => "$id: $f->{id} queued ($options->{size}, $options->{steps} steps)");
+    $LOG->info('request', event => 'image', msg => "$id: $f->{id} queued ($options->{size}"
+        . (defined $options->{steps} ? ", $options->{steps} steps" : '') . ')');
     img_drive();
     img_prune();
     return json(img_entry($j), 202);
@@ -2897,7 +2867,8 @@ sub stage_job {
 
 # POST /v1/images/jobs: the body of /v1/images/generations (or /v1/images/edits with an "image", qwen-image-2.1 only): 202 with the
 # job's state at once; its answer is GET /v1/images/jobs/ID/content when its state is completed. model: qwen-image-2.1 (by default,
-# when it is served, else qwen-image-1), qwen-image-1, or a staged model (z-image-turbo, or a FLUX.2 model: a run by stages).
+# when it is served, else qwen-image-1), qwen-image-1, or a staged model (z-image-turbo, minimax-h3-image, the sd-turbo file's name, or a
+# FLUX.2 model: a run by stages).
 route::post '/v1/images/jobs' => sub {
     my ($req) = @_;
     my $p = $req->{json};
@@ -2906,6 +2877,7 @@ route::post '/v1/images/jobs' => sub {
     scan_flux2_dev();
     my ($staged) = defined $p->{model} && !ref $p->{model} ? grep { $_->{aux} =~ /\A(?:flux2-|sd\z)/ && $_->{id} eq $p->{model} } values %AUX : ();
     $staged = $ZIMAGE_DESC if !$staged && $ZIMAGE && defined $p->{model} && !ref $p->{model} && $p->{model} eq 'z-image-turbo';
+    $staged = $MINIMAX_DESC if !$staged && $MINIMAX && defined $p->{model} && !ref $p->{model} && $p->{model} eq 'minimax-h3-image';
     return stage_job($req, $p, $staged) if $staged;
     error(400, "model: '$p->{model}' is not served (a FLUX.2 model is served when its files are in --models-dir or given by a flag)")
         if defined $p->{model} && !ref $p->{model} && $p->{model} =~ /\Aflux2-/;
@@ -4138,11 +4110,12 @@ for it (a minute or more at 1024: about 156 s for 40 steps on this machine) whil
 second image meanwhile is refused (429), and the device layer's other generators answer 503. A failure after the start
 comes as a JSON error body (the status line was sent).
 
-Asynchronous image jobs (qwen-image-2.1 and qwen-image-1, Z-Image-Turbo, the FLUX.2 models and sd-turbo), for the answers that are big
+Asynchronous image jobs (qwen-image-2.1 and qwen-image-1, Z-Image-Turbo, the FLUX.2 models, sd-turbo and MiniMax-H3-Image), for the answers that are big
 or wait long: C<POST /v1/images/jobs> takes the body of C</v1/images/generations> (or of C</v1/images/edits> with an C<image>,
 qwen-image-2.1 only) and its C<model> (qwen-image-2.1 by default, when it is served; qwen-image-1 otherwise or when named: its C<cfg>
 and C<negative_prompt> too; C<z-image-turbo>, the FLUX.2 models and sd-turbo run by stages: the device answers between their steps,
-and the progress carries a C<stage> and a C<percent>), and
+and the progress carries a C<stage> and a C<percent>; C<minimax-h3-image> is one stage, its image made on its own thread while the
+device answers, and its answer carries the C<revised_prompt> when the expansion ran), and
 answers 202 with the job's state at once (C<queued>, with its C<position>, or C<in_progress>, with its C<progress>). C<GET /v1/images/jobs> lists the user's
 jobs (the C<X-Remote-User> header, as the 3D jobs), C<GET /v1/images/jobs/ID> is a job's state, C<DELETE
 /v1/images/jobs/ID> cancels a queued job at once and a running one at its next step (state C<cancelled>), and C<GET
