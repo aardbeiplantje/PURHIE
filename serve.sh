@@ -21,6 +21,9 @@
 #   MODELS_DIR      the models on the host (default /mnt/data3/models)
 #   ZIMAGE_DIR      the ComfyUI models tree on the host, mounted at /zimage and /comfyui (default /mnt/data1/comfyui-data/models;
 #                   empty turns off the ComfyUI models, and TRELLIS.2's links into it)
+#   NEMOTRON_FILE   the live speech model on the host, a nemotron_asr GGUF, mounted at /nemotron.gguf (run.sh passes it as --nemotron;
+#                   default /mnt/data3/rocm-work/nemotron-asr/nemotron-speech-streaming-en-0.6b.f32.gguf, the file converted for it;
+#                   empty turns it off)
 #   RETRY           seconds before running again when image-watch fails (default 30)
 # The body is one function: bash reads all of it before it runs anything, so editing this file while a run is
 # waiting on the watcher cannot corrupt that run (the run ends with exec of this file, which reads the new version).
@@ -35,6 +38,7 @@ main() {
     export ROCM_STORE_DIR=${ROCM_STORE_DIR:-/mnt/data3/rocm-kvstore}
     export MODELS_DIR=${MODELS_DIR:-/mnt/data3/models}
     export ZIMAGE_DIR=${ZIMAGE_DIR-/mnt/data1/comfyui-data/models}
+    export NEMOTRON_FILE=${NEMOTRON_FILE-/mnt/data3/rocm-work/nemotron-asr/nemotron-speech-streaming-en-0.6b.f32.gguf}
     # the MiniMax prompt expansion (--expander): the chat model EXPANDER, with the release's prompts in MODELS_DIR/expander-prompts
     # (the server reads them from /models there); off without the prompts, so that the server starts either way
     EXPANDER=${EXPANDER-Qwen3.5-4B-ROCMFP4}

@@ -81,10 +81,19 @@ if [ -n "${ROCM_JOBS_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --jobs "* ]]; then
     ROCM_ARGS="${ROCM_ARGS:-} --jobs /jobs"
 fi
 
+# NEMOTRON_FILE set: the live speech model (a nemotron_asr GGUF on the host) is mounted at /nemotron.gguf and the server gets
+# --nemotron /nemotron.gguf (unless ROCM_ARGS has one). A path that is not a file is said and left out: docker would make a
+# directory of it, and the server would not start
+if [ -n "${NEMOTRON_FILE:-}" ] && [ ! -f "$NEMOTRON_FILE" ]; then
+    echo "run.sh: NEMOTRON_FILE=$NEMOTRON_FILE is not a file: the live speech model is left out" >&2
+elif [ -n "${NEMOTRON_FILE:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --nemotron "* ]]; then
+    ROCM_ARGS="${ROCM_ARGS:-} --nemotron /nemotron.gguf"
+fi
+
 # DRY_RUN=1: print what this run would use and stop before touching the container
 if [ "${DRY_RUN:-0}" = 1 ]; then
     echo "DRY_RUN: the directories and server options this run would use (MODELS_DIR=${MODELS_DIR:-unset}); nothing is stopped or started"
-    for v in ZIMAGE_DIR AUDIOLDM2_DIR TRELLIS2_DIR MINIMAX_DIR ROCM_JOBS_DIR ROCM_STORE_DIR; do
+    for v in ZIMAGE_DIR AUDIOLDM2_DIR TRELLIS2_DIR MINIMAX_DIR NEMOTRON_FILE ROCM_JOBS_DIR ROCM_STORE_DIR; do
         echo "  $v=${!v:-(none)}"
     done
     echo "  ROCM_ARGS=${ROCM_ARGS:-}"
@@ -126,6 +135,7 @@ CID=$(docker run \
     $([ -n "$AUDIOLDM2_DIR" ] && echo "-v $AUDIOLDM2_DIR:/audioldm2:ro") \
     $([ -n "$TRELLIS2_DIR" ] && echo "-v $TRELLIS2_DIR:/trellis2:ro") \
     $([ -n "$MINIMAX_DIR" ] && echo "-v $MINIMAX_DIR:/minimax:ro") \
+    $([ -n "$NEMOTRON_FILE" ] && [ -f "$NEMOTRON_FILE" ] && echo "-v $NEMOTRON_FILE:/nemotron.gguf:ro") \
     $([ -n "$ROCM_JOBS_DIR" ] && echo "-v $ROCM_JOBS_DIR:/jobs:rw") \
     -e TZ=$HOST_TZ \
     -e XDG_CACHE_HOME=${XDG_CACHE_HOME:-/dev/shm} \
