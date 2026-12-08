@@ -59,6 +59,11 @@ void launch(hipFunction_t f, unsigned gx, unsigned gy, unsigned threads, unsigne
 
 unsigned blocks(long n) { return (unsigned)((n + 255) / 256); }
 
+// A grid over n elements is launched in pieces of at most kPieceElems (8192 blocks), so that no one launch holds the GPU for long
+// (AGENTS.md: a launch under about 50 ms). The piece that starts at base has this many elements.
+const long kPieceElems = 1L << 21;
+long piece_elems(long n, long base) { return n - base < kPieceElems ? n - base : kPieceElems; }
+
 // ---- the kernels' launches (nemotron_gpu.hip) ----
 
 void pad_sub(const Kernels& k, const float* X, int C, int T, int F, int Tb, int pre, const float* cache, int has_cache, float* Y) {
@@ -84,8 +89,11 @@ void conv3s2(const Kernels& k, const float* X, int cin, int Tin, int Fin, const 
 void pointwise(const Kernels& k, const float* X, const float* W, const float* b, int cout, int cin, int T, int F, int relu, int tok,
                float* Y) {
     const long n = (long)cout * T * F;
-    void* a[] = {(void*)&X, (void*)&W, (void*)&b, (void*)&cout, (void*)&cin, (void*)&T, (void*)&F, (void*)&relu, (void*)&tok, (void*)&Y};
-    launch(k.pointwise, blocks(n), 1, 256, 0, a);
+    for (long base = 0; base < n; base += kPieceElems) {
+        void* a[] = {(void*)&X, (void*)&W, (void*)&b, (void*)&cout, (void*)&cin, (void*)&T, (void*)&F, (void*)&relu, (void*)&tok, (void*)&Y,
+                     (void*)&base};
+        launch(k.pointwise, blocks(piece_elems(n, base)), 1, 256, 0, a);
+    }
 }
 
 void sinpos(const Kernels& k, float* pos, int S, int Pp) {
@@ -96,8 +104,10 @@ void sinpos(const Kernels& k, float* pos, int S, int Pp) {
 
 void bdr(const Kernels& k, const float* Q, const float* RK, const float* bv, int T, int Pp, float* out) {
     const long n = (long)HEADS * T * Pp;
-    void* a[] = {(void*)&Q, (void*)&RK, (void*)&bv, (void*)&T, (void*)&Pp, (void*)&out};
-    launch(k.bdr, blocks(n), 1, 256, 0, a);
+    for (long base = 0; base < n; base += kPieceElems) {
+        void* a[] = {(void*)&Q, (void*)&RK, (void*)&bv, (void*)&T, (void*)&Pp, (void*)&out, (void*)&base};
+        launch(k.bdr, blocks(piece_elems(n, base)), 1, 256, 0, a);
+    }
 }
 
 void rel_attn(const Kernels& k, const float* Q, const float* Kf, const float* Vf, const float* bd, const float* bu, int T, int S, int P,

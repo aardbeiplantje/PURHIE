@@ -71,12 +71,13 @@ nem_conv3s2(const float* __restrict__ X, int cin, int Tin, int Fin, const float*
 }
 
 // The 1 x 1 convolution on X[ci][T][F] with W [cout][cin]: out[co][t][f] (tok 0), or the token rows out[t][co][f] (tok 1: the
-// subsampling's flatten, [T][cout * F]); relu clamps at zero.
+// subsampling's flatten, [T][cout * F]); relu clamps at zero. The launch covers the elements from base on (pointwise() in
+// nemotron_gpu.cpp splits a grid into pieces, each under 50 ms on the device).
 extern "C" __global__ void __launch_bounds__(256)
 nem_pointwise(const float* __restrict__ X, const float* __restrict__ W, const float* __restrict__ b, int cout, int cin, int T, int F,
-              int relu, int tok, float* __restrict__ Y) {
+              int relu, int tok, float* __restrict__ Y, long base) {
     const long n = (long)cout * T * F;
-    const long idx = (long)blockIdx.x * 256 + threadIdx.x;
+    const long idx = base + (long)blockIdx.x * 256 + threadIdx.x;
     if (idx >= n) return;
     const int f = (int)(idx % F), t = (int)((idx / F) % T), co = (int)(idx / ((long)T * F));
     float acc = b[co];
@@ -99,11 +100,13 @@ extern "C" __global__ void __launch_bounds__(256) nem_sinpos(float* __restrict__
     pos[(long)k * NM_HIDDEN + 2 * i + 1] = (float)cos(ang);
 }
 
-// bdr[h][i][p] = (Q[i] + bias_v) . RK[p] over the head h's 128 columns: the positional term of every query (T x Pp per head)
+// bdr[h][i][p] = (Q[i] + bias_v) . RK[p] over the head h's 128 columns: the positional term of every query (T x Pp per head). The
+// launch covers the elements from base on (bdr() in nemotron_gpu.cpp splits the grid).
 extern "C" __global__ void __launch_bounds__(256)
-nem_bdr(const float* __restrict__ Q, const float* __restrict__ RK, const float* __restrict__ bv, int T, int Pp, float* __restrict__ bdr) {
+nem_bdr(const float* __restrict__ Q, const float* __restrict__ RK, const float* __restrict__ bv, int T, int Pp, float* __restrict__ bdr,
+        long base) {
     const long n = (long)NM_HEADS * T * Pp;
-    const long idx = (long)blockIdx.x * 256 + threadIdx.x;
+    const long idx = base + (long)blockIdx.x * 256 + threadIdx.x;
     if (idx >= n) return;
     const int p = (int)(idx % Pp), i = (int)((idx / Pp) % T), h = (int)(idx / ((long)Pp * T));
     const int ho = h * NM_HD;
