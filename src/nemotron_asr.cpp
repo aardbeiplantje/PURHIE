@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,8 @@ struct nemotron_decoder {
     float dec_out[DEC];       // the decoder projector's output for the current prediction
     int symbols = 0;          // consecutive non-blank emissions at the current frame
     std::vector<int> tokens;
+    std::vector<int> token_frames;  // the encoder frame (0-based, over the whole stream) each token was emitted in
+    int frames_seen = 0;            // encoder frames decoded so far
 };
 
 namespace {
@@ -172,6 +175,26 @@ void fft(std::vector<std::complex<double>>& a) {
 inline float preemphasised(const float* x, size_t n, float p, long i) {
     if (i < 0 || (size_t)i >= n) return 0.f;
     return i == 0 ? x[0] : x[i] - p * x[i - 1];
+}
+
+// One frame's log-mel from its 512-sample window: y(start + k) is the preemphasised signal (k < 512), the Hann window
+// sits at 56..455 of the frame (torch.stft zero-pads the 400-sample window), and row gets N_MELS values.
+template <class Y>
+void window_log_mel(const nemotron_asr* m, long start, Y&& y, std::vector<std::complex<double>>& buf, float* row) {
+    for (int k = 0; k < N_FFT; ++k) {
+        const int wk = k - (N_FFT - WIN) / 2;
+        const float w = (wk >= 0 && wk < WIN) ? m->hann[wk] : 0.f;
+        buf[k] = w == 0.f ? 0.0 : (double)w * (double)y(start + k);
+    }
+    fft(buf);
+    float power[N_FFT / 2 + 1];
+    for (int k = 0; k <= N_FFT / 2; ++k) power[k] = (float)std::norm(buf[k]);
+    for (int b = 0; b < N_MELS; ++b) {
+        const float* filt = m->filters.data() + (size_t)b * (N_FFT / 2 + 1);
+        float s = 0.f;
+        for (int k = 0; k <= N_FFT / 2; ++k) s += filt[k] * power[k];
+        row[b] = std::log(s + LOG_GUARD);
+    }
 }
 
 }  // namespace
@@ -362,21 +385,7 @@ int nemotron_log_mel(const nemotron_asr_t* m, const float* samples, size_t n, si
             continue;
         }
         const long start = (long)((first + f) * HOP) - N_FFT / 2;  // the centred frame's first sample
-        for (int k = 0; k < N_FFT; ++k) {
-            // the 400-sample window sits at 56..455 of the 512-point frame (torch.stft zero-pads a shorter window)
-            const int wk = k - (N_FFT - WIN) / 2;
-            const float w = (wk >= 0 && wk < WIN) ? m->hann[wk] : 0.f;
-            buf[k] = w == 0.f ? 0.0 : (double)w * (double)preemphasised(samples, n, m->preemph, start + k);
-        }
-        fft(buf);
-        float power[N_FFT / 2 + 1];
-        for (int k = 0; k <= N_FFT / 2; ++k) power[k] = (float)std::norm(buf[k]);
-        for (int b = 0; b < N_MELS; ++b) {
-            const float* filt = m->filters.data() + (size_t)b * (N_FFT / 2 + 1);
-            float s = 0.f;
-            for (int k = 0; k <= N_FFT / 2; ++k) s += filt[k] * power[k];
-            row[b] = std::log(s + LOG_GUARD);
-        }
+        window_log_mel(m, start, [&](long i) { return preemphasised(samples, n, m->preemph, i); }, buf, row);
     }
     return 0;
 }
@@ -720,12 +729,14 @@ int nemotron_decode_frames(nemotron_asr_t* m, nemotron_decoder_t* d, const float
             }
             if (best == BLANK) break;  // a blank: the next frame
             d->tokens.push_back(best);
+            d->token_frames.push_back(d->frames_seen + t);
             ++emitted;
             prediction_step(m, d, best);
             if (++d->symbols >= MAX_SYM) break;  // the guard: after MAX_SYM symbols the frame is done
         }
         d->symbols = 0;
     }
+    d->frames_seen += n_frames;
     return emitted;
 }
 
@@ -753,3 +764,183 @@ int nemotron_decoder_text(const nemotron_asr_t* m, const nemotron_decoder_t* d, 
     text[out.size()] = '\0';
     return (int)out.size();
 }
+
+// ---- the session: a live stream (the front end, the encoder and the decoder) ----
+//
+// The chunks are the processor's streamed ones (tools/nemotron_oracle.py is their reference). The first chunk is the first
+// 160 * 8R + 200 samples, with frames 0..8R; the preemphasis is zero past its end, and frames past floor(end / 160) are zero.
+// Each later chunk has 8 (R + 1) frames: its frame f is the window at start + 160 f, where start = 160 * mel - 256 and mel is
+// the chunk's first frame; the chunk's audio is 160 * 8 (R + 1) + 400 samples, zero past the clip's end, with no mask. A
+// later chunk is encoded once its audio has arrived. The last chunk is the first whose audio reaches the clip's end.
+
+struct nemotron_session {
+    nemotron_stream_t* enc = nullptr;
+    nemotron_decoder_t* dec = nullptr;
+    long first_mel = 0;        // 1 + 8 R: the first chunk's frames, and the mel index of the second chunk
+    long first_samples = 0;    // 160 * 8 R + 200: the audio of the first chunk
+    long chunk_mel = 0;        // 8 (R + 1): the frames of each later chunk
+    std::vector<float> x;      // the received samples, from x_base on
+    long x_base = 0;           // the absolute index of x[0]
+    long received = 0;         // samples pushed so far
+    bool flushed = false;      // the clip has ended (last = 1 was pushed)
+    bool first_done = false;   // the first chunk is encoded
+    bool later_any = false;    // a later chunk is encoded
+    bool later_done = false;   // the last chunk is encoded: no more chunks
+    long next_mel = 0;         // the mel index of the next later chunk's first frame
+    long last_end = 0;         // the audio end (exclusive) of the last later chunk
+    int frames = 0;            // encoder frames encoded so far
+    size_t polled = 0;        // committed tokens returned by nemotron_session_poll
+    nemotron_chunk_hook hook = nullptr;
+    void* user = nullptr;
+};
+
+namespace {
+
+const long NO_LIMIT = std::numeric_limits<long>::max();
+
+// the clip's sample at absolute index i: zero outside the samples received
+inline float session_sample(const nemotron_session* s, long i) {
+    if (i < 0 || i >= s->received) return 0.f;
+    return s->x[(size_t)(i - s->x_base)];
+}
+
+// Encodes one chunk of n_mel frames, the first of them with the window at start. The preemphasis is zero from masked_from on,
+// and the frames from zero_from on (absolute mel indices) are zero. Returns false on a failure (nemotron_asr_last_error).
+bool encode_chunk(nemotron_asr_t* m, nemotron_session* s, long start, int n_mel, long masked_from, long zero_from) {
+    const long frame0 = (start + N_FFT / 2) / HOP;  // the absolute mel index of the chunk's first frame
+    std::vector<float> mel((size_t)n_mel * N_MELS);
+    std::vector<std::complex<double>> buf(N_FFT);
+    for (int f = 0; f < n_mel; ++f) {
+        float* row = mel.data() + (size_t)f * N_MELS;
+        if (frame0 + f >= zero_from) {
+            std::fill(row, row + N_MELS, 0.f);
+            continue;
+        }
+        window_log_mel(m, start + (long)HOP * f, [&](long i) -> float {
+            if (i < 0 || i >= masked_from) return 0.f;
+            return session_sample(s, i) - (i >= 1 ? m->preemph * session_sample(s, i - 1) : 0.f);
+        }, buf, row);
+    }
+    std::vector<float> enc((size_t)(n_mel / 8 + 4) * HIDDEN);
+    const int E = nemotron_encode_chunk(m, s->enc, mel.data(), n_mel, enc.data());
+    if (E < 0) return false;
+    if (nemotron_decode_frames(m, s->dec, enc.data(), E) < 0) return false;
+    if (s->hook) s->hook(s->user, mel.data(), n_mel, enc.data(), E);
+    s->frames += E;
+    return true;
+}
+
+// Encodes every chunk whose audio is in (or, once the clip has ended, what is left of it).
+bool advance(nemotron_asr_t* m, nemotron_session* s) {
+    if (!s->first_done) {
+        if (!s->flushed && s->received < s->first_samples) return true;
+        if (s->received == 0) {
+            set_error("nemotron_session_push: the clip is empty");
+            return false;
+        }
+        const long leff = std::min(s->received, s->first_samples);  // a clip shorter than the first chunk is padded past its end
+        if (!encode_chunk(m, s, -N_FFT / 2, (int)s->first_mel, leff, leff / HOP)) return false;
+        s->first_done = true;
+        s->next_mel = s->first_mel;
+    }
+    // the oracle always runs at least one later chunk, and stops after the first one whose audio reaches the clip's end
+    if (s->flushed && s->later_any && s->last_end >= s->received) s->later_done = true;
+    while (!s->later_done) {
+        const long start = s->next_mel * HOP - N_FFT / 2;
+        const long end = start + s->chunk_mel * HOP + 400;
+        if (!s->flushed && end > s->received) break;
+        if (!encode_chunk(m, s, start, (int)s->chunk_mel, NO_LIMIT, NO_LIMIT)) return false;
+        s->later_any = true;
+        s->last_end = end;
+        s->next_mel += s->chunk_mel;
+        if (s->flushed && end >= s->received) s->later_done = true;
+        // the next chunk's first window needs the samples from one before its start (the preemphasis)
+        const long keep = s->next_mel * HOP - N_FFT / 2 - 1;
+        if (keep > s->x_base) {
+            const size_t drop = std::min((size_t)(keep - s->x_base), s->x.size());
+            s->x.erase(s->x.begin(), s->x.begin() + (long)drop);
+            s->x_base += (long)drop;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+nemotron_session_t* nemotron_session_new(nemotron_asr_t* m, int lookahead) {
+    if (!m || !nemotron_asr_check_lookahead(m, lookahead)) {
+        set_error("nemotron_session_new: the lookahead is not one the checkpoint supports (0, 1, 6 or 13)");
+        return nullptr;
+    }
+    nemotron_stream_t* enc = nemotron_stream_new(m, lookahead);
+    if (!enc) return nullptr;
+    nemotron_decoder_t* dec = nemotron_decoder_new(m);
+    if (!dec) {
+        nemotron_stream_free(enc);
+        return nullptr;
+    }
+    nemotron_session* s = new nemotron_session();
+    s->enc = enc;
+    s->dec = dec;
+    s->first_mel = 1 + 8L * lookahead;
+    s->first_samples = 160L * 8 * lookahead + 200;
+    s->chunk_mel = 8L * (lookahead + 1);
+    return s;
+}
+
+void nemotron_session_free(nemotron_session_t* s) {
+    if (!s) return;
+    nemotron_stream_free(s->enc);
+    nemotron_decoder_free(s->dec);
+    delete s;
+}
+
+void nemotron_session_set_chunk_hook(nemotron_session_t* s, nemotron_chunk_hook hook, void* user) {
+    if (!s) return;
+    s->hook = hook;
+    s->user = user;
+}
+
+int nemotron_session_push(nemotron_asr_t* m, nemotron_session_t* s, const float* pcm, size_t n, int last) {
+    if (!m || !s || (!pcm && n > 0)) {
+        set_error("nemotron_session_push: bad arguments");
+        return -1;
+    }
+    if (s->flushed) {
+        set_error("nemotron_session_push: the stream has ended");
+        return -1;
+    }
+    s->x.insert(s->x.end(), pcm, pcm + n);
+    s->received += (long)n;
+    if (last) s->flushed = true;
+    const int before = s->frames;
+    if (!advance(m, s)) return -1;
+    return s->frames - before;
+}
+
+int nemotron_session_poll(nemotron_session_t* s, int* tokens, int* frames, int cap) {
+    if (!s || !tokens || !frames || cap < 0) {
+        set_error("nemotron_session_poll: bad arguments");
+        return -1;
+    }
+    int k = 0;
+    while (s->polled < s->dec->tokens.size() && k < cap) {
+        tokens[k] = s->dec->tokens[s->polled];
+        frames[k] = s->dec->token_frames[s->polled];
+        ++s->polled;
+        ++k;
+    }
+    return k;
+}
+
+int nemotron_session_text(const nemotron_asr_t* m, const nemotron_session_t* s, char* text, size_t text_len) {
+    if (!s) {
+        set_error("nemotron_session_text: bad arguments");
+        return -1;
+    }
+    return nemotron_decoder_text(m, s->dec, text, text_len);
+}
+
+int nemotron_session_frames(const nemotron_session_t* s) { return s ? s->frames : 0; }
+
+int nemotron_session_ended(const nemotron_session_t* s) { return s && s->flushed && s->later_done ? 1 : 0; }

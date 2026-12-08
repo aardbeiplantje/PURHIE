@@ -66,6 +66,29 @@ const int* nemotron_decoder_tokens(const nemotron_decoder_t* d);
 /* The text of the decoder's tokens into text (NUL-terminated, at most text_len bytes). Returns its length, or -1. */
 int nemotron_decoder_text(const nemotron_asr_t* m, const nemotron_decoder_t* d, char* text, size_t text_len);
 
+/* A live stream: the front end on the samples as they arrive, the encoder's caches and the decoder, for one right context.
+ * Its chunks are the processor's streamed ones (the first is the first 160 * 8 R + 200 samples; each later one is 8 (R + 1)
+ * frames over 160 * 8 (R + 1) + 400 samples), so the streamed text equals tools/nemotron_oracle.py's. A token is final when
+ * it is emitted: the right context lies inside the stream, so the encoder's frames are not revised. */
+typedef struct nemotron_session nemotron_session_t;
+/* Called after each chunk is encoded, with its log-mel [n_mel][128] and encoder output [n_enc][1024] (for the checks). */
+typedef void (*nemotron_chunk_hook)(void* user, const float* mel, int n_mel, const float* enc, int n_enc);
+
+nemotron_session_t* nemotron_session_new(nemotron_asr_t* m, int lookahead);  /* NULL on failure */
+void nemotron_session_free(nemotron_session_t* s);
+void nemotron_session_set_chunk_hook(nemotron_session_t* s, nemotron_chunk_hook hook, void* user);
+/* Feeds pcm (n samples, 16 kHz mono, float in [-1, 1]); every chunk whose audio is in is encoded and decoded. last: 1 when the
+ * clip ends, which encodes the rest, the last chunk padded with zeros past the clip's end as the processor pads it. Returns
+ * the encoder frames (80 ms each) this call decoded, or -1. */
+int nemotron_session_push(nemotron_asr_t* m, nemotron_session_t* s, const float* pcm, size_t n, int last);
+/* The tokens committed since the last poll: their ids and the encoder frame each was emitted in (frame 0 is the first chunk's
+ * first frame). Returns how many were written (at most cap). */
+int nemotron_session_poll(nemotron_session_t* s, int* tokens, int* frames, int cap);
+/* The text of all the committed tokens (NUL-terminated, at most text_len bytes). Returns its length, or -1. */
+int nemotron_session_text(const nemotron_asr_t* m, const nemotron_session_t* s, char* text, size_t text_len);
+int nemotron_session_frames(const nemotron_session_t* s);  /* encoder frames decoded so far */
+int nemotron_session_ended(const nemotron_session_t* s);   /* 1 once the clip's last chunk is encoded */
+
 #ifdef __cplusplus
 }
 #endif
