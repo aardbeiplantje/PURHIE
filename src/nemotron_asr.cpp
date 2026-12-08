@@ -1087,7 +1087,15 @@ std::vector<SessTok> tentative_tokens(const nemotron_asr_t* m, const nemotron_se
         for (size_t k = 0; k < j && same; ++k) same = lw[ln[k]].norm == tw[tn[tn.size() - j + k]].norm;
         if (same) cut = lw[ln[j - 1]].e;
     }
-    std::vector<SessTok> out = s->tail;
+    // A tail that ends inside a word (the revision's coverage cut it: "Calic") is completed by the live decoder's word ("Calico"): the
+    // partial word is left out, and the live word stands for it.
+    size_t keep = s->tail.size();
+    if (cut == 0 && !tn.empty() && !ln.empty()) {
+        const std::string& partial = tw[tn.back()].norm;
+        const std::string& word = lw[ln[0]].norm;
+        if (word.size() > partial.size() && word.compare(0, partial.size(), partial) == 0) keep = tw[tn.back()].b;
+    }
+    std::vector<SessTok> out(s->tail.begin(), s->tail.begin() + (long)keep);
     out.insert(out.end(), live.begin() + (long)cut, live.end());
     return out;
 }
