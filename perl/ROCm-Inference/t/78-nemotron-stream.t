@@ -27,10 +27,11 @@ ok(length $pcm > 32000, 'the clip has audio') or diag length $pcm;
 my $m = ROCm::Inference::nemotron_load($gguf);
 my $piece = 2560;  # 80 ms of 16 kHz PCM16 (1280 samples)
 
-# the stream fed in pieces; each push is taken before the next. Returns the stream, and the events it reported (their ids, in order)
+# the stream fed in pieces; each push is taken before the next. Returns the stream, and the events it reported (their ids, in order).
+# window: the revision tier's window in encoder frames (0, off, by default)
 sub fed_in_pieces {
-    my ($m, $la, $pcm) = @_;
-    my $s = $m->stream($la);
+    my ($m, $la, $pcm, $window) = @_;
+    my $s = $m->stream($la, revise_window => $window // 0);
     my @ids;
     my @frames;
     for (my $pos = 0; $pos < length $pcm; $pos += $piece) {
@@ -77,5 +78,21 @@ is($j->job, 1, 'the push is done');
 $j->take;
 is($j->job, 2, 'and once taken there is none left');
 ok($j->frames > 0, 'the pushed second decoded frames');
+
+# the revision tier (a 32 s window, 400 frames): the committed text is final and the events carry it; fed in pieces or pushed whole,
+# the same text; and nothing is tentative once the final piece is in
+my ($r, $rids, $rframes) = fed_in_pieces($m, 1, $pcm, 400);
+my $rtext = $r->text;
+ok(length $rtext, 'with the revision tier the committed text is not empty') or diag $rtext;
+is($r->tentative, '', 'and nothing is tentative once the final piece is in');
+is($r->ended, 1, 'the revised stream has ended');
+my @rsorted = sort { $a <=> $b } @$rframes;
+is_deeply($rframes, \@rsorted, 'the revised events come in frame order');
+my $rwhole = $m->stream(1, revise_window => 400);
+die "a revised whole push did not start\n" unless $rwhole->start($pcm, final => 1) == 1;
+sleep 0.001 while $rwhole->job == 0;
+$rwhole->take;
+is($rwhole->text, $rtext, 'the revised text of the clip in pieces is the revised text pushed whole');
+ok(!eval { $m->stream(1, revise_window => 4); 1 }, 'a revision window shorter than the offline pass\'s chunk is refused');
 
 done_testing;

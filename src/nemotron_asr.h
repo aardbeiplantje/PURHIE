@@ -107,6 +107,16 @@ int nemotron_session_poll(nemotron_session_t* s, int* tokens, int* frames, int c
 int nemotron_session_text(const nemotron_asr_t* m, const nemotron_session_t* s, char* text, size_t text_len);
 int nemotron_session_frames(const nemotron_session_t* s);  /* encoder frames decoded so far */
 int nemotron_session_ended(const nemotron_session_t* s);   /* 1 once the clip's last chunk is encoded */
+/* The revision tier (PLAN.md item 22, L4), set before the first push. window: the trailing audio a revision re-decodes, in encoder
+ * frames of 80 ms (at least 14; 0 turns the tier off). With it on, a revision runs every 2 s of audio, and the last push runs the
+ * final one over the whole audio: the offline pass over the window, the decoder continued from the committed frontier. The tokens
+ * before the frontier are committed (poll and nemotron_session_text give them, final); the rest is tentative
+ * (nemotron_session_tentative_text), and the next revision may change it. With the tier off the live tokens are committed as they
+ * are emitted. Returns 0, or -1. */
+int nemotron_session_set_revision(nemotron_asr_t* m, nemotron_session_t* s, int window);
+/* The tentative text: the words after the committed text (NUL-terminated, at most text_len bytes); empty with the tier off and after
+ * the final revision. Returns its length, or -1. */
+int nemotron_session_tentative_text(const nemotron_asr_t* m, const nemotron_session_t* s, char* text, size_t text_len);
 
 #ifdef __cplusplus
 }

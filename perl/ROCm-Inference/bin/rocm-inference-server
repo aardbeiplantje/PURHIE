@@ -1838,7 +1838,8 @@ route::post '/v1/audio/transcriptions' => sub {
 
 # ---- Live speech: Nemotron speech streaming (nvidia/nemotron-speech-streaming-en-0.6b, English; --nemotron FILE.gguf, or a GGUF
 # of its architecture in --models-dir; PLAN.md item 22, L2). A stream is a session on the model (ROCm::Inference::Nemotron::Stream).
-# POST /v1/audio/streams opens one ({"lookahead": 0, 1, 6 or 13}: the frames of 80 ms it looks ahead; 1 by default, 160 ms).
+# POST /v1/audio/streams opens one ({"lookahead": 0, 1, 6 or 13}: the frames of 80 ms it looks ahead; 1 by default, 160 ms;
+# "revise": 0, or the seconds of audio a revision re-decodes (2 to 60; 32 by default: the revision tier, PLAN.md item 22, L4)).
 # POST /v1/audio/streams/ID/audio pushes a piece of PCM16 (the body: mono, 16 kHz, little-endian; ?final=1 on the stream's last
 # piece) and answers when the piece is encoded. GET /v1/audio/streams/ID/events is the stream's server-sent events: transcript.delta
 # (the text committed since the last event, with its token ids and encoder frames) and, once the final piece is encoded,
@@ -1902,9 +1903,16 @@ sub nemo_absorb {  # a finished push's events: the tokens committed since the la
     my $prev = $st->{text} // '';
     my $delta = index($text, $prev) == 0 ? substr($text, length $prev) : $text;  # (the committed text only grows)
     $st->{text} = $text;
+    $st->{frames} = $s->frames + 0;
     push @{ $st->{out} }, sse({ type => 'transcript.delta', id => $st->{id}, text => $delta,
                                 tokens => [ map { $_->[0] } @pairs ], frames => [ map { $_->[1] } @pairs ] },
                               event => 'transcript.delta') if @pairs;
+    my $tent = $s->tentative;  # the words after the committed text: the next revision may change them (empty with no revision)
+    if ($tent ne ($st->{tentative} // '')) {
+        $st->{tentative} = $tent;
+        push @{ $st->{out} }, sse({ type => 'transcript.tentative', id => $st->{id}, text => $tent },
+                                  event => 'transcript.tentative');
+    }
     if ($s->ended) {
         push @{ $st->{out} }, sse({ type => 'transcript.done', id => $st->{id}, text => $text, frames => $s->frames + 0 },
                                   event => 'transcript.done');
@@ -1930,26 +1938,34 @@ route::post '/v1/audio/streams' => sub {
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json), or no body');
     my $la = $p->{lookahead} // 1;
     error(400, "lookahead: 0, 1, 6 or 13 (the frames of 80 ms it looks ahead), not '$la'") unless "$la" =~ /\A(?:0|1|6|13)\z/;
+    my $rev = $p->{revise} // 32;
+    error(400, "revise: 0 (no revision) or the seconds of audio a revision re-decodes, 2 to 60, not '$rev'")
+        unless "$rev" =~ /\A(?:0|[2-9]|[1-5][0-9]|60)\z/;
     nemo_sweep();
     error(429, "at most $STREAM_MAX streams are open: close one (DELETE /v1/audio/streams/ID)", 'rate_limit_error')
         if scalar(keys %STREAMS) >= $STREAM_MAX;
     my $M = nemo_model();
-    my $s = eval { $M->stream($la) } or error(500, 'live speech: ' . ($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r);
+    my $window = $rev ? int($rev * 12.5 + 0.5) : 0;  # the window in encoder frames of 80 ms
+    my $s = eval { $M->stream($la, revise_window => $window) } or error(500, 'live speech: ' . ($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r);
     my $id = 'str_' . join('', map { sprintf '%02x', int rand 256 } 1 .. 12);
-    $STREAMS{$id} = { id => $id, s => $s, user => img_user($req), lookahead => $la + 0, out => [], last => Time::HiRes::time() };
+    $STREAMS{$id} = { id => $id, s => $s, user => img_user($req), lookahead => $la + 0, revise => $rev + 0, out => [],
+                      last => Time::HiRes::time() };
     $AUX{nemotron}{busy} = 1;
     $AUX{nemotron}{used} = ++$stamp;
-    $LOG->info('audio', event => 'stream', msg => "$id: look-ahead $la, model $AUX{nemotron}{id}");
-    return json({ id => $id, object => 'audio.stream', model => $AUX{nemotron}{id}, lookahead => $la + 0, frame_ms => 80,
-                  sample_rate => 16000, encoding => 'pcm16' }, 201);
+    $LOG->info('audio', event => 'stream', msg => "$id: look-ahead $la, revise $rev s, model $AUX{nemotron}{id}");
+    return json({ id => $id, object => 'audio.stream', model => $AUX{nemotron}{id}, lookahead => $la + 0, revise => $rev + 0,
+                  frame_ms => 80, sample_rate => 16000, encoding => 'pcm16' }, 201);
 };
 
 route::get '/v1/audio/streams/:id' => sub {
     my ($req) = @_;
     my $st = nemo_of($req);
+    # the session is read only when no push runs on the model's thread (a push changes its state); else the state as of the last answer
+    my $idle = $st->{s}->job != 0;
     return { id => $st->{id}, object => 'audio.stream', model => $AUX{nemotron}{id}, lookahead => $st->{lookahead},
-             frames => $st->{s}->frames + 0, ended => $st->{ended} ? JSON::PP::true : JSON::PP::false,
-             text => $st->{s}->text };
+             revise => $st->{revise}, frames => $idle ? $st->{s}->frames + 0 : ($st->{frames} // 0),
+             ended => $st->{ended} ? JSON::PP::true : JSON::PP::false,
+             text => $idle ? $st->{s}->text : ($st->{text} // ''), tentative => $idle ? $st->{s}->tentative : ($st->{tentative} // '') };
 };
 
 route::post '/v1/audio/streams/:id/audio' => sub {
@@ -4725,12 +4741,15 @@ X-LLamaCPP-Id-slot header of the opencode fixups). See L<ROCm::Inference::Log>.
 =head1 API
 
 C<POST /v1/audio/streams> (with C<--nemotron>): live speech recognition. The body is a JSON object with C<lookahead> (0, 1, 6 or
-13: the encoder frames of 80 ms it looks ahead; 1 by default, 160 ms); the answer gives the stream's C<id>. C<POST
+13: the encoder frames of 80 ms it looks ahead; 1 by default, 160 ms) and C<revise> (0, or the seconds of audio a revision
+re-decodes, 2 to 60; 32 by default: the revision tier, where a revision runs every 2 s of audio on the offline pass over that
+window, so the committed text is final and the tentative text after it may still change); the answer gives the stream's C<id>. C<POST
 /v1/audio/streams/ID/audio> pushes a piece of 16-bit mono PCM at 16 kHz (the raw body, at most 30 s; C<?final=1> on the
 stream's last piece) and answers when the piece is encoded, with its frames and whether the stream C<ended>. C<GET
 /v1/audio/streams/ID/events> is the server-sent events: C<transcript.delta> (the text committed since the last event, with
-its token ids and encoder frames) and C<transcript.done> (the whole text, once the final piece is encoded). C<GET
-/v1/audio/streams/ID> gives the state and the text, and C<DELETE> closes the stream. At most 8 streams are open; one nothing
+its token ids and encoder frames), C<transcript.tentative> (the words after the committed text, when they change) and
+C<transcript.done> (the whole text, once the final piece is encoded). C<GET
+/v1/audio/streams/ID> gives the state, the text and the tentative text, and C<DELETE> closes the stream. At most 8 streams are open; one nothing
 has used for two minutes is closed. The model stays loaded while a stream is open.
 
 C<POST /v1/audio/transcriptions> (with C<--whisper>): a C<multipart/form-data> body with the audio in the part C<file>

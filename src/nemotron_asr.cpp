@@ -13,6 +13,7 @@
 #include "sd_device.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -791,6 +793,12 @@ int nemotron_decoder_text(const nemotron_asr_t* m, const nemotron_decoder_t* d, 
 // the chunk's first frame; the chunk's audio is 160 * 8 (R + 1) + 400 samples, zero past the clip's end, with no mask. A
 // later chunk is encoded once its audio has arrived. The last chunk is the first whose audio reaches the clip's end.
 
+// a token and the encoder frame it was emitted in (over the whole stream)
+struct SessTok {
+    int id;
+    int frame;
+};
+
 struct nemotron_session {
     nemotron_stream_t* enc = nullptr;
     nemotron_decoder_t* dec = nullptr;
@@ -808,6 +816,17 @@ struct nemotron_session {
     long last_end = 0;         // the audio end (exclusive) of the last later chunk
     int frames = 0;            // encoder frames encoded so far
     size_t polled = 0;        // committed tokens returned by nemotron_session_poll
+    // the revision tier (nemotron_session_set_revision): the window in encoder frames (0: off), the committed decoder (the frames
+    // before the frontier only), the frontier, the last revision's coverage, the tail (its tokens from the frontier to its
+    // coverage), whether the final revision ran, and the committed tokens (what poll and the text give; with the tier off, the
+    // live tokens as they are emitted)
+    int window = 0;
+    nemotron_decoder_t* cdec = nullptr;
+    int cut = 0;
+    int cover_prev = 0;
+    bool revised_final = false;
+    std::vector<SessTok> tail;
+    std::vector<SessTok> committed;
     nemotron_chunk_hook hook = nullptr;
     void* user = nullptr;
     // the background push (nemotron_session_begin): its thread, and its result under job_mu (job_status: 0 running, 1 done,
@@ -855,6 +874,223 @@ bool encode_chunk(nemotron_asr_t* m, nemotron_session* s, long start, int n_mel,
     return true;
 }
 
+// ---- the revision tier (nemotron_session_set_revision; PLAN.md item 22, L4; tests/nemotron_revise_measure.cpp measures it) ----
+//
+// A revision runs every REVISE_EVERY encoder frames of audio (2 s), and the last push runs the final one. It encodes the offline
+// pass over the window (the audio from encoder frame f0 to its end), continues the committed decoder over the frames from the
+// frontier, and moves the frontier to the last word start before the last chunk boundary of the coverage (a frame is final when
+// its chunk is whole in the audio). The tokens from the frontier to the coverage are the tail: tentative until the next revision.
+// The final revision commits everything.
+
+constexpr int REVISE_EVERY = 25;          // encoder frames (2 s of audio) between revisions
+constexpr long FRAME_SAMPLES = 160L * 8;  // the audio of one encoder frame (80 ms)
+constexpr long FRAME_MEL = 8;             // the mel frames of one encoder frame
+
+struct DecoderGuard {
+    nemotron_decoder_t* d;
+    ~DecoderGuard() { nemotron_decoder_free(d); }
+};
+
+// the window's first encoder frame: on the offline pass's chunk grid, at most the window's length before the coverage, and at or
+// before the frontier (the committed decoder continues from there)
+long window_first(const nemotron_asr_t* m, const nemotron_session* s, long cover, long cut) {
+    const long chunk = nemotron_asr_default_lookahead(m) + 1;
+    return std::min(std::max(0L, cover - s->window) / chunk * chunk, cut / chunk * chunk);
+}
+
+// the first sample a revision can need from now on (the window's first mel frame's window, and its preemphasis one sample before);
+// the audio before it is dropped. A later revision's window starts no earlier than this one's.
+long revision_keep(const nemotron_asr_t* m, const nemotron_session* s) {
+    const long f0 = window_first(m, s, s->received / FRAME_SAMPLES, s->cut);
+    return std::max(0L, f0 * FRAME_SAMPLES - N_FFT / 2 - 1);
+}
+
+// the offline pass over the window: the log-mel frames from mel frame 8 f0 to the audio's last whole hop (the frames nemotron_log_mel
+// gives the whole audio), encoded in one pass into enc [frames][HIDDEN]. Returns the frames, or -1.
+int window_encode(nemotron_asr_t* m, const nemotron_session* s, long f0, std::vector<float>& enc) {
+    const long n_mel = s->received / HOP - FRAME_MEL * f0;
+    if (n_mel < FRAME_MEL) {
+        enc.clear();
+        return 0;
+    }
+    std::vector<float> mel((size_t)n_mel * N_MELS);
+    std::vector<std::complex<double>> buf(N_FFT);
+    for (long f = 0; f < n_mel; ++f) {
+        const long start = (FRAME_MEL * f0 + f) * HOP - N_FFT / 2;  // the centred frame's first sample
+        window_log_mel(m, start, [&](long i) -> float {
+            if (i < 0 || i >= s->received) return 0.f;
+            return session_sample(s, i) - (i >= 1 ? m->preemph * session_sample(s, i - 1) : 0.f);
+        }, buf, mel.data() + (size_t)f * N_MELS);
+    }
+    enc.resize((size_t)(n_mel / FRAME_MEL + 8) * HIDDEN);
+    return nemotron_encode_offline(m, mel.data(), (int)n_mel, enc.data());
+}
+
+// One revision (see the block's comment). Returns false on a failure (nemotron_asr_last_error).
+bool revise(nemotron_asr_t* m, nemotron_session* s, bool final_pass) {
+    const long cover = s->received / FRAME_SAMPLES;
+    const long chunk = nemotron_asr_default_lookahead(m) + 1;
+    const long f0 = window_first(m, s, cover, s->cut);
+    std::vector<float> enc;
+    const int T = window_encode(m, s, f0, enc);
+    if (T < 0) return false;
+    const long end = f0 + T;
+
+    // the committed decoder's copy: its state at the frontier, continued over the window's frames from there
+    nemotron_decoder_t* clone = nemotron_decoder_clone(s->cdec);
+    if (!clone) {
+        set_error("nemotron session revision: no decoder");
+        return false;
+    }
+    DecoderGuard d{clone};
+    if (end > s->cut && nemotron_decode_frames(m, d.d, enc.data() + (size_t)(s->cut - f0) * HIDDEN, (int)(end - s->cut)) < 0) {
+        return false;
+    }
+    std::vector<SessTok> cand;  // the revision's tokens from the frontier on
+    const int count = nemotron_decoder_n_tokens(d.d);
+    const int* ids = nemotron_decoder_tokens(d.d);
+    const int* frs = nemotron_decoder_token_frames(d.d);
+    for (int k = 0; k < count; ++k) {
+        if (frs[k] >= s->cut) cand.push_back(SessTok{ids[k], frs[k]});
+    }
+
+    // The new frontier. The offline pass's chunked attention gives a frame its right context only to the end of its own chunk, so
+    // the frontier is at most the last chunk boundary at or before the coverage (target), and before it, at the last word start (the
+    // word starting there is the tail's). With no word start and no token before the target (silence), the frontier is the target.
+    // When the frontier has stalled for a whole window, it is moved to the target, which bounds the window's cost.
+    const long hi = final_pass ? std::numeric_limits<long>::max() : cover;
+    long new_cut = std::numeric_limits<long>::max();
+    if (!final_pass) {
+        const long target = std::max((long)s->cut, cover / chunk * chunk);
+        long last_start = -1;
+        bool token_before = false;
+        for (const SessTok& t : cand) {
+            if (t.frame >= target) break;
+            token_before = true;
+            if (nemotron_token_starts_word(m, t.id) == 1) last_start = t.frame;
+        }
+        new_cut = s->cut;
+        if (last_start >= 0) new_cut = last_start;
+        else if (!token_before) new_cut = target;
+        if (new_cut == s->cut && cover - s->cut > s->window) new_cut = target;
+        if (new_cut > end) {
+            set_error("nemotron session revision: the window ends before its frontier");
+            return false;
+        }
+    }
+
+    // the commit: the candidates before the frontier are final; the tail is the rest up to the coverage
+    size_t committed_here = 0;
+    for (const SessTok& t : cand) {
+        if (t.frame < new_cut) {
+            s->committed.push_back(t);
+            committed_here += 1;
+        }
+    }
+    s->tail.clear();
+    for (const SessTok& t : cand) {
+        if (t.frame >= new_cut && t.frame < hi) s->tail.push_back(t);
+    }
+    if (final_pass) {
+        s->revised_final = true;
+        return true;
+    }
+    if (new_cut > s->cut) {
+        // the committed decoder moves to the frontier over the same frames: it emits the candidates' tokens before it
+        const int emitted = nemotron_decode_frames(m, s->cdec, enc.data() + (size_t)(s->cut - f0) * HIDDEN, (int)(new_cut - s->cut));
+        if (emitted < 0) return false;
+        if ((size_t)emitted != committed_here) {
+            set_error("nemotron session revision: the committed decoder and the window disagree");
+            return false;
+        }
+    }
+    s->cut = (int)new_cut;
+    s->cover_prev = (int)cover;
+    return true;
+}
+
+// After a push. With the tier off, the live tokens are committed as they are emitted. With it on, a revision each REVISE_EVERY frames
+// of audio, and the final one once the audio has ended.
+bool after_push(nemotron_asr_t* m, nemotron_session* s) {
+    if (s->window <= 0) {
+        for (size_t k = s->committed.size(); k < s->dec->tokens.size(); ++k) {
+            s->committed.push_back(SessTok{s->dec->tokens[k], s->dec->token_frames[k]});
+        }
+        return true;
+    }
+    if (s->flushed) return s->revised_final || revise(m, s, true);
+    if (s->received / FRAME_SAMPLES >= s->cover_prev + REVISE_EVERY) return revise(m, s, false);
+    return true;
+}
+
+// a whitespace-separated piece's word: lower case, punctuation dropped but the apostrophe (tools/nemotron_check.py's); "" when none
+std::string norm_word(const std::string& raw) {
+    std::string w;
+    for (char c : raw) {
+        const char l = (char)std::tolower((unsigned char)c);
+        if ((l >= 'a' && l <= 'z') || (l >= '0' && l <= '9') || l == '\'') w.push_back(l);
+    }
+    return w;
+}
+
+// the normalised words of a text, in order
+std::vector<std::string> words_of(const std::string& text) {
+    std::vector<std::string> out;
+    std::istringstream is(text);
+    std::string x;
+    while (is >> x) {
+        std::string w = norm_word(x);
+        if (!w.empty()) out.push_back(w);
+    }
+    return out;
+}
+
+// the text without its first k words (the pieces that have a word, as words_of counts them; pieces with none before them go too)
+std::string drop_words(const std::string& text, size_t k) {
+    std::istringstream is(text);
+    std::string x, out;
+    size_t seen = 0;
+    while (is >> x) {
+        if (seen < k) {
+            if (!norm_word(x).empty()) seen += 1;
+            continue;
+        }
+        out += (out.empty() ? "" : " ") + x;
+    }
+    return out;
+}
+
+// the text of token ids, as nemotron_tokens_text writes it ("" for none)
+std::string ids_text(const nemotron_asr_t* m, const std::vector<int>& ids) {
+    if (ids.empty()) return std::string();
+    std::vector<char> buf(256 * ids.size() + 256);
+    const int n = nemotron_tokens_text(m, ids.data(), (int)ids.size(), buf.data(), buf.size());
+    if (n < 0) return std::string();
+    return std::string(buf.data(), (size_t)n);
+}
+
+// The tentative text: the tail, then the live tokens since the last revision's coverage. A live word can repeat the tail's last words
+// (the live decoder emits a word later than the revision does), so the live words start after the longest such overlap.
+std::string tentative_of(const nemotron_asr_t* m, const nemotron_session* s) {
+    if (s->window <= 0 || s->revised_final) return std::string();
+    std::vector<int> tail_ids, live_ids;
+    for (const SessTok& t : s->tail) tail_ids.push_back(t.id);
+    for (size_t k = 0; k < s->dec->tokens.size(); ++k) {
+        if (s->dec->token_frames[k] >= s->cover_prev) live_ids.push_back(s->dec->tokens[k]);
+    }
+    const std::string tail_text = ids_text(m, tail_ids);
+    const std::string live_text = ids_text(m, live_ids);
+    const std::vector<std::string> tw = words_of(tail_text), lw = words_of(live_text);
+    size_t overlap = 0;
+    for (size_t j = std::min(tw.size(), lw.size()); j > 0 && overlap == 0; --j) {
+        if (std::equal(lw.begin(), lw.begin() + (long)j, tw.end() - (long)j)) overlap = j;
+    }
+    const std::string rest = drop_words(live_text, overlap);
+    if (tail_text.empty()) return rest;
+    if (rest.empty()) return tail_text;
+    return tail_text + " " + rest;
+}
+
 // Encodes every chunk whose audio is in (or, once the clip has ended, what is left of it).
 bool advance(nemotron_asr_t* m, nemotron_session* s) {
     if (!s->first_done) {
@@ -880,7 +1116,8 @@ bool advance(nemotron_asr_t* m, nemotron_session* s) {
         s->next_mel += s->chunk_mel;
         if (s->flushed && end >= s->received) s->later_done = true;
         // the next chunk's first window needs the samples from one before its start (the preemphasis)
-        const long keep = s->next_mel * HOP - N_FFT / 2 - 1;
+        long keep = s->next_mel * HOP - N_FFT / 2 - 1;
+        if (s->window > 0) keep = std::min(keep, revision_keep(m, s));
         if (keep > s->x_base) {
             const size_t drop = std::min((size_t)(keep - s->x_base), s->x.size());
             s->x.erase(s->x.begin(), s->x.begin() + (long)drop);
@@ -933,6 +1170,7 @@ void nemotron_session_free(nemotron_session_t* s) {
     if (s->job_th.joinable()) s->job_th.join();  // a push still running ends first (its result is dropped)
     nemotron_stream_free(s->enc);
     nemotron_decoder_free(s->dec);
+    if (s->cdec) nemotron_decoder_free(s->cdec);
     delete s;
 }
 
@@ -956,6 +1194,7 @@ int nemotron_session_push(nemotron_asr_t* m, nemotron_session_t* s, const float*
     if (last) s->flushed = true;
     const int before = s->frames;
     if (!advance(m, s)) return -1;
+    if (!after_push(m, s)) return -1;
     return s->frames - before;
 }
 
@@ -1027,9 +1266,9 @@ int nemotron_session_poll(nemotron_session_t* s, int* tokens, int* frames, int c
         return -1;
     }
     int k = 0;
-    while (s->polled < s->dec->tokens.size() && k < cap) {
-        tokens[k] = s->dec->tokens[s->polled];
-        frames[k] = s->dec->token_frames[s->polled];
+    while (s->polled < s->committed.size() && k < cap) {
+        tokens[k] = s->committed[s->polled].id;
+        frames[k] = s->committed[s->polled].frame;
         ++s->polled;
         ++k;
     }
@@ -1041,9 +1280,50 @@ int nemotron_session_text(const nemotron_asr_t* m, const nemotron_session_t* s, 
         set_error("nemotron_session_text: bad arguments");
         return -1;
     }
-    return nemotron_decoder_text(m, s->dec, text, text_len);
+    std::vector<int> ids;
+    for (const SessTok& t : s->committed) ids.push_back(t.id);
+    return nemotron_tokens_text(m, ids.data(), (int)ids.size(), text, text_len);
 }
 
 int nemotron_session_frames(const nemotron_session_t* s) { return s ? s->frames : 0; }
+
+int nemotron_session_set_revision(nemotron_asr_t* m, nemotron_session_t* s, int window) {
+    if (!m || !s || window < 0) {
+        set_error("nemotron_session_set_revision: bad arguments");
+        return -1;
+    }
+    if (s->received > 0) {
+        set_error("nemotron_session_set_revision: the tier is set before the first push");
+        return -1;
+    }
+    if (window == 0) {
+        s->window = 0;
+        return 0;
+    }
+    if (window < nemotron_asr_default_lookahead(m) + 1) {
+        set_error("nemotron_session_set_revision: the window is shorter than the offline pass's chunk");
+        return -1;
+    }
+    if (!s->cdec) {
+        s->cdec = nemotron_decoder_new(m);
+        if (!s->cdec) return -1;
+    }
+    s->window = window;
+    return 0;
+}
+
+int nemotron_session_tentative_text(const nemotron_asr_t* m, const nemotron_session_t* s, char* text, size_t text_len) {
+    if (!m || !s || !text || text_len == 0) {
+        set_error("nemotron_session_tentative_text: bad arguments");
+        return -1;
+    }
+    const std::string out = tentative_of(m, s);
+    if (out.size() + 1 > text_len) {
+        set_error("nemotron_session_tentative_text: the buffer is too small");
+        return -1;
+    }
+    std::memcpy(text, out.c_str(), out.size() + 1);
+    return (int)out.size();
+}
 
 int nemotron_session_ended(const nemotron_session_t* s) { return s && s->flushed && s->later_done ? 1 : 0; }

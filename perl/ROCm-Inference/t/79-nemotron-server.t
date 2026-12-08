@@ -61,6 +61,8 @@ ok($J->decode($body)->{features}{audio_streams}, 'the version has the audio_stre
 # the refusals that need no model run
 ($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"lookahead":3}');
 is($st, 400, 'a look-ahead that is not 0, 1, 6 or 13 is refused') or diag $body;
+($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"revise":1}');
+is($st, 400, 'a revision of one second is refused') or diag $body;
 ($st, $body) = http(POST => '/v1/audio/streams/str_nope/audio', 'application/octet-stream', "\0\0");
 is($st, 404, 'a push to no stream is refused') or diag $body;
 ($st, $body) = http(GET => '/v1/audio/streams/str_nope/events', 'text/event-stream', '');
@@ -100,11 +102,13 @@ ok(@deltas > 0, 'the deltas are sent') or diag $body;
 ok($done, 'and the done event') or diag $body;
 my $text = join '', map { $_->[1]{text} } @deltas;
 is($text, $done->[1]{text}, 'the deltas add up to the done text');
+ok(scalar(grep { $_->[0] eq 'transcript.tentative' } @events), 'the tentative text was reported while the stream ran (the revision tier)');
 is(scalar(grep { @{ $_->[1]{tokens} } == @{ $_->[1]{frames} } } @deltas), scalar(@deltas), 'each delta has a frame per token');
 ok($done->[1]{frames} > 0, 'the done event counts the frames');
 
 ($st, $body) = http(GET => "/v1/audio/streams/$id", 'application/json', '');
 is($J->decode($body)->{text}, $done->[1]{text}, 'the stream state gives the same text');
+is($J->decode($body)->{tentative}, '', 'and no tentative text once it has ended');
 is($J->decode($body)->{ended} ? 1 : 0, 1, 'and says it has ended');
 
 # a version request is answered while a two-second piece is being encoded
@@ -112,6 +116,7 @@ is($J->decode($body)->{ended} ? 1 : 0, 1, 'and says it has ended');
 is($st, 201, 'a second stream opens') or diag $body;
 my $id2 = $J->decode($body)->{id};
 is($J->decode($body)->{lookahead}, 1, 'by default with a look-ahead of 1');
+is($J->decode($body)->{revise}, 32, 'and a revision of 32 s of audio');
 my $c = IO::Socket::UNIX->new(Peer => $sock, Type => SOCK_STREAM) or die "connect: $!";
 my $two = substr($pcm, 0, 64000);
 print $c "POST /v1/audio/streams/$id2/audio HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nContent-Length: "

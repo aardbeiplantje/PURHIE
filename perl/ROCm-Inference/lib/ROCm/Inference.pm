@@ -767,9 +767,9 @@ sub new {
     return bless { h => $h, path => $path }, $class;
 }
 
-sub stream {
-    my ($m, $lookahead) = @_;
-    return ROCm::Inference::Nemotron::Stream->new($m, $lookahead // 1);
+sub stream {  # revise_window: the revision tier's window in encoder frames of 80 ms (0, the default: the tier is off; 14 or more to turn it on)
+    my ($m, $lookahead, %o) = @_;
+    return ROCm::Inference::Nemotron::Stream->new($m, $lookahead // 1, $o{revise_window} // 0);
 }
 
 sub DESTROY {
@@ -786,9 +786,11 @@ sub DESTROY {
 package ROCm::Inference::Nemotron::Stream;
 
 sub new {
-    my ($class, $model, $lookahead) = @_;
+    my ($class, $model, $lookahead, $window) = @_;
     my $h = ROCm::Inference::_nemotron_session_new($model->{h}, $lookahead);
-    return bless { h => $h, model => $model, lookahead => $lookahead }, $class;
+    my $s = bless { h => $h, model => $model, lookahead => $lookahead }, $class;
+    ROCm::Inference::_nemotron_session_set_revision($model->{h}, $h, $window) if $window;
+    return $s;
 }
 
 sub start {
@@ -801,6 +803,7 @@ sub start {
 sub job   { ROCm::Inference::_nemotron_session_job($_[0]{h}) }
 sub take  { ROCm::Inference::_nemotron_session_take($_[0]{h}) }
 sub text  { ROCm::Inference::_nemotron_session_text($_[0]{model}{h}, $_[0]{h}) }
+sub tentative { ROCm::Inference::_nemotron_session_tentative($_[0]{model}{h}, $_[0]{h}) }
 sub ended { ROCm::Inference::_nemotron_session_ended($_[0]{h}) }
 sub frames { ROCm::Inference::_nemotron_session_frames($_[0]{h}) }
 

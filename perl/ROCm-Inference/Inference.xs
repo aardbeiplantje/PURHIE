@@ -1770,6 +1770,31 @@ _nemotron_session_frames(s)
   OUTPUT:
     RETVAL
 
+void
+_nemotron_session_set_revision(m, s, window)
+    IV m
+    IV s
+    IV window
+  CODE:
+    if (nemotron_session_set_revision(INT2PTR(nemotron_asr_t*, m), INT2PTR(nemotron_session_t*, s), (int)window) != 0)
+        croak("ROCm::Inference: %s", nemotron_asr_last_error());
+
+void
+_nemotron_session_tentative(m, s)
+    IV m
+    IV s
+  PPCODE:
+    /* the tentative text (the words after the committed text), UTF-8 */
+    const size_t cap = 262144;
+    char* text = (char*)malloc(cap);
+    if (!text) croak("ROCm::Inference: out of memory");
+    const int n = nemotron_session_tentative_text(INT2PTR(const nemotron_asr_t*, m), INT2PTR(const nemotron_session_t*, s), text, cap);
+    if (n < 0) { free(text); croak("ROCm::Inference: %s", nemotron_asr_last_error()); }
+    SV* out = newSVpvn(text, n);
+    free(text);
+    SvUTF8_on(out);
+    XPUSHs(sv_2mortal(out));
+
 # ---- Speech (Qwen3-TTS: the talker, the codec; src/qwen3tts_speech.{h,cpp}). A handle is the talker and the codec.
 
 IV
