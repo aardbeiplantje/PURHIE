@@ -2,79 +2,39 @@
 // NemotronAsrStreamingForRNNT (modeling_nemotron_asr_streaming.py, generation_nemotron_asr_streaming.py): the front end
 // (feature_extraction_nemotron_asr_streaming.py), the encoder's streaming caches (NemotronAsrStreamingEncoderCausalConv*,
 // DynamicSlidingWindowLayer, the chunked_limited mask), the relative-position attention (Transformer-XL's rel_shift), the
-// RNN-T decoder and joint, and ParakeetRNNTGenerationMixin's greedy search. Float32 throughout, as the checkpoint.
+// RNN-T decoder and joint, and ParakeetRNNTGenerationMixin's greedy search. Float32 throughout, as the checkpoint. The encoder
+// runs on the device by default (nemotron_gpu.cpp, the same chunk in the kernels of nemotron_gpu.hip); NEMOTRON_DEVICE=cpu
+// keeps this file's host encoder, which is the reference the device is checked against.
 #include "nemotron_asr.h"
 
 #include "gguf_mmap.h"
 #include "mel.h"
+#include "nemotron_asr_internal.h"
+#include "sd_device.h"
 
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
-namespace {
+using namespace nemo;
 
-// the checkpoint's shapes; open checks the GGUF's nemotron_asr.* keys against them
-constexpr int HIDDEN = 1024, FFN = 4096, HEADS = 8, HEAD_DIM = 128, LAYERS = 24, CONV_K = 9, LEFT_CTX = 70;
-constexpr int SUB_C = 256, SUB_F = 17, SUB_IN = SUB_C * SUB_F, SUB_LAYERS = 2;  // the subsampling's conv layers after conv_in
-constexpr int DEC = 640, DEC_LAYERS = 2, VOCAB = 1025, BLANK = 1024, MAX_SYM = 10, N_MELS = 128, N_FFT = 512, WIN = 400,
-              HOP = 160;
-constexpr float LN_EPS = 1e-5f;
-constexpr float LOG_GUARD = 5.9604644775390625e-08f;  // 2^-24, the processor's LOG_ZERO_GUARD_VALUE
+namespace {
 
 thread_local std::string g_error;
 
 void set_error(const std::string& s) { g_error = s; }
 
-// The weights of one encoder block (the checkpoint's names: encoder.layers.N.*), in the checkpoint's row-major order.
-struct Layer {
-    const float *ff1_ln_w, *ff1_ln_b, *ff1_w1, *ff1_w2;
-    const float *att_ln_w, *att_ln_b, *q_w, *k_w, *v_w, *o_w, *relk_w, *bias_u, *bias_v;
-    const float *conv_ln_w, *conv_ln_b, *pw1_w, *dw_w, *conv_norm_w, *conv_norm_b, *pw2_w;
-    const float *ff2_ln_w, *ff2_ln_b, *ff2_w1, *ff2_w2;
-    const float *out_ln_w, *out_ln_b;
-};
-
 }  // namespace
 
-struct nemotron_asr {
-    gguf_model_t* g = nullptr;
-    int lookaheads[4] = {13, 6, 1, 0};
-    int n_lookaheads = 4;
-    int default_lookahead = 13;
-    float preemph = 0.97f;
-    std::vector<float> filters;  // [128][257]: the Slaney mel filters of the processor
-    std::vector<float> hann;     // [400]: the periodic=False Hann window, centred in the 512-point frame by the STFT
-    // subsampling: conv_in [256][1][3][3], two depthwise [256][1][3][3] and pointwise [256][256][1][1] layers, linear
-    const float *conv_in_w = nullptr, *conv_in_b = nullptr;
-    const float *sub_dw_w[SUB_LAYERS] = {}, *sub_dw_b[SUB_LAYERS] = {};
-    const float *sub_pw_w[SUB_LAYERS] = {}, *sub_pw_b[SUB_LAYERS] = {};
-    const float *sub_lin_w = nullptr, *sub_lin_b = nullptr;
-    std::vector<Layer> layers;
-    const float *enc_proj_w = nullptr, *enc_proj_b = nullptr;  // encoder_projector [640][1024]
-    // the prediction net and the joint
-    const float *emb = nullptr;  // [1025][640]
-    const float *lstm_wih[DEC_LAYERS] = {}, *lstm_whh[DEC_LAYERS] = {}, *lstm_bih[DEC_LAYERS] = {}, *lstm_bhh[DEC_LAYERS] = {};
-    const float *dec_proj_w = nullptr, *dec_proj_b = nullptr;  // decoder_projector [640][640]
-    const float *joint_w = nullptr, *joint_b = nullptr;        // joint.head [1025][640]
-    std::vector<std::string> tokens;                           // the 1024 pieces, by id (the blank, BLANK, has none)
-    std::vector<float> inv_freq;                               // the relative positions: 10000^(-2i / 1024), i < 512
-};
-
-struct nemotron_stream {
-    int look = 13;
-    int chunks = 0;    // chunks encoded so far: the first one has the convolutions' initial pad
-    int kv_len = 0;    // cached attention frames per layer (at most LEFT_CTX)
-    std::vector<float> k_cache, v_cache;   // [LAYERS][LEFT_CTX][HIDDEN]
-    std::vector<float> conv_cache;         // [LAYERS][CONV_K - 1][HIDDEN]: the depthwise convolutions' last frames
-    std::vector<float> sub_cache[3];       // the subsampling convolutions' last freq-padded input row: [C][F + 3]
-};
+void nemotron_set_error(const std::string& s) { set_error(s); }
 
 struct nemotron_decoder {
     float h[DEC_LAYERS][DEC], c[DEC_LAYERS][DEC];
@@ -352,11 +312,19 @@ nemotron_asr_t* nemotron_asr_open(const char* gguf_path) {
     m->inv_freq.resize(HIDDEN / 2);
     for (int i = 0; i < HIDDEN / 2; ++i) m->inv_freq[i] = (float)std::pow(10000.0, -2.0 * i / HIDDEN);
     if (!load_weights(m)) { gguf_mmap_close(m->g); delete m; return nullptr; }
+    // the device encoder when a device is present (nemotron_gpu.cpp); NEMOTRON_DEVICE=cpu keeps the host reference
+    const char* device = std::getenv("NEMOTRON_DEVICE");
+    if (!(device && std::strcmp(device, "cpu") == 0) && sddev::enabled() && !nemotron_gpu_open(m)) {
+        gguf_mmap_close(m->g);
+        delete m;
+        return nullptr;
+    }
     return m;
 }
 
 void nemotron_asr_close(nemotron_asr_t* m) {
     if (!m) return;
+    nemotron_gpu_close(m);  // before the mapping is released: the device reads the weights through it
     gguf_mmap_close(m->g);
     delete m;
 }
@@ -470,9 +438,10 @@ int subsample(const nemotron_asr* m, nemotron_stream* st, bool stream, const flo
         std::vector<float> xp = pad_freq(mel, 1, M, N_MELS);
         const int pre = stream ? (first ? 1 : 0) : 2;
         int Tb = 0;
-        std::vector<float> buf = pad_time(xp, 1, M, N_MELS + 3, pre, stream ? st->sub_cache[0].data() : nullptr,
+        std::vector<float> buf = pad_time(xp, 1, M, N_MELS + 3, pre, stream ? st->sub_cache[0] : nullptr,
                                           stream ? 0 : 1, Tb);
-        if (stream) st->sub_cache[0].assign(xp.end() - (N_MELS + 3), xp.end());  // the last row of this chunk
+        if (stream)  // the last row of this chunk
+            std::memcpy(st->sub_cache[0], xp.data() + (xp.size() - (N_MELS + 3)), (N_MELS + 3) * sizeof(float));
         conv3x3s2(m->conv_in_w, m->conv_in_b, SUB_C, 1, false, buf.data(), Tb, N_MELS + 3, y, To, Fo);
         for (float& v : y) v = v > 0.f ? v : 0.f;
     }
@@ -483,9 +452,8 @@ int subsample(const nemotron_asr* m, nemotron_stream* st, bool stream, const flo
         const int pre = stream ? (first ? 1 : 0) : 2;
         int Tb = 0;
         std::vector<float> buf =
-            pad_time(xp, C, T, Fp, pre, stream ? st->sub_cache[l + 1].data() : nullptr, stream ? 0 : 1, Tb);
+            pad_time(xp, C, T, Fp, pre, stream ? st->sub_cache[l + 1] : nullptr, stream ? 0 : 1, Tb);
         if (stream) {
-            st->sub_cache[l + 1].assign((size_t)C * Fp, 0.f);
             for (int c = 0; c < C; ++c)
                 std::memcpy(&st->sub_cache[l + 1][(size_t)c * Fp], &xp[((size_t)c * T + (T - 1)) * Fp], Fp * sizeof(float));
         }
@@ -667,6 +635,15 @@ int nemotron_encode_offline(nemotron_asr_t* m, const float* mel, int n_frames, f
     return T;
 }
 
+// the stream's caches in sddev memory (zeroed; device-visible when the device path is on): their sizes in bytes
+namespace {
+constexpr size_t KV_BYTES = (size_t)LAYERS * LEFT_CTX * HIDDEN * sizeof(float);
+constexpr size_t CONV_BYTES = (size_t)LAYERS * (CONV_K - 1) * HIDDEN * sizeof(float);
+constexpr size_t SUB_BYTES[3] = {(N_MELS + 3) * sizeof(float),              // conv_in's input: 1 channel, 128 + 3 freq
+                                 (size_t)SUB_C * (65 + 3) * sizeof(float),  // layer 0's input: 256 channels, 65 + 3 freq
+                                 (size_t)SUB_C * (33 + 3) * sizeof(float)}; // layer 1's input: 256 channels, 33 + 3 freq
+}  // namespace
+
 nemotron_stream_t* nemotron_stream_new(nemotron_asr_t* m, int lookahead) {
     if (!m || !nemotron_asr_check_lookahead(m, lookahead)) {
         set_error("nemotron_stream_new: the lookahead is not one the checkpoint supports (0, 1, 6 or 13)");
@@ -674,19 +651,35 @@ nemotron_stream_t* nemotron_stream_new(nemotron_asr_t* m, int lookahead) {
     }
     nemotron_stream* st = new nemotron_stream();
     st->look = lookahead;
-    st->k_cache.assign((size_t)LAYERS * LEFT_CTX * HIDDEN, 0.f);
-    st->v_cache.assign((size_t)LAYERS * LEFT_CTX * HIDDEN, 0.f);
-    st->conv_cache.assign((size_t)LAYERS * (CONV_K - 1) * HIDDEN, 0.f);
-    st->sub_cache[0].assign(N_MELS + 3, 0.f);               // conv_in's input: 1 channel, 128 + 3 freq
-    st->sub_cache[1].assign((size_t)SUB_C * (65 + 3), 0.f);  // layer 0's input: 256 channels, 65 + 3 freq
-    st->sub_cache[2].assign((size_t)SUB_C * (33 + 3), 0.f);  // layer 1's input: 256 channels, 33 + 3 freq
+    try {
+        st->k_cache = static_cast<float*>(sddev::alloc(KV_BYTES));
+        st->v_cache = static_cast<float*>(sddev::alloc(KV_BYTES));
+        st->conv_cache = static_cast<float*>(sddev::alloc(CONV_BYTES));
+        for (int i = 0; i < 3; ++i) st->sub_cache[i] = static_cast<float*>(sddev::alloc(SUB_BYTES[i]));
+    } catch (const std::exception& e) {
+        set_error(std::string("nemotron_stream_new: ") + e.what());
+        nemotron_stream_free(st);
+        return nullptr;
+    }
     return st;
 }
 
-void nemotron_stream_free(nemotron_stream_t* s) { delete s; }
+void nemotron_stream_free(nemotron_stream_t* s) {
+    if (!s) return;
+    sddev::release(s->k_cache, KV_BYTES);
+    sddev::release(s->v_cache, KV_BYTES);
+    sddev::release(s->conv_cache, CONV_BYTES);
+    for (int i = 0; i < 3; ++i) sddev::release(s->sub_cache[i], SUB_BYTES[i]);
+    delete s;
+}
 
 int nemotron_encode_chunk(nemotron_asr_t* m, nemotron_stream_t* s, const float* mel, int n_frames, float* out) {
     if (!m || !s || !mel || !out || n_frames < 1) { set_error("nemotron_encode_chunk: bad arguments"); return -1; }
+    if (m->dev) {  // the device encoder (nemotron_gpu.cpp)
+        const int T = nemotron_gpu_encode_chunk(m, s, mel, n_frames, out);
+        if (T > 0) s->chunks += 1;
+        return T;
+    }
     std::vector<float> frames;
     const int T = subsample(m, s, true, mel, n_frames, frames);
     if (T < 1) { set_error("nemotron_encode_chunk: the chunk is too short"); return -1; }

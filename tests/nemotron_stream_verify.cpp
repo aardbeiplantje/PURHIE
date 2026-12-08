@@ -256,9 +256,9 @@ int main(int argc, char** argv) {
         std::printf("  text: %s  %s\n  oracle stream: %s\n", text, text_ok ? "(match)" : "(DIFFERS)", want.c_str());
         std::printf("  offline: %s  %s\n", offline == text ? "same" : "differs", offline.c_str());
         std::printf("  time: %.2f s of audio in %d pushes of 80 ms, encoding and decoding %.2f s (real-time factor %.3f, "
-                    "longest push %.1f ms; total with the checks %.2f s)\n",
-                    audio_seconds, pushes, encode_seconds, encode_seconds / audio_seconds, longest_push * 1e3,
-                    seconds_since(t0));
+                    "%.1f ms a chunk, longest push %.1f ms; total with the checks %.2f s)\n",
+                    audio_seconds, pushes, encode_seconds, encode_seconds / audio_seconds,
+                    c.compared > 0 ? encode_seconds * 1e3 / c.compared : 0.0, longest_push * 1e3, seconds_since(t0));
         nemotron_session_free(s);
     }
     audio_free(samples);

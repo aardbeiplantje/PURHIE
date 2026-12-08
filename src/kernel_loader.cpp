@@ -18,6 +18,7 @@ extern const char inference_co_talker[], inference_co_talker_end[];
 extern const char inference_co_sd[], inference_co_sd_end[];
 extern const char inference_co_minimax_vae[], inference_co_minimax_vae_end[];
 extern const char inference_co_codec[], inference_co_codec_end[];
+extern const char inference_co_nemotron[], inference_co_nemotron_end[];
 }
 
 namespace {
@@ -37,6 +38,7 @@ const Embedded kEmbedded[] = {
     {"sd_gpu.co", inference_co_sd, inference_co_sd_end},
     {"minimax_vae.co", inference_co_minimax_vae, inference_co_minimax_vae_end},
     {"codec_gpu.co", inference_co_codec, inference_co_codec_end},
+    {"nemotron_gpu.co", inference_co_nemotron, inference_co_nemotron_end},
 };
 }  // namespace
 
