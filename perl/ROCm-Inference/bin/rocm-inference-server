@@ -31,14 +31,14 @@ GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'k
            'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'kv-type=s',
            'parallel=i', 'prefill-chunk=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
            'thinking-low=i', 'thinking-medium=i', 'thinking-high=i',
-           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'flux2-9b-nvfp4=s', 'flux2-9b=s', 'flux2-9b-text=s', 'flux2-dev=s', 'flux2-dev-text=s', 'flux2-dev-tokenizer=s', 'flux2-vae=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'minimax-fast!', 'help')
+           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'nemotron=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'flux2-9b-nvfp4=s', 'flux2-9b=s', 'flux2-9b-text=s', 'flux2-dev=s', 'flux2-dev-text=s', 'flux2-dev-tokenizer=s', 'flux2-vae=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'minimax-fast!', 'help')
     or pod2usage(2);
 # The log: --nolog is level none; --log-level, --log-format, --log-color are checked by the formatter
 our $LOG = eval { ROCm::Inference::Log->new(level => ($o{log} // 1) ? ($o{'log-level'} // 'info') : 'none',
                                               format => $o{'log-format'} // 'text', color => $o{'log-color'} // 'auto') }
     or die "--log-level, --log-format, --log-color: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n";
 pod2usage(-verbose => 2, -exitval => 0) if $o{help};
-pod2usage("--model, --models-dir, --whisper, --tts, --sd, --minimax, --zimage, --qwen-image, --flux2, --flux2-9b-nvfp4, --flux2-9b, --flux2-dev, --ocr, --audioldm2 or --trellis2 is required\n") unless $o{model} || $o{'models-dir'} || $o{whisper} || $o{tts} || $o{sd} || $o{minimax} || $o{zimage} || $o{'qwen-image'} || $o{flux2} || $o{'flux2-9b-nvfp4'} || $o{'flux2-9b'} || $o{'flux2-dev'} || $o{ocr} || $o{audioldm2} || $o{trellis2};
+pod2usage("--model, --models-dir, --whisper, --nemotron, --tts, --sd, --minimax, --zimage, --qwen-image, --flux2, --flux2-9b-nvfp4, --flux2-9b, --flux2-dev, --ocr, --audioldm2 or --trellis2 is required\n") unless $o{model} || $o{'models-dir'} || $o{whisper} || $o{nemotron} || $o{tts} || $o{sd} || $o{minimax} || $o{zimage} || $o{'qwen-image'} || $o{flux2} || $o{'flux2-9b-nvfp4'} || $o{'flux2-9b'} || $o{'flux2-dev'} || $o{ocr} || $o{audioldm2} || $o{trellis2};
 ROCm::Inference::_require_minijinja()
     or die "rocm-inference-server needs the Minijinja module $ROCm::Inference::MINIJINJA_VERSION\n";
 my $no_draft = ($o{draft} // '') eq 'none';  # (no draft head, not even a model's own MTP block)
@@ -71,6 +71,7 @@ my $stamp = 0;  # (the use counter: the least recently used model)
 # are DIR/voices). The directory is rescanned before each such request: its GGUF files are checked (names, sizes, times),
 # and a model whose file changed (copied in, replaced, removed) is unloaded and taken up again on its next request.
 die "--whisper: no file $o{whisper}\n" if $o{whisper} && !-f $o{whisper};
+die "--nemotron: no file $o{nemotron}\n" if $o{nemotron} && !-f $o{nemotron};
 die "--tts needs --tts-codec\n" if $o{tts} && !$o{'tts-codec'};
 die "--tts: no file $o{tts}\n" if $o{tts} && !-f $o{tts};
 die "--tts-codec: no file $o{'tts-codec'}\n" if $o{'tts-codec'} && !-f $o{'tts-codec'};
@@ -83,8 +84,8 @@ my %OCR;   # the transcription being made (see ocr_request)
 my %ENDPOINTS = (chat => ["/v1/chat/completions", "/v1/completions"], embedding => ["/v1/embeddings"],
                  transcription => ["/v1/audio/transcriptions"], speech => ["/v1/audio/speech", "/v1/audio/voices"],
                  image => ["/v1/images/generations"], audio => ["/v1/audio/generations", "/v1/audio/jobs"], '3d' => ["/v1/3d/generations"],
-                 ocr => ["/v1/ocr", "/v1/ocr/jobs"]);
-my %AUX_KIND = (whisper => "transcription", tts => "speech", sd => "image", trellis2 => "3d", qwenimage21 => "image", ocr => "ocr",
+                 ocr => ["/v1/ocr", "/v1/ocr/jobs"], stream => ["/v1/audio/streams"]);
+my %AUX_KIND = (whisper => "transcription", nemotron => "stream", tts => "speech", sd => "image", trellis2 => "3d", qwenimage21 => "image", ocr => "ocr",
                 'flux2-4b' => "image", 'flux2-9b-nvfp4' => "image", 'flux2-9b' => "image", 'flux2-dev' => "image", qwenimage1 => "image");
 # the limits the requests are checked against: GET /v1/models lists each model's (model_limits), GET /v1/version the server's
 my $API_VERSION     = 1;      # the API's version: a client checks it before it relies on a field of a newer one
@@ -122,10 +123,10 @@ sub aux_record {
     }
     return { id => basename($path) =~ s/\.gguf\z//r, aux => $kind, path => $path, codec => $codec, info => { bytes => $bytes },
              dir => 1, m => undef, used => 0, queue => [], running => [],
-             caps => $kind eq 'whisper' ? whisper_caps($path) : undef };
+             caps => $kind eq 'whisper' ? whisper_caps($path) : $kind eq 'nemotron' ? ['streaming'] : undef };
 }
-for my $kind (qw(whisper tts sd)) {
-    my ($path, $codec) = $kind eq 'whisper' ? ($o{whisper}) : $kind eq 'tts' ? ($o{tts}, $o{'tts-codec'}) : ($o{sd});
+for my $kind (qw(whisper nemotron tts sd)) {
+    my ($path, $codec) = $kind eq 'whisper' ? ($o{whisper}) : $kind eq 'nemotron' ? ($o{nemotron}) : $kind eq 'tts' ? ($o{tts}, $o{'tts-codec'}) : ($o{sd});
     next unless $path;
     $AUX{$kind} = aux_record($kind, $path, $codec);
     $AUX_FLAG{$kind} = 1;
@@ -139,6 +140,7 @@ sub aux_load {
     while (1) {
         $m = eval {
             $kind eq 'whisper' ? whisper_load($a->{path})
+          : $kind eq 'nemotron' ? ROCm::Inference::nemotron_load($a->{path})
           : $kind eq 'tts'     ? speech_load($a->{path}, $a->{codec})
           : $kind eq 'trellis2' ? ROCm::Inference::Trellis2->new($a->{path}, comfyui => $o{zimage})
           : $kind eq 'qwenimage21' ? ROCm::Inference::QwenImage21->new($a->{path})
@@ -478,18 +480,20 @@ sub audio_rescan {
         my $info = eval { model_info($path) } or next;
         my $arch = $info->{arch} // '';
         if    ($arch eq 'whisper')        { push @{ $a{whisper} }, $path }
+        elsif ($arch eq 'nemotron_asr')   { push @{ $a{nemotron} }, $path }
         elsif ($arch eq 'qwen3tts')       { push @{ $a{tts} },     $path }
         elsif ($arch eq 'qwen3tts_codec') { push @{ $a{codec} },   $path }
         elsif ($arch eq 'sd')             { push @{ $a{sd} },      $path }
     }
     # one line per change of the directory: the audio and image models it holds now
     my @found;
-    for my $kind (qw(whisper tts codec sd)) {
+    for my $kind (qw(whisper nemotron tts codec sd)) {
         push @found, map { basename($_) . " ($kind)" } @{ $a{$kind} // [] };
     }
     $LOG->info('audio', event => 'rescan', msg => sprintf('%s: %d GGUF files changed; audio and image models: %s', $dir, scalar @$files,
                @found ? join(', ', @found) : 'none'));
     aux_dir_set('whisper', $a{whisper} ? $a{whisper}[0] : undef);
+    aux_dir_set('nemotron', $a{nemotron} ? $a{nemotron}[0] : undef);
     my ($talker) = $a{tts}
         ? map { $_->[1] } sort { $a->[0] <=> $b->[0] || $a->[1] cmp $b->[1] } map { [talker_rank($_), $_] } @{ $a{tts} }
         : ();
@@ -1213,6 +1217,7 @@ route::get '/v1/version' => sub {
                                ? JSON::PP::true : JSON::PP::false, # POST /v1/images/jobs (qwen-image-2.1, qwen-image-1, and the staged models)
             audio_jobs      => $AUDIOLDM2 ? JSON::PP::true : JSON::PP::false, # POST /v1/audio/jobs (AudioLDM 2)
             ocr_jobs        => $AUX{ocr} ? JSON::PP::true : JSON::PP::false, # POST /v1/ocr/jobs (Nanonets-OCR2-3B, --ocr)
+            audio_streams   => $AUX{nemotron} ? JSON::PP::true : JSON::PP::false, # POST /v1/audio/streams (live speech, --nemotron)
         },
         limits   => {
             (defined $JOBS3D ? (jobs_cache_max_bytes => $JOBS3D_CACHE_MAX) : ()),
@@ -1829,6 +1834,171 @@ route::post '/v1/audio/transcriptions' => sub {
                                                                $AUX{whisper}{id}, $t->{bytes}, $t->{lang}, $t->{task}, length $text));
     return text($text) if $t->{fmt} eq 'text';
     return { text => $text };
+};
+
+# ---- Live speech: Nemotron speech streaming (nvidia/nemotron-speech-streaming-en-0.6b, English; --nemotron FILE.gguf, or a GGUF
+# of its architecture in --models-dir; PLAN.md item 22, L2). A stream is a session on the model (ROCm::Inference::Nemotron::Stream).
+# POST /v1/audio/streams opens one ({"lookahead": 0, 1, 6 or 13}: the frames of 80 ms it looks ahead; 1 by default, 160 ms).
+# POST /v1/audio/streams/ID/audio pushes a piece of PCM16 (the body: mono, 16 kHz, little-endian; ?final=1 on the stream's last
+# piece) and answers when the piece is encoded. GET /v1/audio/streams/ID/events is the stream's server-sent events: transcript.delta
+# (the text committed since the last event, with its token ids and encoder frames) and, once the final piece is encoded,
+# transcript.done (the whole text). GET /v1/audio/streams/ID gives the stream's state and text; DELETE closes it. A push runs on
+# the model's thread, one at a time (the loop serves the others meanwhile), and the model stays loaded while a stream is open. A
+# stream that nothing has used for $STREAM_IDLE seconds (no request, no listener) is closed.
+my %STREAMS;                         # id => the stream: id, s (its session), user, lookahead, text (the committed text sent so far),
+                                     # out (the events not yet sent), ended (the final piece is encoded), finished (no more events),
+                                     # listening (an events response is open), waiting (the time its piece request was last deferred),
+                                     # last (the time of its last request), closed
+my $STREAM_MAX = 8;                  # open streams at once (429 above)
+my $STREAM_IDLE = 120;               # seconds without a request before a stream is closed
+my $STREAM_PIECE_MAX = 30 * 16000 * 2;  # bytes of PCM16 in one piece (30 s)
+
+sub nemo_model {  # the live speech model, loaded for a request (503 when none is served)
+    audio_rescan();
+    error(503, 'no live speech model: start the server with --nemotron FILE.gguf', 'server_error') unless $AUX{nemotron};
+    my $M = eval { aux_get('nemotron') } or error(500, 'live speech: ' . ($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r);
+    return $M;
+}
+
+sub nemo_close {  # a stream is closed: no more events (an open events response ends), and the model is free when no stream is open
+    my ($st, $why) = @_;
+    return unless delete $STREAMS{ $st->{id} };
+    $st->{closed} = 1;
+    $st->{finished} = 1;
+    $AUX{nemotron}{busy} = scalar(%STREAMS) ? 1 : 0 if $AUX{nemotron};
+    $LOG->info('audio', event => 'stream', msg => "$st->{id} closed" . ($why ? " ($why)" : ''));
+}
+
+sub nemo_pending {  # a push on the thread, or a piece request waiting for its turn (deferred: refreshed each round; a request that was
+                    # left (its client went) stops counting after two seconds)
+    my ($st) = @_;
+    return 1 if $st->{s}->job == 0;
+    return $st->{waiting} && Time::HiRes::time() - $st->{waiting} < 2 ? 1 : 0;
+}
+
+sub nemo_sweep {  # the streams that nothing has used for $STREAM_IDLE seconds are closed
+    my $now = Time::HiRes::time();
+    for my $st (values %STREAMS) {
+        nemo_close($st, 'idle') if !$st->{listening} && !nemo_pending($st) && $now - $st->{last} > $STREAM_IDLE;
+    }
+    $AUX{nemotron}{busy} = scalar(%STREAMS) ? 1 : 0 if $AUX{nemotron};
+}
+
+sub nemo_of {  # the stream the request's id names, when it is the request's user's (404 otherwise); the request uses it now
+    my ($req) = @_;
+    nemo_sweep();
+    my $st = $STREAMS{ $req->{params}{id} };
+    error(404, "no stream '$req->{params}{id}'", 'not_found_error') unless $st && $st->{user} eq img_user($req);
+    $st->{last} = Time::HiRes::time();
+    return $st;
+}
+
+sub nemo_absorb {  # a finished push's events: the tokens committed since the last one (the text added, with their ids and encoder
+                   # frames), and at the stream's end the whole text (transcript.done)
+    my ($st) = @_;
+    my $s = $st->{s};
+    my @pairs = $s->events;
+    my $text = $s->text;
+    my $prev = $st->{text} // '';
+    my $delta = index($text, $prev) == 0 ? substr($text, length $prev) : $text;  # (the committed text only grows)
+    $st->{text} = $text;
+    push @{ $st->{out} }, sse({ type => 'transcript.delta', id => $st->{id}, text => $delta,
+                                tokens => [ map { $_->[0] } @pairs ], frames => [ map { $_->[1] } @pairs ] },
+                              event => 'transcript.delta') if @pairs;
+    if ($s->ended) {
+        push @{ $st->{out} }, sse({ type => 'transcript.done', id => $st->{id}, text => $text, frames => $s->frames + 0 },
+                                  event => 'transcript.done');
+        $st->{ended} = 1;
+        $st->{finished} = 1;
+    }
+}
+
+sub nemo_piece {  # a push's body: the PCM16 (raw; any Content-Type) and the query's final (1 on the stream's last piece)
+    my ($req) = @_;
+    my $pcm = $req->{body} // '';
+    error(400, 'the audio piece is empty') unless length $pcm;
+    error(400, 'the audio is 16-bit PCM: an even number of bytes') if length($pcm) % 2;
+    error(413, "a piece is at most $STREAM_PIECE_MAX bytes (30 s of 16 kHz PCM16)") if length $pcm > $STREAM_PIECE_MAX;
+    my $final = $req->{args}{final} // '';
+    error(400, "final: 1 or 0, not '$final'") if ref $final || $final !~ /\A(?:0|1|true|false)?\z/;
+    return { pcm => $pcm, final => $final =~ /\A(?:1|true)\z/ ? 1 : 0, state => 'waiting' };
+}
+
+route::post '/v1/audio/streams' => sub {
+    my ($req) = @_;
+    my $p = $req->{json} // {};
+    ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json), or no body');
+    my $la = $p->{lookahead} // 1;
+    error(400, "lookahead: 0, 1, 6 or 13 (the frames of 80 ms it looks ahead), not '$la'") unless "$la" =~ /\A(?:0|1|6|13)\z/;
+    nemo_sweep();
+    error(429, "at most $STREAM_MAX streams are open: close one (DELETE /v1/audio/streams/ID)", 'rate_limit_error')
+        if scalar(keys %STREAMS) >= $STREAM_MAX;
+    my $M = nemo_model();
+    my $s = eval { $M->stream($la) } or error(500, 'live speech: ' . ($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r);
+    my $id = 'str_' . join('', map { sprintf '%02x', int rand 256 } 1 .. 12);
+    $STREAMS{$id} = { id => $id, s => $s, user => img_user($req), lookahead => $la + 0, out => [], last => Time::HiRes::time() };
+    $AUX{nemotron}{busy} = 1;
+    $AUX{nemotron}{used} = ++$stamp;
+    $LOG->info('audio', event => 'stream', msg => "$id: look-ahead $la, model $AUX{nemotron}{id}");
+    return json({ id => $id, object => 'audio.stream', model => $AUX{nemotron}{id}, lookahead => $la + 0, frame_ms => 80,
+                  sample_rate => 16000, encoding => 'pcm16' }, 201);
+};
+
+route::get '/v1/audio/streams/:id' => sub {
+    my ($req) = @_;
+    my $st = nemo_of($req);
+    return { id => $st->{id}, object => 'audio.stream', model => $AUX{nemotron}{id}, lookahead => $st->{lookahead},
+             frames => $st->{s}->frames + 0, ended => $st->{ended} ? JSON::PP::true : JSON::PP::false,
+             text => $st->{s}->text };
+};
+
+route::post '/v1/audio/streams/:id/audio' => sub {
+    my ($req) = @_;
+    my $st = nemo_of($req);
+    error(409, "stream '$st->{id}' has ended", 'invalid_request_error') if $st->{ended};
+    my $p = $req->{piece} //= nemo_piece($req);
+    if ($p->{state} eq 'waiting') {  # its turn: the piece goes to the model's thread (a push runs on the model: wait)
+        my $started = eval { $st->{s}->start($p->{pcm}, final => $p->{final}) };
+        $st->{waiting} = 0;
+        error(500, 'live speech: ' . ($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r) unless defined $started;
+        $st->{waiting} = Time::HiRes::time();
+        return Web::Route::defer() unless $started;
+        $p->{state} = 'running';
+        return Web::Route::defer();
+    }
+    if ($st->{s}->job == 0) {  # running: the answer waits for the thread (the tick keeps the rounds quick meanwhile: nemo_pending)
+        $st->{waiting} = Time::HiRes::time();
+        return Web::Route::defer();
+    }
+    $st->{waiting} = 0;
+    my $frames = eval { $st->{s}->take };
+    if (!defined $frames) {  # the session is not usable after a failure: the stream is closed
+        my $why = ($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r;
+        nemo_close($st, 'a failed push');
+        error(500, "live speech: $why");
+    }
+    nemo_absorb($st);
+    return json({ id => $st->{id}, object => 'audio.stream.piece', frames => $frames + 0, decoded => $st->{s}->frames + 0,
+                  ended => $st->{ended} ? JSON::PP::true : JSON::PP::false, lookahead => $st->{lookahead} });
+};
+
+route::get '/v1/audio/streams/:id/events' => sub {
+    my ($req) = @_;
+    my $st = nemo_of($req);
+    $st->{listening} = 1;
+    return pull(200, [ 'Content-Type' => 'text/event-stream' ], sub {
+        return join '', splice @{ $st->{out} } if @{ $st->{out} };
+        return '' unless $st->{finished};
+        $st->{listening} = 0;
+        return undef;
+    }, on_close => sub { $st->{listening} = 0 });
+};
+
+route::delete '/v1/audio/streams/:id' => sub {
+    my ($req) = @_;
+    my $st = nemo_of($req);
+    nemo_close($st, 'deleted');
+    return { id => $st->{id}, object => 'audio.stream', deleted => JSON::PP::true };
 };
 
 # OpenAI's speech: a JSON body with the input text, the voice (a directory under --voices), the language (a name such as
@@ -4105,6 +4275,9 @@ sub tick {
         }
         $n += @{ $r->{running} };
     }
+    # a live stream's piece on the model's thread, or waiting for its turn: the rounds run at once, so the piece is answered as soon as it
+    # is encoded (the loop would otherwise wait for a socket for up to a second between the rounds)
+    $n += grep { nemo_pending($_) } values %STREAMS;
     # a staged run whose step is a sampler step on the device (its steps run in the tick, one a round: about 0.3 to 0.5 s) is work too,
     # so the loop does not wait for the next round. Not MiniMax-H3-Image: its step only polls its own thread, which would spin the loop
     $n++ if defined $QI21{job} && ($IMG_JOB{ $QI21{job} } // {})->{staged} && ($QI21{aux} // '') ne 'minimax';
@@ -4294,6 +4467,11 @@ prefill is its own (taken from a reset of its sequence; the images are encoded w
 
 A speech model (C<rocm-convert> of a Whisper checkpoint, e.g. openai/whisper-tiny) for C</v1/audio/transcriptions>.
 Runs on the host (not the GPU), one request at a time. A server with only this option needs no chat model.
+
+=item --nemotron F<nemotron.gguf>
+
+The live speech model (C<rocm-convert> of nvidia/nemotron-speech-streaming-en-0.6b, F32) for C</v1/audio/streams>: the
+encoder runs on the GPU, a push on the model's thread. Also found in C<--models-dir> by its architecture (C<nemotron_asr>).
 
 =item --audioldm2 F<dir>
 
@@ -4545,6 +4723,15 @@ X-LLamaCPP-Id-slot header of the opencode fixups). See L<ROCm::Inference::Log>.
 =back
 
 =head1 API
+
+C<POST /v1/audio/streams> (with C<--nemotron>): live speech recognition. The body is a JSON object with C<lookahead> (0, 1, 6 or
+13: the encoder frames of 80 ms it looks ahead; 1 by default, 160 ms); the answer gives the stream's C<id>. C<POST
+/v1/audio/streams/ID/audio> pushes a piece of 16-bit mono PCM at 16 kHz (the raw body, at most 30 s; C<?final=1> on the
+stream's last piece) and answers when the piece is encoded, with its frames and whether the stream C<ended>. C<GET
+/v1/audio/streams/ID/events> is the server-sent events: C<transcript.delta> (the text committed since the last event, with
+its token ids and encoder frames) and C<transcript.done> (the whole text, once the final piece is encoded). C<GET
+/v1/audio/streams/ID> gives the state and the text, and C<DELETE> closes the stream. At most 8 streams are open; one nothing
+has used for two minutes is closed. The model stays loaded while a stream is open.
 
 C<POST /v1/audio/transcriptions> (with C<--whisper>): a C<multipart/form-data> body with the audio in the part C<file>
 (a WAV: PCM 8, 16, 24 or 32 bits, or 32-bit float, any channels and rate; any length: clips over 30 s are transcribed in

@@ -25,7 +25,7 @@ my $pcm = do {
 ok(length $pcm > 32000, 'the clip has audio') or diag length $pcm;
 
 my $m = ROCm::Inference::nemotron_load($gguf);
-my $piece = 1280;  # 80 ms of 16 kHz PCM16
+my $piece = 2560;  # 80 ms of 16 kHz PCM16 (1280 samples)
 
 # the stream fed in pieces; each push is taken before the next. Returns the stream, and the events it reported (their ids, in order)
 sub fed_in_pieces {
@@ -70,8 +70,8 @@ ok(!eval { $j->take; 1 }, 'a take before any push dies');
 like($@, qr/no finished push/, 'and says so');
 ok(!eval { $j->start("\x01", final => 0); 1 }, 'a piece of odd length is refused');
 like($@, qr/not PCM16/, 'and says so');
-is($j->start(substr($pcm, 0, 16000 * 2), final => 0), 1, 'a push of one second starts');
-is($j->start(substr($pcm, 16000 * 2, $piece), final => 0), 0, 'a second start while it runs answers 0');
+is($j->start(substr($pcm, 0, 32000), final => 0), 1, 'a push of one second starts');
+is($j->start(substr($pcm, 32000, $piece), final => 0), 0, 'a second start while it runs answers 0');
 sleep 0.001 while $j->job == 0;
 is($j->job, 1, 'the push is done');
 $j->take;
