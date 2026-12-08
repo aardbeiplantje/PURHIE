@@ -707,6 +707,13 @@ nemotron_decoder_t* nemotron_decoder_new(nemotron_asr_t* m) {
 
 void nemotron_decoder_free(nemotron_decoder_t* d) { delete d; }
 
+nemotron_decoder_t* nemotron_decoder_clone(const nemotron_decoder_t* d) { return d ? new nemotron_decoder(*d) : nullptr; }
+
+int nemotron_token_starts_word(const nemotron_asr_t* m, int id) {
+    if (!m || id < 0 || id >= (int)m->tokens.size()) { set_error("nemotron_token_starts_word: bad arguments"); return -1; }
+    return m->tokens[id].compare(0, 3, "\xe2\x96\x81") == 0 ? 1 : 0;
+}
+
 int nemotron_decode_frames(nemotron_asr_t* m, nemotron_decoder_t* d, const float* frames, int n_frames) {
     if (!m || !d || (!frames && n_frames > 0)) { set_error("nemotron_decode_frames: bad arguments"); return -1; }
     int emitted = 0;
@@ -742,11 +749,13 @@ int nemotron_decode_frames(nemotron_asr_t* m, nemotron_decoder_t* d, const float
 int nemotron_decoder_n_tokens(const nemotron_decoder_t* d) { return d ? (int)d->tokens.size() : 0; }
 const int* nemotron_decoder_tokens(const nemotron_decoder_t* d) { return d ? d->tokens.data() : nullptr; }
 
-int nemotron_decoder_text(const nemotron_asr_t* m, const nemotron_decoder_t* d, char* text, size_t text_len) {
-    if (!m || !d || !text || text_len == 0) { set_error("nemotron_decoder_text: bad arguments"); return -1; }
+const int* nemotron_decoder_token_frames(const nemotron_decoder_t* d) { return d ? d->token_frames.data() : nullptr; }
+
+int nemotron_tokens_text(const nemotron_asr_t* m, const int* ids, int n, char* text, size_t text_len) {
+    if (!m || (!ids && n > 0) || !text || text_len == 0) { set_error("nemotron_tokens_text: bad arguments"); return -1; }
     std::string out;
-    for (int id : d->tokens) {
-        const std::string& piece = m->tokens[id];
+    for (int k = 0; k < n; ++k) {
+        const std::string& piece = m->tokens[ids[k]];
         if (piece == "<unk>" || piece == "<pad>" || piece == "<blank>") continue;  // skip_special_tokens
         if (piece.size() == 6 && piece.compare(0, 3, "<0x") == 0 && piece[5] == '>') {  // a byte-fallback piece
             out.push_back((char)std::stoi(piece.substr(3, 2), nullptr, 16));
@@ -758,10 +767,15 @@ int nemotron_decoder_text(const nemotron_asr_t* m, const nemotron_decoder_t* d, 
         }
     }
     if (!out.empty() && out[0] == ' ') out.erase(0, 1);  // the leading space of the first piece (prepend_scheme always)
-    if (out.size() + 1 > text_len) { set_error("nemotron_decoder_text: the text does not fit"); return -1; }
+    if (out.size() + 1 > text_len) { set_error("nemotron_tokens_text: the text does not fit"); return -1; }
     std::memcpy(text, out.data(), out.size());
     text[out.size()] = '\0';
     return (int)out.size();
+}
+
+int nemotron_decoder_text(const nemotron_asr_t* m, const nemotron_decoder_t* d, char* text, size_t text_len) {
+    if (!d) { set_error("nemotron_decoder_text: bad arguments"); return -1; }
+    return nemotron_tokens_text(m, d->tokens.data(), (int)d->tokens.size(), text, text_len);
 }
 
 // ---- the session: a live stream (the front end, the encoder and the decoder) ----

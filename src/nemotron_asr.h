@@ -60,11 +60,20 @@ int nemotron_encode_chunk(nemotron_asr_t* m, nemotron_stream_t* s, const float* 
  * of the frame's emitted tokens, or -1. */
 nemotron_decoder_t* nemotron_decoder_new(nemotron_asr_t* m);
 void nemotron_decoder_free(nemotron_decoder_t* d);
+/* A copy of a decoder: its state and the tokens it has emitted (the revision tier continues from the committed state). */
+nemotron_decoder_t* nemotron_decoder_clone(const nemotron_decoder_t* d);
+/* 1 when the token's piece begins a word (the Metaspace marker), 0 when it does not, -1 for a bad id. */
+int nemotron_token_starts_word(const nemotron_asr_t* m, int id);
 int nemotron_decode_frames(nemotron_asr_t* m, nemotron_decoder_t* d, const float* frames, int n_frames);
 int nemotron_decoder_n_tokens(const nemotron_decoder_t* d);
 const int* nemotron_decoder_tokens(const nemotron_decoder_t* d);
 /* The text of the decoder's tokens into text (NUL-terminated, at most text_len bytes). Returns its length, or -1. */
 int nemotron_decoder_text(const nemotron_asr_t* m, const nemotron_decoder_t* d, char* text, size_t text_len);
+/* The encoder frame each of the decoder's tokens was emitted in (0-based over the frames the decoder has been given). */
+const int* nemotron_decoder_token_frames(const nemotron_decoder_t* d);
+/* The text of n token ids (the pieces as nemotron_decoder_text joins them) into text, as nemotron_decoder_text. Returns its
+ * length, or -1. */
+int nemotron_tokens_text(const nemotron_asr_t* m, const int* ids, int n, char* text, size_t text_len);
 
 /* A live stream: the front end on the samples as they arrive, the encoder's caches and the decoder, for one right context.
  * Its chunks are the processor's streamed ones (the first is the first 160 * 8 R + 200 samples; each later one is 8 (R + 1)
