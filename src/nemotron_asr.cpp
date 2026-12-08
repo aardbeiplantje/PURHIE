@@ -633,6 +633,11 @@ int nemotron_encode_offline(nemotron_asr_t* m, const float* mel, int n_frames, f
     if (!m || !mel || !out || n_frames < 1) { set_error("nemotron_encode_offline: bad arguments"); return -1; }
     nemotron_stream* st = nemotron_stream_new(m, m->default_lookahead);
     if (!st) return -1;
+    if (m->dev) {  // the device pass (nemotron_gpu.cpp): the same blocks over the window, from no cache
+        const int T = nemotron_gpu_encode_offline(m, st, mel, n_frames, out);
+        nemotron_stream_free(st);
+        return T;
+    }
     std::vector<float> frames;
     const int T = subsample(m, st, false, mel, n_frames, frames);
     if (T < 1) { nemotron_stream_free(st); set_error("nemotron_encode_offline: the clip is too short"); return -1; }

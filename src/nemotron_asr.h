@@ -42,7 +42,7 @@ int nemotron_log_mel(const nemotron_asr_t* m, const float* samples, size_t n, si
 
 /* The encoder over a whole clip in one pass (no caches; the attention's right context is the default lookahead):
  * mel [n_frames][128] to out [encoded][1024], encoded about n_frames / 8 + 1 (the frames the subsampling gives).
- * Returns encoded, or -1. */
+ * On the device when one is open (NEMOTRON_DEVICE=cpu keeps the host pass). Returns encoded, or -1. */
 int nemotron_encode_offline(nemotron_asr_t* m, const float* mel, int n_frames, float* out);
 
 /* A stream's encoder state: lookahead is the right context (0, 1, 6 or 13, supported by the checkpoint). NULL on failure. */

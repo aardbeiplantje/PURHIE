@@ -158,13 +158,14 @@ void feed_forward(const Kernels& k, const float* w1, const float* w2, const floa
 // row), the depthwise 3 x 3 convolution with stride 2, then the pointwise one with relu; out is [C][To][Fo], or the token rows
 // [To][C * Fo] when tok (the subsampling's flatten). To and Fo are returned.
 std::unique_ptr<Buf> sub_stage(const Kernels& k, nemotron_asr* m, nemotron_stream* s, int l, const float* in, int T, int F, bool tok,
-                               int& To, int& Fo) {
-    const int pre = s->chunks == 0 ? 1 : 0;  // the first chunk's initial pad (the host's stream pass)
+                               int& To, int& Fo, bool offline) {
+    // streamed: the cached last row, and the first chunk's initial pad; offline: the host's pass pads 2 rows before, 1 after
+    const int pre = offline ? 2 : (s->chunks == 0 ? 1 : 0);
     const int Fp = F + 3;
-    const int Tb = pre + 1 + T;
+    const int Tb = offline ? pre + T + 1 : pre + 1 + T;
     Buf padded((size_t)SUB_C * Tb * Fp);
-    pad_sub(k, in, SUB_C, T, F, Tb, pre, s->sub_cache[l + 1], 1, padded.get());
-    last_row(k, padded.get(), SUB_C, Tb, Fp, s->sub_cache[l + 1]);
+    pad_sub(k, in, SUB_C, T, F, Tb, pre, offline ? nullptr : s->sub_cache[l + 1], offline ? 0 : 1, padded.get());
+    if (!offline) last_row(k, padded.get(), SUB_C, Tb, Fp, s->sub_cache[l + 1]);
     To = (Tb - 3) / 2 + 1;
     Fo = (Fp - 3) / 2 + 1;
     Buf dw((size_t)SUB_C * To * Fo);
@@ -174,26 +175,27 @@ std::unique_ptr<Buf> sub_stage(const Kernels& k, nemotron_asr* m, nemotron_strea
     return out;
 }
 
-// the encoder for one chunk of M mel frames (mel [M][128], host memory): nemotron_asr.cpp's subsample and encode_blocks, with the
-// stream's caches. Returns the encoder frames written to out [frames][HIDDEN] (host memory).
-int encode(nemotron_asr* m, nemotron_stream* s, const float* mel, int M, float* out) {
+// the encoder for M mel frames (mel [M][128], host memory): nemotron_asr.cpp's subsample and encode_blocks. Streamed (offline
+// false): one chunk with the stream's caches. Offline: the whole window from no cache, as nemotron_encode_offline's host pass.
+// Returns the encoder frames written to out [frames][HIDDEN] (host memory).
+int encode(nemotron_asr* m, nemotron_stream* s, const float* mel, int M, float* out, bool offline) {
     const Kernels& k = static_cast<DeviceState*>(m->dev)->k;
     if (M < 1) throw std::runtime_error("the chunk is empty");
 
     // conv_in on the mel (one channel), then the two stages and the flatten to token rows
     Buf mel_d((size_t)M * N_MELS);
     std::memcpy(mel_d.get(), mel, sizeof(float) * (size_t)M * N_MELS);
-    const int pre = s->chunks == 0 ? 1 : 0;
-    const int Tb0 = pre + 1 + M;
+    const int pre = offline ? 2 : (s->chunks == 0 ? 1 : 0);
+    const int Tb0 = offline ? pre + M + 1 : pre + 1 + M;
     Buf padded0((size_t)Tb0 * (N_MELS + 3));
-    pad_sub(k, mel_d.get(), 1, M, N_MELS, Tb0, pre, s->sub_cache[0], 1, padded0.get());
-    last_row(k, padded0.get(), 1, Tb0, N_MELS + 3, s->sub_cache[0]);
+    pad_sub(k, mel_d.get(), 1, M, N_MELS, Tb0, pre, offline ? nullptr : s->sub_cache[0], offline ? 0 : 1, padded0.get());
+    if (!offline) last_row(k, padded0.get(), 1, Tb0, N_MELS + 3, s->sub_cache[0]);
     const int To0 = (Tb0 - 3) / 2 + 1, Fo0 = (N_MELS + 3 - 3) / 2 + 1;
     Buf y0((size_t)SUB_C * To0 * Fo0);
     conv3s2(k, padded0.get(), 1, Tb0, N_MELS + 3, m->conv_in_w, m->conv_in_b, SUB_C, 0, 1, y0.get(), To0, Fo0);
     int To1 = 0, Fo1 = 0, T = 0, Fo2 = 0;
-    const std::unique_ptr<Buf> y1 = sub_stage(k, m, s, 0, y0.get(), To0, Fo0, false, To1, Fo1);
-    const std::unique_ptr<Buf> flat = sub_stage(k, m, s, 1, y1->get(), To1, Fo1, true, T, Fo2);
+    const std::unique_ptr<Buf> y1 = sub_stage(k, m, s, 0, y0.get(), To0, Fo0, false, To1, Fo1, offline);
+    const std::unique_ptr<Buf> flat = sub_stage(k, m, s, 1, y1->get(), To1, Fo1, true, T, Fo2, offline);
     if (Fo2 != SUB_F || T < 1) throw std::runtime_error("the chunk is too short");
 
     // the linear to the encoder's width: x [T][HIDDEN]
@@ -202,7 +204,7 @@ int encode(nemotron_asr* m, nemotron_stream* s, const float* mel, int M, float* 
     float* xn = xb.get();
     linear_f32(k, flat->get(), T, m->sub_lin_w, SUB_IN, HIDDEN, m->sub_lin_b, x);
 
-    const int P = s->kv_len;  // cached frames per layer
+    const int P = offline ? 0 : s->kv_len;  // cached frames per layer (none in the offline pass)
     const int S = P + T;      // keys: the cache, then this chunk
     const int Pp = 2 * S - 1; // relative positions
     const int c = s->look + 1;
@@ -321,9 +323,19 @@ void nemotron_gpu_close(nemotron_asr* m) {
 int nemotron_gpu_encode_chunk(nemotron_asr* m, nemotron_stream* s, const float* mel, int n_frames, float* out) {
     try {
         std::lock_guard<std::recursive_mutex> lk(sddev::run_mutex());
-        return encode(m, s, mel, n_frames, out);
+        return encode(m, s, mel, n_frames, out, false);
     } catch (const std::exception& e) {
         nemotron_set_error(std::string("nemotron device encoder: ") + e.what());
+        return -1;
+    }
+}
+
+int nemotron_gpu_encode_offline(nemotron_asr* m, nemotron_stream* s, const float* mel, int n_frames, float* out) {
+    try {
+        std::lock_guard<std::recursive_mutex> lk(sddev::run_mutex());
+        return encode(m, s, mel, n_frames, out, true);
+    } catch (const std::exception& e) {
+        nemotron_set_error(std::string("nemotron device encoder (offline): ") + e.what());
         return -1;
     }
 }

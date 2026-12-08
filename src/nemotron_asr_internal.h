@@ -81,5 +81,7 @@ void nemotron_set_error(const std::string& s);
 bool nemotron_gpu_open(nemotron_asr* m);
 void nemotron_gpu_close(nemotron_asr* m);
 int nemotron_gpu_encode_chunk(nemotron_asr* m, nemotron_stream* s, const float* mel, int n_frames, float* out);
+/* The offline pass on the device (nemotron_encode_offline's): s is a new stream with the default look-ahead. Returns the frames. */
+int nemotron_gpu_encode_offline(nemotron_asr* m, nemotron_stream* s, const float* mel, int n_frames, float* out);
 
 #endif  // NEMOTRON_ASR_INTERNAL_H
