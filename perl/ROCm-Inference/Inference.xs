@@ -21,6 +21,7 @@
 #include "image.h"
 #include "mrope.h"
 #include "whisper.h"
+#include "nemotron_asr.h"
 #include "qwen3tts_speech.h"
 #include "audio.h"
 #include "sd.h"
@@ -1646,6 +1647,128 @@ _whisper_take(wm)
     EXTEND(SP, 2);
     PUSHs(sv_2mortal(out));
     PUSHs(sv_2mortal(newSViv(k)));
+
+# ---- Nemotron speech streaming (src/nemotron_asr.h, PLAN.md item 22). A model is a handle; a live stream is a session on it. A
+# push runs on the model's background thread: _nemotron_session_begin starts it (0 started, 1 another push is running),
+# _nemotron_session_job says whether it is running (0), done (1), failed (-1) or none (2), _nemotron_session_take gives its
+# frames (and dies on a failure).
+
+IV
+_nemotron_open(path)
+    const char* path
+  CODE:
+    nemotron_asr_t* m = nemotron_asr_open(path);
+    if (!m) croak("ROCm::Inference: nemotron_asr_open: %s", nemotron_asr_last_error());
+    RETVAL = PTR2IV(m);
+  OUTPUT:
+    RETVAL
+
+void
+_nemotron_close(m)
+    IV m
+  CODE:
+    nemotron_asr_close(INT2PTR(nemotron_asr_t*, m));
+
+IV
+_nemotron_session_new(m, lookahead)
+    IV m
+    int lookahead
+  CODE:
+    nemotron_session_t* s = nemotron_session_new(INT2PTR(nemotron_asr_t*, m), lookahead);
+    if (!s) croak("ROCm::Inference: nemotron_session_new: %s", nemotron_asr_last_error());
+    RETVAL = PTR2IV(s);
+  OUTPUT:
+    RETVAL
+
+void
+_nemotron_session_free(s)
+    IV s
+  CODE:
+    nemotron_session_free(INT2PTR(nemotron_session_t*, s));
+
+int
+_nemotron_session_begin(m, s, samples, last)
+    IV m
+    IV s
+    SV* samples
+    int last
+  CODE:
+    /* samples: float32 in native byte order (16 kHz mono, [-1, 1)) as a string; last: 1 when the clip ends */
+    STRLEN len = 0;
+    const char* data = SvPV(samples, len);
+    if (len % sizeof(float)) croak("ROCm::Inference: nemotron: the samples are not whole floats");
+    const int r = nemotron_session_begin(INT2PTR(nemotron_asr_t*, m), INT2PTR(nemotron_session_t*, s),
+                                         (const float*)data, len / sizeof(float), last);
+    if (r < 0) croak("ROCm::Inference: %s", nemotron_asr_last_error());
+    RETVAL = r;
+  OUTPUT:
+    RETVAL
+
+int
+_nemotron_session_job(s)
+    IV s
+  CODE:
+    RETVAL = nemotron_session_job(INT2PTR(const nemotron_session_t*, s));
+  OUTPUT:
+    RETVAL
+
+int
+_nemotron_session_take(s)
+    IV s
+  CODE:
+    const int r = nemotron_session_take(INT2PTR(nemotron_session_t*, s));
+    if (r < 0) croak("ROCm::Inference: %s", nemotron_asr_last_error());
+    RETVAL = r;
+  OUTPUT:
+    RETVAL
+
+void
+_nemotron_session_poll(s)
+    IV s
+  PPCODE:
+    /* the tokens committed since the last poll, as flat (token id, encoder frame) pairs */
+    nemotron_session_t* sess = INT2PTR(nemotron_session_t*, s);
+    int ids[256], frames[256];
+    int k;
+    while ((k = nemotron_session_poll(sess, ids, frames, 256)) > 0) {
+        EXTEND(SP, 2 * k);
+        for (int i = 0; i < k; ++i) {
+            PUSHs(sv_2mortal(newSViv(ids[i])));
+            PUSHs(sv_2mortal(newSViv(frames[i])));
+        }
+    }
+
+void
+_nemotron_session_text(m, s)
+    IV m
+    IV s
+  PPCODE:
+    /* the text of the committed tokens, UTF-8 */
+    const size_t cap = 262144;
+    char* text = (char*)malloc(cap);
+    if (!text) croak("ROCm::Inference: out of memory");
+    const int n = nemotron_session_text(INT2PTR(const nemotron_asr_t*, m), INT2PTR(const nemotron_session_t*, s), text, cap);
+    if (n < 0) { free(text); croak("ROCm::Inference: %s", nemotron_asr_last_error()); }
+    SV* out = newSVpvn(text, n);
+    free(text);
+    SvUTF8_on(out);
+    XPUSHs(sv_2mortal(out));
+
+int
+_nemotron_session_ended(s)
+    IV s
+  CODE:
+    RETVAL = nemotron_session_ended(INT2PTR(const nemotron_session_t*, s));
+  OUTPUT:
+    RETVAL
+
+int
+_nemotron_session_frames(s)
+    IV s
+  CODE:
+    RETVAL = nemotron_session_frames(INT2PTR(const nemotron_session_t*, s));
+  OUTPUT:
+    RETVAL
 
 # ---- Speech (Qwen3-TTS: the talker, the codec; src/qwen3tts_speech.{h,cpp}). A handle is the talker and the codec.
 

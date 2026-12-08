@@ -20,8 +20,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace nemo;
@@ -324,6 +326,10 @@ nemotron_asr_t* nemotron_asr_open(const char* gguf_path) {
 
 void nemotron_asr_close(nemotron_asr_t* m) {
     if (!m) return;
+    {
+        std::unique_lock<std::mutex> lock(m->push_mu);
+        m->push_cv.wait(lock, [m] { return !m->push_busy; });  // a background push still reads the weights: it ends first
+    }
     nemotron_gpu_close(m);  // before the mapping is released: the device reads the weights through it
     gguf_mmap_close(m->g);
     delete m;
@@ -785,6 +791,13 @@ struct nemotron_session {
     size_t polled = 0;        // committed tokens returned by nemotron_session_poll
     nemotron_chunk_hook hook = nullptr;
     void* user = nullptr;
+    // the background push (nemotron_session_begin): its thread, and its result under job_mu (job_status: 0 running, 1 done,
+    // -1 failed, 2 none: a finished push is taken once)
+    mutable std::mutex job_mu;
+    std::thread job_th;
+    int job_status = 2;
+    int job_frames = 0;
+    std::string job_error;
 };
 
 namespace {
@@ -858,6 +871,21 @@ bool advance(nemotron_asr_t* m, nemotron_session* s) {
     return true;
 }
 
+// The background push's thread (nemotron_session_begin): the push, its result kept for nemotron_session_take. The message is read
+// here, on this thread (nemotron_asr_last_error is per thread). The model's push gate opens last, so a waiting close sees the end.
+void run_push(nemotron_asr_t* m, nemotron_session* s, std::vector<float> pcm, int last) {
+    const int r = nemotron_session_push(m, s, pcm.data(), pcm.size(), last);
+    {
+        std::lock_guard<std::mutex> lock(s->job_mu);
+        s->job_frames = r;
+        s->job_error = r < 0 ? nemotron_asr_last_error() : "";
+        s->job_status = r < 0 ? -1 : 1;
+    }
+    std::lock_guard<std::mutex> lock(m->push_mu);
+    m->push_busy = false;
+    m->push_cv.notify_all();
+}
+
 }  // namespace
 
 nemotron_session_t* nemotron_session_new(nemotron_asr_t* m, int lookahead) {
@@ -883,6 +911,7 @@ nemotron_session_t* nemotron_session_new(nemotron_asr_t* m, int lookahead) {
 
 void nemotron_session_free(nemotron_session_t* s) {
     if (!s) return;
+    if (s->job_th.joinable()) s->job_th.join();  // a push still running ends first (its result is dropped)
     nemotron_stream_free(s->enc);
     nemotron_decoder_free(s->dec);
     delete s;
@@ -909,6 +938,68 @@ int nemotron_session_push(nemotron_asr_t* m, nemotron_session_t* s, const float*
     const int before = s->frames;
     if (!advance(m, s)) return -1;
     return s->frames - before;
+}
+
+int nemotron_session_begin(nemotron_asr_t* m, nemotron_session_t* s, const float* pcm, size_t n, int last) {
+    if (!m || !s || (!pcm && n > 0)) {
+        set_error("nemotron_session_begin: bad arguments");
+        return -1;
+    }
+    // (held through the start: the thread's result cannot be set before the status is running)
+    std::lock_guard<std::mutex> job(s->job_mu);
+    if (s->job_status == 0) return 1;  // this session's push is running
+    if (s->flushed) {
+        set_error("nemotron_session_begin: the stream has ended");
+        return -1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m->push_mu);
+        if (m->push_busy) return 1;  // another push runs on the model
+        m->push_busy = true;
+    }
+    try {
+        std::vector<float> copy(n);
+        if (n) std::memcpy(copy.data(), pcm, n * sizeof(float));
+        if (s->job_th.joinable()) s->job_th.join();  // a finished push's thread: its result is set, so it ends at once
+        s->job_th = std::thread(run_push, m, s, std::move(copy), last != 0);
+    } catch (const std::exception& e) {
+        std::lock_guard<std::mutex> lock(m->push_mu);
+        m->push_busy = false;
+        m->push_cv.notify_all();
+        set_error(std::string("nemotron_session_begin: ") + e.what());
+        return -1;
+    }
+    s->job_status = 0;
+    s->job_frames = 0;
+    s->job_error.clear();
+    return 0;
+}
+
+int nemotron_session_job(const nemotron_session_t* s) {
+    if (!s) return 2;
+    std::lock_guard<std::mutex> lock(s->job_mu);
+    return s->job_status;
+}
+
+int nemotron_session_take(nemotron_session_t* s) {
+    if (!s) {
+        set_error("nemotron_session_take: bad arguments");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(s->job_mu);
+    if (s->job_status == 0 || s->job_status == 2) {
+        set_error("nemotron_session_take: no finished push");
+        return -1;
+    }
+    if (s->job_th.joinable()) s->job_th.join();  // (its result is set: the thread ends at once)
+    const int status = s->job_status;
+    s->job_status = 2;
+    if (status < 0) {
+        set_error(s->job_error);
+        s->job_error.clear();
+        return -1;
+    }
+    return s->job_frames;
 }
 
 int nemotron_session_poll(nemotron_session_t* s, int* tokens, int* frames, int cap) {

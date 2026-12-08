@@ -81,6 +81,16 @@ void nemotron_session_set_chunk_hook(nemotron_session_t* s, nemotron_chunk_hook 
  * clip ends, which encodes the rest, the last chunk padded with zeros past the clip's end as the processor pads it. Returns
  * the encoder frames (80 ms each) this call decoded, or -1. */
 int nemotron_session_push(nemotron_asr_t* m, nemotron_session_t* s, const float* pcm, size_t n, int last);
+/* The push on a background thread (the server's: the loop serves the others meanwhile). nemotron_session_begin copies the
+ * samples and starts nemotron_session_push on a thread: 0 started; 1 a push is running (on this session, or on another session
+ * of the model: one at a time, the encoder's state is the model's); -1 (nemotron_asr_last_error). nemotron_session_job: 0
+ * running, 1 done, -1 failed, 2 none. The session's state (poll, text, frames, ended) is read once its job is done and taken.
+ * nemotron_session_take: the finished push's frames (as nemotron_session_push returns them), or -1 with the failure in
+ * nemotron_asr_last_error. nemotron_session_free waits for a push still running; nemotron_asr_close waits for any. Do not mix
+ * the synchronous push with a background one on the same session. */
+int nemotron_session_begin(nemotron_asr_t* m, nemotron_session_t* s, const float* pcm, size_t n, int last);
+int nemotron_session_job(const nemotron_session_t* s);
+int nemotron_session_take(nemotron_session_t* s);
 /* The tokens committed since the last poll: their ids and the encoder frame each was emitted in (frame 0 is the first chunk's
  * first frame). Returns how many were written (at most cap). */
 int nemotron_session_poll(nemotron_session_t* s, int* tokens, int* frames, int cap);

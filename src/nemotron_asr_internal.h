@@ -5,6 +5,8 @@
 
 #include "gguf_mmap.h"
 
+#include <condition_variable>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -53,6 +55,10 @@ struct nemotron_asr {
     std::vector<std::string> tokens;                           // the 1024 pieces, by id (the blank, BLANK, has none)
     std::vector<float> inv_freq;                               // the relative positions: 10000^(-2i / 1024), i < 512
     void* dev = nullptr;  // the device encoder's state (nemotron_gpu.cpp); null on the host path
+    // the background push (nemotron_session_begin): one at a time per model, with the thread that runs it
+    std::mutex push_mu;
+    std::condition_variable push_cv;
+    bool push_busy = false;
 };
 
 // One stream's encoder caches, in sddev::alloc memory (device-visible when the device path is on).

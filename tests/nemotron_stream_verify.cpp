@@ -1,5 +1,6 @@
 // nemotron_stream_verify: the live stream session (src/nemotron_asr.cpp, PLAN.md item 22, L2) on one clip, fed the way a client
-// sends it: 80 ms of 16 kHz audio per push, the last push flagged as the clip's end.
+// sends it: 80 ms of 16 kHz audio per push, the last push flagged as the clip's end. Each push runs on the session's background
+// thread (nemotron_session_begin, job, take: the path the server uses), and the time is the thread's.
 //
 //   nemotron_stream_verify <model.gguf> <clip.wav> <oracle dir>
 //
@@ -22,6 +23,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -123,6 +125,13 @@ double max_diff(const float* a, const float* b, size_t n) {
     return m;
 }
 
+// one push on the session's background thread, waited for (the server's path: begin, then job until done, then take)
+int push_background(nemotron_asr_t* m, nemotron_session_t* s, const float* pcm, size_t n, int last) {
+    if (nemotron_session_begin(m, s, pcm, n, last) != 0) return -1;
+    while (nemotron_session_job(s) == 0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    return nemotron_session_take(s);
+}
+
 using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
@@ -220,7 +229,7 @@ int main(int argc, char** argv) {
             const bool last = pos + len >= n;
             const double hooks_before = c.hook_seconds;
             const Clock::time_point p0 = Clock::now();
-            if (nemotron_session_push(m, s, samples + pos, len, last ? 1 : 0) < 0) {
+            if (push_background(m, s, samples + pos, len, last ? 1 : 0) < 0) {
                 std::fprintf(stderr, "push (right context %d): %s\n", right, nemotron_asr_last_error());
                 return 1;
             }

@@ -26,7 +26,7 @@ our @EXPORT_OK = qw(
     generate last_prompt_stats last_error
     store_open store_close store_set_lazy store_stats store_block_names
     chat_render chat reply_tags
-    vision_load image_prompt set_mm mm_rope_delta whisper_load speech_load speech_wav16 speech_flac16 speech_voice speech_voice_write
+    vision_load image_prompt set_mm mm_rope_delta whisper_load nemotron_load speech_load speech_wav16 speech_flac16 speech_voice speech_voice_write
     speech_wav_samples sd_load
     STOP_NONE STOP_EOG STOP_MAX_TOKENS STOP_STRING STOP_CALLBACK STOP_CONTEXT_FULL
 );
@@ -747,6 +747,73 @@ sub DESTROY {
     my ($w) = @_;
     ROCm::Inference::_whisper_close($w->{h}) if $w->{h};
     $w->{h} = 0;
+}
+
+# nemotron_load($gguf): the live speech model (nvidia/nemotron-speech-streaming-en-0.6b, rocm-convert's F32 GGUF, PLAN.md item 22)
+# as a ROCm::Inference::Nemotron: $m->stream($lookahead) starts a live stream (its look-ahead in encoder frames of 80 ms: 0, 1, 6 or
+# 13; 1 by default, 160 ms).
+package ROCm::Inference;
+
+sub nemotron_load {
+    my ($path) = @_;
+    return ROCm::Inference::Nemotron->new($path);
+}
+
+package ROCm::Inference::Nemotron;
+
+sub new {
+    my ($class, $path) = @_;
+    my $h = ROCm::Inference::_nemotron_open($path);
+    return bless { h => $h, path => $path }, $class;
+}
+
+sub stream {
+    my ($m, $lookahead) = @_;
+    return ROCm::Inference::Nemotron::Stream->new($m, $lookahead // 1);
+}
+
+sub DESTROY {
+    my ($m) = @_;
+    ROCm::Inference::_nemotron_close($m->{h}) if $m->{h};
+    $m->{h} = 0;
+}
+
+# A live stream. The audio goes in as PCM16 (mono, 16 kHz, little-endian): start($pcm16, final => 1) pushes it on the model's background
+# thread and returns 1 when the push started, 0 while another one runs (on this stream or another of the model). job: 0 running, 1
+# done, -1 failed, 2 none. take: the finished push's encoder frames (80 ms each); it dies on a failure. events: the tokens committed
+# since the last call, as [id, frame] pairs. text: the committed text (UTF-8). ended: 1 once the final audio is pushed and encoded. The
+# stream keeps its model.
+package ROCm::Inference::Nemotron::Stream;
+
+sub new {
+    my ($class, $model, $lookahead) = @_;
+    my $h = ROCm::Inference::_nemotron_session_new($model->{h}, $lookahead);
+    return bless { h => $h, model => $model, lookahead => $lookahead }, $class;
+}
+
+sub start {
+    my ($s, $pcm16, %o) = @_;
+    die "nemotron: the audio is not PCM16 (an even number of bytes)\n" unless defined $pcm16 && length($pcm16) % 2 == 0;
+    my $samples = pack('f*', map { $_ / 32768 } unpack('s<*', $pcm16));
+    return ROCm::Inference::_nemotron_session_begin($s->{model}{h}, $s->{h}, $samples, $o{final} ? 1 : 0) == 0 ? 1 : 0;
+}
+
+sub job   { ROCm::Inference::_nemotron_session_job($_[0]{h}) }
+sub take  { ROCm::Inference::_nemotron_session_take($_[0]{h}) }
+sub text  { ROCm::Inference::_nemotron_session_text($_[0]{model}{h}, $_[0]{h}) }
+sub ended { ROCm::Inference::_nemotron_session_ended($_[0]{h}) }
+sub frames { ROCm::Inference::_nemotron_session_frames($_[0]{h}) }
+
+sub events {
+    my ($s) = @_;
+    my @p = ROCm::Inference::_nemotron_session_poll($s->{h});
+    return map { [ $p[2 * $_], $p[2 * $_ + 1] ] } 0 .. @p / 2 - 1;
+}
+
+sub DESTROY {
+    my ($s) = @_;
+    ROCm::Inference::_nemotron_session_free($s->{h}) if $s->{h};
+    $s->{h} = 0;
 }
 
 package ROCm::Inference;
@@ -2180,6 +2247,15 @@ A speech model (Whisper, rocm-convert of its checkpoint; the engine on the host,
 C<< $w->transcribe($wav_bytes, language => 'en') >> returns the text (UTF-8, with its leading space) and in list context
 the token count. The input is a WAV file (PCM 8 to 32 bits or float, any rate, converted to 16 kHz mono by linear
 interpolation) of up to 30 s; longer audio, or another format, dies.
+
+=item nemotron_load($gguf)
+
+The live speech model (nvidia/nemotron-speech-streaming-en-0.6b, English, cache-aware RNN-T; rocm-convert of its
+checkpoint, F32), as a C<ROCm::Inference::Nemotron>. C<< $m->stream($lookahead) >> is a live stream: the look-ahead is 0,
+1, 6 or 13 encoder frames of 80 ms (1 by default). C<< $s->start($pcm16, final => 1) >> pushes audio (16-bit mono PCM at
+16 kHz) on the model's background thread, one push at a time: 1 when it started, 0 while another runs. C<job> (0 running,
+1 done, -1 failed, 2 none), C<take> (the push's frames; dies on a failure), C<events> (the [token id, frame] pairs committed
+since the last call), C<text>, C<ended> and C<frames> give the stream's state. The encoder runs on the GPU.
 
 =item vision_load($mmproj), image_prompt($m, $vision, \@ids, \@images), set_mm, mm_rope_delta
 
