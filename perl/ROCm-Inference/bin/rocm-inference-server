@@ -1913,6 +1913,14 @@ sub nemo_absorb {  # a finished push's events: the tokens committed since the la
         push @{ $st->{out} }, sse({ type => 'transcript.tentative', id => $st->{id}, text => $tent },
                                   event => 'transcript.tentative');
     }
+    # the word events (L5): the words that are final, tentative, revised (replacing a tentative word) or removed, in order
+    for my $e ($st->{words}->update(\@pairs, [ $s->tentative_tokens ], $s->ended ? 1 : 0)) {
+        push @{ $st->{out} }, $e->{kind} eq 'removed'
+            ? sse({ type => 'transcript.word_removed', id => $st->{id}, word => $e->{word} }, event => 'transcript.word_removed')
+            : sse({ type => 'transcript.word', id => $st->{id}, word => $e->{word}, text => $e->{text},
+                    start_ms => $e->{start_ms} + 0, end_ms => $e->{end_ms} + 0, status => $e->{status},
+                    replaces => $e->{replaces}, after => $e->{after} }, event => 'transcript.word');
+    }
     if ($s->ended) {
         push @{ $st->{out} }, sse({ type => 'transcript.done', id => $st->{id}, text => $text, frames => $s->frames + 0 },
                                   event => 'transcript.done');
@@ -1949,7 +1957,7 @@ route::post '/v1/audio/streams' => sub {
     my $s = eval { $M->stream($la, revise_window => $window) } or error(500, 'live speech: ' . ($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r);
     my $id = 'str_' . join('', map { sprintf '%02x', int rand 256 } 1 .. 12);
     $STREAMS{$id} = { id => $id, s => $s, user => img_user($req), lookahead => $la + 0, revise => $rev + 0, out => [],
-                      last => Time::HiRes::time() };
+                      words => ROCm::Inference::Nemotron::Words->new($M, $rev > 0), last => Time::HiRes::time() };
     $AUX{nemotron}{busy} = 1;
     $AUX{nemotron}{used} = ++$stamp;
     $LOG->info('audio', event => 'stream', msg => "$id: look-ahead $la, revise $rev s, model $AUX{nemotron}{id}");
@@ -1965,7 +1973,8 @@ route::get '/v1/audio/streams/:id' => sub {
     return { id => $st->{id}, object => 'audio.stream', model => $AUX{nemotron}{id}, lookahead => $st->{lookahead},
              revise => $st->{revise}, frames => $idle ? $st->{s}->frames + 0 : ($st->{frames} // 0),
              ended => $st->{ended} ? JSON::PP::true : JSON::PP::false,
-             text => $idle ? $st->{s}->text : ($st->{text} // ''), tentative => $idle ? $st->{s}->tentative : ($st->{tentative} // '') };
+             text => $idle ? $st->{s}->text : ($st->{text} // ''), tentative => $idle ? $st->{s}->tentative : ($st->{tentative} // ''),
+             words => [ $st->{words}->list ] };
 };
 
 route::post '/v1/audio/streams/:id/audio' => sub {
@@ -4747,7 +4756,10 @@ window, so the committed text is final and the tentative text after it may still
 /v1/audio/streams/ID/audio> pushes a piece of 16-bit mono PCM at 16 kHz (the raw body, at most 30 s; C<?final=1> on the
 stream's last piece) and answers when the piece is encoded, with its frames and whether the stream C<ended>. C<GET
 /v1/audio/streams/ID/events> is the server-sent events: C<transcript.delta> (the text committed since the last event, with
-its token ids and encoder frames), C<transcript.tentative> (the words after the committed text, when they change) and
+its token ids and encoder frames), C<transcript.tentative> (the words after the committed text, when they change), the word events of L5: C<transcript.word>
+(a word: C<word> its id, C<text>, C<start_ms> and C<end_ms> from its encoder frames, C<status> final, tentative or revised, and
+the word it C<replaces> or the word it comes C<after>; null at the start) and C<transcript.word_removed> (a tentative word no
+revision keeps: replayed in order, the events give the words, and once the stream has ended, the committed text), and
 C<transcript.done> (the whole text, once the final piece is encoded). C<GET
 /v1/audio/streams/ID> gives the state, the text and the tentative text, and C<DELETE> closes the stream. At most 8 streams are open; one nothing
 has used for two minutes is closed. The model stays loaded while a stream is open.

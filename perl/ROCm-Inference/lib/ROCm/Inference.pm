@@ -819,6 +819,138 @@ sub DESTROY {
     $s->{h} = 0;
 }
 
+# the tentative tokens since the revision (their [id, frame] pairs, as events gives the committed ones): the tail, then the live
+# tokens after the overlap with it; empty with no revision tier
+sub tentative_tokens {
+    my ($s) = @_;
+    my @p = ROCm::Inference::_nemotron_session_tentative_tokens($s->{model}{h}, $s->{h});
+    return map { [ $p[2 * $_], $p[2 * $_ + 1] ] } 0 .. @p / 2 - 1;
+}
+
+# The word events of a live stream (PLAN.md item 22, L5). A word has an id (word), its text, its start and end in ms (its encoder
+# frames of 80 ms: the first and the last token's frame) and a status: final (committed: it never changes), tentative (shown; a
+# revision may change it) or revised (a tentative word that a revision replaces). A word event is { kind => 'word', word, text,
+# start_ms, end_ms, status, replaces, after }: it replaces the word named by replaces, or, with replaces undef, goes after the word
+# named by after (undef: at the start). { kind => 'removed', word } drops a tentative word that no revision keeps. Replayed in
+# order, the events give the stream's words: a replacement takes the replaced word's place, an insertion follows its after word,
+# a removal deletes. update() takes the committed tokens since the last call, the tentative tokens, and whether the stream has
+# ended, and returns the events. Words are final when the revision tier is off once the next word starts (or the stream ends),
+# and when it is on, at once (a revision commits whole words).
+package ROCm::Inference::Nemotron::Words;
+
+sub new {
+    my ($class, $model, $revising) = @_;
+    return bless { m => $model->{h}, revising => $revising ? 1 : 0, list => [], next_id => 1, open => [] }, $class;
+}
+
+# the words as they stand, in order: { word, text, start_ms, end_ms, status }
+sub list {
+    my ($self) = @_;
+    return map { +{ %$_ } } @{ $self->{list} };
+}
+
+# the [id, frame] tokens grouped into words (a word starts at a token that begins one)
+sub _words_of {
+    my ($self, $pairs) = @_;
+    my @w;
+    for my $p (@$pairs) {
+        push @w, [] if !@w || ROCm::Inference::_nemotron_token_starts_word($self->{m}, $p->[0]) == 1;
+        push @{ $w[-1] }, $p;
+    }
+    return @w;
+}
+
+# a word's record (no id yet): its text, its times and its status
+sub _record {
+    my ($self, $toks, $status) = @_;
+    my $text = ROCm::Inference::_nemotron_tokens_text($self->{m}, map { $_->[0] } @$toks);
+    return { text => $text, start_ms => $toks->[0][1] * 80, end_ms => ($toks->[-1][1] + 1) * 80, status => $status };
+}
+
+sub update {
+    my ($self, $committed, $tentative, $ended) = @_;
+
+    # the committed words: final, except (with no revision tier) the last one while the next word may go on from it
+    my @w = $self->_words_of([ @{ $self->{open} }, @$committed ]);
+    my $open = !$self->{revising} && !$ended && @w ? pop @w : undef;
+    $self->{open} = $open // [];
+    my @new = map { $self->_record($_, 'final') } @w;
+    my @tent = (($open ? ($self->_record($open, 'tentative')) : ()), map { $self->_record($_, 'tentative') } $self->_words_of($tentative));
+    my @N = (@new, @tent);
+
+    # the words shown before this update: the finals (kept as they are), then the tentative ones, which the new ones replace
+    my @old = @{ $self->{list} };
+    my $keep = grep { $_->{status} eq 'final' } @old;
+    my @O = @old[$keep .. $#old];
+    my ($n, $m) = (scalar @O, scalar @N);
+    my $same = sub { $N[$_[1]]{status} ne 'final' && $O[$_[0]]{text} eq $N[$_[1]]{text} };
+
+    # the longest common subsequence of the tentative words that stay (same text, still tentative)
+    my @L = map { [ (0) x ($m + 1) ] } 0 .. $n;
+    for (my $i = $n - 1; $i >= 0; --$i) {
+        for (my $j = $m - 1; $j >= 0; --$j) {
+            $L[$i][$j] = $same->($i, $j) ? $L[$i + 1][$j + 1] + 1
+                : $L[$i + 1][$j] >= $L[$i][$j + 1] ? $L[$i + 1][$j] : $L[$i][$j + 1];
+        }
+    }
+    my @match;  # [old, new] pairs, in order
+    my ($i, $j) = (0, 0);
+    while ($i < $n && $j < $m) {
+        if ($same->($i, $j) && $L[$i][$j] == $L[$i + 1][$j + 1] + 1) {
+            push @match, [ $i, $j ];
+            ++$i;
+            ++$j;
+        } elsif ($L[$i + 1][$j] >= $L[$i][$j + 1]) {
+            ++$i;
+        } else {
+            ++$j;
+        }
+    }
+
+    # between two kept words, the old words not kept and the new ones pair up in order: a new word replaces an old one; the rest of
+    # the old ones are removed, the rest of the new ones are inserted
+    my (%kept, %replaces, @removed);
+    my ($oi, $nj) = (0, 0);
+    for my $mt (@match, [ $n, $m ]) {
+        my ($mi, $mj) = @$mt;
+        my @dl = ($oi .. $mi - 1);
+        my @nl = ($nj .. $mj - 1);
+        for my $k (0 .. (@dl > @nl ? $#dl : $#nl)) {
+            if ($k <= $#dl && $k <= $#nl) { $replaces{ $nl[$k] } = $dl[$k] }
+            elsif ($k <= $#dl) { push @removed, $dl[$k] }
+        }
+        $kept{$mj} = $mi if $mj < $m;
+        ($oi, $nj) = ($mi + 1, $mj + 1);
+    }
+
+    my @events = map { +{ kind => 'removed', word => $O[$_]{word} } } @removed;
+    my @out;
+    my $prev = $keep ? $old[$keep - 1]{word} : undef;
+    for my $k (0 .. $m - 1) {
+        if (defined $kept{$k}) {
+            my $o = $O[ $kept{$k} ];
+            push @out, $o;
+            $prev = $o->{word};
+            next;
+        }
+        my $rec = $N[$k];
+        my $word = $self->{next_id}++;
+        my %w = (%$rec, word => $word);
+        if (defined $replaces{$k}) {
+            push @events, { kind => 'word', word => $word, text => $rec->{text}, start_ms => $rec->{start_ms},
+                            end_ms => $rec->{end_ms}, status => $rec->{status} eq 'final' ? 'final' : 'revised',
+                            replaces => $O[ $replaces{$k} ]{word}, after => undef };
+        } else {
+            push @events, { kind => 'word', word => $word, text => $rec->{text}, start_ms => $rec->{start_ms},
+                            end_ms => $rec->{end_ms}, status => $rec->{status}, replaces => undef, after => $prev };
+        }
+        push @out, \%w;
+        $prev = $word;
+    }
+    $self->{list} = [ @old[0 .. $keep - 1], @out ];
+    return @events;
+}
+
 package ROCm::Inference;
 
 # chat_start($m, \@messages, \%options): chat one token per step on the current sequence. Options as chat's but

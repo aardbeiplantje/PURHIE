@@ -1754,6 +1754,52 @@ _nemotron_session_text(m, s)
     SvUTF8_on(out);
     XPUSHs(sv_2mortal(out));
 
+void
+_nemotron_session_tentative_tokens(m, s)
+    IV m
+    IV s
+  PPCODE:
+    /* the tentative tokens as (id, frame) pairs, flattened */
+    enum { CAP = 4096 };
+    int ids[CAP], frames[CAP];
+    const int n = nemotron_session_tentative_tokens(INT2PTR(const nemotron_asr_t*, m), INT2PTR(const nemotron_session_t*, s),
+                                                    ids, frames, CAP);
+    if (n < 0) croak("ROCm::Inference: %s", nemotron_asr_last_error());
+    EXTEND(SP, 2 * n);
+    for (int i = 0; i < n; ++i) {
+        PUSHs(sv_2mortal(newSViv(ids[i])));
+        PUSHs(sv_2mortal(newSViv(frames[i])));
+    }
+
+int
+_nemotron_token_starts_word(m, id)
+    IV m
+    IV id
+  CODE:
+    RETVAL = nemotron_token_starts_word(INT2PTR(const nemotron_asr_t*, m), (int)id);
+    if (RETVAL < 0) croak("ROCm::Inference: %s", nemotron_asr_last_error());
+  OUTPUT:
+    RETVAL
+
+void
+_nemotron_tokens_text(m, ...)
+    IV m
+  PPCODE:
+    /* the text of the token ids given after the model, UTF-8 */
+    const int n = items - 1;
+    int* ids = (int*)malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+    const size_t cap = 256 * (size_t)n + 256;
+    char* text = (char*)malloc(cap);
+    if (!ids || !text) { free(ids); free(text); croak("ROCm::Inference: out of memory"); }
+    for (int i = 0; i < n; ++i) ids[i] = (int)SvIV(ST(i + 1));
+    const int len = nemotron_tokens_text(INT2PTR(const nemotron_asr_t*, m), ids, n, text, cap);
+    free(ids);
+    if (len < 0) { free(text); croak("ROCm::Inference: %s", nemotron_asr_last_error()); }
+    SV* out = newSVpvn(text, len);
+    free(text);
+    SvUTF8_on(out);
+    XPUSHs(sv_2mortal(out));
+
 int
 _nemotron_session_ended(s)
     IV s

@@ -95,4 +95,64 @@ $rwhole->take;
 is($rwhole->text, $rtext, 'the revised text of the clip in pieces is the revised text pushed whole');
 ok(!eval { $m->stream(1, revise_window => 4); 1 }, 'a revision window shorter than the offline pass\'s chunk is refused');
 
+# L5, the word events: fed in pieces, the events replayed in order give the stream's words; they are the committed text once the
+# stream has ended, every word is final, the starts do not go back, and the replayed words are the words the object holds. Both with
+# the revision tier (400 frames) and without it (0).
+sub words_fed {  # the stream, its word object and the events of each push
+    my ($m, $la, $pcm, $window) = @_;
+    my $s = $m->stream($la, revise_window => $window);
+    my $w = ROCm::Inference::Nemotron::Words->new($m, $window > 0);
+    my @ev;
+    for (my $pos = 0; $pos < length $pcm; $pos += $piece) {
+        my $part = substr($pcm, $pos, $piece);
+        my $final = $pos + $piece >= length $pcm;
+        die "a push did not start\n" unless $s->start($part, final => $final) == 1;
+        sleep 0.001 while $s->job == 0;
+        $s->take;
+        my @pairs = $s->events;
+        push @ev, $w->update(\@pairs, [ $s->tentative_tokens ], $s->ended ? 1 : 0);
+    }
+    return ($s, $w, \@ev);
+}
+
+sub replayed {  # the words the events give when replayed in order: { word, text, start_ms, end_ms, status }
+    my ($events) = @_;
+    my @words;
+    for my $e (@$events) {
+        if ($e->{kind} eq 'removed') {
+            @words = grep { $_->{word} != $e->{word} } @words;
+            next;
+        }
+        my $rec = { map { $_ => $e->{$_} } qw(word text start_ms end_ms status) };
+        if (defined $e->{replaces}) {
+            my ($at) = grep { $words[$_]{word} == $e->{replaces} } 0 .. $#words;
+            die "a replacement names no word\n" unless defined $at;
+            splice @words, $at, 1, $rec;
+        } else {
+            my $at = 0;
+            if (defined $e->{after}) {
+                my ($p) = grep { $words[$_]{word} == $e->{after} } 0 .. $#words;
+                die "an insertion names no word\n" unless defined $p;
+                $at = $p + 1;
+            }
+            splice @words, $at, 0, $rec;
+        }
+    }
+    return @words;
+}
+
+for my $window (0, 400) {
+    my ($ws, $words, $ev) = words_fed($m, 1, $pcm, $window);
+    my @now = replayed($ev);
+    ok(scalar(@now) > 0, "the word events (window $window) give words") or diag scalar(@$ev);
+    is(join(' ', map { $_->{text} } @now), $ws->text, "replayed in order, the words are the committed text (window $window)");
+    is(scalar(grep { $_->{status} ne 'final' } @now), 0, "and every word is final once the stream has ended (window $window)");
+    my @starts = map { $_->{start_ms} } @now;
+    my @sorted = sort { $a <=> $b } @starts;
+    is_deeply(\@starts, \@sorted, "the word starts do not go back (window $window)");
+    my %seen;
+    is(scalar(grep { $seen{ $_->{word} }++ } @now), 0, "the word ids are not repeated (window $window)");
+    is_deeply([ map { $_->{word} } @now ], [ map { $_->{word} } $words->list ], "and the replayed words are the object's words (window $window)");
+}
+
 done_testing;

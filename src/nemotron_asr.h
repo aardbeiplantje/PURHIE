@@ -117,6 +117,8 @@ int nemotron_session_set_revision(nemotron_asr_t* m, nemotron_session_t* s, int 
 /* The tentative text: the words after the committed text (NUL-terminated, at most text_len bytes); empty with the tier off and after
  * the final revision. Returns its length, or -1. */
 int nemotron_session_tentative_text(const nemotron_asr_t* m, const nemotron_session_t* s, char* text, size_t text_len);
+/* The tentative tokens, as the tentative text is made of them: their ids and encoder frames, at most cap. Returns the count, or -1. */
+int nemotron_session_tentative_tokens(const nemotron_asr_t* m, const nemotron_session_t* s, int* ids, int* frames, int cap);
 
 #ifdef __cplusplus
 }

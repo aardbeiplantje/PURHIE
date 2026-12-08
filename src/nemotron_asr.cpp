@@ -1033,33 +1033,6 @@ std::string norm_word(const std::string& raw) {
     return w;
 }
 
-// the normalised words of a text, in order
-std::vector<std::string> words_of(const std::string& text) {
-    std::vector<std::string> out;
-    std::istringstream is(text);
-    std::string x;
-    while (is >> x) {
-        std::string w = norm_word(x);
-        if (!w.empty()) out.push_back(w);
-    }
-    return out;
-}
-
-// the text without its first k words (the pieces that have a word, as words_of counts them; pieces with none before them go too)
-std::string drop_words(const std::string& text, size_t k) {
-    std::istringstream is(text);
-    std::string x, out;
-    size_t seen = 0;
-    while (is >> x) {
-        if (seen < k) {
-            if (!norm_word(x).empty()) seen += 1;
-            continue;
-        }
-        out += (out.empty() ? "" : " ") + x;
-    }
-    return out;
-}
-
 // the text of token ids, as nemotron_tokens_text writes it ("" for none)
 std::string ids_text(const nemotron_asr_t* m, const std::vector<int>& ids) {
     if (ids.empty()) return std::string();
@@ -1069,26 +1042,61 @@ std::string ids_text(const nemotron_asr_t* m, const std::vector<int>& ids) {
     return std::string(buf.data(), (size_t)n);
 }
 
-// The tentative text: the tail, then the live tokens since the last revision's coverage. A live word can repeat the tail's last words
-// (the live decoder emits a word later than the revision does), so the live words start after the longest such overlap.
-std::string tentative_of(const nemotron_asr_t* m, const nemotron_session* s) {
-    if (s->window <= 0 || s->revised_final) return std::string();
-    std::vector<int> tail_ids, live_ids;
-    for (const SessTok& t : s->tail) tail_ids.push_back(t.id);
+// the words of a run of tokens: each word's tokens [b, e) (a word starts at a token that begins one) and its normalised text
+struct WordSpan {
+    size_t b, e;
+    std::string norm;
+};
+
+std::vector<WordSpan> word_spans(const nemotron_asr_t* m, const std::vector<SessTok>& t) {
+    std::vector<WordSpan> out;
+    for (size_t i = 0; i < t.size(); ++i) {
+        if (i == 0 || nemotron_token_starts_word(m, t[i].id) == 1) {
+            if (!out.empty()) out.back().e = i;
+            out.push_back(WordSpan{i, t.size(), std::string()});
+        }
+    }
+    for (WordSpan& w : out) {
+        std::vector<int> ids;
+        for (size_t i = w.b; i < w.e; ++i) ids.push_back(t[i].id);
+        w.norm = norm_word(ids_text(m, ids));
+    }
+    return out;
+}
+
+// The tentative tokens: the tail, then the live tokens since the last revision's coverage. A live word can repeat the tail's last
+// words (the live decoder emits a word later than the revision does), so the live tokens start after the longest overlap of their
+// words with the tail's last words (the words compared normalised; a word that normalises to nothing, punctuation, is not counted).
+std::vector<SessTok> tentative_tokens(const nemotron_asr_t* m, const nemotron_session* s) {
+    if (s->window <= 0 || s->revised_final) return std::vector<SessTok>();
+    std::vector<SessTok> live;
     for (size_t k = 0; k < s->dec->tokens.size(); ++k) {
-        if (s->dec->token_frames[k] >= s->cover_prev) live_ids.push_back(s->dec->tokens[k]);
+        if (s->dec->token_frames[k] >= s->cover_prev) live.push_back(SessTok{s->dec->tokens[k], s->dec->token_frames[k]});
     }
-    const std::string tail_text = ids_text(m, tail_ids);
-    const std::string live_text = ids_text(m, live_ids);
-    const std::vector<std::string> tw = words_of(tail_text), lw = words_of(live_text);
-    size_t overlap = 0;
-    for (size_t j = std::min(tw.size(), lw.size()); j > 0 && overlap == 0; --j) {
-        if (std::equal(lw.begin(), lw.begin() + (long)j, tw.end() - (long)j)) overlap = j;
+    const std::vector<WordSpan> tw = word_spans(m, s->tail), lw = word_spans(m, live);
+    std::vector<size_t> tn, ln;  // the indices of the words that are not empty
+    for (size_t i = 0; i < tw.size(); ++i) {
+        if (!tw[i].norm.empty()) tn.push_back(i);
     }
-    const std::string rest = drop_words(live_text, overlap);
-    if (tail_text.empty()) return rest;
-    if (rest.empty()) return tail_text;
-    return tail_text + " " + rest;
+    for (size_t i = 0; i < lw.size(); ++i) {
+        if (!lw[i].norm.empty()) ln.push_back(i);
+    }
+    size_t cut = 0;  // the live tokens before it repeat the tail's last words
+    for (size_t j = std::min(tn.size(), ln.size()); j > 0 && cut == 0; --j) {
+        bool same = true;
+        for (size_t k = 0; k < j && same; ++k) same = lw[ln[k]].norm == tw[tn[tn.size() - j + k]].norm;
+        if (same) cut = lw[ln[j - 1]].e;
+    }
+    std::vector<SessTok> out = s->tail;
+    out.insert(out.end(), live.begin() + (long)cut, live.end());
+    return out;
+}
+
+// the tentative text: the tentative tokens' text
+std::string tentative_of(const nemotron_asr_t* m, const nemotron_session* s) {
+    std::vector<int> ids;
+    for (const SessTok& t : tentative_tokens(m, s)) ids.push_back(t.id);
+    return ids_text(m, ids);
 }
 
 // Encodes every chunk whose audio is in (or, once the clip has ended, what is left of it).
@@ -1324,6 +1332,23 @@ int nemotron_session_tentative_text(const nemotron_asr_t* m, const nemotron_sess
     }
     std::memcpy(text, out.c_str(), out.size() + 1);
     return (int)out.size();
+}
+
+int nemotron_session_tentative_tokens(const nemotron_asr_t* m, const nemotron_session_t* s, int* ids, int* frames, int cap) {
+    if (!m || !s || !ids || !frames || cap < 0) {
+        set_error("nemotron_session_tentative_tokens: bad arguments");
+        return -1;
+    }
+    const std::vector<SessTok> t = tentative_tokens(m, s);
+    if ((int)t.size() > cap) {
+        set_error("nemotron_session_tentative_tokens: the buffer is too small");
+        return -1;
+    }
+    for (size_t i = 0; i < t.size(); ++i) {
+        ids[i] = t[i].id;
+        frames[i] = t[i].frame;
+    }
+    return (int)t.size();
 }
 
 int nemotron_session_ended(const nemotron_session_t* s) { return s && s->flushed && s->later_done ? 1 : 0; }

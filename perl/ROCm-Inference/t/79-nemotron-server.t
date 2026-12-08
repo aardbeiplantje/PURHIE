@@ -109,6 +109,33 @@ ok($done->[1]{frames} > 0, 'the done event counts the frames');
 ($st, $body) = http(GET => "/v1/audio/streams/$id", 'application/json', '');
 is($J->decode($body)->{text}, $done->[1]{text}, 'the stream state gives the same text');
 is($J->decode($body)->{tentative}, '', 'and no tentative text once it has ended');
+
+# the word events (L5), replayed in order, give the done text; the state gives the same words
+my @rw;
+my $replay_ok = 1;
+for my $ev (grep { $_->[0] =~ /\Atranscript\.word/ } @events) {
+    my $e = $ev->[1];
+    if ($ev->[0] eq 'transcript.word_removed') { @rw = grep { $_->{word} != $e->{word} } @rw; next }
+    my $rec = { map { $_ => $e->{$_} } qw(word text status) };
+    my $at = 0;
+    if (defined $e->{replaces}) {
+        my ($p) = grep { $rw[$_]{word} == $e->{replaces} } 0 .. $#rw;
+        $replay_ok = 0 unless defined $p;
+        $at = $p // 0;
+        splice @rw, $at, 1, $rec if defined $p;
+        next;
+    }
+    if (defined $e->{after}) {
+        my ($p) = grep { $rw[$_]{word} == $e->{after} } 0 .. $#rw;
+        $replay_ok = 0 unless defined $p;
+        $at = ($p // -1) + 1;
+    }
+    splice @rw, $at, 0, $rec;
+}
+ok($replay_ok, 'every word event names the word it replaces or follows');
+is(join(' ', map { $_->{text} } @rw), $done->[1]{text}, 'the word events, replayed, give the done text');
+is(join(' ', map { $_->{text} } @{ $J->decode($body)->{words} }), $done->[1]{text}, 'the state gives the same words');
+is(scalar(grep { $_->{status} ne 'final' } @rw), 0, 'every replayed word is final');
 is($J->decode($body)->{ended} ? 1 : 0, 1, 'and says it has ended');
 
 # a version request is answered while a two-second piece is being encoded
