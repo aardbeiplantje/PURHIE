@@ -2698,6 +2698,12 @@ sub convert {
 # constants (the feature extractor of processor_config.json: mel bins, FFT and window, hop, rate, preemphasis) too. The
 # vocabulary as tokenizer.ggml.* (the engine decodes the pieces; a SentencePiece-style byte-fallback BPE, where the
 # piece "▁" marks a space: its scores are not the checkpoint's, the engine only decodes with it).
+#
+# The 40-locale successor (nvidia/nemotron-3.5-asr-streaming-0.6b: Nemotron3_5AsrForRNNT, the same encoder, decoder and
+# joint with a 13088-piece vocabulary) is the same arch with the language prompt: when the config has num_prompts, the
+# prompt projector's tensors (prompt_projector.*) are written as they are, and nemotron_asr.n_prompts, default_prompt,
+# prompt_hidden and the locale table (prompt_locales, prompt_ids: the processor's prompt_dictionary, sorted by locale) are
+# added. An English GGUF has none of them.
 package ROCm::Inference::Convert::NemotronASR;
 use strict;
 use warnings;
@@ -2705,7 +2711,7 @@ use Carp qw(croak);
 use File::Basename qw(basename);
 use File::Spec;
 our @ISA = ('ROCm::Inference::Convert');
-__PACKAGE__->register('NemotronAsrStreamingForRNNT');
+__PACKAGE__->register('NemotronAsrStreamingForRNNT', 'Nemotron3_5AsrForRNNT');
 
 sub arch { 'nemotron_asr' }
 
@@ -2754,6 +2760,19 @@ sub convert {
         ['nemotron_asr.max_symbols', $U32, $cfg->{max_symbols_per_step} // croak 'config: no max_symbols_per_step'],
         ['nemotron_asr.joint_act', $STR, $cfg->{hidden_act} // croak 'config: no joint hidden_act'],
     );
+    # the language prompts of the 40-locale successor: the processor's dictionary of locale -> prompt id, as two arrays
+    # sorted by locale (the engine looks the requested locale up; several locales may share an id)
+    if (defined $cfg->{num_prompts}) {
+        my $pd = $pc->{prompt_dictionary} // croak 'processor_config.json: no prompt_dictionary';
+        my @loc = sort keys %$pd;
+        push @kv, (
+            ['nemotron_asr.n_prompts', $U32, $cfg->{num_prompts}],
+            ['nemotron_asr.default_prompt', $U32, $cfg->{default_prompt_id} // croak 'config: no default_prompt_id'],
+            ['nemotron_asr.prompt_hidden', $U32, $cfg->{prompt_intermediate_size} // croak 'config: no prompt_intermediate_size'],
+            ['nemotron_asr.prompt_locales', $ARR, [$STR, [@loc]]],
+            ['nemotron_asr.prompt_ids', $ARR, [$U32, [map { int $pd->{$_} } @loc]]],
+        );
+    }
     # the vocabulary (tokenizer.ggml.*: the pieces by id; the HF table's <pad> and <blank> follow the 1024 model pieces, and
     # the engine reads the first 1024)
     $self->{kv} = [];

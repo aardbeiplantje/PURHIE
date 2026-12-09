@@ -218,8 +218,8 @@ int encode(nemotron_asr* m, nemotron_stream* s, const float* mel, int M, float* 
     const int S = P + T;      // keys: the cache, then this chunk
     const int Pp = 2 * S - 1; // relative positions
     const int c = s->look + 1;
-    const int Lc = LEFT_CTX / c;
-    const int keep = S < LEFT_CTX ? S : LEFT_CTX;
+    const int Lc = m->left_ctx / c;
+    const int keep = S < m->left_ctx ? S : m->left_ctx;
     const float scaling = 1.0f / std::sqrt((float)HEAD_DIM);
     Buf pos((size_t)Pp * HIDDEN), RK((size_t)Pp * HIDDEN), ln((size_t)T * HIDDEN), tmp((size_t)T * HIDDEN), Q((size_t)T * HIDDEN),
         Kf((size_t)S * HIDDEN), Vf((size_t)S * HIDDEN), bd((size_t)HEADS * T * Pp), ctx((size_t)T * HIDDEN),
@@ -228,8 +228,8 @@ int encode(nemotron_asr* m, nemotron_stream* s, const float* mel, int M, float* 
 
     for (int l = 0; l < LAYERS; ++l) {
         const Layer& L = m->layers[l];
-        float* kc = s->k_cache + (size_t)l * LEFT_CTX * HIDDEN;
-        float* vc = s->v_cache + (size_t)l * LEFT_CTX * HIDDEN;
+        float* kc = s->k_cache + (size_t)l * m->left_ctx * HIDDEN;
+        float* vc = s->v_cache + (size_t)l * m->left_ctx * HIDDEN;
         float* cc = s->conv_cache + (size_t)l * (CONV_K - 1) * HIDDEN;
 
         // the first feed-forward (half step)

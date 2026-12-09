@@ -71,6 +71,18 @@ const int* nemotron_decoder_tokens(const nemotron_decoder_t* d);
 int nemotron_decoder_text(const nemotron_asr_t* m, const nemotron_decoder_t* d, char* text, size_t text_len);
 /* The encoder frame each of the decoder's tokens was emitted in (0-based over the frames the decoder has been given). */
 const int* nemotron_decoder_token_frames(const nemotron_decoder_t* d);
+/* The language prompt of the 40-locale successor (a model without one has 0 prompts and default -1). A decoder starts on the
+ * default (auto); nemotron_decoder_set_prompt picks another (0 .. prompts - 1; -1 with the error when the model has none).
+ * nemotron_asr_prompt_id maps a locale ("en-US", "fr-FR", ...) to its prompt id, or -1 for one the model does not know. The
+ * encoder frames are conditioned on the prompt by the prompt projector before encoder_projector. */
+int nemotron_asr_prompts(const nemotron_asr_t* m);
+int nemotron_asr_default_prompt(const nemotron_asr_t* m);
+int nemotron_asr_prompt_id(const nemotron_asr_t* m, const char* locale);
+int nemotron_decoder_set_prompt(const nemotron_asr_t* m, nemotron_decoder_t* d, int id);
+/* The decoder's input for encoder frames [frames][1024] (the prompt projector when the model has one, then encoder_projector):
+ * out [frames][640], as nemotron_decode_frames computes it. Returns frames, or -1. For the checks against the oracle's fused
+ * features (tests/nemotron_fuse_verify.cpp). */
+int nemotron_project_frames(nemotron_asr_t* m, nemotron_decoder_t* d, const float* frames, int n_frames, float* out);
 /* The text of n token ids (the pieces as nemotron_decoder_text joins them) into text, as nemotron_decoder_text. Returns its
  * length, or -1. */
 int nemotron_tokens_text(const nemotron_asr_t* m, const int* ids, int n, char* text, size_t text_len);
@@ -107,6 +119,9 @@ int nemotron_session_poll(nemotron_session_t* s, int* tokens, int* frames, int c
 int nemotron_session_text(const nemotron_asr_t* m, const nemotron_session_t* s, char* text, size_t text_len);
 int nemotron_session_frames(const nemotron_session_t* s);  /* encoder frames decoded so far */
 int nemotron_session_ended(const nemotron_session_t* s);   /* 1 once the clip's last chunk is encoded */
+/* The session's language prompt (the successor's; see nemotron_decoder_set_prompt). Set before the first push. 0, or -1 with the
+ * error (no prompt in the model, or a bad id). */
+int nemotron_session_set_prompt(nemotron_asr_t* m, nemotron_session_t* s, int id);
 /* The revision tier (PLAN.md item 22, L4), set before the first push. window: the trailing audio a revision re-decodes, in encoder
  * frames of 80 ms (at least 14; 0 turns the tier off). With it on, a revision runs every 2 s of audio, and the last push runs the
  * final one over the whole audio: the offline pass over the window, the decoder continued from the committed frontier. The tokens

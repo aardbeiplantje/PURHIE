@@ -2,9 +2,12 @@
 // sends it: 80 ms of 16 kHz audio per push, the last push flagged as the clip's end. Each push runs on the session's background
 // thread (nemotron_session_begin, job, take: the path the server uses), and the time is the thread's.
 //
-//   nemotron_stream_verify <model.gguf> <clip.wav> <oracle dir>
+//   nemotron_stream_verify <model.gguf> <clip.wav> <oracle dir> [locale]
 //
-// The oracle dir is the one tools/nemotron_oracle.py writes (the same clip). For each right context R (0, 1, 6, 13) the
+// The locale (the successor's; the oracle run's NEMO_LANG) sets each session's language prompt.
+//
+// The oracle dir is the one tools/nemotron_oracle.py writes (the same clip). For each right context R the model supports
+// (English 0, 1, 6, 13; the successor 0, 3, 6, 13; set NEMO_LANG in the oracle run for the successor's language) the
 // session's chunks, its log-mel and encoder output through the chunk hook, are checked against the oracle's chunks_r<R>/
 // (mel_NNN.npy, enc_NNN.npy): the same number of chunks, each within 1e-3 of the largest value. The text the session commits
 // is checked against stream_r<R>.json (exact), and against offline.json (reported: the streamed and offline texts may differ).
@@ -185,10 +188,11 @@ int count_oracle_chunks(const std::string& dir) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::fprintf(stderr, "usage: %s <model.gguf> <clip.wav> <oracle dir>\n", argv[0]);
+    if (argc < 4 || argc > 5) {
+        std::fprintf(stderr, "usage: %s <model.gguf> <clip.wav> <oracle dir> [locale]\n", argv[0]);
         return 2;
     }
+    const char* locale = argc == 5 ? argv[4] : nullptr;  // the successor's language (the oracle run's NEMO_LANG)
     const std::string dir = argv[3];
     nemotron_asr_t* m = nemotron_asr_open(argv[1]);
     if (!m) {
@@ -210,12 +214,21 @@ int main(int argc, char** argv) {
     const size_t PIECE = 1280;  // 80 ms
     bool ok = true;
 
-    const int rights[4] = {0, 1, 6, 13};
+    // the right contexts the model supports (the English checkpoint 0, 1, 6, 13; the 40-locale successor 0, 3, 6, 13)
+    const int rights[5] = {0, 1, 3, 6, 13};
     for (int right : rights) {
+        if (!nemotron_asr_check_lookahead(m, right)) continue;
         nemotron_session_t* s = nemotron_session_new(m, right);
         if (!s) {
             std::fprintf(stderr, "session (right context %d): %s\n", right, nemotron_asr_last_error());
             return 1;
+        }
+        if (locale) {
+            const int id = nemotron_asr_prompt_id(m, locale);
+            if (id < 0 || nemotron_session_set_prompt(m, s, id) != 0) {
+                std::fprintf(stderr, "locale %s: %s\n", locale, nemotron_asr_last_error());
+                return 1;
+            }
         }
         Chunks c;
         c.dir = dir + "/chunks_r" + std::to_string(right);

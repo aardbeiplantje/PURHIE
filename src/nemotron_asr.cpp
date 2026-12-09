@@ -47,6 +47,7 @@ struct nemotron_decoder {
     std::vector<int> tokens;
     std::vector<int> token_frames;  // the encoder frame (0-based, over the whole stream) each token was emitted in
     int frames_seen = 0;            // encoder frames decoded so far
+    int prompt = -1;                // the language prompt of the encoder frames (the default for a model that has prompts)
 };
 
 namespace {
@@ -228,7 +229,14 @@ bool load_weights(nemotron_asr* m) {
     }
     NEED(m->enc_proj_w, "encoder_projector.weight", (size_t)DEC * HIDDEN);
     NEED(m->enc_proj_b, "encoder_projector.bias", DEC);
-    NEED(m->emb, "decoder.embedding.weight", (size_t)VOCAB * DEC);
+    if (m->n_prompts > 0) {  // the 40-locale successor's prompt projector (linear_1 reads the frame, then the one-hot prompt)
+        const size_t in = (size_t)HIDDEN + (size_t)m->n_prompts;
+        NEED(m->pr1_w, "prompt_projector.linear_1.weight", (size_t)m->prompt_hidden * in);
+        NEED(m->pr1_b, "prompt_projector.linear_1.bias", (size_t)m->prompt_hidden);
+        NEED(m->pr2_w, "prompt_projector.linear_2.weight", (size_t)HIDDEN * m->prompt_hidden);
+        NEED(m->pr2_b, "prompt_projector.linear_2.bias", HIDDEN);
+    }
+    NEED(m->emb, "decoder.embedding.weight", (size_t)m->vocab * DEC);
     for (int l = 0; l < DEC_LAYERS; ++l) {
         const std::string s = "decoder.lstm.";
         NEED(m->lstm_wih[l], s + "weight_ih_l" + std::to_string(l), (size_t)4 * DEC * DEC);
@@ -238,8 +246,8 @@ bool load_weights(nemotron_asr* m) {
     }
     NEED(m->dec_proj_w, "decoder.decoder_projector.weight", (size_t)DEC * DEC);
     NEED(m->dec_proj_b, "decoder.decoder_projector.bias", DEC);
-    NEED(m->joint_w, "joint.head.weight", (size_t)VOCAB * DEC);
-    NEED(m->joint_b, "joint.head.bias", VOCAB);
+    NEED(m->joint_w, "joint.head.weight", (size_t)m->vocab * DEC);
+    NEED(m->joint_b, "joint.head.bias", (size_t)m->vocab);
 #undef NEED
     return true;
 }
@@ -249,10 +257,9 @@ bool check_hyperparameters(const gguf_model_t* g) {
     struct { const char* key; int64_t want; } want[] = {
         {"n_mels", N_MELS}, {"n_fft", N_FFT}, {"win_length", WIN}, {"hop_length", HOP}, {"sample_rate", 16000},
         {"n_audio_state", HIDDEN}, {"n_audio_layer", LAYERS}, {"n_audio_head", HEADS}, {"n_audio_ffn", FFN},
-        {"conv_kernel", CONV_K}, {"sliding_window", LEFT_CTX + 1}, {"subsampling_factor", 8},
+        {"conv_kernel", CONV_K}, {"subsampling_factor", 8},
         {"subsampling_channels", SUB_C}, {"subsampling_kernel", 3}, {"subsampling_stride", 2},
-        {"decoder_hidden", DEC}, {"decoder_layers", DEC_LAYERS}, {"n_vocab", VOCAB}, {"blank_id", BLANK},
-        {"max_symbols", MAX_SYM}};
+        {"decoder_hidden", DEC}, {"decoder_layers", DEC_LAYERS}, {"max_symbols", MAX_SYM}};
     for (const auto& w : want) {
         const std::string key = std::string("nemotron_asr.") + w.key;
         const int64_t have = gguf_arch_int(g, w.key, -1);
@@ -261,6 +268,65 @@ bool check_hyperparameters(const gguf_model_t* g) {
             return false;
         }
     }
+    return true;
+}
+
+// the vocabulary: the model's pieces, the blank the last of them (English 1025 with the blank 1024; the successor 13088, 13087)
+bool read_vocab(nemotron_asr* m) {
+    m->vocab = (int)gguf_arch_int(m->g, "n_vocab", -1);
+    m->blank = (int)gguf_arch_int(m->g, "blank_id", -1);
+    if (m->vocab <= 0 || m->blank != m->vocab - 1) {
+        set_error("nemotron_asr.n_vocab and blank_id: the blank must be the last piece (" + std::to_string(m->vocab) + ", " +
+                  std::to_string(m->blank) + ")");
+        return false;
+    }
+    return true;
+}
+
+// the attention's left context: the checkpoint's sliding_window less the current frame (the reference: left_context =
+// sliding_window - 1; English 71 gives 70, the successor 57 gives 56)
+bool read_left_context(nemotron_asr* m) {
+    m->left_ctx = (int)gguf_arch_int(m->g, "sliding_window", 0) - 1;
+    if (m->left_ctx < 1 || m->left_ctx > 4096) {
+        set_error("nemotron_asr.sliding_window: the left context (sliding_window - 1) is out of range: " +
+                  std::to_string(m->left_ctx));
+        return false;
+    }
+    return true;
+}
+
+// the language prompt (the successor's; none when n_prompts is 0): the default, the hidden width, and the locale table (two
+// arrays of the same length: the locale and its prompt id)
+bool read_prompts(nemotron_asr* m) {
+    m->n_prompts = (int)gguf_arch_int(m->g, "n_prompts", 0);
+    if (m->n_prompts == 0) return true;
+    m->default_prompt = (int)gguf_arch_int(m->g, "default_prompt", -1);
+    m->prompt_hidden = (int)gguf_arch_int(m->g, "prompt_hidden", -1);
+    if (m->n_prompts < 0 || m->default_prompt < 0 || m->default_prompt >= m->n_prompts || m->prompt_hidden <= 0) {
+        set_error("nemotron_asr: the language prompt's n_prompts, default_prompt or prompt_hidden is out of range");
+        return false;
+    }
+    const char** locales = nullptr;
+    size_t n = 0;
+    int32_t type = 0;
+    const void* ids = nullptr;
+    size_t count = 0;
+    const int32_t GGUF_UINT32 = 4;
+    if (gguf_kv_get_string_array(m->g, "nemotron_asr.prompt_locales", &locales, &n) != 0 ||
+        gguf_kv_get_array(m->g, "nemotron_asr.prompt_ids", &type, &ids, &count) != 0 || type != GGUF_UINT32 || count != n) {
+        set_error("nemotron_asr.prompt_locales and prompt_ids: missing, or not the same length");
+        return false;
+    }
+    const uint32_t* v = static_cast<const uint32_t*>(ids);
+    for (size_t i = 0; i < n; ++i) {
+        if (v[i] >= (uint32_t)m->n_prompts) {
+            gguf_free_string_array(locales, n);
+            set_error("nemotron_asr.prompt_ids: an id is not below n_prompts");
+            return false;
+        }
+        m->locales.emplace_back(locales[i], (int)v[i]);
+    }
+    gguf_free_string_array(locales, n);
     return true;
 }
 
@@ -298,19 +364,42 @@ nemotron_asr_t* nemotron_asr_open(const char* gguf_path) {
         m->n_lookaheads = (int)count;
         for (size_t i = 0; i < count; ++i) m->lookaheads[i] = (int)v[i];
     }
+    if (!read_vocab(m) || !read_left_context(m) || !read_prompts(m)) {
+        gguf_mmap_close(m->g);
+        delete m;
+        return nullptr;
+    }
     {
         const char** pieces = nullptr;
         size_t n = 0;
-        // the converter writes the tokenizer's whole table: the BLANK pieces, then <pad> and <blank>, which the joint never
-        // emits (the decoder stops at the blank), so the first BLANK are the model's
-        if (gguf_kv_get_string_array(m->g, "tokenizer.ggml.tokens", &pieces, &n) != 0 || n < (size_t)BLANK) {
-            set_error("tokenizer.ggml.tokens: missing or fewer than the 1024 pieces");
+        // the converter writes the tokenizer's whole table: the model's pieces (the blank is the first of the rest), then
+        // <pad> and <blank>, which the joint never emits (the decoder stops at the blank), so the first blank are the model's
+        if (gguf_kv_get_string_array(m->g, "tokenizer.ggml.tokens", &pieces, &n) != 0 || n < (size_t)m->blank) {
+            set_error("tokenizer.ggml.tokens: missing or fewer pieces than the model's " + std::to_string(m->blank));
             gguf_mmap_close(m->g);
             delete m;
             return nullptr;
         }
-        m->tokens.assign(pieces, pieces + BLANK);
+        m->tokens.assign(pieces, pieces + m->blank);
         gguf_free_string_array(pieces, n);
+    }
+    {
+        // the control and unknown pieces (the language tags, <unk>: token types 3 and 2) are left out of the text, as the
+        // processor's decode with skip_special_tokens does
+        int32_t type = 0;
+        const void* data = nullptr;
+        size_t count = 0;
+        const int32_t GGUF_INT32 = 5;
+        if (gguf_kv_get_array(m->g, "tokenizer.ggml.token_type", &type, &data, &count) != 0 || type != GGUF_INT32 ||
+            count < (size_t)m->blank) {
+            set_error("tokenizer.ggml.token_type: missing, not I32, or fewer than the model's pieces");
+            gguf_mmap_close(m->g);
+            delete m;
+            return nullptr;
+        }
+        const int32_t* t = static_cast<const int32_t*>(data);
+        m->special.resize(m->blank);
+        for (int i = 0; i < m->blank; ++i) m->special[i] = (t[i] == 2 || t[i] == 3) ? 1 : 0;
     }
     fill_front_end(m);
     m->inv_freq.resize(HIDDEN / 2);
@@ -338,8 +427,17 @@ void nemotron_asr_close(nemotron_asr_t* m) {
 }
 
 int nemotron_asr_n_mels(const nemotron_asr_t*) { return N_MELS; }
-int nemotron_asr_vocab(const nemotron_asr_t*) { return VOCAB; }
-int nemotron_asr_blank(const nemotron_asr_t*) { return BLANK; }
+int nemotron_asr_vocab(const nemotron_asr_t* m) { return m ? m->vocab : 0; }
+int nemotron_asr_blank(const nemotron_asr_t* m) { return m ? m->blank : -1; }
+int nemotron_asr_prompts(const nemotron_asr_t* m) { return m ? m->n_prompts : 0; }
+int nemotron_asr_default_prompt(const nemotron_asr_t* m) { return m ? m->default_prompt : -1; }
+int nemotron_asr_prompt_id(const nemotron_asr_t* m, const char* locale) {
+    if (!m || !locale) return -1;
+    for (const auto& p : m->locales) {
+        if (p.first == locale) return p.second;
+    }
+    return -1;
+}
 int nemotron_asr_default_lookahead(const nemotron_asr_t* m) { return m->default_lookahead; }
 
 int nemotron_asr_check_lookahead(const nemotron_asr_t* m, int lookahead) {
@@ -485,13 +583,13 @@ int subsample(const nemotron_asr* m, nemotron_stream* st, bool stream, const flo
 
 // The encoder's blocks over x[T][1024] for a chunk of T frames after P cached ones (the mask and the relative positions
 // of a chunk: P + T keys, the query i at position P + i in the cache's frame; each query sees the keys of its own
-// chunk and the LEFT_CTX / (look + 1) chunks before it, the chunks being look + 1 frames long).
+// chunk and the left_ctx / (look + 1) chunks before it, the chunks being look + 1 frames long).
 void encode_blocks(const nemotron_asr* m, nemotron_stream* st, int look, int T, std::vector<float>& x, float* out) {
     const int P = st->kv_len;
     const int S = P + T;
     const int Pp = 2 * S - 1;  // the relative positions: S - 1 down to -(S - 1)
     const int c = look + 1;    // the chunk length of the mask
-    const int Lc = LEFT_CTX / c;
+    const int Lc = m->left_ctx / c;
     const float scaling = 1.0f / std::sqrt((float)HEAD_DIM);
     std::vector<float> pos((size_t)Pp * HIDDEN);
     for (int k = 0; k < Pp; ++k) {
@@ -502,7 +600,7 @@ void encode_blocks(const nemotron_asr* m, nemotron_stream* st, int look, int T, 
             pos[(size_t)k * HIDDEN + 2 * i + 1] = (float)std::cos(ang);
         }
     }
-    const int keep = S < LEFT_CTX ? S : LEFT_CTX;
+    const int keep = S < m->left_ctx ? S : m->left_ctx;
     std::vector<float> ln((size_t)T * HIDDEN), tmp((size_t)T * HIDDEN), Q((size_t)T * HIDDEN), Kn((size_t)T * HIDDEN),
         Vn((size_t)T * HIDDEN), Kf((size_t)S * HIDDEN), Vf((size_t)S * HIDDEN), RK((size_t)Pp * HIDDEN),
         ctx((size_t)T * HIDDEN), BDR((size_t)T * Pp), G((size_t)T * HIDDEN), A((size_t)T * 2 * HIDDEN);
@@ -522,15 +620,15 @@ void encode_blocks(const nemotron_asr* m, nemotron_stream* st, int look, int T, 
         linear(L.k_w, nullptr, HIDDEN, HIDDEN, ln.data(), T, Kn.data());
         linear(L.v_w, nullptr, HIDDEN, HIDDEN, ln.data(), T, Vn.data());
         if (P) {
-            std::memcpy(Kf.data(), &st->k_cache[(size_t)l * LEFT_CTX * HIDDEN], (size_t)P * HIDDEN * sizeof(float));
-            std::memcpy(Vf.data(), &st->v_cache[(size_t)l * LEFT_CTX * HIDDEN], (size_t)P * HIDDEN * sizeof(float));
+            std::memcpy(Kf.data(), &st->k_cache[(size_t)l * m->left_ctx * HIDDEN], (size_t)P * HIDDEN * sizeof(float));
+            std::memcpy(Vf.data(), &st->v_cache[(size_t)l * m->left_ctx * HIDDEN], (size_t)P * HIDDEN * sizeof(float));
         }
         std::memcpy(&Kf[(size_t)P * HIDDEN], Kn.data(), (size_t)T * HIDDEN * sizeof(float));
         std::memcpy(&Vf[(size_t)P * HIDDEN], Vn.data(), (size_t)T * HIDDEN * sizeof(float));
         linear(L.relk_w, nullptr, HIDDEN, HIDDEN, pos.data(), Pp, RK.data());
-        // the cache for the next chunk: the last LEFT_CTX keys and values of this layer
-        std::memcpy(&st->k_cache[(size_t)l * LEFT_CTX * HIDDEN], &Kf[(size_t)(S - keep) * HIDDEN], (size_t)keep * HIDDEN * sizeof(float));
-        std::memcpy(&st->v_cache[(size_t)l * LEFT_CTX * HIDDEN], &Vf[(size_t)(S - keep) * HIDDEN], (size_t)keep * HIDDEN * sizeof(float));
+        // the cache for the next chunk: the last m->left_ctx keys and values of this layer
+        std::memcpy(&st->k_cache[(size_t)l * m->left_ctx * HIDDEN], &Kf[(size_t)(S - keep) * HIDDEN], (size_t)keep * HIDDEN * sizeof(float));
+        std::memcpy(&st->v_cache[(size_t)l * m->left_ctx * HIDDEN], &Vf[(size_t)(S - keep) * HIDDEN], (size_t)keep * HIDDEN * sizeof(float));
 
         std::fill(ctx.begin(), ctx.end(), 0.f);
         for (int h = 0; h < HEADS; ++h) {
@@ -650,7 +748,6 @@ int nemotron_encode_offline(nemotron_asr_t* m, const float* mel, int n_frames, f
 
 // the stream's caches in sddev memory (zeroed; device-visible when the device path is on): their sizes in bytes
 namespace {
-constexpr size_t KV_BYTES = (size_t)LAYERS * LEFT_CTX * HIDDEN * sizeof(float);
 constexpr size_t CONV_BYTES = (size_t)LAYERS * (CONV_K - 1) * HIDDEN * sizeof(float);
 constexpr size_t SUB_BYTES[3] = {(N_MELS + 3) * sizeof(float),              // conv_in's input: 1 channel, 128 + 3 freq
                                  (size_t)SUB_C * (65 + 3) * sizeof(float),  // layer 0's input: 256 channels, 65 + 3 freq
@@ -664,9 +761,10 @@ nemotron_stream_t* nemotron_stream_new(nemotron_asr_t* m, int lookahead) {
     }
     nemotron_stream* st = new nemotron_stream();
     st->look = lookahead;
+    st->kv_bytes = (size_t)LAYERS * m->left_ctx * HIDDEN * sizeof(float);
     try {
-        st->k_cache = static_cast<float*>(sddev::alloc(KV_BYTES));
-        st->v_cache = static_cast<float*>(sddev::alloc(KV_BYTES));
+        st->k_cache = static_cast<float*>(sddev::alloc(st->kv_bytes));
+        st->v_cache = static_cast<float*>(sddev::alloc(st->kv_bytes));
         st->conv_cache = static_cast<float*>(sddev::alloc(CONV_BYTES));
         for (int i = 0; i < 3; ++i) st->sub_cache[i] = static_cast<float*>(sddev::alloc(SUB_BYTES[i]));
     } catch (const std::exception& e) {
@@ -679,8 +777,8 @@ nemotron_stream_t* nemotron_stream_new(nemotron_asr_t* m, int lookahead) {
 
 void nemotron_stream_free(nemotron_stream_t* s) {
     if (!s) return;
-    sddev::release(s->k_cache, KV_BYTES);
-    sddev::release(s->v_cache, KV_BYTES);
+    sddev::release(s->k_cache, s->kv_bytes);
+    sddev::release(s->v_cache, s->kv_bytes);
     sddev::release(s->conv_cache, CONV_BYTES);
     for (int i = 0; i < 3; ++i) sddev::release(s->sub_cache[i], SUB_BYTES[i]);
     delete s;
@@ -708,7 +806,8 @@ nemotron_decoder_t* nemotron_decoder_new(nemotron_asr_t* m) {
     nemotron_decoder* d = new nemotron_decoder();
     std::memset(d->h, 0, sizeof d->h);
     std::memset(d->c, 0, sizeof d->c);
-    prediction_step(m, d, BLANK);  // the blank is the transducer's first input
+    d->prompt = m->n_prompts > 0 ? m->default_prompt : -1;  // auto, until nemotron_decoder_set_prompt
+    prediction_step(m, d, m->blank);  // the blank is the transducer's first input
     return d;
 }
 
@@ -721,13 +820,50 @@ int nemotron_token_starts_word(const nemotron_asr_t* m, int id) {
     return m->tokens[id].compare(0, 3, "\xe2\x96\x81") == 0 ? 1 : 0;
 }
 
+// The decoder's input for one encoder frame f [HIDDEN] into enc [DEC]: the language prompt's MLP first when the model has one
+// (linear_1 over [f, one-hot prompt]: the one-hot is one column of its weights; ReLU; linear_2), then encoder_projector.
+void project_frame(const nemotron_asr* m, const nemotron_decoder* d, const float* f, float* enc) {
+    const float* x = f;
+    std::vector<float> fused;
+    if (m->n_prompts > 0 && d->prompt >= 0) {
+        const int P = m->prompt_hidden, in = HIDDEN + m->n_prompts;
+        std::vector<float> h(P);
+        for (int j = 0; j < P; ++j) {
+            const float* w = m->pr1_w + (size_t)j * in;
+            const float v = m->pr1_b[j] + dot(w, f, HIDDEN) + w[HIDDEN + d->prompt];
+            h[j] = v > 0.f ? v : 0.f;
+        }
+        fused.resize(HIDDEN);
+        for (int k = 0; k < HIDDEN; ++k) fused[k] = m->pr2_b[k] + dot(m->pr2_w + (size_t)k * P, h.data(), P);
+        x = fused.data();
+    }
+    for (int k = 0; k < DEC; ++k) enc[k] = m->enc_proj_b[k] + dot(m->enc_proj_w + (size_t)k * HIDDEN, x, HIDDEN);
+}
+
+int nemotron_decoder_set_prompt(const nemotron_asr_t* m, nemotron_decoder_t* d, int id) {
+    if (!m || !d || m->n_prompts == 0 || id < 0 || id >= m->n_prompts) {
+        set_error("nemotron_decoder_set_prompt: the model has no language prompt, or the id is out of range");
+        return -1;
+    }
+    d->prompt = id;
+    return 0;
+}
+
+int nemotron_project_frames(nemotron_asr_t* m, nemotron_decoder_t* d, const float* frames, int n_frames, float* out) {
+    if (!m || !d || (!frames && n_frames > 0) || (!out && n_frames > 0)) {
+        set_error("nemotron_project_frames: bad arguments");
+        return -1;
+    }
+    for (int t = 0; t < n_frames; ++t) project_frame(m, d, frames + (size_t)t * HIDDEN, out + (size_t)t * DEC);
+    return n_frames;
+}
+
 int nemotron_decode_frames(nemotron_asr_t* m, nemotron_decoder_t* d, const float* frames, int n_frames) {
     if (!m || !d || (!frames && n_frames > 0)) { set_error("nemotron_decode_frames: bad arguments"); return -1; }
     int emitted = 0;
-    std::vector<float> enc(DEC), joint(DEC), logits(VOCAB);
+    std::vector<float> enc(DEC), joint(DEC), logits(m->vocab);
     for (int t = 0; t < n_frames; ++t) {
-        const float* f = frames + (size_t)t * HIDDEN;
-        for (int k = 0; k < DEC; ++k) enc[k] = m->enc_proj_b[k] + dot(m->enc_proj_w + (size_t)k * HIDDEN, f, HIDDEN);
+        project_frame(m, d, frames + (size_t)t * HIDDEN, enc.data());
         d->symbols = 0;
         for (;;) {
             for (int k = 0; k < DEC; ++k) {
@@ -736,11 +872,11 @@ int nemotron_decode_frames(nemotron_asr_t* m, nemotron_decoder_t* d, const float
             }
             int best = 0;
             float bv = -INFINITY;
-            for (int v = 0; v < VOCAB; ++v) {
+            for (int v = 0; v < m->vocab; ++v) {
                 logits[v] = m->joint_b[v] + dot(m->joint_w + (size_t)v * DEC, joint.data(), DEC);
                 if (logits[v] > bv) { bv = logits[v]; best = v; }
             }
-            if (best == BLANK) break;  // a blank: the next frame
+            if (best == m->blank) break;  // a blank: the next frame
             d->tokens.push_back(best);
             d->token_frames.push_back(d->frames_seen + t);
             ++emitted;
@@ -763,7 +899,7 @@ int nemotron_tokens_text(const nemotron_asr_t* m, const int* ids, int n, char* t
     std::string out;
     for (int k = 0; k < n; ++k) {
         const std::string& piece = m->tokens[ids[k]];
-        if (piece == "<unk>" || piece == "<pad>" || piece == "<blank>") continue;  // skip_special_tokens
+        if (m->special[ids[k]]) continue;  // skip_special_tokens: the language tags and <unk>, by their token type
         if (piece.size() == 6 && piece.compare(0, 3, "<0x") == 0 && piece[5] == '>') {  // a byte-fallback piece
             out.push_back((char)std::stoi(piece.substr(3, 2), nullptr, 16));
             continue;
@@ -1160,6 +1296,16 @@ void run_push(nemotron_asr_t* m, nemotron_session* s, std::vector<float> pcm, in
 
 }  // namespace
 
+// the session's language (the successor's prompt): its decoder's, and the committed decoder's when the revision tier has one
+int nemotron_session_set_prompt(nemotron_asr_t* m, nemotron_session_t* s, int id) {
+    if (!m || !s) {
+        set_error("nemotron_session_set_prompt: bad arguments");
+        return -1;
+    }
+    if (nemotron_decoder_set_prompt(m, s->dec, id) != 0) return -1;
+    return s->cdec ? nemotron_decoder_set_prompt(m, s->cdec, id) : 0;
+}
+
 nemotron_session_t* nemotron_session_new(nemotron_asr_t* m, int lookahead) {
     if (!m || !nemotron_asr_check_lookahead(m, lookahead)) {
         set_error("nemotron_session_new: the lookahead is not one the checkpoint supports (0, 1, 6 or 13)");
@@ -1323,6 +1469,7 @@ int nemotron_session_set_revision(nemotron_asr_t* m, nemotron_session_t* s, int 
     if (!s->cdec) {
         s->cdec = nemotron_decoder_new(m);
         if (!s->cdec) return -1;
+        if (s->dec) s->cdec->prompt = s->dec->prompt;  // the session's language
     }
     s->window = window;
     return 0;

@@ -14,7 +14,11 @@ from the checkpoint's own Transformers implementation (AutoModelForRNNT, transfo
                         ([frames, mel bins]) and enc_000.npy, enc_001.npy, ... the encoder's output for it
                         ([frames, hidden]), as the engine's per-chunk check compares them
 
-CPU only: the desktop shares the GPU with the engine. The clip must be 16 kHz mono."""
+CPU only: the desktop shares the GPU with the engine. The clip must be 16 kHz mono.
+
+The 40-locale successor (nvidia/nemotron-3.5-asr-streaming-0.6b, PLAN.md item 22) is conditioned on a language: NEMO_LANG
+(a locale such as en-US, or auto) is passed to the processor. NEMO_RIGHT lists its right contexts (default "0 1 6 13"; the
+successor's are "0 3 6 13"). Unset, both are the English model's, as before."""
 import json
 import os
 import sys
@@ -35,6 +39,9 @@ torch.set_num_threads(max(1, os.cpu_count() or 1))
 processor = AutoProcessor.from_pretrained(ckpt)
 model = AutoModelForRNNT.from_pretrained(ckpt, dtype=torch.float32, device_map="cpu").eval()
 rate = processor.feature_extractor.sampling_rate
+lang = os.environ.get("NEMO_LANG")  # the successor's language prompt; unset for the English model
+lang_kw = {"language": lang} if lang else {}
+rights = [int(r) for r in os.environ.get("NEMO_RIGHT", "0 1 6 13").split()]
 
 audio, sr = sf.read(clip, dtype="float32")
 if audio.ndim != 1 or sr != rate:
@@ -48,7 +55,7 @@ def dump(name, obj):
 
 # 1. the whole clip in one pass
 with torch.inference_mode():
-    inputs = processor(audio, sampling_rate=rate, return_tensors="pt")
+    inputs = processor(audio, sampling_rate=rate, return_tensors="pt", **lang_kw)
     inputs = inputs.to(model.device, dtype=model.dtype)
     np.save(os.path.join(out, "mel.npy"), inputs.input_features[0].float().cpu().numpy())
     try:
@@ -56,6 +63,14 @@ with torch.inference_mode():
         np.save(os.path.join(out, "encoder.npy"), enc[0].float().cpu().numpy())
     except Exception as err:  # the encoder's call differs by Transformers version; the transcript still matters
         print(f"encoder.npy not written: {err}", file=sys.stderr)
+    try:  # the successor's fused features: the prompt projector's output through encoder_projector ([frames, 640])
+        if "prompt_ids" in inputs:
+            fused = model.get_audio_features(
+                input_features=inputs.input_features, prompt_ids=inputs["prompt_ids"].long()).pooler_output
+            np.save(os.path.join(out, "fused.npy"), fused[0].float().cpu().numpy())
+            print("prompt id:", int(inputs["prompt_ids"][0]))
+    except Exception as err:
+        print(f"fused.npy not written: {err}", file=sys.stderr)
     output = model.generate(**inputs, return_dict_in_generate=True)
     text = processor.decode(output.sequences, skip_special_tokens=True)
 dump("offline.json", {"clip": os.path.basename(clip), "text": text})
@@ -66,12 +81,12 @@ print("offline:", text)
 encoder_outputs, chunk_mels = [], []
 model.get_encoder().register_forward_hook(
     lambda module, args, output: encoder_outputs.append(output.last_hidden_state[0].float().cpu().numpy()))
-for right in (0, 1, 6, 13):
+for right in rights:
     processor.set_num_lookahead_tokens(right)
     print(f"right context {right}: streaming latency {processor.streaming_latency_ms} ms")
     first = processor(
         audio[: processor.num_samples_first_audio_chunk], sampling_rate=rate, is_streaming=True,
-        is_first_audio_chunk=True, return_tensors="pt",
+        is_first_audio_chunk=True, return_tensors="pt", **lang_kw,
     ).to(model.device, dtype=model.dtype)
     encoder_outputs.clear()
     chunk_mels.clear()
@@ -91,7 +106,7 @@ for right in (0, 1, 6, 13):
             lo, hi = max(start, 0), min(end, audio.shape[0])
             chunk[lo - start:hi - start] = audio[lo:hi]
             piece = processor(chunk, sampling_rate=rate, is_streaming=True, is_first_audio_chunk=False,
-                              return_tensors="pt").to(model.device, dtype=model.dtype)
+                              return_tensors="pt", **lang_kw).to(model.device, dtype=model.dtype)
             chunk_mels.append(piece.input_features[0].float().cpu().numpy())
             yield piece.input_features
             if end >= audio.shape[0]:
