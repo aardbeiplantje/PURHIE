@@ -469,6 +469,7 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 ## Decisions by the user
 
 - 2026-12-09: the 30B transcribe model (`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`, offline, for the file route) is a later item (Tabled). The 40-locale streaming successor comes first.
+- 2026-12-09: speech output stays Qwen3-TTS (`/v1/audio/speech`); no non-model fallback voice (the user: "the Qwen3-TTS voice is nice, keep it that way").
 - 2026-12-09: live speech: R=1 (160 ms lookahead) is the default right context, for now. The CLI's live input is later (Tabled). The legacy `/voice` fallback is FLM through `AI_ASR_FILE_URL` on the broker (aicli `acd05dd`); `run.sh` is unchanged.
 - 2026-12-07: Qwen4-35B-A3B is finished. The points open at its bring-up are accepted as they stand: the numerics (the logits at 2,314 tokens miss the approved bar by 0.0007; MoE gating, DeltaNet sigmoid gate and layer-2 PLE table are unchecked, with no PyTorch reference, so the fork's graph is the oracle); speculative decoding (the draft head runs only with `--draft` or `ROCM_DRAFT`, one draft is the best measured, the adaptive floor is one for Qwen4 since 2026-12-07 (the other qwen4exp models keep two), and expert sharing across verify tokens stays off; the server sets one draft a pass for this model, by a host rule, 2026-12-07); and the MTP head stays dense attention. The record is under "Finished: Qwen4-35B-A3B".
 
