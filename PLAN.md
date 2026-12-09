@@ -468,6 +468,7 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 
 ## Decisions by the user
 
+- 2026-12-09: the 30B transcribe model (`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`, offline, for the file route) is a later item (Tabled). The 40-locale streaming successor comes first.
 - 2026-12-09: live speech: R=1 (160 ms lookahead) is the default right context, for now. The CLI's live input is later (Tabled). The legacy `/voice` fallback is FLM through `AI_ASR_FILE_URL` on the broker (aicli `acd05dd`); `run.sh` is unchanged.
 - 2026-12-07: Qwen4-35B-A3B is finished. The points open at its bring-up are accepted as they stand: the numerics (the logits at 2,314 tokens miss the approved bar by 0.0007; MoE gating, DeltaNet sigmoid gate and layer-2 PLE table are unchecked, with no PyTorch reference, so the fork's graph is the oracle); speculative decoding (the draft head runs only with `--draft` or `ROCM_DRAFT`, one draft is the best measured, the adaptive floor is one for Qwen4 since 2026-12-07 (the other qwen4exp models keep two), and expert sharing across verify tokens stays off; the server sets one draft a pass for this model, by a host rule, 2026-12-07); and the MTP head stays dense attention. The record is under "Finished: Qwen4-35B-A3B".
 
@@ -513,6 +514,12 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 ## Tabled
 
 - The CLI's live input (2026-12-09, "later"): `/voice` records the whole file before it sends. The web mic streams (item 22).
+- NVIDIA-Nemotron-3.5-Transcribe-30B-A4B (`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`, 2026-12-09, "later"): an offline speech LLM
+  (34B total, 4.3B active, 40 languages, up to one hour; the card says it is not a streaming service), for the file route (`/voice`,
+  the `transcribe` tool, `AI_ASR_FILE_URL`). It needs the audio encoder (32 layers, 1280 wide, RoPE, QK norm, 8x subsampling, 30 s
+  chunks), the audio projector, the `nemotron3p5` prompt format, and the NemotronH backbone (the engine runs `nemotron_h_moe`; its
+  Mamba-2 shape check is unverified). BF16 is about 67 GB, past the 58 GB of file mmap tested on 2026-12-03, so FP8 (about 34 GB) or
+  NVFP4 (about 18 GB) is the first target. Not downloaded; OpenMDW-1.1.
 - GLM-5.3-Flash speed work (see above).
 - GLM-5.3-Flash's CPU KV store and CPU measurement (dropped 2026-12-06). The open points were: the memory check counts the 171 GB file and
   the KV for the context (the CPU pass pages the file, so the count is wrong for this mode); the GPU pass refuses a store, and its
