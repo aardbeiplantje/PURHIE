@@ -1842,7 +1842,7 @@ route::post '/v1/audio/transcriptions' => sub {
 # or 0, 3, 6 or 13 (the successor, 3 by default): the frames of 80 ms it looks ahead;
 # "revise": 0, or the seconds of audio a revision re-decodes (2 to 60; 32 by default: the revision tier, PLAN.md item 22, L4);
 # "language": a locale of the model's languages (the 40-locale successor: en-US, ... or auto; its default when none is named; a
-# model without language prompts takes none)).
+# the English model takes en or auto, and its streams have none).
 # POST /v1/audio/streams/ID/audio pushes a piece of PCM16 (the body: mono, 16 kHz, little-endian; ?final=1 on the stream's last
 # piece) and answers when the piece is encoded. GET /v1/audio/streams/ID/events is the stream's server-sent events: transcript.delta
 # (the text committed since the last event, with its token ids and encoder frames) and, once the final piece is encoded,
@@ -1962,9 +1962,14 @@ route::post '/v1/audio/streams' => sub {
     error(400, 'language: a locale string such as en-US, or auto') if ref $lang;
     if (defined $lang) {
         my @langs = $M->languages;
-        error(400, "language: the model has no language prompts (it is English only): omit language") unless @langs;
-        error(400, "language: '$lang' is not one of the model's languages: " . join(', ', @langs))
-            unless defined $M->prompt_id($lang);
+        if (@langs) {
+            error(400, "language: '$lang' is not one of the model's languages: " . join(', ', @langs))
+                unless defined $M->prompt_id($lang);
+        } else {  # the English model: its one language is English, so en (en-US, en-GB) and auto are taken, and its streams have none
+            error(400, "language: the model is English only, so '$lang' is not one of its languages (en or auto)")
+                unless $lang =~ /\A(?:en(?:-[A-Za-z]{2})?|auto)\z/i;
+            undef $lang;
+        }
     }
     my $window = $rev ? int($rev * 12.5 + 0.5) : 0;  # the window in encoder frames of 80 ms
     my $s = eval { $M->stream($la, revise_window => $window, language => $lang) }
@@ -4771,8 +4776,9 @@ successor, 3 by default) and C<revise> (0, or the seconds of audio a revision
 re-decodes, 2 to 60; 32 by default: the revision tier, where a revision runs every 2 s of audio on the offline pass over that
 window, so the committed text is final and the tentative text after it may still change), and C<language> (a locale the model
 takes, such as C<en-US>, or C<auto>: the 40-locale successor conditions its encoder on it. Left out, the model's default is used,
-C<auto> for the successor; a model without language prompts refuses it, and an unknown locale answers 400 with the model's list).
-The answer gives the stream's C<id> and its C<language> (null for a model without prompts). C<POST
+C<auto> for the successor. The English model takes C<en> (C<en-US>, C<en-GB>) or C<auto>, and its streams have a null C<language>;
+another locale answers 400, and so does an unknown locale on the successor, with the model's list).
+The answer gives the stream's C<id> and its C<language>. C<POST
 /v1/audio/streams/ID/audio> pushes a piece of 16-bit mono PCM at 16 kHz (the raw body, at most 30 s; C<?final=1> on the
 stream's last piece) and answers when the piece is encoded, with its frames and whether the stream C<ended>. C<GET
 /v1/audio/streams/ID/events> is the server-sent events: C<transcript.delta> (the text committed since the last event, with

@@ -99,7 +99,17 @@ if (@langs) {
     is($st, 400, 'a language that is not a string is refused') or diag $body;
 } else {
     ($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"language":"en-US"}');
-    is($st, 400, 'a model without language prompts refuses a language') or diag $body;
+    is($st, 201, 'the English model takes en-US') or diag $body;
+    is($J->decode($body)->{language}, undef, 'and its streams have no language') or diag $body;
+    my $eid = $J->decode($body)->{id};
+    ($st, $body) = http(DELETE => "/v1/audio/streams/$eid", 'application/json', '');
+    is($st, 200, 'the en-US stream is deleted') or diag $body;
+    ($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"language":"auto"}');
+    is($st, 201, 'and auto') or diag $body;
+    $eid = $J->decode($body)->{id};
+    ($st, $body) = http(DELETE => "/v1/audio/streams/$eid", 'application/json', '');
+    ($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"language":"nl"}');
+    is($st, 400, 'another locale is refused by the English model') or diag $body;
     like($J->decode($body)->{error}{message}, qr/English only/, 'and says so') or diag $body;
 }
 
