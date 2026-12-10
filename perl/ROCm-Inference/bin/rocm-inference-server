@@ -1786,6 +1786,9 @@ sub access_line {
     # a 3D job's status poll that succeeded is not logged: a client polls every few seconds, and the job's progress is
     # logged by the job itself (a failed poll, and the content, are logged)
     return if ($req->{method} // '') eq 'GET' && $status == 200 && ($req->{path} // '') =~ m{\A/v1/3d/generations/[^/]+\z};
+    # a live stream's piece that was taken is not logged either: a piece every 80 ms to 640 ms while the mic is on; the stream's
+    # close line counts them (its pieces and seconds of audio)
+    return if ($req->{method} // '') eq 'POST' && $status == 200 && ($req->{path} // '') =~ m{\A/v1/audio/streams/[^/]+/audio\z};
     my %h = %{ $req->{headers} // {} };
     $LOG->info('request', user => $h{'x-remote-user'}, ip => $req->{remote}, event => 'access',
                msg => sprintf('%s %s %d %.0f ms', $req->{method} // '-', $req->{path} // '-', $status, $ms));
@@ -1863,7 +1866,7 @@ route::post '/v1/audio/transcriptions' => sub {
 my %STREAMS;                         # id => the stream: id, s (its session), user, lookahead, text (the committed text sent so far),
                                      # out (the events not yet sent), ended (the final piece is encoded), finished (no more events),
                                      # listening (an events response is open), waiting (the time its piece request was last deferred),
-                                     # last (the time of its last request), closed
+                                     # last (the time of its last request), closed, pieces and pcm (the pieces taken and their bytes)
 my $STREAM_MAX = 8;                  # open streams at once (429 above)
 my $STREAM_IDLE = 120;               # seconds without a request before a stream is closed
 my $STREAM_PIECE_MAX = 30 * 16000 * 2;  # bytes of PCM16 in one piece (30 s)
@@ -1881,7 +1884,9 @@ sub nemo_close {  # a stream is closed: no more events (an open events response 
     $st->{closed} = 1;
     $st->{finished} = 1;
     $AUX{nemotron}{busy} = scalar(%STREAMS) ? 1 : 0 if $AUX{nemotron};
-    $LOG->info('audio', event => 'stream', msg => "$st->{id} closed" . ($why ? " ($why)" : ''));
+    my $pieces = $st->{pieces} // 0;
+    $LOG->info('audio', event => 'stream', msg => "$st->{id} closed" . ($why ? " ($why)" : '')
+               . sprintf(': %d piece%s, %.1f s of audio', $pieces, $pieces == 1 ? '' : 's', ($st->{pcm} // 0) / 32000));
 }
 
 sub nemo_pending {  # a push on the thread, or a piece request waiting for its turn (deferred: refreshed each round; a request that was
@@ -2035,6 +2040,8 @@ route::post '/v1/audio/streams/:id/audio' => sub {
         error(500, "live speech: $why");
     }
     nemo_absorb($st);
+    $st->{pieces}++;
+    $st->{pcm} += length $p->{pcm};  # the stream's count, in the close line (16 kHz, 16-bit: 32000 bytes a second)
     return json({ id => $st->{id}, object => 'audio.stream.piece', frames => $frames + 0, decoded => $st->{s}->frames + 0,
                   ended => $st->{ended} ? JSON::PP::true : JSON::PP::false, lookahead => $st->{lookahead} });
 };

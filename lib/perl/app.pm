@@ -43,7 +43,11 @@ sub handle_req {
         close $b_fh;
     }
     $rb //= "{}";
-    print_error("[INFO] REQUEST $method, header X-LLamaCPP-Id-slot: ".( $slot_id//"<no id_slot>"));
+    # a live stream's piece is not logged here (one every 80 ms while the mic is on; the server logs the stream's close). The
+    # client's path is in X-Request-Uri (lib/lua/fixup.lua): this subrequest's own URI is /fixup
+    my $uri = $r->header_in("X-Request-Uri") // '';
+    print_error("[INFO] REQUEST $method, header X-LLamaCPP-Id-slot: ".( $slot_id//"<no id_slot>"))
+        unless $method eq 'POST' and $uri =~ m{\A/rocm/v1/audio/streams/[^/]+/audio\z};
     if(defined $slot_id and $slot_id =~ m/^\d+$/){
         eval {
             my $req = JSON::XS::decode_json($rb);

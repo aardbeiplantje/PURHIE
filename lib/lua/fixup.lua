@@ -6,10 +6,12 @@ if ngx.req.get_method() == "POST" then
   local req_body = ngx.req.get_body_data()
 
   -- 2. Pass body to internal Perl subrequest
+  -- (the client's path: the subrequest's own URI is /fixup, and app.pm logs a stream's pieces no more than the server does)
   local r = ngx.location.capture("/fixup", {
       method = ngx.HTTP_POST,
       body = req_body,
-      always_forward_body = true
+      always_forward_body = true,
+      headers = { ["X-Request-Uri"] = ngx.var.uri }
   })
 
   -- 3. Check subrequest execution & set updated body
