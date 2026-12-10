@@ -6,8 +6,10 @@ from the checkpoint's own Transformers implementation (AutoModelForRNNT, transfo
 
 <out-dir> receives:
   offline.json          the transcript of the whole clip, decoded in one pass
-  stream_r<R>.json      for each right context R in 0, 1, 6, 13 (80 ms frames): the text pieces the streamer yields, in
-                        order, and the joined text (the partial hypotheses a live client would show)
+  stream_r<R>.json      for each right context R (80 ms frames): the text pieces the streamer yields, in order; the token
+                        ids the streamed generate hands it ("ids", blanks included); and "text", the decode of those ids
+                        (the partial hypotheses a live client would show). The streamer's own joined pieces ("streamer_text")
+                        can drop a letter (HF's incremental decode streamed "middle" as "midle"), so the text is not theirs.
   mel.npy               the input features of the whole clip, [frames, mel bins] (the engine's front end is checked against it)
   encoder.npy           the encoder's output for the whole clip, [frames, hidden] (when the model exposes its encoder)
   chunks_r<R>/          for each right context: mel_000.npy, mel_001.npy, ... the input features of each streamed chunk
@@ -34,6 +36,18 @@ os.makedirs(out, exist_ok=True)
 import soundfile as sf  # noqa: E402
 import torch  # noqa: E402
 from transformers import AutoModelForRNNT, AutoProcessor, TextIteratorStreamer  # noqa: E402
+
+
+class IdStreamer(TextIteratorStreamer):
+    """The streamer, and the ids it is handed (each decoder step's token, blanks included)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ids = []
+
+    def put(self, value):
+        self.ids.extend(value.reshape(-1).tolist())
+        return super().put(value)
 
 torch.set_num_threads(max(1, os.cpu_count() or 1))
 processor = AutoProcessor.from_pretrained(ckpt)
@@ -114,7 +128,7 @@ for right in rights:
             mel_idx += processor.num_mel_frames_per_audio_chunk
             start = mel_idx * hop - n_fft // 2
 
-    streamer = TextIteratorStreamer(processor.tokenizer, skip_special_tokens=True)
+    streamer = IdStreamer(processor.tokenizer, skip_special_tokens=True)
     kwargs = {**first, "input_features": features(), "streamer": streamer}
     errors = []
 
@@ -132,7 +146,12 @@ for right in rights:
     thread.join()
     if errors:
         sys.exit(f"right context {right}: generate failed: {errors[0]!r}")
-    dump(f"stream_r{right}.json", {"right_context_frames": right, "pieces": pieces, "text": "".join(pieces)})
+    ids = streamer.ids
+    text = processor.decode(ids, skip_special_tokens=True)
+    dump(f"stream_r{right}.json", {"right_context_frames": right, "pieces": pieces, "ids": ids, "text": text,
+                                   "streamer_text": "".join(pieces)})
+    if text != "".join(pieces):
+        print(f"  (the streamer's joined text differs from the decode of its ids: {''.join(pieces)!r})")
     chunk_dir = os.path.join(out, f"chunks_r{right}")
     os.makedirs(chunk_dir, exist_ok=True)
     for i, m in enumerate(chunk_mels):

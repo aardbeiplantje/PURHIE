@@ -265,6 +265,11 @@ int main(int argc, char** argv) {
         const std::string want = json_text(dir + "/stream_r" + std::to_string(right) + ".json");
         const int want_chunks = count_oracle_chunks(c.dir);
         const bool in_order = std::is_sorted(token_frames.begin(), token_frames.end());
+        if (std::getenv("NEMO_TOKENS")) {  // the session's token ids and their frames (to compare with the oracle's streamer ids)
+            std::printf("tokens r%d:", right);
+            for (size_t k = 0; k < token_ids.size(); ++k) std::printf(" %d@%d", token_ids[k], token_frames[k]);
+            std::printf("\n");
+        }
         const bool chunks_ok = c.shape_bad == 0 && c.extra == 0 && c.compared == want_chunks && c.compared > 0;
         const bool mel_ok = c.mel_worst <= 1e-3;
         const bool enc_ok = c.enc_scale > 0 && c.enc_worst / c.enc_scale <= 1e-3;
