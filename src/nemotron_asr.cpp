@@ -438,6 +438,11 @@ int nemotron_asr_prompt_id(const nemotron_asr_t* m, const char* locale) {
     }
     return -1;
 }
+const char* nemotron_asr_locale_at(const nemotron_asr_t* m, int i, int* id) {
+    if (!m || i < 0 || i >= (int)m->locales.size()) return nullptr;
+    if (id) *id = m->locales[i].second;
+    return m->locales[i].first.c_str();
+}
 int nemotron_asr_default_lookahead(const nemotron_asr_t* m) { return m->default_lookahead; }
 
 int nemotron_asr_check_lookahead(const nemotron_asr_t* m, int lookahead) {

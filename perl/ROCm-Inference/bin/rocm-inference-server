@@ -1838,8 +1838,11 @@ route::post '/v1/audio/transcriptions' => sub {
 
 # ---- Live speech: Nemotron speech streaming (nvidia/nemotron-speech-streaming-en-0.6b, English; --nemotron FILE.gguf, or a GGUF
 # of its architecture in --models-dir; PLAN.md item 22, L2). A stream is a session on the model (ROCm::Inference::Nemotron::Stream).
-# POST /v1/audio/streams opens one ({"lookahead": 0, 1, 6 or 13}: the frames of 80 ms it looks ahead; 1 by default, 160 ms;
-# "revise": 0, or the seconds of audio a revision re-decodes (2 to 60; 32 by default: the revision tier, PLAN.md item 22, L4)).
+# POST /v1/audio/streams opens one ({"lookahead": the model's look-aheads: 0, 1, 6 or 13 (the English model, 1 by default, 160 ms)
+# or 0, 3, 6 or 13 (the successor, 3 by default): the frames of 80 ms it looks ahead;
+# "revise": 0, or the seconds of audio a revision re-decodes (2 to 60; 32 by default: the revision tier, PLAN.md item 22, L4);
+# "language": a locale of the model's languages (the 40-locale successor: en-US, ... or auto; its default when none is named; a
+# model without language prompts takes none)).
 # POST /v1/audio/streams/ID/audio pushes a piece of PCM16 (the body: mono, 16 kHz, little-endian; ?final=1 on the stream's last
 # piece) and answers when the piece is encoded. GET /v1/audio/streams/ID/events is the stream's server-sent events: transcript.delta
 # (the text committed since the last event, with its token ids and encoder frames) and, once the final piece is encoded,
@@ -1944,8 +1947,6 @@ route::post '/v1/audio/streams' => sub {
     my ($req) = @_;
     my $p = $req->{json} // {};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json), or no body');
-    my $la = $p->{lookahead} // 1;
-    error(400, "lookahead: 0, 1, 6 or 13 (the frames of 80 ms it looks ahead), not '$la'") unless "$la" =~ /\A(?:0|1|6|13)\z/;
     my $rev = $p->{revise} // 32;
     error(400, "revise: 0 (no revision) or the seconds of audio a revision re-decodes, 2 to 60, not '$rev'")
         unless "$rev" =~ /\A(?:0|[2-9]|[1-5][0-9]|60)\z/;
@@ -1953,16 +1954,31 @@ route::post '/v1/audio/streams' => sub {
     error(429, "at most $STREAM_MAX streams are open: close one (DELETE /v1/audio/streams/ID)", 'rate_limit_error')
         if scalar(keys %STREAMS) >= $STREAM_MAX;
     my $M = nemo_model();
+    my @las = $M->lookaheads;  # the model's look-aheads (0, 1, 6, 13; the successor's 0, 3, 6, 13), its default when none is named
+    my $la = $p->{lookahead} // $M->stream_lookahead;
+    error(400, 'lookahead: ' . join(', ', @las[0 .. $#las - 1]) . " or $las[-1] (the frames of 80 ms it looks ahead), not '$la'")
+        unless "$la" =~ /\A\d+\z/ && grep { $_ == $la } @las;
+    my $lang = $p->{language};  # the locale the stream is in (a model with language prompts; its default when none is named)
+    error(400, 'language: a locale string such as en-US, or auto') if ref $lang;
+    if (defined $lang) {
+        my @langs = $M->languages;
+        error(400, "language: the model has no language prompts (it is English only): omit language") unless @langs;
+        error(400, "language: '$lang' is not one of the model's languages: " . join(', ', @langs))
+            unless defined $M->prompt_id($lang);
+    }
     my $window = $rev ? int($rev * 12.5 + 0.5) : 0;  # the window in encoder frames of 80 ms
-    my $s = eval { $M->stream($la, revise_window => $window) } or error(500, 'live speech: ' . ($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r);
+    my $s = eval { $M->stream($la, revise_window => $window, language => $lang) }
+        or error(500, 'live speech: ' . ($@ // '') =~ s/ at \S+ line \d+\.?\n?\z//r);
     my $id = 'str_' . join('', map { sprintf '%02x', int rand 256 } 1 .. 12);
     $STREAMS{$id} = { id => $id, s => $s, user => img_user($req), lookahead => $la + 0, revise => $rev + 0, out => [],
                       words => ROCm::Inference::Nemotron::Words->new($M, $rev > 0), last => Time::HiRes::time() };
     $AUX{nemotron}{busy} = 1;
     $AUX{nemotron}{used} = ++$stamp;
-    $LOG->info('audio', event => 'stream', msg => "$id: look-ahead $la, revise $rev s, model $AUX{nemotron}{id}");
+    my $language = $s->language;
+    $LOG->info('audio', event => 'stream', msg => "$id: look-ahead $la, revise $rev s, language " . ($language // '-')
+               . ", model $AUX{nemotron}{id}");
     return json({ id => $id, object => 'audio.stream', model => $AUX{nemotron}{id}, lookahead => $la + 0, revise => $rev + 0,
-                  frame_ms => 80, sample_rate => 16000, encoding => 'pcm16' }, 201);
+                  language => $language, frame_ms => 80, sample_rate => 16000, encoding => 'pcm16' }, 201);
 };
 
 route::get '/v1/audio/streams/:id' => sub {
@@ -1971,7 +1987,7 @@ route::get '/v1/audio/streams/:id' => sub {
     # the session is read only when no push runs on the model's thread (a push changes its state); else the state as of the last answer
     my $idle = $st->{s}->job != 0;
     return { id => $st->{id}, object => 'audio.stream', model => $AUX{nemotron}{id}, lookahead => $st->{lookahead},
-             revise => $st->{revise}, frames => $idle ? $st->{s}->frames + 0 : ($st->{frames} // 0),
+             revise => $st->{revise}, language => $st->{s}->language, frames => $idle ? $st->{s}->frames + 0 : ($st->{frames} // 0),
              ended => $st->{ended} ? JSON::PP::true : JSON::PP::false,
              text => $idle ? $st->{s}->text : ($st->{text} // ''), tentative => $idle ? $st->{s}->tentative : ($st->{tentative} // ''),
              words => [ $st->{words}->list ] };
@@ -4749,10 +4765,14 @@ X-LLamaCPP-Id-slot header of the opencode fixups). See L<ROCm::Inference::Log>.
 
 =head1 API
 
-C<POST /v1/audio/streams> (with C<--nemotron>): live speech recognition. The body is a JSON object with C<lookahead> (0, 1, 6 or
-13: the encoder frames of 80 ms it looks ahead; 1 by default, 160 ms) and C<revise> (0, or the seconds of audio a revision
+C<POST /v1/audio/streams> (with C<--nemotron>): live speech recognition. The body is a JSON object with C<lookahead> (the model's
+look-aheads, in frames of 80 ms: 0, 1, 6 or 13 for the English model, 1 by default, 160 ms; 0, 3, 6 or 13 for the 40-locale
+successor, 3 by default) and C<revise> (0, or the seconds of audio a revision
 re-decodes, 2 to 60; 32 by default: the revision tier, where a revision runs every 2 s of audio on the offline pass over that
-window, so the committed text is final and the tentative text after it may still change); the answer gives the stream's C<id>. C<POST
+window, so the committed text is final and the tentative text after it may still change), and C<language> (a locale the model
+takes, such as C<en-US>, or C<auto>: the 40-locale successor conditions its encoder on it. Left out, the model's default is used,
+C<auto> for the successor; a model without language prompts refuses it, and an unknown locale answers 400 with the model's list).
+The answer gives the stream's C<id> and its C<language> (null for a model without prompts). C<POST
 /v1/audio/streams/ID/audio> pushes a piece of 16-bit mono PCM at 16 kHz (the raw body, at most 30 s; C<?final=1> on the
 stream's last piece) and answers when the piece is encoded, with its frames and whether the stream C<ended>. C<GET
 /v1/audio/streams/ID/events> is the server-sent events: C<transcript.delta> (the text committed since the last event, with

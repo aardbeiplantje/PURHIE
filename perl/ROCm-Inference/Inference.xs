@@ -1669,6 +1669,54 @@ _nemotron_close(m)
   CODE:
     nemotron_asr_close(INT2PTR(nemotron_asr_t*, m));
 
+# the language prompts of the 40-locale successor: (the model's prompt count, its default prompt's id; 0 and -1 without one)
+void
+_nemotron_prompt_info(m)
+    IV m
+  PPCODE:
+    EXTEND(SP, 2);
+    PUSHs(sv_2mortal(newSViv(nemotron_asr_prompts(INT2PTR(const nemotron_asr_t*, m)))));
+    PUSHs(sv_2mortal(newSViv(nemotron_asr_default_prompt(INT2PTR(const nemotron_asr_t*, m)))));
+
+IV
+_nemotron_default_lookahead(m)
+    IV m
+  CODE:
+    RETVAL = nemotron_asr_default_lookahead(INT2PTR(const nemotron_asr_t*, m));
+  OUTPUT:
+    RETVAL
+
+IV
+_nemotron_lookahead_ok(m, lookahead)
+    IV m
+    IV lookahead
+  CODE:
+    RETVAL = nemotron_asr_check_lookahead(INT2PTR(const nemotron_asr_t*, m), (int)lookahead);
+  OUTPUT:
+    RETVAL
+
+void
+_nemotron_locale_at(m, i)
+    IV m
+    IV i
+  PPCODE:
+    /* the i-th locale and its prompt id; nothing past the table */
+    int id = -1;
+    const char* loc = nemotron_asr_locale_at(INT2PTR(const nemotron_asr_t*, m), (int)i, &id);
+    if (!loc) XSRETURN_EMPTY;
+    EXTEND(SP, 2);
+    PUSHs(sv_2mortal(newSVpv(loc, 0)));
+    PUSHs(sv_2mortal(newSViv(id)));
+
+void
+_nemotron_session_set_prompt(m, s, id)
+    IV m
+    IV s
+    IV id
+  CODE:
+    if (nemotron_session_set_prompt(INT2PTR(nemotron_asr_t*, m), INT2PTR(nemotron_session_t*, s), (int)id) != 0)
+        croak("ROCm::Inference: %s", nemotron_asr_last_error());
+
 IV
 _nemotron_session_new(m, lookahead)
     IV m

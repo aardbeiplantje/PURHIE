@@ -25,6 +25,7 @@ my $pcm = do {
 ok(length $pcm > 32000, 'the clip has audio') or diag length $pcm;
 
 my $m = ROCm::Inference::nemotron_load($gguf);
+my $la = $m->stream_lookahead;  # the stream's default look-ahead (1 for the English model, 3 for the successor)
 my $piece = 2560;  # 80 ms of 16 kHz PCM16 (1280 samples)
 
 # the stream fed in pieces; each push is taken before the next. Returns the stream, and the events it reported (their ids, in order).
@@ -48,7 +49,7 @@ sub fed_in_pieces {
     return ($s, \@ids, \@frames);
 }
 
-my ($s, $ids, $frames) = fed_in_pieces($m, 1, $pcm);
+my ($s, $ids, $frames) = fed_in_pieces($m, $la, $pcm);
 my $text = $s->text;
 ok(length $text, 'the streamed text is not empty') or diag $text;
 is($s->ended, 1, 'the stream has ended after its final piece');
@@ -59,14 +60,14 @@ is_deeply($frames, \@sorted, 'the frames are in order');
 ok($s->frames > 0, 'the stream decoded its encoder frames');
 
 # the same clip pushed whole: one push, final
-my $whole = $m->stream(1);
+my $whole = $m->stream($la);
 die "a whole push did not start\n" unless $whole->start($pcm, final => 1) == 1;
 sleep 0.001 while $whole->job == 0;
 $whole->take;
 is($whole->text, $text, 'the text of the clip fed in 80 ms pieces is the text of the clip pushed whole');
 
 # the jobs: a take with none running dies; a second start while a push runs answers 0; an odd piece is refused
-my $j = $m->stream(1);
+my $j = $m->stream($la);
 ok(!eval { $j->take; 1 }, 'a take before any push dies');
 like($@, qr/no finished push/, 'and says so');
 ok(!eval { $j->start("\x01", final => 0); 1 }, 'a piece of odd length is refused');
@@ -81,19 +82,19 @@ ok($j->frames > 0, 'the pushed second decoded frames');
 
 # the revision tier (a 32 s window, 400 frames): the committed text is final and the events carry it; fed in pieces or pushed whole,
 # the same text; and nothing is tentative once the final piece is in
-my ($r, $rids, $rframes) = fed_in_pieces($m, 1, $pcm, 400);
+my ($r, $rids, $rframes) = fed_in_pieces($m, $la, $pcm, 400);
 my $rtext = $r->text;
 ok(length $rtext, 'with the revision tier the committed text is not empty') or diag $rtext;
 is($r->tentative, '', 'and nothing is tentative once the final piece is in');
 is($r->ended, 1, 'the revised stream has ended');
 my @rsorted = sort { $a <=> $b } @$rframes;
 is_deeply($rframes, \@rsorted, 'the revised events come in frame order');
-my $rwhole = $m->stream(1, revise_window => 400);
+my $rwhole = $m->stream($la, revise_window => 400);
 die "a revised whole push did not start\n" unless $rwhole->start($pcm, final => 1) == 1;
 sleep 0.001 while $rwhole->job == 0;
 $rwhole->take;
 is($rwhole->text, $rtext, 'the revised text of the clip in pieces is the revised text pushed whole');
-ok(!eval { $m->stream(1, revise_window => 4); 1 }, 'a revision window shorter than the offline pass\'s chunk is refused');
+ok(!eval { $m->stream($la, revise_window => $m->default_lookahead); 1 }, 'a revision window shorter than the offline pass\'s chunk is refused');
 
 # L5, the word events: fed in pieces, the events replayed in order give the stream's words; they are the committed text once the
 # stream has ended, every word is final, the starts do not go back, and the replayed words are the words the object holds. Both with
@@ -142,7 +143,7 @@ sub replayed {  # the words the events give when replayed in order: { word, text
 }
 
 for my $window (0, 400) {
-    my ($ws, $words, $ev) = words_fed($m, 1, $pcm, $window);
+    my ($ws, $words, $ev) = words_fed($m, $la, $pcm, $window);
     my @now = replayed($ev);
     ok(scalar(@now) > 0, "the word events (window $window) give words") or diag scalar(@$ev);
     is(join(' ', map { $_->{text} } @now), $ws->text, "replayed in order, the words are the committed text (window $window)");
@@ -153,6 +154,27 @@ for my $window (0, 400) {
     my %seen;
     is(scalar(grep { $seen{ $_->{word} }++ } @now), 0, "the word ids are not repeated (window $window)");
     is_deeply([ map { $_->{word} } @now ], [ map { $_->{word} } $words->list ], "and the replayed words are the object's words (window $window)");
+}
+
+# the language (PLAN.md item 22, the 40-locale successor): a model with language prompts takes its locales, its default is auto, and
+# a stream in en-US transcribes the clip; a locale it does not take is refused. A model without prompts takes no language.
+my @langs = $m->languages;
+if (@langs) {
+    is($m->default_language, 'auto', 'the model\'s default language is auto');
+    ok((grep { $_ eq 'en-US' } @langs), 'the model takes en-US') or diag "@langs";
+    is($m->stream($la)->language, 'auto', 'a stream with no language is in the default');
+    my $en = $m->stream($la, language => 'en-US');
+    is($en->language, 'en-US', 'a stream in en-US says so');
+    die "an en-US push did not start\n" unless $en->start($pcm, final => 1) == 1;
+    sleep 0.001 while $en->job == 0;
+    $en->take;
+    ok(length $en->text, 'the en-US stream transcribes the clip') or diag $en->text;
+    ok(!eval { $m->stream($la, language => 'xx-YY'); 1 }, 'a locale the model does not take is refused');
+    like($@, qr/no language 'xx-YY'/, 'and says so');
+} else {
+    is($m->default_prompt, undef, 'a model without language prompts has no default language');
+    is($m->stream($la)->language, undef, 'and its streams have none');
+    ok(!eval { $m->stream($la, language => 'en-US'); 1 }, 'a model without language prompts refuses a language');
 }
 
 done_testing;

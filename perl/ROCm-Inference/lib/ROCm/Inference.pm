@@ -764,12 +764,42 @@ package ROCm::Inference::Nemotron;
 sub new {
     my ($class, $path) = @_;
     my $h = ROCm::Inference::_nemotron_open($path);
-    return bless { h => $h, path => $path }, $class;
+    my $m = bless { h => $h, path => $path, prompts => 0, locales => [], id_of => {}, name_of => {} }, $class;
+    my ($n, $default) = ROCm::Inference::_nemotron_prompt_info($h);
+    if ($n) {  # the language prompts: the locales in the table's order (an alias shares its id with its locale)
+        $m->{prompts} = $n;
+        $m->{default} = $default;
+        for (my $i = 0; ; ++$i) {
+            my ($name, $id) = ROCm::Inference::_nemotron_locale_at($h, $i);
+            last unless defined $name;
+            push @{ $m->{locales} }, $name;
+            $m->{id_of}{$name} //= $id;
+            $m->{name_of}{$id} //= $name;
+        }
+    }
+    return $m;
 }
 
+# The language prompts (the 40-locale successor; PLAN.md item 22): languages lists the locales the model takes (none for a model
+# without prompts), prompt_id maps a locale to its prompt id (undef for one it does not take), default_prompt is the id a stream
+# starts on, and default_language is its locale (auto for the successor).
+sub languages { @{ $_[0]{locales} } }
+sub prompt_id { my ($m, $locale) = @_; defined $locale ? $m->{id_of}{$locale} : undef }
+sub default_prompt { $_[0]{prompts} ? $_[0]{default} : undef }
+sub default_language { $_[0]{prompts} ? $_[0]{name_of}{ $_[0]{default} } : undef }
+
+# The look-aheads a stream takes (the frames of 80 ms it looks ahead: 0, 1, 6 or 13 for the English model; 0, 3, 6 or 13 for the
+# successor). The stream's default when none is named: 1 for the English model (160 ms, PLAN.md item 22), the checkpoint's own
+# default for a model with language prompts (3 for the successor).
+sub lookaheads { my ($m) = @_; grep { $m->lookahead_ok($_) } 0 .. 13 }
+sub lookahead_ok { my ($m, $la) = @_; ROCm::Inference::_nemotron_lookahead_ok($m->{h}, $la) }
+sub default_lookahead { ROCm::Inference::_nemotron_default_lookahead($_[0]{h}) }
+sub stream_lookahead { my ($m) = @_; $m->{prompts} ? $m->default_lookahead : 1 }
+
 sub stream {  # revise_window: the revision tier's window in encoder frames of 80 ms (0, the default: the tier is off; 14 or more to turn it on)
+              # language: the locale the stream is in (a model with prompts; the model's default when none is named)
     my ($m, $lookahead, %o) = @_;
-    return ROCm::Inference::Nemotron::Stream->new($m, $lookahead // 1, $o{revise_window} // 0);
+    return ROCm::Inference::Nemotron::Stream->new($m, $lookahead // $m->stream_lookahead, $o{revise_window} // 0, $o{language});
 }
 
 sub DESTROY {
@@ -786,12 +816,22 @@ sub DESTROY {
 package ROCm::Inference::Nemotron::Stream;
 
 sub new {
-    my ($class, $model, $lookahead, $window) = @_;
+    my ($class, $model, $lookahead, $window, $language) = @_;
     my $h = ROCm::Inference::_nemotron_session_new($model->{h}, $lookahead);
     my $s = bless { h => $h, model => $model, lookahead => $lookahead }, $class;
+    $s->{language} = $model->default_language;  # the decoder starts on the model's default
+    if (defined $language) {                    # the language is set before any push
+        my $id = $model->prompt_id($language);
+        die "nemotron: the model has no language '$language'\n" unless defined $id;
+        ROCm::Inference::_nemotron_session_set_prompt($model->{h}, $h, $id);
+        $s->{language} = $language;
+    }
     ROCm::Inference::_nemotron_session_set_revision($model->{h}, $h, $window) if $window;
     return $s;
 }
+
+# the locale the stream is in: the one it was opened with, or the model's default; undef for a model without prompts
+sub language { $_[0]{language} }
 
 sub start {
     my ($s, $pcm16, %o) = @_;

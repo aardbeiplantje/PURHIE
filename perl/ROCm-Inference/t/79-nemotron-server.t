@@ -20,6 +20,9 @@ plan skip_all => 'set ROCM_INFERENCE_TEST_NEMOTRON and ROCM_INFERENCE_TEST_NEMOT
     unless $gguf && -f $gguf && $wav && -f $wav;
 plan skip_all => 'Web::Route is not installed' unless eval { require Web::Route; 1 };
 require ROCm::Inference;  # (the streams are not chat: no chat template, so no Minijinja is needed)
+my $loaded = ROCm::Inference::nemotron_load($gguf);
+my $la0 = $loaded->stream_lookahead;
+my @langs = $loaded->languages;
 
 my $dir = tempdir(CLEANUP => 1);
 my $sock = "$dir/llm.sock";
@@ -59,8 +62,9 @@ is_deeply($model->{endpoints}, ['/v1/audio/streams'], 'at the streams endpoint')
 ok($J->decode($body)->{features}{audio_streams}, 'the version has the audio_streams feature');
 
 # the refusals that need no model run
-($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"lookahead":3}');
-is($st, 400, 'a look-ahead that is not 0, 1, 6 or 13 is refused') or diag $body;
+($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"lookahead":2}');
+is($st, 400, 'a look-ahead the model does not take is refused') or diag $body;
+like($J->decode($body)->{error}{message}, qr/lookahead: .*\bor 13\b/, 'and the refusal lists the model\'s look-aheads') or diag $body;
 ($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"revise":1}');
 is($st, 400, 'a revision of one second is refused') or diag $body;
 ($st, $body) = http(POST => '/v1/audio/streams/str_nope/audio', 'application/octet-stream', "\0\0");
@@ -69,10 +73,35 @@ is($st, 404, 'a push to no stream is refused') or diag $body;
 is($st, 404, 'the events of no stream are refused');
 
 # a clip in 80 ms pieces (1280 samples, 2560 bytes), the last one flagged final
-($st, $body) = http(POST => '/v1/audio/streams', 'application/json', $J->encode({ lookahead => 1 }));
+($st, $body) = http(POST => '/v1/audio/streams', 'application/json', $J->encode({ lookahead => $la0 }));
 is($st, 201, 'a stream opens') or diag $body;
 my $id = $J->decode($body)->{id};
 like($id, qr/\Astr_[0-9a-f]+\z/, 'and has an id');
+
+# the language: the 40-locale successor takes its locales (auto by default); a model without language prompts (the English one)
+# takes none. The test asks the model itself for its list and its default look-ahead.
+is($J->decode($body)->{language}, @langs ? 'auto' : undef, 'a stream with no language is in the model\'s default') or diag $body;
+if (@langs) {
+    ok((grep { $_ eq 'en-US' } @langs), 'the model takes en-US') or diag "@langs";
+    ($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"language":"en-US"}');
+    is($st, 201, 'a stream in en-US opens') or diag $body;
+    is($J->decode($body)->{language}, 'en-US', 'and says it is in en-US');
+    my $lid = $J->decode($body)->{id};
+    ($st, $body) = http(GET => "/v1/audio/streams/$lid", 'application/json', '');
+    is($J->decode($body)->{language}, 'en-US', 'the state says so too');
+    ($st, $body) = http(DELETE => "/v1/audio/streams/$lid", 'application/json', '');
+    is($st, 200, 'the en-US stream is deleted') or diag $body;
+    ($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"language":"xx-YY"}');
+    is($st, 400, 'a locale the model does not take is refused') or diag $body;
+    like($J->decode($body)->{error}{message}, qr/not one of the model's languages: .*en-US/, 'and the refusal lists them')
+        or diag $body;
+    ($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"language":["en-US"]}');
+    is($st, 400, 'a language that is not a string is refused') or diag $body;
+} else {
+    ($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{"language":"en-US"}');
+    is($st, 400, 'a model without language prompts refuses a language') or diag $body;
+    like($J->decode($body)->{error}{message}, qr/English only/, 'and says so') or diag $body;
+}
 
 my $piece = 2560;
 my $ended;
@@ -142,7 +171,7 @@ is($J->decode($body)->{ended} ? 1 : 0, 1, 'and says it has ended');
 ($st, $body) = http(POST => '/v1/audio/streams', 'application/json', '{}');
 is($st, 201, 'a second stream opens') or diag $body;
 my $id2 = $J->decode($body)->{id};
-is($J->decode($body)->{lookahead}, 1, 'by default with a look-ahead of 1');
+is($J->decode($body)->{lookahead}, $la0, 'by default with the model\'s look-ahead');
 is($J->decode($body)->{revise}, 32, 'and a revision of 32 s of audio');
 my $c = IO::Socket::UNIX->new(Peer => $sock, Type => SOCK_STREAM) or die "connect: $!";
 my $two = substr($pcm, 0, 64000);

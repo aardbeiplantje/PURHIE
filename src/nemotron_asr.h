@@ -45,7 +45,8 @@ int nemotron_log_mel(const nemotron_asr_t* m, const float* samples, size_t n, si
  * On the device when one is open (NEMOTRON_DEVICE=cpu keeps the host pass). Returns encoded, or -1. */
 int nemotron_encode_offline(nemotron_asr_t* m, const float* mel, int n_frames, float* out);
 
-/* A stream's encoder state: lookahead is the right context (0, 1, 6 or 13, supported by the checkpoint). NULL on failure. */
+/* A stream's encoder state: lookahead is the right context (one the checkpoint supports: 0, 1, 6 or 13 for the English model; 0, 3, 6
+ * or 13 for the successor). NULL on failure. */
 nemotron_stream_t* nemotron_stream_new(nemotron_asr_t* m, int lookahead);
 void nemotron_stream_free(nemotron_stream_t* s);
 
@@ -78,6 +79,9 @@ const int* nemotron_decoder_token_frames(const nemotron_decoder_t* d);
 int nemotron_asr_prompts(const nemotron_asr_t* m);
 int nemotron_asr_default_prompt(const nemotron_asr_t* m);
 int nemotron_asr_prompt_id(const nemotron_asr_t* m, const char* locale);
+/* The i-th locale the model takes (0 .. the table's length - 1, in its order; NUL-terminated, owned by the model), with its prompt id
+ * in *id. A locale may share its id with an alias ("en" and "en-US" are both 0). NULL past the end. */
+const char* nemotron_asr_locale_at(const nemotron_asr_t* m, int i, int* id);
 int nemotron_decoder_set_prompt(const nemotron_asr_t* m, nemotron_decoder_t* d, int id);
 /* The decoder's input for encoder frames [frames][1024] (the prompt projector when the model has one, then encoder_projector):
  * out [frames][640], as nemotron_decode_frames computes it. Returns frames, or -1. For the checks against the oracle's fused
