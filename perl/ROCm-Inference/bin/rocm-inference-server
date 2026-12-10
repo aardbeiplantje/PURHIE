@@ -130,6 +130,15 @@ for my $kind (qw(whisper nemotron tts sd)) {
     next unless $path;
     $AUX{$kind} = aux_record($kind, $path, $codec);
     $AUX_FLAG{$kind} = 1;
+    $LOG->info('audio', event => 'available', msg => "nemotron $path (--nemotron): loaded on its first stream") if $kind eq 'nemotron';
+}
+# the live speech model as the log tells it: its languages (the 40-locale successor's, or English only), its look-aheads and the
+# stream default
+sub nemotron_summary {
+    my ($m) = @_;
+    my @langs = $m->languages;
+    my $lang = @langs ? scalar(@langs) . ' locale names (aliases included), default ' . $m->default_language : 'English only';
+    return "$lang; look-aheads " . join(',', $m->lookaheads) . ", stream default " . $m->stream_lookahead;
 }
 sub aux_load {
     my ($kind) = @_;
@@ -166,7 +175,9 @@ sub aux_load {
     }
     $a->{m} = $m;
     $a->{used} = ++$stamp;
-    $LOG->info('audio', event => 'load', msg => $kind eq 'tts' ? "speech $a->{path} (codec $a->{codec})" : "$kind $a->{path}");
+    $LOG->info('audio', event => 'load', msg => $kind eq 'tts' ? "speech $a->{path} (codec $a->{codec})"
+               : $kind eq 'nemotron' ? "nemotron $a->{path}: " . nemotron_summary($m)
+               : "$kind $a->{path}");
     return $m;
 }
 # the loaded model of a kind for a request (loaded now when it is not; it stays loaded until another model needs the room)
