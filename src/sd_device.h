@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 namespace sddev {
 
@@ -23,6 +25,30 @@ void wait_device();
 
 // One sd_model at a time on the device: the callers hold this for a whole UNet or VAE call (the streams sync per op).
 std::recursive_mutex& run_mutex();
+
+// A stream of this thread's own (a hipStream_t), for work that must not queue behind the null stream's: while a StreamScope lives,
+// the launches of this thread that name no stream go to its stream, and the blocks it releases (release) are kept until the scope
+// ends, after the stream is synchronized (a block it may still read is not handed to another thread's work meanwhile). The live
+// speech encoder runs on one, so that its chunks are not held behind a chat's prefill on the null stream. Scopes nest.
+class StreamScope {
+   public:
+    explicit StreamScope(void* stream);
+    ~StreamScope();  // synchronizes the stream, then releases the blocks kept
+    StreamScope(const StreamScope&) = delete;
+    StreamScope& operator=(const StreamScope&) = delete;
+
+   private:
+    void* stream_;
+    StreamScope* outer_;
+    std::vector<std::pair<void*, size_t>> held_;  // the blocks released in the scope: released when it ends
+    friend void release(void* p, size_t bytes);
+    friend void* thread_stream();
+};
+// The stream this thread's launches go to: its StreamScope's, or the null stream (nullptr)
+void* thread_stream();
+// A non-blocking stream (it does not wait for the null stream) at the device's highest priority, or nullptr when there is none
+void* priority_stream_create();
+void stream_destroy(void* stream);
 
 // Float memory (zeroed unless zero is false): pinned and device-visible when the device path is on, else calloc. Pooled.
 void* alloc(size_t bytes, bool zero = true);  // zero = false: the caller writes every byte (no memset: a CPU pass)

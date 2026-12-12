@@ -33,6 +33,7 @@ struct Kernels {
 struct DeviceState {
     Kernels k;
     const void* weights = nullptr;  // the GGUF mapping registered for the device
+    void* stream = nullptr;          // its own stream (sddev::priority_stream_create): a chat's prefill on the null stream does not hold it
 };
 
 // A float buffer of one chunk in device-visible memory: every element is written before it is read, so it is not zeroed.
@@ -51,9 +52,9 @@ class Buf {
     float* p_;
 };
 
-// one launch on the default stream: gx x gy blocks of threads threads, shm bytes of shared memory
+// one launch on the thread's stream (the encoder's own, sddev::StreamScope): gx x gy blocks of threads threads, shm bytes of shared memory
 void launch(hipFunction_t f, unsigned gx, unsigned gy, unsigned threads, unsigned shm, void** args) {
-    if (hipModuleLaunchKernel(f, gx, gy, 1, threads, 1, 1, shm, nullptr, args, nullptr) != hipSuccess)
+    if (hipModuleLaunchKernel(f, gx, gy, 1, threads, 1, 1, shm, static_cast<hipStream_t>(sddev::thread_stream()), args, nullptr) != hipSuccess)
         throw std::runtime_error("a kernel launch failed");
 }
 
@@ -272,7 +273,7 @@ int encode(nemotron_asr* m, nemotron_stream* s, const float* mel, int M, float* 
         sddev::audio_layer_norm_f32(x, T, HIDDEN, L.out_ln_w, L.out_ln_b, LN_EPS, xn);
         std::swap(x, xn);
     }
-    if (hipStreamSynchronize(nullptr) != hipSuccess) throw std::runtime_error("the stream failed");
+    if (hipStreamSynchronize(static_cast<hipStream_t>(sddev::thread_stream())) != hipSuccess) throw std::runtime_error("the stream failed");
     s->kv_len = keep;  // the caches are complete: the chunk is done
     std::memcpy(out, x, sizeof(float) * (size_t)T * HIDDEN);
     return T;
@@ -316,6 +317,7 @@ bool nemotron_gpu_open(nemotron_asr* m) {
         nemotron_set_error("nemotron device encoder: nemotron_gpu.co cannot be loaded");
         return false;
     }
+    d->stream = sddev::priority_stream_create();  // (none: the null stream, as before)
     m->dev = d.release();
     return true;
 }
@@ -323,7 +325,8 @@ bool nemotron_gpu_open(nemotron_asr* m) {
 void nemotron_gpu_close(nemotron_asr* m) {
     if (!m || !m->dev) return;
     DeviceState* d = static_cast<DeviceState*>(m->dev);
-    sddev::wait_device();  // no kernel may still read the weights when they are released
+    sddev::wait_device();  // no kernel may still read the weights when they are released (its own stream: synchronized here too)
+    sddev::stream_destroy(d->stream);
     sddev::unregister_weights(d->weights);
     if (d->k.mod) (void)hipModuleUnload(d->k.mod);
     delete d;
@@ -333,6 +336,7 @@ void nemotron_gpu_close(nemotron_asr* m) {
 int nemotron_gpu_encode_chunk(nemotron_asr* m, nemotron_stream* s, const float* mel, int n_frames, float* out) {
     try {
         std::lock_guard<std::recursive_mutex> lk(sddev::run_mutex());
+        sddev::StreamScope on(static_cast<DeviceState*>(m->dev)->stream);  // its stream: not behind a chat's prefill
         return encode(m, s, mel, n_frames, out, false);
     } catch (const std::exception& e) {
         nemotron_set_error(std::string("nemotron device encoder: ") + e.what());
@@ -343,6 +347,7 @@ int nemotron_gpu_encode_chunk(nemotron_asr* m, nemotron_stream* s, const float* 
 int nemotron_gpu_encode_offline(nemotron_asr* m, nemotron_stream* s, const float* mel, int n_frames, float* out) {
     try {
         std::lock_guard<std::recursive_mutex> lk(sddev::run_mutex());
+        sddev::StreamScope on(static_cast<DeviceState*>(m->dev)->stream);  // its stream: not behind a chat's prefill
         return encode(m, s, mel, n_frames, out, true);
     } catch (const std::exception& e) {
         nemotron_set_error(std::string("nemotron device encoder (offline): ") + e.what());

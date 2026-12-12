@@ -92,9 +92,13 @@ void print_timing() {
         std::fprintf(stderr, "  %-24s %8ld %12.2f %10.2f\n", kv.first.c_str(), kv.second.count, kv.second.total, kv.second.max);
 }
 
-// hipModuleLaunchKernel, timed when SD_TIME is set
+// this thread's StreamScope (the innermost), if any
+thread_local StreamScope* t_scope = nullptr;
+
+// hipModuleLaunchKernel, timed when SD_TIME is set; a launch that names no stream goes to this thread's (thread_stream)
 hipError_t hip_launch(hipFunction_t f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sh,
                       hipStream_t stream, void** args, void** extra) {
+    if (!stream) stream = static_cast<hipStream_t>(thread_stream());
     if (!g_time_on) return hipModuleLaunchKernel(f, gx, gy, gz, bx, by, bz, sh, stream, args, extra);
     check(hipEventRecord(g_ev0, stream), "event");
     const hipError_t e = hipModuleLaunchKernel(f, gx, gy, gz, bx, by, bz, sh, stream, args, extra);
@@ -207,6 +211,32 @@ void unregister_weights(const void* base) {
 
 std::recursive_mutex& run_mutex() { return g_run; }
 
+StreamScope::StreamScope(void* stream) : stream_(stream), outer_(t_scope) { t_scope = this; }
+
+StreamScope::~StreamScope() {
+    t_scope = outer_;
+    if (g_state == 1) (void)hipStreamSynchronize(static_cast<hipStream_t>(stream_));  // (a failure shows at the next sync of the caller)
+    for (const auto& b : held_) release(b.first, b.second);  // (to the outer scope, if any)
+}
+
+void* thread_stream() { return t_scope ? t_scope->stream_ : nullptr; }
+
+void* priority_stream_create() {
+    if (!enabled()) return nullptr;
+    int least = 0, greatest = 0;
+    if (hipDeviceGetStreamPriorityRange(&least, &greatest) != hipSuccess) greatest = 0;
+    hipStream_t s = nullptr;
+    if (hipStreamCreateWithPriority(&s, hipStreamNonBlocking, greatest) != hipSuccess) return nullptr;
+    return s;
+}
+
+void stream_destroy(void* stream) {
+    if (stream && g_state == 1) {
+        (void)hipStreamSynchronize(static_cast<hipStream_t>(stream));
+        (void)hipStreamDestroy(static_cast<hipStream_t>(stream));
+    }
+}
+
 namespace {
 // The capacity of each pinned block handed out: a reused block can be larger than its request, so a release must keep the block's true
 // size (recording the request instead loses the rest of the block and makes the pool grow). The bytes handed out and the bytes cached.
@@ -279,6 +309,10 @@ void release(void* p, size_t bytes) {
     if (!p) return;
     if (!enabled()) {
         std::free(p);
+        return;
+    }
+    if (t_scope) {  // the scope's stream may still read it: kept until the scope ends
+        t_scope->held_.emplace_back(p, bytes);
         return;
     }
     std::lock_guard<std::mutex> lk(g_pool_mu);
