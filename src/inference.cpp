@@ -3354,6 +3354,14 @@ int inference_embed(inference_model_t* m, const int32_t* tokens, int n, float* o
 int inference_stream_tokens(const inference_stream_t* st) { return st ? st->emitted : 0; }
 int inference_stream_seq(const inference_stream_t* st) { return st ? st->seq : -1; }
 
+int inference_stream_set_prefill_chunk(inference_stream_t* st, int n) {
+    clear_error();
+    if (!st || n < 1) { set_error("inference_stream_set_prefill_chunk: a stream and a chunk of 1 or more"); return INFERENCE_ERR_INVALID_ARG; }
+    if (st->o.prefill_chunk <= 0) { set_error("inference_stream_set_prefill_chunk: the stream was begun without chunks"); return INFERENCE_ERR_INVALID_ARG; }
+    st->o.prefill_chunk = n;
+    return 0;
+}
+
 int inference_stream_last_logprobs(const inference_stream_t* st, inference_logprobs_t* out) {
     if (!st || !out || !st->lp_valid) return -1;
     *out = st->lp;

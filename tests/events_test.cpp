@@ -197,6 +197,36 @@ int main(int argc, char** argv) {
     }
     inference_free_model(m);
 
+    // 2d. the chunk changed between steps (inference_stream_set_prefill_chunk, as the server does while a live speech
+    // stream waits): the next steps take the new chunk; a stream begun without chunks has none to change
+    printf("stream prefill chunk changed between steps\n");
+    {
+        m = fresh(model, 4096, nullptr);
+        Log s;
+        inference_set_event_cb(m, record, &s);
+        inference_gen_options o = inference_gen_default_options();
+        o.max_new_tokens = 2;
+        o.sampler.temperature = 0.0f;
+        o.prefill_chunk = 100;
+        inference_stream_t* st = inference_stream_begin(m, longp.data(), (int)longp.size(), &o);
+        check(st != nullptr, "the stream begins");
+        check(inference_stream_step(st, nullptr, nullptr, nullptr, nullptr) > 0, "a chunk of 100");
+        check(inference_stream_set_prefill_chunk(st, 0) < 0, "a chunk of 0 is refused");
+        check(inference_stream_set_prefill_chunk(st, 30) == 0, "the chunk is set to 30");
+        int src = 1;
+        while ((src = inference_stream_step(st, nullptr, nullptr, nullptr, nullptr)) > 0) {}
+        check(src == 0, "the stream runs to its end");
+        inference_stream_free(st);
+        std::vector<int> at;
+        for (const inference_event& e : s.ev) if (e.type == INFERENCE_EVT_PREFILL_PROGRESS) at.push_back(e.n0);
+        check(at.size() >= 2 && at[0] == 100 && at[1] == 130, "the first chunk 100 tokens, the next 30");
+        o.prefill_chunk = 0;
+        st = inference_stream_begin(m, longp.data(), 50, &o);
+        check(st && inference_stream_set_prefill_chunk(st, 30) < 0, "a stream begun without chunks has none to change");
+        inference_stream_free(st);
+        inference_free_model(m);
+    }
+
     // 3. the draft events, with a draft head: one per verify pass, the accepted count within the proposed
     if (draft) {
         printf("draft events (head %s)\n", draft);

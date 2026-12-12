@@ -29,7 +29,7 @@ my %o = (listen => './rocm-inference.sock', max_tokens => 0, 'models-margin' => 
          'thinking-low' => 2048, 'thinking-medium' => 8192, 'thinking-high' => 0, 'store-max' => 16);  # thinking budgets by reasoning_effort (0: none)
 GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'kv-budget=f', 'listen=s', 'mode=s', 'ctx=i',
            'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'kv-type=s',
-           'parallel=i', 'prefill-chunk=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
+           'parallel=i', 'prefill-chunk=i', 'prefill-chunk-live=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
            'thinking-low=i', 'thinking-medium=i', 'thinking-high=i',
            'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'nemotron=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'flux2-9b-nvfp4=s', 'flux2-9b=s', 'flux2-9b-text=s', 'flux2-dev=s', 'flux2-dev-text=s', 'flux2-dev-tokenizer=s', 'flux2-vae=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'minimax-fast!', 'help')
     or pod2usage(2);
@@ -4097,11 +4097,19 @@ route::post '/v1/completions' => sub {
 # loop (tick) advances every running job by one token, a model's all in one forward pass (batched decoding); its
 # response pulls what the job produced (SSE events, or the JSON at the end). A client that leaves cancels its job.
 
+# The tokens of a prompt prefilled per round: --prefill-chunk-live while a live speech stream is open (its pieces wait for the
+# round to end, so short rounds keep the speech up with the mic), else --prefill-chunk. qwen4-35b-a3b, 2026-12-12 (a 6144-token
+# prompt, two runs): a chunk of 512 is 1194-1334 tok/s and a 385 ms round; 256, 1139-1191 tok/s, 220 ms; 128, 880-889, 144 ms;
+# 64, 645-650, 99 ms
+sub prefill_chunk {
+    return %STREAMS ? ($o{'prefill-chunk-live'} // 128) : ($o{'prefill-chunk'} // 256);
+}
+
 # A job for this request (a chat: messages => \@messages; a raw completion: prompt => \@ids); the response pulls its
 # output
 sub start_job {
     my ($r, $id, $opts, $p, $q, %what) = @_;
-    $opts = { %$opts, prefill_chunk => $o{'prefill-chunk'} // 512 };
+    $opts = { %$opts, prefill_chunk => prefill_chunk() };
     delete $opts->{on_token};  # (a step gives the job its tokens)
     my $job = { r => $r, id => $id, opts => $opts, stream => $p->{stream} ? 1 : 0, out => [],
                 q => $q, queued => Time::HiRes::time(), completion => 0,
@@ -4320,6 +4328,14 @@ sub tick {
         next unless @{ $r->{running} };
         # one forward pass for all of them (batched decoding)
         my @jobs = @{ $r->{running} };  # (a job that ends leaves running)
+        # a prompt still coming in takes this round's chunk (shorter while a live speech stream is open: prefill_chunk)
+        my $chunk = prefill_chunk();
+        for my $job (@jobs) {
+            next if ($job->{chunk} // $job->{opts}{prefill_chunk}) == $chunk;
+            $job->{chunk} = $chunk;
+            my $s = $job->{chat} && $job->{chat}{stream};
+            $s->set_prefill_chunk($chunk) if ref $s and $s->can('set_prefill_chunk');
+        }
         my @res = eval { step_chats(map { $_->{chat} } @jobs) };
         if (!@res) {
             my $err = $@;
@@ -4504,8 +4520,16 @@ and an explicit N above 1 is refused).
 
 =item --prefill-chunk N
 
-With C<--parallel>: tokens of a new prompt prefilled per round of the server's loop (default 512). Smaller: the
-other conversations slow down less while a long prompt comes in; larger: the prompt is in sooner.
+With C<--parallel>: tokens of a new prompt prefilled per round of the server's loop (default 256). Smaller: the
+other conversations slow down less while a long prompt comes in, and a client that leaves stops it sooner (between
+rounds); larger: the prompt is in sooner. On qwen4-35b-a3b (2026-12-12, a 6144-token prompt): 512 is 1194-1334 tok/s in
+385 ms rounds, 256 1139-1191 tok/s in 220 ms, 128 about 885 tok/s in 144 ms, 64 about 650 tok/s in 99 ms.
+
+=item --prefill-chunk-live N
+
+The chunk of C<--prefill-chunk> while a live speech stream is open (C</v1/audio/streams>; default 128), from the next
+round on: a stream's piece is taken and answered between rounds, so short rounds keep the speech up with the mic while
+a chat's prompt comes in.
 
 =item --swa-ring N
 

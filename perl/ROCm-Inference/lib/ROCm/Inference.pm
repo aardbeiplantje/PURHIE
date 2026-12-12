@@ -1061,6 +1061,14 @@ sub step {
 sub tokens { ROCm::Inference::_stream_tokens($_[0]{p}) }
 sub seq    { ROCm::Inference::_stream_seq($_[0]{p}) }
 
+# a chunked stream (prefill_chunk): the chunk of its prompt from its next step on. True when set; false for a freed stream or
+# one begun without chunks
+sub set_prefill_chunk {
+    my ($s, $n) = @_;
+    return 0 unless $s->{p};
+    return ROCm::Inference::_stream_set_prefill_chunk($s->{p}, $n) == 0 ? 1 : 0;
+}
+
 # the last token's log-probabilities after a step (with the logprobs option): { token, logprob, top => [[id, logprob]...] }
 sub last_logprobs { ROCm::Inference::_stream_last_logprobs($_[0]{p}) }
 
@@ -2401,7 +2409,9 @@ tokens instead of all at the start (a step that prefills returns no token: -1, n
 steps go on in between. C<< $stream->step >> returns C<($token, $text, $going, $reason)>, C<< $chat->step >> returns
 C<(\@deltas, $going)>, the reply's new pieces as C<[$text, $kind]>, and C<< $chat->result >> then C<($content,
 $reason, $message)> as C<chat> does; C<< $chat->prompt_tokens >> is the prompt's length. A step selects its
-sequence.
+sequence. C<< $stream->set_prefill_chunk($n) >> (a chat's: C<< $chat->{stream} >>) changes the chunk of a stream begun
+with C<prefill_chunk> from its next step on (false for a stream begun without it): short steps while other work waits
+between them.
 
 =item step_streams(@streams), step_chats(@chats)
 

@@ -304,6 +304,10 @@ int inference_stream_step(inference_stream_t* stream, int32_t* token, const char
                           inference_stop_reason* reason);
 int inference_stream_tokens(const inference_stream_t* stream);  // tokens emitted so far
 int inference_stream_seq(const inference_stream_t* stream);     // its sequence
+// A chunked stream (begun with prefill_chunk > 0): the chunk of its prompt from its next step on. A host makes the steps
+// short while other work waits for the device between them (the server: a live speech stream), and long again after.
+// 0; < 0 for n < 1, or a stream begun without chunks (inference_stream_begin prefilled its prompt).
+int inference_stream_set_prefill_chunk(inference_stream_t* stream, int n);
 void inference_stream_free(inference_stream_t* stream);
 // One step of each of n streams (of different sequences of one model) with one forward pass for all (batched
 // decoding: the matmuls read each weight once for all sequences), as inference_stream_step on each. results[i] is

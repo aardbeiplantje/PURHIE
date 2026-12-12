@@ -1122,6 +1122,15 @@ _stream_seq(p)
   OUTPUT:
     RETVAL
 
+int
+_stream_set_prefill_chunk(p, n)
+    UV p
+    int n
+  CODE:
+    RETVAL = inference_stream_set_prefill_chunk(INT2PTR(inference_stream_t*, p), n);
+  OUTPUT:
+    RETVAL
+
 void
 _stream_free(p)
     UV p
