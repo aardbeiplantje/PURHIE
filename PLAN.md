@@ -10,7 +10,7 @@ How the work runs: each open item is a package with its check. The main session 
 
 ## ▶ Next
 
-Refreshed 2026-12-11. Each item names its open part only.
+Refreshed 2026-12-12. Each item names its open part only.
 
 1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s; not profiled).
 2. **GLM-5.3: dropped by the user (2026-12-06).** Its open points are under Tabled.
@@ -20,7 +20,7 @@ Refreshed 2026-12-11. Each item names its open part only.
    - The live OCR job checks in `t/76-ocr.t` (its job section) are not run: no Nanonets checkpoint in this sandbox. `t/76-ocr-jobs.t` (ungated) passes 9 of 9.
    - aicli takes the audio job route in its `main` (`6654131`); not deployed. Its suite (4567 tests in 109 files, with `/live`; `t/100` and `t/166` left out, they hang at HEAD too) passes except `t/160_highlight.t`, which fails at its HEAD too. The auth files need `Crypt::OpenSSL::RSA`, `Authen::PAM` and `qrencode`, installed in this container on 2026-12-08.
    - A synchronous audio request still runs to completion if its client leaves (defer has no on_close); a whisper job cannot be cancelled (close waits for it).
-6. **Live speech (item 22).** Served, and the web mic streams into the message box; the user tested it on 2026-12-09 and 2026-12-10. The legacy `/voice` fallback is FLM through `AI_ASR_FILE_URL` (aicli `acd05dd`; not yet run against a live FLM). Open: (a) the web mic's lag on short utterances is in the browser → aicli hops (a new connection per request, a 250 ms poll; not measured; an aicli change, needs approval); (b) the revision window is 8 s (aicli `ff40e60`): the server keeps up on long speech, and the 8 s and 32 s WERs on ten clips are 4.6% and 5.3% (one word apart on 152 words); (c) the browser check of the batched sends (`tools/ui-check/live-mic.js`) has not run here (no browser). Look-ahead 0 would show words about 0.2 s sooner without revision; its accuracy is not measured. The defaults are R=1 (English) and R=3 (the successor). The CLI's live input is later (Tabled).
+6. **Live speech (item 22).** Served, and the web mic streams into the message box; the user tested it on 2026-12-09 and 2026-12-10. The legacy `/voice` fallback is FLM through `AI_ASR_FILE_URL` (aicli `acd05dd`; not yet run against a live FLM). Open: (a) the web mic's socket is one WebSocket per recording (aicli `e84cbfd`, 2026-12-12: the audio in binary messages, the words pushed back, no poll; it replaces the per-piece requests and the 250 ms poll). Not deployed; not run in a browser, so its lag on short utterances is not measured since; (b) the revision window is 8 s (aicli `ff40e60`): the server keeps up on long speech, and the 8 s and 32 s WERs on ten clips are 4.6% and 5.3% (one word apart on 152 words); (c) the browser check `tools/ui-check/live-mic.js` has not run here (no browser; it now counts the socket as a `/voice/live` entry). Look-ahead 0 would show words about 0.2 s sooner without revision; its accuracy is not measured. The defaults are R=1 (English) and R=3 (the successor). The CLI's live input is later (Tabled).
 
 ## Finished: Qwen4-35B-A3B (2026-12-07)
 
