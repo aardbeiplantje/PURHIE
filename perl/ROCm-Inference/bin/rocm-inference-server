@@ -5,6 +5,25 @@
 use strict;
 use warnings;
 
+# SIGINT / SIGTERM are blocked before the engine is loaded, so that every thread it starts (the ROCm runtime's, its own)
+# inherits the block: Perl's signal handler run on such a thread crashes the process (a SIGTERM during a --parallel stream
+# did, on the runtime's event thread). Web::Route's run takes them on this thread while it waits (so a stop during a
+# model load given by --model waits for the load); a program run from here gets them unblocked (unheld)
+use POSIX ();
+BEGIN { POSIX::sigprocmask(POSIX::SIG_BLOCK(), POSIX::SigSet->new(POSIX::SIGINT(), POSIX::SIGTERM())) }
+
+# $code run with SIGINT / SIGTERM unblocked on this thread, for a child it starts; blocked again after it. Its value (scalar)
+sub unheld(&) {
+    my ($code) = @_;
+    my $set = POSIX::SigSet->new(POSIX::SIGINT(), POSIX::SIGTERM());
+    POSIX::sigprocmask(POSIX::SIG_UNBLOCK(), $set);
+    my $r = eval { $code->() };
+    my $err = $@;
+    POSIX::sigprocmask(POSIX::SIG_BLOCK(), $set);
+    die $err if $err;
+    return $r;
+}
+
 use Getopt::Long qw(GetOptions);
 use List::Util qw(max);
 use File::Basename qw(basename);
@@ -2256,8 +2275,8 @@ sub speech_ffmpeg {
     open my $save_err, '>&', \*STDERR;
     open STDIN, '<', '/dev/null' or return speech_ffmpeg_fail("/dev/null: $!");
     open STDERR, '>', $errf->filename or return speech_ffmpeg_fail("$errf: $!");
-    my $pid = open my $out, '-|', @cmd;
-    my $why = $!;
+    my ($out, $why);
+    my $pid = unheld { my $p = open $out, '-|', @cmd; $why = $!; $p };
     open STDIN, '<&', $save_in if $save_in;
     open STDERR, '>&', $save_err;
     close $save_in if $save_in;
@@ -3640,7 +3659,8 @@ sub image_to_png {  # an image ffmpeg reads (WebP, ...) as PNG bytes with its al
     close $in;
     my $out = File::Temp->new(SUFFIX => '.png');
     close $out;
-    system($FFMPEG, '-v', 'error', '-y', '-i', "$in", '-frames:v', '1', '-pix_fmt', 'rgba', "$out") == 0 or return undef;
+    (unheld { system($FFMPEG, '-v', 'error', '-y', '-i', "$in", '-frames:v', '1', '-pix_fmt', 'rgba', "$out") }) == 0
+        or return undef;
     open my $fh, '<:raw', "$out" or return undef;
     my $png = do { local $/; <$fh> };
     return defined $png && length $png ? $png : undef;
@@ -4491,6 +4511,10 @@ rocm-inference-server - an OpenAI-compatible chat server for one model or a dire
     curl --unix-socket /run/llm/llm.sock http://x/v1/models
     curl --unix-socket /run/llm/llm.sock http://x/v1/chat/completions -H 'Content-Type: application/json' \
          -d '{"model": "Qwen3.6-35B-A3B-ROCMFP4", "messages": [{"role": "user", "content": "Hi!"}]}'
+
+SIGTERM or SIGINT stops the server: the requests running are cancelled (a stream ends where it is), then it exits
+with status 0. The signal is taken between requests and between the rounds of the streams, never during a model's
+own work, so a stop during the load of a C<--model> waits for the load.
 
 =head1 OPTIONS
 

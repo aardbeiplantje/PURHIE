@@ -7,6 +7,7 @@ use Carp qw(croak);
 use Exporter 'import';
 use IO::Select;
 use IO::Socket::UNIX;
+use POSIX ();
 use Socket qw(SOCK_STREAM MSG_PEEK MSG_DONTWAIT);
 use Time::HiRes ();
 use JSON::PP ();
@@ -328,6 +329,15 @@ sub run {
     my $stop = 0;
     local $SIG{PIPE} = 'IGNORE';
     local $SIG{INT} = local $SIG{TERM} = sub { $stop = 1 };
+    # SIGINT / SIGTERM that the caller holds blocked are taken only while the loop waits on the sockets: a program whose
+    # libraries start threads blocks them before it starts any, so that every thread inherits the block and none but
+    # this one runs the handler (Perl's handler on a thread Perl did not start crashes the process)
+    my $taken = do {
+        my $mask = POSIX::SigSet->new;
+        POSIX::sigprocmask(POSIX::SIG_BLOCK(), POSIX::SigSet->new, $mask);  # (only reads the mask)
+        my @s = grep { $mask->ismember($_) } POSIX::SIGINT(), POSIX::SIGTERM();
+        @s ? POSIX::SigSet->new(@s) : undef;
+    };
     $o{on_start}->($srv) if $o{on_start};
     my @live;  # open pull responses: { c, req, pull, out, done, t0, status }
     my @held;  # [c, req, t0]: requests pump read that are not for a light route; served by the loop, in order
@@ -396,7 +406,10 @@ sub run {
         # new connections: wait for one while nothing is open (at most tick_every seconds when there is a tick), else
         # only take what is waiting
         my $sel = IO::Select->new($srv, map { $_->{c} } @live);
-        my @ready = @live || $o{tick} || @held ? $sel->can_read($busy ? 0 : @live ? 0.005 : $o{tick_every}) : ($srv);
+        my $wait = @live || $o{tick} || @held ? ($busy ? 0 : @live ? 0.005 : $o{tick_every}) : undef;  # undef: a connection
+        POSIX::sigprocmask(POSIX::SIG_UNBLOCK(), $taken) if $taken;  # (a held stop signal runs its handler here)
+        my @ready = $stop ? () : defined $wait || $taken ? $sel->can_read($wait) : ($srv);
+        POSIX::sigprocmask(POSIX::SIG_BLOCK(), $taken) if $taken;
         last if $stop;
         for my $r (@ready) {
             if ($r == $srv) {
@@ -595,7 +608,10 @@ C<retry>.
 
 =item run(listen => $where, %options)
 
-Serve until SIGINT or SIGTERM (after the current request). C<$where> is a socket path (an old socket file is
+Serve until SIGINT or SIGTERM (after the current request). A program whose libraries start threads of their own
+(a GPU runtime's) blocks both before it loads them (C<POSIX::sigprocmask>), so that each thread inherits the
+block: C<run> then takes them only while it waits on the sockets, on its own thread (Perl's signal handler run by a
+thread Perl did not start crashes the process), and returns with them blocked as they were. C<$where> is a socket path (an old socket file is
 replaced, and removed at the end) or C<host:port>. Options: C<mode> (the socket file's permissions, e.g.
 C<0660> for a group nginx is in), C<backlog> (128), C<timeout> (seconds to wait for a request's bytes, 30),
 C<max_header> (64 KB), C<max_body> (16 MB; 413 above), C<max_pending> (1 MB) and C<stall> (30 s): a pull response whose client takes no bytes (more than max_pending unsent, or none taken for stall seconds while output is pending) is closed off as if the client had left, so on_close runs. C<log> (a line per request on STDERR), C<on_start>

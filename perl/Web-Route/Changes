@@ -1,6 +1,8 @@
 Revision history for Web-Route
 
 0.01  unreleased
+    - run: SIGINT / SIGTERM that the caller holds blocked (so that threads its libraries start never run Perl's handler)
+      are taken while the loop waits on the sockets, on its own thread (t/50-signals.t)
     - pull: a reference to a string is the last piece (the body ends in that round; t/31-pull-last.t)
     - First version: Flask-like routes as plain functions in the route:: package (route::get, post, put,
       patch, delete, head, options, any, add, list, clear; :name and *name parameters; nothing exported that

@@ -10,5 +10,9 @@ t/20-server.t
 t/30-pull.t
 t/31-pull-last.t
 t/35-stall.t
+t/36-pump.t
+t/37-chunked.t
+t/40-defer.t
+t/50-signals.t
 xt/pod-coverage.t
 xt/pod.t

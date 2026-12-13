@@ -130,9 +130,16 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      more (one 130k-token 27B conversation is about 14 GB).
    - The 10 identical resends in opencode's log (5 each before two compactions, at about 210k tokens) look like failed requests whose
      replies the log lacks.
-   - Shutdown crash (found 2026-12-01, not fixed): with the server under `timeout`, a SIGTERM during a `--parallel 2` stream segfaults it
-     in some runs (3 of 18 on `7100e4a`; none in 6 runs without the wrapper). The cause is not found; the path is the parallel job's
-     cancel against the engine at exit.
+   - Fixed (2026-12-13): the shutdown crash (a SIGTERM during a `--parallel 2` stream segfaulted the server in some runs under
+     `timeout`). Perl's signal handler ran on one of the ROCm runtime's threads (`AsyncEventsLoop`, gdb), where a threaded Perl has
+     no interpreter. `timeout` sends the TERM twice (to the child, then to its group); the kernel gives a signal to the main thread
+     only when none is pending there, and on Gemma 4 the main thread was often waiting on the GPU with the first still pending, so
+     the second went to another thread (1 of 8 runs under `timeout`; under gdb with two TERMs, the first run). The server now blocks
+     SIGINT / SIGTERM before the engine loads, so every thread inherits the block, and Web::Route's `run` takes them on its own
+     thread while it waits on the sockets (when the caller holds them blocked; `t/50-signals.t` in Web-Route). ffmpeg is started
+     with them unblocked (`unheld`). After: 0 of 16 under `timeout` and 0 of 12 under gdb, each ending with the three requests
+     cancelled; `t/61-server-signals.t` checks that each thread but the server's holds both, and that two TERMs stop it with 0.
+     A TERM during a `--model` load now waits for the load.
    - Not done: a disk tier for the store; the store on by default in `run.sh`; several models generating at once; loads off the request
      path (a request during a cold load waits minutes); fairness and queue limits per user; llama-server on the same GPU.
 

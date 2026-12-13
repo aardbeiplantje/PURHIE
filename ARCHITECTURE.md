@@ -410,6 +410,13 @@ call `Web::Route::pump` (one pass over the sockets, at most every 20 ms), which 
 `route::get`: `/metrics`, `/v1/status`, `/health`) and holds any other request until the generation ends. A pass drives no
 pull and no tick, so the other models' work is not interleaved with the generation. `t/36-pump.t` (Web-Route) checks it.
 
+**Stop signals.** The ROCm runtime and the engine start threads of their own, and Perl's signal handler run on one of them
+crashes the process (a threaded Perl has no interpreter there). So the server blocks SIGINT / SIGTERM in a `BEGIN` before the
+engine loads, every thread inherits the block, and Web::Route's `run` takes them on the server's thread while it waits on the
+sockets; the requests running are then cancelled and the server exits with 0. A program the server runs (ffmpeg) is started
+with them unblocked (`unheld`). Any other Perl program that loads the engine and sets `%SIG` handlers needs the same.
+`t/61-server-signals.t` checks each thread's blocked set; `t/50-signals.t` (Web-Route) the loop.
+
 **Two ways to get an image (qwen-image-2.1).** The synchronous answers (`POST /v1/images/generations`, `/v1/images/edits`)
 hold the request until the image is made: a pull response, so its JSON or PNG goes out in 256 KB slices with
 `Transfer-Encoding: chunked` (`Web::Route` closes a pull with more than 1 MB unsent). The asynchronous jobs
