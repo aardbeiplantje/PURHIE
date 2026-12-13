@@ -116,6 +116,23 @@ for my $parallel (1, 2) {
     ok(length $sent, "streamed: $sent");
     is($logged, $sent, '--debug-stream: the pieces logged are those sent');
 
+    # the thinking budget by its names (the start line has it): llama.cpp's reasoning_budget too, -1 there is none,
+    # reasoning_effort's when there is no budget, and the budget when there are both
+    if ($parallel == 1) {
+        my %think = (temperature => 0, max_tokens => 4, messages => [ { role => 'user', content => 'Hi.' } ]);
+        for ([ 'rb', { reasoning_budget => 24 }, '24' ], [ 'rbnone', { reasoning_budget => -1 }, '-' ],
+             [ 'mtt', { max_thinking_tokens => 12 }, '12' ], [ 'low', { reasoning_effort => 'low' }, '2048' ],
+             [ 'both', { reasoning_effort => 'low', reasoning_budget => 300 }, '300' ]) {
+            my ($name, $extra, $want) = @$_;
+            ($st) = http_read(http_send("$p-$name", { %think, %$extra }));
+            is($st, 200, "budget $name: 200");
+            my ($start) = grep { ($_->{event} // '') eq 'start' } lines_of("$p-$name");
+            like($start->{msg} // '', qr/ thinking_budget=\Q$want\E /, "budget $name: thinking_budget=$want");
+        }
+        ($st) = http_read(http_send("$p-rbbad", { %think, reasoning_budget => 'lots' }));
+        is($st, 400, 'a budget that is not a number: 400');
+    }
+
     # clients that leave during the prefill: a plain JSON request (nothing written to it: the socket tells), and a
     # streamed one
     for my $kind ('plain', 'stream') {

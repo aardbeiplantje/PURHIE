@@ -1359,7 +1359,9 @@ sub options {
     my %c = (vars => \%vars, max_new_tokens => $want);
     for (qw(temperature top_p top_k min_p seed repeat_penalty presence_penalty repeat_last_n)) { $c{$_} = $p->{$_} if defined $p->{$_} }
     $c{stop} = ref $p->{stop} ? $p->{stop} : [ $p->{stop} ] if defined $p->{stop};
-    my $budget = $p->{max_thinking_tokens} // $p->{thinking_budget_tokens};
+    # the budget by any of its names: reasoning_budget is llama.cpp's (aicli sends it), -1 there is no limit
+    my $budget = $p->{max_thinking_tokens} // $p->{thinking_budget_tokens} // $p->{reasoning_budget};
+    error(400, 'a thinking budget is a whole number of tokens (-1: no limit)') if defined $budget && $budget !~ /\A-?\d+\z/;
     # with no budget of its own, reasoning_effort gives one: low, medium, high (none and minimal turned thinking off above)
     if (!defined $budget && defined $p->{reasoning_effort} && ($vars{enable_thinking} // 1)) {
         my $e = $p->{reasoning_effort};
@@ -4848,7 +4850,8 @@ C<stream_options.include_usage>. A reply's reasoning comes as C<reasoning_conten
 streamed C<delta>s), its tool calls as C<tool_calls> (with arguments as a JSON string) and C<finish_reason>
 C<tool_calls>. Beyond OpenAI's: C<top_k>, C<min_p>, C<repeat_penalty>, C<presence_penalty>, C<repeat_last_n>, C<chat_template_kwargs> (template
 variables, e.g. C<{"enable_thinking": false}>), C<reasoning_effort> (C<none> / C<minimal> turn thinking off),
-C<max_thinking_tokens> (or C<thinking_budget_tokens>): close the reasoning after that many tokens.
+C<max_thinking_tokens> (or C<thinking_budget_tokens>, or llama.cpp's C<reasoning_budget>): close the reasoning after
+that many tokens (0: at once; a negative number: no limit). A budget wins over the one C<reasoning_effort> gives.
 
 C<POST /v1/completions> is OpenAI's raw completion: C<prompt> is continued as it is, with no chat template and no
 reasoning split; the reply is plain text in C<choices[].text>. C<prompt> is a string, an array of strings (one choice
