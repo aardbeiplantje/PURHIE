@@ -260,7 +260,11 @@ scratch per token on Qwen3.8).
   workgroup per KV head over 64-position chunks, reading K / V once for its query heads, F16, Q8_0 or Q4_0 cache (`attention_opts.kv_quant`; each kernel that reads the
   cache has a `_q8` / `_q4` variant); loads never in branches, since
   a load in a branch is waited for before the branch ends); prefill: FP16 WMMA flash
-  attention.
+  attention. Gemma-4's sliding-window layers keep at least a Q8_0 cache (their ring, or the whole cache at a
+  context too short for one): at 4 bits they carry most of a Q4_0 cache's error (KL from F16 on a chat text, 4,096
+  positions: 0.121 all Q4_0, 0.064 with the ring at Q8_0, 0.051 all Q8_0). The model turns any perturbation into
+  ~0.07: near-ties in its expert routing (the 8th and 9th router logits 1e-4 apart) compound over 30 layers, and
+  llama.cpp's own Q8_0 cache drifts as far from its F16 one (0.068).
 - **Gated DeltaNet**: conv1d (state of the last 3 inputs) + SiLU, L2-normed q/k, decay `exp(softplus(alpha +
   dt) * A)` and `sigmoid(beta)`, the delta rule over a 128×128 state per value head (8 lanes per column, shuffle
   reductions), gated RMSNorm (`SiLU(z)`; `sigmoid(z)` for qwen4exp).

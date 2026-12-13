@@ -37,6 +37,19 @@ for my $type (qw(q8_0 q4_0)) {
     my ($o) = generate($q, $p, { max_new_tokens => 12, temperature => 0, ignore_eog => 1 });
     like(detokenize($q, $o), qr/Paris/, "$type KV cache: " . detokenize($q, $o));
 }
+# The same at a context with a sliding-window ring (Gemma-4 at 32768 positions): Q4_0 asked, the ring keeps Q8_0 (at
+# 4 bits its K / V turned this prompt into "ية (thought/thought...")
+{
+    my $q = load_test($path);
+    set_kv_type($q, 'q4_0');
+    kv_cache_init($q, 32768);
+    SKIP: {
+        skip 'no sliding-window ring', 1 unless swa_ring($q) > 0;
+        my ($o) = generate($q, tokenize($q, 'The capital of France is'),
+                           { max_new_tokens => 12, temperature => 0, ignore_eog => 1 });
+        like(detokenize($q, $o), qr/Paris/, 'q4_0 KV cache with the ring (' . swa_ring($q) . '): ' . detokenize($q, $o));
+    }
+}
 is(n_ctx($m), 2048, 'n_ctx');
 my $err = eval { set_prefill_batch($m, 1024); 1 } ? '' : $@;
 like($err, qr/set_prefill_batch/, 'set_prefill_batch after kv_cache_init dies');

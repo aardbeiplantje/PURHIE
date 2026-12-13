@@ -1672,7 +1672,16 @@ int inference_kv_cache_init(inference_model_t* m, int n_ctx) {
     // GLM-5.3: its caches (MLA latents, the indexer's rows) and KDA state are its own (QwenModel's GlmState); this
     // one-layer cache of one 32-wide head only gives the sequence machinery its n_ctx
     if (m->glm5) cfg = kv_cache_config_t{1, n_ctx, m->n_embd, 32, 1, 1, 0, m->kv_type};
+    // Gemma-4's sliding-window layers keep at least Q8_0: at 4 bits their K / V carry most of a Q4_0 cache's error
+    // (KL from the F16 cache's logits on a chat text at 4096 positions: 0.121 all Q4_0, 0.051 all Q8_0, 0.064 with
+    // the ring at Q8_0; a perturbation as small as a Hadamard rotation alone already gives ~0.07 on this model, and
+    // llama.cpp's own Q8_0 cache drifts as far, 0.068). The ring is small at the contexts Q4_0 is for (25 layers x
+    // 2048 positions: 212 MB at Q8_0, 112 MB at Q4_0). Without a ring because the context is that short, the whole
+    // cache is Q8_0; without one because inference_set_swa_ring(m, 0) asked (the block store), every layer keeps
+    // the type asked for, as each layer then holds the whole context
+    const int swa_type = m->gemma4 && m->kv_type == KV_CACHE_Q4_0 ? KV_CACHE_Q8_0 : m->kv_type;
     if (m->gemma4) {  // number the layers' KV slots: in the ring and the block cache, or all in the block cache
+        if (R == 0 && m->swa_ring_opt != 0) cfg.kv_type = swa_type;
         int n_ring = 0, n_glob = 0, ring_hd = 0, ring_kv = 0, glob_hd = 0, glob_kv = 0;
         for (LayerWeights& L : m->layers) {
             L.kv_ring = R > 0 && L.window > 0;
@@ -1682,7 +1691,7 @@ int inference_kv_cache_init(inference_model_t* m, int n_ctx) {
         }
         if (R > 0) {
             cfg = kv_cache_config_t{std::max(1, n_glob), n_ctx, m->n_embd, glob_hd, m->n_head, glob_kv, 0, m->kv_type};
-            const kv_cache_config_t rcfg{n_ring, R, m->n_embd, ring_hd, m->n_head, ring_kv, R, m->kv_type, 1};
+            const kv_cache_config_t rcfg{n_ring, R, m->n_embd, ring_hd, m->n_head, ring_kv, R, swa_type, 1};
             m->kvc_swa = kv_cache_create("/dev/shm", &rcfg);
             if (!m->kvc_swa) { set_error("kv_cache_create (sliding-window ring) failed"); return -1; }
             m->kv_cfg_swa = rcfg;
@@ -1699,13 +1708,18 @@ int inference_kv_cache_init(inference_model_t* m, int n_ctx) {
     m->kvc = kv_cache_create("/dev/shm", &cfg);
     if (!m->kvc) { set_error("kv_cache_create failed"); return -1; }
     m->kv_cfg = cfg;
+    auto tname = [](const inference_kv_cache_t* c) {
+        const int t = kv_cache_type(c);
+        return t == KV_CACHE_Q8_0 ? "q8_0" : t == KV_CACHE_Q4_0 ? "q4_0" : "f16";
+    };
     if (m->kvc_swa)
-        INFER_LOG("[KV_INIT] sliding-window ring: %d layers x %d positions (%.0f MB), %d global layers x %d (%.0f MB)\n",
-                  kv_cache_n_layers(m->kvc_swa), R, kv_cache_total_bytes(m->kvc_swa) / 1048576.0,
-                  kv_cache_n_layers(m->kvc), kv_cache_n_ctx(m->kvc), kv_cache_total_bytes(m->kvc) / 1048576.0);
+        INFER_LOG("[KV_INIT] sliding-window ring: %d layers x %d positions (%s, %.0f MB), %d global layers x %d (%s, "
+                  "%.0f MB)\n", kv_cache_n_layers(m->kvc_swa), R, tname(m->kvc_swa),
+                  kv_cache_total_bytes(m->kvc_swa) / 1048576.0, kv_cache_n_layers(m->kvc), kv_cache_n_ctx(m->kvc),
+                  tname(m->kvc), kv_cache_total_bytes(m->kvc) / 1048576.0);
     else
-        INFER_LOG("[KV_INIT] KV cache: %d layers x %d positions (%.0f MB)\n", kv_cache_n_layers(m->kvc),
-                  kv_cache_n_ctx(m->kvc), kv_cache_total_bytes(m->kvc) / 1048576.0);
+        INFER_LOG("[KV_INIT] KV cache: %d layers x %d positions (%s, %.0f MB)\n", kv_cache_n_layers(m->kvc),
+                  kv_cache_n_ctx(m->kvc), tname(m->kvc), kv_cache_total_bytes(m->kvc) / 1048576.0);
     if (m->mtp) {
         if (m->mtp->kvc) kv_cache_free(m->mtp->kvc);
         const kv_cache_config_t mcfg = mtp_kv_config(m, kv_cache_n_ctx(m->kvc));

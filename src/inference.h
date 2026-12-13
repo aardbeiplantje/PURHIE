@@ -158,8 +158,10 @@ int inference_swa_ring(const inference_model_t* model);
 // The KV cache's element type: INFERENCE_KV_F16 (the default), INFERENCE_KV_Q8_0 (int8 with an fp16 scale per 32
 // values, as llama.cpp's -ctk/-ctv q8_0: 1.06 bytes per value instead of 2, so about half the memory and the
 // attention reads of long contexts) or INFERENCE_KV_Q4_0 (4-bit values with an fp16 scale per 32, as q4_0: 0.56
-// bytes per value; less exact). Quantized cache rows must hold a multiple of 256 values. Must be called before
-// inference_kv_cache_init. Returns 0, negative on error.
+// bytes per value; less exact). Quantized cache rows must hold a multiple of 256 values. Gemma-4's sliding-window
+// layers keep at least Q8_0: with Q4_0 asked their ring (inference_set_swa_ring) is Q8_0, and so is the whole
+// cache when the context is too short for a ring (not with the ring turned off: then every layer is Q4_0). Must
+// be called before inference_kv_cache_init. Returns 0, negative on error.
 #define INFERENCE_KV_F16 0
 #define INFERENCE_KV_Q8_0 1
 #define INFERENCE_KV_Q4_0 2

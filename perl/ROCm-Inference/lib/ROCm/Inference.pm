@@ -2382,7 +2382,10 @@ grows with it); no gain for dense models. Before C<kv_cache_init>; dies after it
 The KV cache's element type: C<f16> (the default), C<q8_0>, int8 with an fp16 scale per 32 values as llama.cpp's
 C<-ctk q8_0 -ctv q8_0>: about half the memory, so twice the context in the same RAM, and faster decoding at long
 contexts (Qwen3.6-35B at 32k: 640 -> 340 MB), or C<q4_0>, 4-bit values with an fp16 scale per 32 (as C<q4_0>):
-about a quarter of the memory, less exact. Before C<kv_cache_init>; dies after it.
+about a quarter of the memory, less exact. Gemma-4's sliding-window layers keep at least C<q8_0>: with C<q4_0>
+asked, their ring (C<set_swa_ring>) is C<q8_0> (about 100 MB more for 26B-A4B), and the whole cache is when the
+context is too short for a ring; 4 bits there turn a plain prompt's greedy continuation into nonsense. Before
+C<kv_cache_init>; dies after it.
 
 =item set_swa_ring($m, $positions), swa_ring($m)
 
