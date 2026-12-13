@@ -48,6 +48,11 @@ sub lines_of {
     open my $f, '<', $log or return ();
     return grep { ($_->{user} // '') eq $user } map { my $l = eval { $J->decode($_) }; $l ? $l : () } <$f>;
 }
+# all of the log's JSON lines (a model's lines have no user)
+sub all_lines {
+    open my $f, '<', $log or return ();
+    return map { my $l = eval { $J->decode($_) }; $l ? $l : () } <$f>;
+}
 
 # waits up to $secs for a line of $user that $test accepts
 sub wait_line {
@@ -131,6 +136,19 @@ for my $parallel (1, 2) {
         }
         ($st) = http_read(http_send("$p-rbbad", { %think, reasoning_budget => 'lots' }));
         is($st, 400, 'a budget that is not a number: 400');
+
+        # the level to the template (t/15-thinking-levels.t has the templates with levels): Qwen3's has none, so it is
+        # given none; its levels are found once, at the first request with one, and logged
+        my ($low) = grep { ($_->{event} // '') eq 'start' } lines_of("$p-low");
+        like($low->{msg} // '', qr/ reasoning_effort=low template_effort=- /, "a template with no levels (Qwen3's) is given none");
+        my @lv = grep { ($_->{event} // '') eq 'thinking_levels' } all_lines();
+        is(scalar @lv, 1, 'its levels are found once and logged');
+        like($lv[0]{msg} // '', qr/no thinking levels: thinking is on or off/, '...none: ' . ($lv[0]{msg} // ''));
+        ($st) = http_read(http_send("$p-kw", { %think, reasoning_effort => 'low',
+                                               chat_template_kwargs => { reasoning_effort => 'medium' } }));
+        is($st, 200, 'a reasoning_effort in chat_template_kwargs: 200');
+        my ($kw) = grep { ($_->{event} // '') eq 'start' } lines_of("$p-kw");
+        like($kw->{msg} // '', qr/ template_effort=medium /, '...it goes to the template as it is (the client\'s own)');
 
         # the seed: a request with none (or -1) draws its own, and the start line has it; a given seed is used, and
         # gives the same reply again (sampled: temperature 1)

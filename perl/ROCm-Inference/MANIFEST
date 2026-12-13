@@ -23,7 +23,9 @@ t/00-load.t
 t/05-log.t
 t/10-generate.t
 t/15-events.t
+t/15-qwen4-chat.t
 t/15-template.t
+t/15-thinking-levels.t
 t/16-reply.t
 t/20-chat.t
 t/30-store.t
@@ -50,3 +52,5 @@ xt/pod-coverage.t
 xt/pod.t
 lib/ROCm/Inference/Convert/templates/deepseek-v4.jinja
 lib/ROCm/Inference/Convert/templates/deepseek-v4-flash-0731.jinja
+lib/ROCm/Inference/Convert/templates/qwen4.jinja
+t/resources/qwen4-chat.json

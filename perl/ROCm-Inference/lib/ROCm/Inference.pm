@@ -25,7 +25,7 @@ our @EXPORT_OK = qw(
     n_ctx n_past reset prefill decode_token get_logits
     generate last_prompt_stats last_error
     store_open store_close store_set_lazy store_stats store_block_names
-    chat_render chat reply_tags
+    chat_render chat reply_tags thinking_levels
     vision_load image_prompt set_mm mm_rope_delta whisper_load nemotron_load speech_load speech_wav16 speech_flac16 speech_voice speech_voice_write
     speech_wav_samples sd_load
     STOP_NONE STOP_EOG STOP_MAX_TOKENS STOP_STRING STOP_CALLBACK STOP_CONTEXT_FULL
@@ -311,6 +311,36 @@ sub chat_render {
     substr($text, 0, length $ctx{bos_token}, '')
         if length $ctx{bos_token} && @$add && $add->[0] == $bos && index($text, $ctx{bos_token}) == 0;
     return $text;
+}
+
+# The thinking levels a request can ask for (reasoning_effort), from the least to the most
+our @THINKING_LEVELS = qw(low medium high xhigh max);
+
+# The thinking levels a chat template knows, as its reasoning_effort variable: $render->($level) renders a short chat
+# with that level (undef: with none) and returns the text, or dies when the template refuses the level
+# (raise_exception). The template's levels are those it renders. When each renders as no level does, the template does
+# not read reasoning_effort (Qwen3, Qwen3.5/3.6, Gemma 4: thinking is on or off) and the answer is undef. Else it is
+# {level => the template's level} for each of @THINKING_LEVELS: a level the template lacks is the nearest one it has,
+# the higher one of two as near. Qwen4's levels are xhigh, high and low, so medium is high; Qwen3.8's are xhigh, medium
+# and low, so high is xhigh.
+sub thinking_levels {
+    my ($render) = @_;
+    my $plain = eval { $render->(undef) };
+    return undef unless defined $plain;
+    my (@known, $read);
+    for my $i (0 .. $#THINKING_LEVELS) {
+        my $text = eval { $render->($THINKING_LEVELS[$i]) };
+        next unless defined $text;
+        push @known, $i;
+        $read = 1 if $text ne $plain;
+    }
+    return undef unless $read;
+    my %map;
+    for my $i (0 .. $#THINKING_LEVELS) {
+        my ($near) = sort { abs($a - $i) <=> abs($b - $i) || $b <=> $a } @known;
+        $map{ $THINKING_LEVELS[$i] } = $THINKING_LEVELS[$near];
+    }
+    return \%map;
 }
 
 # The tojson calls of a template with their keyword arguments as the filter takes them: indent=N as the positional
@@ -2375,6 +2405,13 @@ methods (C<startswith>, C<endswith>, C<split>, C<strip>, C<lstrip>, C<rstrip>, C
 C<lower>, C<get>, C<items>), C<tojson> as C<json.dumps> writes it, C<raise_exception>, and the plain Perl
 values of C<enable_thinking> / C<add_generation_prompt> as booleans. Text is passed and returned as Perl
 character strings. Needs Minijinja 0.1.1 or later.
+
+=item thinking_levels($render)
+
+The thinking levels a chat template knows as its C<reasoning_effort>: C<$render-E<gt>($level)> renders a short chat
+with that level (C<undef>: none) and dies when the template refuses it. Returns C<undef> when the template does not
+read the variable (thinking is on or off), else a hash of each of C<@ROCm::Inference::THINKING_LEVELS> (low, medium,
+high, xhigh, max) to the template's own level: the same, or the nearest one it has (the higher of two as near).
 
 C<chat> splits the reply at its tags into reasoning, content and tool calls: Qwen / Nemotron's
 C<< <think> >> ... C<< </think> >> and C<< <tool_call> >> ... C<< </tool_call> >>

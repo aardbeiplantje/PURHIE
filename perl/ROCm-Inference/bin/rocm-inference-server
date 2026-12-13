@@ -1352,6 +1352,14 @@ sub options {
     # re-renders the whole previous turn (its tool calls and results), and its tokens are prefilled again. With
     # preserve_thinking the history renders the same every time (templates without the variable ignore it)
     $vars{preserve_thinking} = JSON::PP::true() if !exists $vars{preserve_thinking} && ($o{'preserve-thinking'} // 1);
+    # a thinking level goes to the template as one of the template's own (template_levels): Qwen4's are xhigh, high and
+    # low (medium is high), Qwen3.8's xhigh, medium and low (high is xhigh); a template with none (Qwen3, Qwen3.5/3.6,
+    # Gemma 4) is only told thinking is on. A reasoning_effort in chat_template_kwargs is the client's own: it stays
+    my $effort = lc($p->{reasoning_effort} // '');
+    if (length $effort && !exists $vars{reasoning_effort} && ($vars{enable_thinking} // 1)) {
+        my $levels = template_levels($r, $vars{template_name});
+        $vars{reasoning_effort} = $levels->{$effort} if $levels && defined $levels->{$effort};
+    }
     # the request's max_tokens, else up to the context's end (finish_reason length); --max_tokens N caps both
     my $want = $p->{max_completion_tokens} // $p->{max_tokens};
     $want = $r->{ctx} if !defined $want || $want < 1;
@@ -1375,6 +1383,23 @@ sub options {
     }
     $c{max_thinking_tokens} = $budget if defined $budget && $budget >= 0;
     return \%c;
+}
+
+# The thinking levels of a model's chat template (ROCm::Inference::thinking_levels: a short chat rendered with each),
+# found at its first request with a reasoning_effort and logged: {level => the template's level}, or undef (none)
+sub template_levels {
+    my ($r, $tname) = @_;
+    my $key = $tname // '';
+    return $r->{thinking_levels}{$key} if exists $r->{thinking_levels}{$key};
+    my @msgs = ({ role => 'user', content => 'Hi.' });
+    my $levels = thinking_levels(sub {
+        chat_render($r->{m}, \@msgs, enable_thinking => 1, (defined $tname ? (template_name => $tname) : ()),
+                    (defined $_[0] ? (reasoning_effort => $_[0]) : ()));
+    });
+    $LOG->info('model', model => $r->{id}, event => 'thinking_levels',
+               msg => $levels ? 'reasoning_effort to the template: ' . join(', ', map { "$_ $levels->{$_}" } @ROCm::Inference::THINKING_LEVELS)
+                              : 'the template has no thinking levels: thinking is on or off');
+    return $r->{thinking_levels}{$key} = $levels;
 }
 
 # A tool call as it is written, streamed as OpenAI streams one (delta.tool_calls): the function's name when its tag
@@ -1501,9 +1526,10 @@ sub log_fields { my ($q) = @_; return map { ($_ => $q->{$_}) } qw(user ip conv r
 sub start_line {
     my ($q, $p, $opts) = @_;
     $LOG->info('request', log_fields($q), event => 'start',
-               msg => sprintf('stream=%d max_tokens=%s reasoning_effort=%s thinking_budget=%s seed=%s waited %s ms', $p->{stream} ? 1 : 0,
-                              $p->{max_completion_tokens} // $p->{max_tokens} // 'default',
-                              $p->{reasoning_effort} // '-', $opts->{max_thinking_tokens} // '-', $opts->{seed} // '-',
+               msg => sprintf('stream=%d max_tokens=%s reasoning_effort=%s template_effort=%s thinking_budget=%s seed=%s waited %s ms',
+                              $p->{stream} ? 1 : 0, $p->{max_completion_tokens} // $p->{max_tokens} // 'default',
+                              $p->{reasoning_effort} // '-', ($opts->{vars} // {})->{reasoning_effort} // '-',
+                              $opts->{max_thinking_tokens} // '-', $opts->{seed} // '-',
                               defined $q->{wait_ms} ? sprintf('%.0f', $q->{wait_ms}) : '-'));
 }
 
@@ -4857,6 +4883,12 @@ C<tool_calls>. Beyond OpenAI's: C<top_k>, C<min_p>, C<repeat_penalty>, C<presenc
 variables, e.g. C<{"enable_thinking": false}>), C<reasoning_effort> (C<none> / C<minimal> turn thinking off),
 C<max_thinking_tokens> (or C<thinking_budget_tokens>, or llama.cpp's C<reasoning_budget>): close the reasoning after
 that many tokens (0: at once; a negative number: no limit). A budget wins over the one C<reasoning_effort> gives.
+A C<reasoning_effort> (low, medium, high, xhigh, max) also goes to the chat template as one of the template's own
+levels, found once per model by rendering a short chat with each (the log's C<thinking_levels> line): a level the
+template lacks is the nearest one it has, the higher of two as near. Qwen4's levels are xhigh, high and low (medium is
+high); Qwen3.8's are xhigh, medium and low (high is xhigh). A template that reads no level (Qwen3, Qwen3.5/3.6,
+Gemma 4) is told only that thinking is on. A C<reasoning_effort> in C<chat_template_kwargs> goes to the template as it
+is. The start line has both: C<reasoning_effort=> the request's, C<template_effort=> the template's.
 A request with no C<seed> (or C<-1>, as llama.cpp's) samples with a new one, so the same request asked again can
 answer differently; the request's start line in the log has the seed it drew. Give a seed to have the same reply again.
 
