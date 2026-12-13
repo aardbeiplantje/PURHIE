@@ -10,15 +10,15 @@ How the work runs: each open item is a package with its check. The main session 
 
 ## ▶ Next
 
-Refreshed 2026-12-12. Each item names its open part only.
+Refreshed 2026-12-13. Each item names its open part only.
 
 1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s; not profiled).
 2. **GLM-5.3: dropped by the user (2026-12-06).** Its open points are under Tabled.
 3. **Open, not scheduled:** OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30).
-4. **FLUX.2 and the image jobs (item 18; MiniMax is item 7).** The open parts are listed under item 18. Next: dev's 50-step default through the server (not run; at 256 px, 50 steps take 145.9 s, 2026-12-07), and the deploy of the aicli progress bar (aicli `e99f2c3`; not in the 2026-12-05 deploy).
+4. **FLUX.2 and the image jobs (item 18; MiniMax is item 7).** The open parts are listed under item 18. Next: dev's 50-step default through the server (not run; at 256 px, 50 steps take 145.9 s, 2026-12-07). The aicli progress bar (`e99f2c3`) is deployed (in the 2026-12-13 deploy of aicli `76357ec`).
 5. **Audio and OCR jobs (2026-12-07).** AudioLDM 2 is an audio job (`POST /v1/audio/jobs`, one DDIM step a round; `POST /v1/audio/generations` waits on it). OCR (`POST /v1/ocr/jobs`) and transcription run on their model's thread (`ocr_*`, `whisper_*`). Open:
    - The live OCR job checks in `t/76-ocr.t` (its job section) are not run: no Nanonets checkpoint in this sandbox. `t/76-ocr-jobs.t` (ungated) passes 9 of 9.
-   - aicli takes the audio job route in its `main` (`6654131`); not deployed. Its suite (4567 tests in 109 files, with `/live`; `t/100` and `t/166` left out, they hang at HEAD too) passes except `t/160_highlight.t`, which fails at its HEAD too. The auth files need `Crypt::OpenSSL::RSA`, `Authen::PAM` and `qrencode`, installed in this container on 2026-12-08.
+   - aicli takes the audio job route (`6654131`), deployed (in the 2026-12-13 deploy of aicli `76357ec`). Its suite at `6654131` (4567 tests in 109 files, with `/live`; `t/100` and `t/166` left out, they hang at HEAD too) passes except `t/160_highlight.t`, which fails at its HEAD too. The auth files need `Crypt::OpenSSL::RSA`, `Authen::PAM` and `qrencode`, installed in this container on 2026-12-08.
    - A synchronous audio request still runs to completion if its client leaves (defer has no on_close); a whisper job cannot be cancelled (close waits for it).
 6. **Live speech (item 22).** Served, and the web mic streams into the message box; the user tested it on 2026-12-09 and 2026-12-10. The legacy `/voice` fallback is FLM through `AI_ASR_FILE_URL` (aicli `acd05dd`; not yet run against a live FLM). Open: (a) the web mic's socket is one WebSocket per recording (aicli `e84cbfd`, deployed 2026-12-12), with a cancel and a "transcribing, N s behind" line (aicli `f46e65c`, deployed; not run in a browser here). The speech falls behind during a chat's prefill: 12 s of audio took 30 s during a 13,892-token prefill (purhie.log 2026-12-12), because the loop takes and answers a stream's push only between rounds (about two rounds a push), and aicli pushes one 80 ms piece at a time. The engine side: a prompt's chunk is now 256 tokens a round, and 128 while a live speech stream is open, changed each round (`--prefill-chunk`, `--prefill-chunk-live`, `inference_stream_set_prefill_chunk`). On qwen4-35b-a3b (a 6144-token prompt, two runs): 512 is 1194-1334 tok/s in 385 ms rounds, 256 1139-1191 in 220 ms, 128 about 885 in 144 ms, 64 about 650 in 99 ms. The cause was the GPU queue: the speech encoder and the chat both ran on the null stream, so each encoder chunk waited behind the prefill work queued before it. The encoder now has its own non-blocking stream at the highest priority (`sddev::StreamScope`, `priority_stream_create`), and aicli pushes all the pending audio in one request (aicli `live_speech.pm` `$PUSH_MAX` 10 s). Measured 2026-12-12 (a test server, qwen4-35b-a3b and the successor, a 5.9 s clip at real-time pace during an 18.6k-token prefill): the last words came 14.3 s after the audio ended with one piece a push (on the null stream or on its own), and 1.5 s with both changes (twice), the chat still prefilling; the prefill went 898 → 1002 tok/s. Not measured: a real mic through the page. A client that leaves cancels its prefill between rounds (purhie.log 2026-12-07 shows aicli stops doing it); (b) the revision window is 8 s (aicli `ff40e60`): the server keeps up on long speech, and the 8 s and 32 s WERs on ten clips are 4.6% and 5.3% (one word apart on 152 words); (c) the browser check `tools/ui-check/live-mic.js` has not run here (no browser; it now counts the socket as a `/voice/live` entry). Look-ahead 0 would show words about 0.2 s sooner without revision; its accuracy is not measured. The defaults are R=1 (English) and R=3 (the successor). The CLI's live input is later (Tabled).
 
@@ -45,10 +45,14 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
   (OpenAI-compatible: chat, raw completions, embeddings, audio, images, 3D jobs; `--models-dir`, `--parallel`), and `bin/rocm-convert`.
   The AI harness (`./aicli.git`, its own repository) has a tool for each generator: `generate_image` takes a `model` argument, and the
   FLUX.2 names are listed in its description by hand (`3b86155`). `run.sh` passes the host's time zone to the container (`TZ`).
+- **Chat requests (2026-12-13):** a request with no `seed` (or -1) samples with a new random one, logged on its start line (`03250ee`;
+  the library's default was 0, so a retry gave the same answer). `reasoning_effort` reaches the template as one of the template's own
+  levels (`thinking_levels` in ROCm::Inference, cached per template; the start line's `template_effort`, `d6af59f`): qwen4 takes low,
+  high and xhigh (medium goes to high, max to xhigh), Qwen3.8 low, medium and xhigh, DeepSeek V4 high and max; Qwen3, Qwen3.5,
+  Qwen3.6 and Gemma 4 read only `enable_thinking`. No Nemotron chat GGUF is on this host to check.
 - **Deployment:** the image is built from this repository (`docker-bake.hcl`) from GitHub `main`; the user's watcher restarts the
   container from each new image; a build starts when `.build-trigger` is touched, and `build-watch.log` has each result. The last one
-  finished 2026-12-07 12:52 (exit 0), from `3eebd05`. Before it, 2026-12-06 20:52 (exit 0), from `7f7526d` (QSA's radix select and
-  DPP reductions, the Q8_0 up fusion).
+  finished 2026-12-13 11:35 (exit 0), from `d6af59f`. aicli was last deployed 2026-12-13 11:11 (`76357ec`).
 - **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since).
   The 2026-12-07 checks: the rocm-hip suite (`prove -I lib -I blib/arch`, 44 files, 1571 tests) passes, with the whisper files on
   (`ROCM_INFERENCE_TEST_WHISPER`, `ROCM_INFERENCE_TEST_WAV`); `t/66-whisper-list.t` 21 of 21, `t/66-whisper-job.t` 19 of 19, `t/76-ocr-jobs.t` 9 of 9, `t/64-audio.t` 17 of 17.
@@ -241,7 +245,6 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
       - Klein's float path for bit-level parity with diffusers is tabled (see Tabled).
       - The klein 9B's stage bar for the BF16 file must be the measured floor, not 1e-2: the engine's image attention at the first double block is 6.3e-4 from float64 (the float32 oracle 4.6e-5). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's own).
       - The default memory margin with a chat model loaded beside the three klein models: not measured (`--models-margin 90` was).
-      - The aicli progress bar (aicli `e99f2c3`) is not in the last deploy (2026-12-05 14:19, from before `e99f2c3`).
 
 19. **CAD and PCB design (investigated 2026-11-26, not started).** A working object (a whistle: a windway, a chamber, an edge) is CAD, not
     a generated mesh. The field's answer: a model writes CAD code (CadQuery, build123d or OpenSCAD) that a kernel runs into an exact
@@ -470,6 +473,10 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 
 ## Decisions by the user
 
+- 2026-12-13: qwen4-35b-a3b with thinking off and tools offered rarely calls a tool (1 of 8 seeds for a weather question, against 8 of 8
+  at `low`; its template matches the checkpoint's encoder byte for byte): the model's behaviour, accepted ("acceptable"); `low` is the
+  setting for tool use. The date is no longer in aicli's system prompt (the `datetime` tool gives it; aicli `76357ec` drops the old line
+  from stored sessions).
 - 2026-12-09: the 30B transcribe model (`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`, offline, for the file route) is a later item (Tabled). The 40-locale streaming successor comes first.
 - 2026-12-09: speech output stays Qwen3-TTS (`/v1/audio/speech`); no non-model fallback voice (the user: "the Qwen3-TTS voice is nice, keep it that way").
 - 2026-12-09: live speech: R=1 (160 ms lookahead) is the default right context, for now. The CLI's live input is later (Tabled). The legacy `/voice` fallback is FLM through `AI_ASR_FILE_URL` on the broker (aicli `acd05dd`); `run.sh` is unchanged.
