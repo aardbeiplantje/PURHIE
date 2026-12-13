@@ -5,8 +5,8 @@ use Test::More;
 use Time::HiRes qw(sleep);
 
 # The speech recognizer on its background thread (ROCm::Inference::Whisper: start, poll, take): the same text as the synchronous
-# transcribe, one job at a time (a second start while one runs answers 0), a failure (a file that is not a WAV) kept for take, and a
-# job after a failure. Needs the same files as t/64-audio.t: ROCM_INFERENCE_TEST_WHISPER (a Whisper GGUF) and ROCM_INFERENCE_TEST_WAV
+# transcribe, one job at a time (a second start while one runs answers 0), a failure (a file that is not a WAV) kept for take, a
+# job after a failure, a cancel (and a job after it), and the close of a model with a running job. Needs the same files as t/64-audio.t: ROCM_INFERENCE_TEST_WHISPER (a Whisper GGUF) and ROCM_INFERENCE_TEST_WAV
 # (the clip of the speech); a few seconds.
 my $gguf = $ENV{ROCM_INFERENCE_TEST_WHISPER};
 my $wav = $ENV{ROCM_INFERENCE_TEST_WAV};
@@ -48,6 +48,47 @@ while ($w->poll == 0) { sleep 0.01 }
 my ($again) = $w->take;
 is($again, $want, 'and its text is the same');
 
-undef $w;  # the model closes once its thread is done (nothing runs now)
-ok(1, 'the model closes');
+# A cancel: the clip's samples repeated 50 times (293 s, about ten windows of the long form; about 31 s to transcribe, 2026-12-13)
+# stop at the next token or window (the first window's encoder has no check: 0.3 s), fail with "cancelled", and the next job starts
+# clear. The model's close cancels a running job too, so it does not wait for the whole clip.
+is($w->cancel, 0, 'a cancel with nothing running answers 0');
+my $long = long_wav($audio, 50);
+is($w->start($long, language => 'en'), 1, 'a long job starts');
+sleep 0.5;
+my $t0 = Time::HiRes::time();
+is($w->cancel, 1, 'a cancel while it runs answers 1');
+while ($w->poll == 0) { sleep 0.01 }
+my $took = Time::HiRes::time() - $t0;
+is($w->poll, -1, 'the cancelled job fails');
+cmp_ok($took, '<', 3, 'soon after the cancel');
+ok(!eval { $w->take; 1 }, 'take dies');
+like($@, qr/the transcription was cancelled/, 'and says it was cancelled');
+is($w->cancel, 0, 'nothing runs after it');
+is($w->start($audio, language => 'en'), 1, 'a job after a cancel starts');
+while ($w->poll == 0) { sleep 0.01 }
+my ($after) = $w->take;
+is($after, $want, 'and runs to its end: the same text');
+
+is($w->start($long, language => 'en'), 1, 'another long job starts');
+sleep 0.5;
+$t0 = Time::HiRes::time();
+undef $w;  # the model closes: its running job is cancelled first
+cmp_ok(Time::HiRes::time() - $t0, '<', 3, 'the model closes soon, its job cancelled');
 done_testing;
+
+sub long_wav {  # the WAV's samples repeated $n times (its fmt chunk kept, the RIFF and data sizes rewritten)
+    my ($wav, $n) = @_;
+    my ($fmt, $data);
+    my $off = 12;
+    while ($off + 8 <= length $wav) {
+        my ($id, $size) = unpack 'a4 V', substr($wav, $off, 8);
+        my $body = substr($wav, $off + 8, $size);
+        $fmt = $body if $id eq 'fmt ';
+        $data = $body if $id eq 'data';
+        $off += 8 + $size + ($size & 1);
+    }
+    die "not a PCM WAV\n" unless defined $fmt && defined $data;
+    my $pcm = $data x $n;
+    return 'RIFF' . pack('V', 4 + 8 + length($fmt) + 8 + length $pcm) . 'WAVE' . 'fmt ' . pack('V', length $fmt) . $fmt
+         . 'data' . pack('V', length $pcm) . $pcm;
+}

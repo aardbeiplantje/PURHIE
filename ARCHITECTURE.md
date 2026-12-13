@@ -474,8 +474,11 @@ generation or transcription holds the device.
 **Transcription** (`$WHISPER_RUN`). `POST /v1/audio/transcriptions` gives the clip to the speech model's thread (`whisper_start`
 decodes the WAV and transcribes it there). The request's answer is deferred: its route runs again once a round until
 `whisper_poll` reports the thread done, and then `whisper_take` gives the text. One transcription runs at a time; a second one
-waits its turn. A transcription cannot be cancelled: `whisper_close` waits for its thread. A failure is kept per thread
-(`g_error` is `thread_local`), so the caller gets its own error. `POST /v1/audio/generations` waits on an audio job the same way.
+waits its turn. `whisper_cancel` stops a running transcription at its next decoded token or window (the first window's encoder,
+about 0.3 s, has no check), and `whisper_close` cancels a running one before it joins the thread. A client that leaves
+(`req_gone`: Web::Route's `client_gone`, at most twice a second) takes its transcription with it: a waiting one leaves the queue,
+a running one is cancelled. A failure is kept per thread (`g_error` is `thread_local`), so the caller gets its own error.
+`POST /v1/audio/generations` waits on an audio job the same way, and a client that leaves cancels its job (`img_cancel`).
 
 **Deferred answers** (`Web::Route::defer`). A route that cannot answer yet returns `defer()`. The loop keeps the connection,
 runs the route again in order once a round, and serves the other requests meanwhile. When nothing is open, a round waits at

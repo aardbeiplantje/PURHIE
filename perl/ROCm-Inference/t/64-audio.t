@@ -109,7 +109,42 @@ sub read_res {  # (status, body) of a connection, read to its end
     is($J->decode($bb)->{text}, $want, 'and its text is the same');
 }
 
+# a client that leaves takes its transcription with it: a long clip that runs (the clip 50 times, 293 s: about 31 s to transcribe) is
+# cancelled at its next token or window, and one that waits behind it leaves the queue. The next transcription answers in a few
+# seconds, not after both (about 62 s).
+{
+    my $long = multipart($b, [file => long_wav($audio, 50), 'long.wav'], [language => 'en']);
+    my $la = send_only(POST => '/v1/audio/transcriptions', $ct, $long);
+    my $lb = send_only(POST => '/v1/audio/transcriptions', $ct, $long);
+    sleep 1.5;
+    close $la;
+    close $lb;
+    my $t0 = Time::HiRes::time();
+    my ($s, $body) = http(POST => '/v1/audio/transcriptions', $ct, multipart($b, [file => $audio, 'clip.wav'], [language => 'en']));
+    my $took = Time::HiRes::time() - $t0;
+    is($s, 200, 'a transcription after two clients left theirs') or diag $body;
+    is(eval { $J->decode($body)->{text} }, $want, 'and its text');
+    cmp_ok($took, '<', 10, 'it did not wait for theirs') or diag sprintf '%.1f s', $took;
+}
+
 kill TERM => $pid;
 close $srv;
 ok(!-e $sock, 'SIGTERM: the server stops');
 done_testing;
+
+sub long_wav {  # the WAV's samples repeated $n times (its fmt chunk kept, the RIFF and data sizes rewritten)
+    my ($wav, $n) = @_;
+    my ($fmt, $data);
+    my $off = 12;
+    while ($off + 8 <= length $wav) {
+        my ($id, $size) = unpack 'a4 V', substr($wav, $off, 8);
+        my $body = substr($wav, $off + 8, $size);
+        $fmt = $body if $id eq 'fmt ';
+        $data = $body if $id eq 'data';
+        $off += 8 + $size + ($size & 1);
+    }
+    die "not a PCM WAV\n" unless defined $fmt && defined $data;
+    my $pcm = $data x $n;
+    return 'RIFF' . pack('V', 4 + 8 + length($fmt) + 8 + length $pcm) . 'WAVE' . 'fmt ' . pack('V', length $fmt) . $fmt
+         . 'data' . pack('V', length $pcm) . $pcm;
+}

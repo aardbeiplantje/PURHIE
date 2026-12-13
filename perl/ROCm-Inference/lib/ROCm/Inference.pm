@@ -758,7 +758,9 @@ sub transcribe {
 
 # $w->start($wav, language => 'en', task => ...): the same transcription on the model's background thread (the WAV is decoded there
 # too): 1 when it started, 0 while another runs. poll: 0 running, 1 done, -1 failed, 2 none. take: the finished text (and in list
-# context its token count); it dies on a failure, or when no transcription is finished. A transcription cannot be cancelled.
+# context its token count); it dies on a failure, or when no transcription is finished. cancel: 1 when the running transcription
+# will stop (at its next token or window: it then fails, "the transcription was cancelled", unless it finished first), 0 when none
+# runs. The model's close (DESTROY) cancels a running one and waits for it.
 sub start {
     my ($w, $wav, %o) = @_;
     die "whisper: the audio is empty\n" unless defined $wav && length $wav;
@@ -766,6 +768,8 @@ sub start {
 }
 
 sub poll { ROCm::Inference::_whisper_poll($_[0]{h}) }
+
+sub cancel { ROCm::Inference::_whisper_cancel($_[0]{h}) == 0 ? 1 : 0 }
 
 sub take {
     my ($w) = @_;
@@ -2467,8 +2471,11 @@ length 1 unless C<$normalize> is 0. Dies when the input is longer than the KV ca
 
 A speech model (Whisper, rocm-convert of its checkpoint; the engine on the host, src/whisper.{h,cpp}).
 C<< $w->transcribe($wav_bytes, language => 'en') >> returns the text (UTF-8, with its leading space) and in list context
-the token count. The input is a WAV file (PCM 8 to 32 bits or float, any rate, converted to 16 kHz mono by linear
-interpolation) of up to 30 s; longer audio, or another format, dies.
+the token count. The input is a WAV file (PCM 8 to 32 bits or float, any rate, converted to 16 kHz mono) of any length:
+clips over 30 s are transcribed in windows (the long form); another format dies. C<< $w->start($wav_bytes, language => 'en') >>
+runs the same transcription on the model's background thread (1 when it started, 0 while another runs); C<poll> (0 running,
+1 done, -1 failed, 2 none), C<take> (the text; dies on a failure) and C<cancel> (1 when the running one stops at its next
+token or window, 0 when none runs) follow it. The model's close cancels a running transcription.
 
 =item nemotron_load($gguf)
 

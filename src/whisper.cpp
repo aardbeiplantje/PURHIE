@@ -10,6 +10,7 @@
 #include "tokenizer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -142,12 +143,14 @@ struct whisper_model {
     int fallback_keep_last = 0;                              // 1: keep the last attempt when all fail (the reference's rule)
     int attempts = 0;                                        // the decoder passes of the last long-form call
     // the background transcription (whisper_start): its thread, and its state under job_mu (job_status: 0 running, 1 done,
-    // -1 failed, 2 none: a finished job is taken once)
+    // -1 failed, 2 none: a finished job is taken once). job_cancel: set by whisper_cancel (and whisper_close) while a job runs,
+    // read by the decoder at each token and by the long form before each window; cleared when the job ends.
     std::mutex job_mu;
     std::thread job_th;
     int job_status = 2;
     std::string job_text, job_error;
     int job_tokens = 0;
+    std::atomic<bool> job_cancel{false};
     ~whisper_model() {
         if (tok) tokenizer_free(tok);
         if (g) gguf_mmap_close(g);
@@ -155,6 +158,12 @@ struct whisper_model {
 };
 
 namespace {
+
+// A background transcription that was cancelled (whisper_cancel) stops here: the decoder calls this at each token, the long form
+// before each window. The exception ends the transcription as a failure with this message.
+void check_cancel(const whisper_model_t* m) {
+    if (m->job_cancel.load(std::memory_order_relaxed)) throw std::runtime_error("whisper: the transcription was cancelled");
+}
 
 // The multiply-adds from which a loop is shared out over the threads (below it the calling thread runs it alone)
 #ifndef WHISPER_PAR_MACS
@@ -408,6 +417,7 @@ int decode_tokens(whisper_model_t* m, const float* enc, const int* prompt, int n
     }
     int n_out = 0, pos = n_prompt;
     while (n_out < max_new && next != m->eot && pos < m->n_tctx) {
+        check_cancel(m);
         out_tokens[n_out++] = next;
         sum += lp;
         decoder_step(m, st, next, pos, logits.data());
@@ -459,6 +469,7 @@ void run_transcription(whisper_model_t* m, std::vector<unsigned char> wav, std::
     m->job_error = std::move(error);
     m->job_tokens = tokens;
     m->job_status = status;
+    m->job_cancel.store(false);  // (a cancel that came after the last check ends here: the next transcription starts clear)
 }
 
 }  // namespace
@@ -586,7 +597,8 @@ whisper_model_t* whisper_open(const char* gguf_path) {
 
 void whisper_close(whisper_model_t* model) {
     if (!model) return;
-    // a background transcription reads the model: it ends first (the server keeps the model busy while one runs)
+    // a background transcription reads the model: it is cancelled, and ends first (at its next token)
+    model->job_cancel.store(true);
     if (model->job_th.joinable()) model->job_th.join();
     delete model;
 }
@@ -868,6 +880,7 @@ int whisper_transcribe_task(whisper_model_t* m, const float* samples, size_t n, 
             std::vector<int> prev;
             size_t seek = 0;
             while (seek < n) {
+                check_cancel(m);
                 const size_t remain = n - seek;
                 const bool last = remain <= (size_t)WHISPER_CHUNK_SAMPLES;
                 const size_t len = last ? remain : (size_t)WHISPER_CHUNK_SAMPLES;
@@ -906,6 +919,7 @@ int whisper_start(whisper_model_t* m, const unsigned char* wav, size_t n, const 
     if (m->job_status == 0) return 1;
     try {
         if (m->job_th.joinable()) m->job_th.join();  // a finished job's thread: its status is set, so it ends at once
+        m->job_cancel.store(false);
         std::thread th(run_transcription, m, std::vector<unsigned char>(wav, wav + n), language ? language : "",
                        task ? task : "");
         m->job_th = std::move(th);
@@ -924,6 +938,14 @@ int whisper_poll(whisper_model_t* m) {
     if (!m) return 2;
     std::lock_guard<std::mutex> lock(m->job_mu);
     return m->job_status;
+}
+
+int whisper_cancel(whisper_model_t* m) {
+    if (!m) return 1;
+    std::lock_guard<std::mutex> lock(m->job_mu);
+    if (m->job_status != 0) return 1;  // none runs (a finished one stays to be taken)
+    m->job_cancel.store(true);
+    return 0;
 }
 
 int whisper_take(whisper_model_t* m, char* text, size_t text_len, int* tokens) {

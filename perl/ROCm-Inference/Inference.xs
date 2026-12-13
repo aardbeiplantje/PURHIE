@@ -1638,6 +1638,15 @@ _whisper_poll(wm)
   OUTPUT:
     RETVAL
 
+int
+_whisper_cancel(wm)
+    IV wm
+  CODE:
+    /* 0: the running job stops at its next token or window; 1: none runs */
+    RETVAL = whisper_cancel(INT2PTR(whisper_model_t*, wm));
+  OUTPUT:
+    RETVAL
+
 void
 _whisper_take(wm)
     IV wm

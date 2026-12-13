@@ -112,6 +112,29 @@ for (1 .. 40) {
 }
 is($end, 'cancelled', 'it ends at its next step');
 
+# a synchronous request whose client leaves takes its clip with it: the job (5 s at 100 steps, about 40 s) is cancelled at its next
+# step, so the device is free in seconds, not after it. (A synchronous request answers 503 while another clip holds the device: the
+# next one is sent again until it is taken.)
+{
+    my $c = IO::Socket::UNIX->new(Peer => $sock, Type => SOCK_STREAM) or die "connect: $!";
+    my $b = $J->encode({ prompt => $prompt, seconds => 5, steps => 100, seed => 2 });
+    print $c "POST /v1/audio/generations HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " . length($b)
+           . "\r\n\r\n$b";
+    sleep 2;
+    close $c;
+    my $t0 = Time::HiRes::time();
+    my ($s, $again);
+    for (1 .. 160) {
+        ($s, $again) = http(POST => '/v1/audio/generations', { prompt => $prompt, seconds => 1, steps => 8, seed => 0 });
+        last unless $s == 503;
+        sleep 0.25;
+    }
+    my $took = Time::HiRes::time() - $t0;
+    is($s, 200, 'a synchronous clip after a client left its own (200)') or diag $again;
+    is($again, $sync, 'and its bytes are the same as before');
+    cmp_ok($took, '<', 20, 'it did not wait for the clip that was left') or diag sprintf '%.1f s', $took;
+}
+
 kill TERM => $pid;
 close $srv;
 done_testing;

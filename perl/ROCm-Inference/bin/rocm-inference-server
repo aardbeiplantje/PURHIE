@@ -1831,8 +1831,22 @@ sub access_line {
 # optional language (a code, default en) and response_format (json, the default, or text). 'model' is accepted and
 # ignored: a server has one speech model (--whisper). The transcription runs on the model's background thread (the WAV decoded
 # there too): the answer waits (the request is deferred, and the loop serves the others meanwhile). One transcription at a time: the
-# others wait in order. $WHISPER_RUN: the state of the transcription on the thread, or undef.
+# others wait in order. $WHISPER_RUN: the state of the transcription on the thread, or undef. A client that leaves (req_gone) takes
+# its transcription with it: a waiting one leaves the queue, a running one is cancelled (whisper_cancel: at its next token or window).
 my $WHISPER_RUN;
+
+# req_gone($req): true once a deferred request's client has left (Web::Route's client_gone peeks at its socket; at most twice a
+# second). A deferred answer writes nothing until the end, so the socket is the only sign; nginx closes its upstream when its
+# client leaves.
+sub req_gone {
+    my ($req) = @_;
+    return 1 if $req->{gone};
+    my $now = Time::HiRes::time();
+    return 0 unless $req->{client_gone} && $now - ($req->{gone_t} // 0) > 0.5;
+    $req->{gone_t} = $now;
+    return $req->{gone} = $req->{client_gone}->() ? 1 : 0;
+}
+
 sub whisper_options {  # the request's body checked: the state of its transcription (waiting; see the route)
     my ($req) = @_;
     audio_rescan();
@@ -1859,6 +1873,10 @@ route::post '/v1/audio/transcriptions' => sub {
     my ($req) = @_;
     my $t = $req->{transcription} //= whisper_options($req);
     if ($t->{state} eq 'waiting') {  # its turn: the clip goes to the model's thread (its WAV decoded there: a bad one is a 400 below)
+        if (req_gone($req)) {  # (its client left while it waited: it leaves the queue)
+            $LOG->info('request', event => 'transcription', msg => "$t->{bytes} bytes: the client left before it started");
+            error(499, 'client closed the request');
+        }
         return Web::Route::defer() if $WHISPER_RUN;
         my $W = eval { aux_get('whisper') } or error(500, 'speech recognition: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
         my $started = eval { $W->start(delete $t->{data}, language => $t->{lang}, task => $t->{task}) };
@@ -1870,12 +1888,24 @@ route::post '/v1/audio/transcriptions' => sub {
         $AUX{whisper}{used} = ++$stamp;
         return Web::Route::defer();
     }
-    return Web::Route::defer() if $t->{W}->poll == 0;  # running: the answer waits for the thread
+    if ($t->{W}->poll == 0) {  # running: the answer waits for the thread
+        if (!$t->{cancelled} && req_gone($req)) {  # (its client left: the transcription stops at its next token or window)
+            $t->{cancelled} = 1;
+            $t->{W}->cancel;
+        }
+        return Web::Route::defer();
+    }
     $WHISPER_RUN = undef;
     $AUX{whisper}{busy} = 0;
     $AUX{whisper}{used} = ++$stamp;
     my ($text) = eval { $t->{W}->take };
-    error(400, $@ =~ s/ at \S+ line \d+\.?\n?\z//r) if $@;
+    my $err = $@;
+    if ($t->{cancelled}) {  # (nobody reads the answer; nginx logs 499 too)
+        $LOG->info('request', event => 'transcription', msg => sprintf('%s: %d bytes: the client left after %.1f s: cancelled',
+                                                                       $AUX{whisper}{id}, $t->{bytes}, Time::HiRes::time() - $t->{t0}));
+        error(499, 'client closed the request');
+    }
+    error(400, $err =~ s/ at \S+ line \d+\.?\n?\z//r) if $err;
     $text =~ s/\A\s+|\s+\z//g;
     $LOG->info('request', event => 'transcription', msg => sprintf('%s: %d bytes, language %s, task %s, %d chars of text',
                                                                $AUX{whisper}{id}, $t->{bytes}, $t->{lang}, $t->{task}, length $text));
@@ -3770,15 +3800,23 @@ route::get '/v1/3d/generations/:id/content' => sub {
 # guidance_scale, seed). The reply is the clip as a WAV file (mono, 16 kHz, 16 bit). The clip is made as a job of its own (aud_queue): the
 # request waits for it, one round a request, so the loop serves the others meanwhile (a clip of about 40 s at 100 steps used to hold
 # the loop). 503 while a 3D generation, a transcription or an image holds the device, as before. The request's job is $req->{aud_job}:
-# the route runs again each round until the job has ended, and answers then.
+# the route runs again each round until the job has ended, and answers then. A client that leaves (req_gone) cancels the job (a queued
+# one at once, a running one at its next step: img_cancel); the request answers 499 once the job has ended, and the job goes with it.
 route::post '/v1/audio/generations' => sub {
     my ($req) = @_;
     if (defined $req->{aud_job}) {
         my $id = $req->{aud_job};
         my $j = $IMG_JOB{$id} or error(500, 'the audio job is gone', 'server_error');
-        return Web::Route::defer() if $j->{status} =~ /\A(?:queued|in_progress)\z/;
+        if ($j->{status} =~ /\A(?:queued|in_progress)\z/) {
+            if (!$j->{cancel} && req_gone($req)) {
+                $LOG->info('request', event => 'audio', msg => "$id: the client left");
+                img_cancel($j);
+            }
+            return Web::Route::defer() if $j->{status} =~ /\A(?:queued|in_progress)\z/;
+        }
         delete $IMG_JOB{$id};
         @IMG_ORDER = grep { $_ ne $id } @IMG_ORDER;
+        error(499, 'client closed the request') if $req->{gone};  # (nobody reads the clip; nginx logs 499 too)
         error(500, $j->{error} // 'failed', 'server_error') unless $j->{status} eq 'completed';
         return [200, ['Content-Type' => 'audio/wav'], $j->{body}];
     }
@@ -4871,7 +4909,9 @@ windows, seek at the last complete segment, each window conditioned on the text 
 C<task> (C<transcribe>, the default, or C<translate>: into English) and C<response_format> (C<json>, the default,
 C<{"text": ...}>; or C<text>, the plain text). C<model> is accepted and ignored. The text has no leading or trailing space. The
 transcription runs on the speech model's background thread (its WAV is decoded there too, a bad one is a 400): the answer waits,
-and the loop serves the other requests meanwhile. One transcription runs at a time; the others wait in order.
+and the loop serves the other requests meanwhile. One transcription runs at a time; the others wait in order. A client that
+leaves takes its transcription with it: a waiting one leaves the queue, a running one is cancelled at its next token or window
+(the next one starts at once; the log says so, and the status is 499).
 
 C<GET /health>, C<GET /v1/models>, C<GET /v1/models/{id}> and C<POST /v1/chat/completions>, as OpenAI's:
 C<messages> (text content, images as C<image_url> parts with a data: URL with C<--mmproj>; tool calls and tool
@@ -4921,7 +4961,7 @@ from it), C<negative_prompt> (optional), C<seconds> (1 to 10, 5 by default), C<s
 C<guidance_scale> (3.5 by default) and C<seed> (0 by default). The reply is the clip as a WAV file (mono, 16 kHz, 16 bit).
 The clip is made as a job of its own, and the request waits for it: the loop serves the other requests meanwhile (one
 sampler step a round, about 0.4 s a step for 5 s of audio), and a 503 answers while a 3D generation, a transcription or an
-image holds the device.
+image holds the device. A client that leaves cancels its clip (at its next step, when it runs), so the device is free again.
 
 C<POST /v1/audio/jobs> (with C<--audioldm2>) takes the same body and answers 202 with the job's state at once, as the
 image jobs do: C<GET /v1/audio/jobs> lists the user's audio jobs, C<GET /v1/audio/jobs/ID> is a job's state (C<progress>
