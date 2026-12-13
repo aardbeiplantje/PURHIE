@@ -131,6 +131,36 @@ for my $parallel (1, 2) {
         }
         ($st) = http_read(http_send("$p-rbbad", { %think, reasoning_budget => 'lots' }));
         is($st, 400, 'a budget that is not a number: 400');
+
+        # the seed: a request with none (or -1) draws its own, and the start line has it; a given seed is used, and
+        # gives the same reply again (sampled: temperature 1)
+        my %warm = (temperature => 1.0, top_k => 0, top_p => 1.0, max_tokens => 12,
+                    chat_template_kwargs => { enable_thinking => JSON::PP::false },
+                    messages => [ { role => 'user', content => 'Write a word.' } ]);
+        my $seed_of = sub {
+            my ($u) = @_;
+            my ($start) = grep { ($_->{event} // '') eq 'start' } lines_of($u);
+            return ($start->{msg} // '') =~ / seed=(\d+) / ? $1 : undef;
+        };
+        my @drawn;
+        for my $i (1 .. 3) {
+            ($st) = http_read(http_send("$p-noseed$i", { %warm }));
+            is($st, 200, "no seed ($i): 200");
+            push @drawn, $seed_of->("$p-noseed$i");
+        }
+        is(scalar(grep { defined } @drawn), 3, "no seed: the start line has the one drawn (@{[ map { $_ // '?' } @drawn ]})");
+        ok(defined $drawn[0] && ($drawn[0] ne ($drawn[1] // '') || $drawn[1] ne ($drawn[2] // '')), 'and a new one for each request');
+        ($st) = http_read(http_send("$p-seedm1", { %warm, seed => -1 }));
+        ok(defined $seed_of->("$p-seedm1"), '-1 (llama.cpp\'s) draws one too');
+        my @replies;
+        for my $i (1, 2) {
+            ($st, $body) = http_read(http_send("$p-seed$i", { %warm, seed => 4242 }));
+            is($seed_of->("$p-seed$i"), 4242, "a given seed is used ($i)");
+            push @replies, eval { $J->decode($body)->{choices}[0]{message}{content} } // "(status $st)";
+        }
+        is($replies[1], $replies[0], "and the same seed gives the same reply: $replies[0]");
+        ($st) = http_read(http_send("$p-seedbad", { %warm, seed => 'abc' }));
+        is($st, 400, 'a seed that is not a whole number: 400');
     }
 
     # clients that leave during the prefill: a plain JSON request (nothing written to it: the socket tells), and a

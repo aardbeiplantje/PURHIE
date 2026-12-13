@@ -1358,6 +1358,11 @@ sub options {
     $want = $o{max_tokens} if $o{max_tokens} > 0 && $want > $o{max_tokens};
     my %c = (vars => \%vars, max_new_tokens => $want);
     for (qw(temperature top_p top_k min_p seed repeat_penalty presence_penalty repeat_last_n)) { $c{$_} = $p->{$_} if defined $p->{$_} }
+    # no seed (or llama.cpp's -1): a new one for each request, as OpenAI's and llama.cpp's servers draw one, so a request
+    # asked again samples again. The library's default, 0, gave the same reply to the same prompt every time: a retry
+    # could not change it. The start line logs the seed, so a reply can be made again with it
+    error(400, 'seed: a whole number (-1 or none: a new one for each request)') if defined $c{seed} && $c{seed} !~ /\A-?\d{1,20}\z/;
+    $c{seed} = int(rand(4294967296)) if !defined $c{seed} || $c{seed} < 0;
     $c{stop} = ref $p->{stop} ? $p->{stop} : [ $p->{stop} ] if defined $p->{stop};
     # the budget by any of its names: reasoning_budget is llama.cpp's (aicli sends it), -1 there is no limit
     my $budget = $p->{max_thinking_tokens} // $p->{thinking_budget_tokens} // $p->{reasoning_budget};
@@ -1496,9 +1501,9 @@ sub log_fields { my ($q) = @_; return map { ($_ => $q->{$_}) } qw(user ip conv r
 sub start_line {
     my ($q, $p, $opts) = @_;
     $LOG->info('request', log_fields($q), event => 'start',
-               msg => sprintf('stream=%d max_tokens=%s reasoning_effort=%s thinking_budget=%s waited %s ms', $p->{stream} ? 1 : 0,
+               msg => sprintf('stream=%d max_tokens=%s reasoning_effort=%s thinking_budget=%s seed=%s waited %s ms', $p->{stream} ? 1 : 0,
                               $p->{max_completion_tokens} // $p->{max_tokens} // 'default',
-                              $p->{reasoning_effort} // '-', $opts->{max_thinking_tokens} // '-',
+                              $p->{reasoning_effort} // '-', $opts->{max_thinking_tokens} // '-', $opts->{seed} // '-',
                               defined $q->{wait_ms} ? sprintf('%.0f', $q->{wait_ms}) : '-'));
 }
 
@@ -4852,6 +4857,8 @@ C<tool_calls>. Beyond OpenAI's: C<top_k>, C<min_p>, C<repeat_penalty>, C<presenc
 variables, e.g. C<{"enable_thinking": false}>), C<reasoning_effort> (C<none> / C<minimal> turn thinking off),
 C<max_thinking_tokens> (or C<thinking_budget_tokens>, or llama.cpp's C<reasoning_budget>): close the reasoning after
 that many tokens (0: at once; a negative number: no limit). A budget wins over the one C<reasoning_effort> gives.
+A request with no C<seed> (or C<-1>, as llama.cpp's) samples with a new one, so the same request asked again can
+answer differently; the request's start line in the log has the seed it drew. Give a seed to have the same reply again.
 
 C<POST /v1/completions> is OpenAI's raw completion: C<prompt> is continued as it is, with no chat template and no
 reasoning split; the reply is plain text in C<choices[].text>. C<prompt> is a string, an array of strings (one choice
