@@ -62,7 +62,24 @@ static bool qwen_debug() {
     return on;
 }
 
-// One /dev/shm file, mmap(MAP_SHARED), hipHostRegister'ed once (project core pattern), carved into
+// The file of a region, private to this process: an anonymous file (O_TMPFILE) in path's directory, so that two processes (two
+// servers, or a test beside one) never map the same scratch. A fixed name opened with O_TRUNC did that when two loads met: one
+// process's activations in the other's, and garbage text in both. A file system without O_TMPFILE gets path with this process's id
+// and a counter, created exclusively and unlinked at once. The name only says what the region is. -1 on failure (errno).
+static int shm_private_fd(const char* path) {
+    const std::string p(path);
+    const size_t slash = p.rfind('/');
+    const std::string dir = slash == std::string::npos ? "." : slash == 0 ? "/" : p.substr(0, slash);
+    int fd = open(dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd >= 0) return fd;
+    static std::atomic<unsigned> seq{0};
+    const std::string name = p + "." + std::to_string((long)getpid()) + "." + std::to_string(seq++);
+    fd = open(name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) unlink(name.c_str());
+    return fd;
+}
+
+// One /dev/shm file (anonymous: shm_private_fd), mmap(MAP_SHARED), hipHostRegister'ed once (project core pattern), carved into
 // 256-byte-aligned float arrays.
 //
 // Registration mode matters on the UMA APU, where both modes are zero-copy views of the same DRAM:
@@ -83,12 +100,11 @@ struct ShmRegion {
             off[i] = total;
             total += (sizes[i] * sizeof(float) + 255) & ~(size_t)255;
         }
-        int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        int fd = shm_private_fd(path);
         if (fd < 0) return false;
         const bool sized = ftruncate(fd, (off_t)total) == 0;
         void* p = sized ? mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
         close(fd);
-        unlink(path);
         if (p == MAP_FAILED) return false;
         if (hipHostRegister(p, total, flags) != hipSuccess) {
             munmap(p, total);
@@ -134,12 +150,11 @@ struct LazyRows {
             off[i] = total;
             total += (rows[i] * floats[i] * sizeof(float) + STEP - 1) / STEP * STEP;
         }
-        int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        int fd = shm_private_fd(path);
         if (fd < 0) return false;
         const bool sized = ftruncate(fd, (off_t)total) == 0;
         void* p = sized ? mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
         close(fd);
-        unlink(path);
         if (p == MAP_FAILED) return false;
         base = p;
         arr.clear();
