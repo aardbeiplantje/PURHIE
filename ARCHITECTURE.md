@@ -486,8 +486,9 @@ and edits (`QwenImage21::Job->part`, `qi21_job_part`): first the conditioning's 
 tower too) and after them the VAE encoder's 17 stages (`Vae21Encode`); then the DiT's prefix (the text and condition rows'
 keys and values, once: 32 blocks) and each step's 32 blocks (`Dit21`), and the decode's 22 stages (`Vae21Decode`). An
 edit's conditioning at 1024 x 1024 was one 11.7 s call (the text encoder over 1064 tokens, 8.9 s of it); its pieces now
-take at most 173 ms warm, 8.5 s in all (the text encoder's causal attention moved to `alp_attention`: 98.6 → 28.5 ms a
-layer). The 0.6B beside a generation at 1024 (8 steps): longest pause 5.9 → 0.41 s (5 → 94 of 220 tok/s; the image 26.9
+take at most 130 ms warm, 5.2 s in all (the text encoder's causal attention moved to `alp_attention`: 98.6 → 28.5 ms a
+layer; its int8 ConvRot linears on the matrix units, `qi_linear_i8_wmma` after the fast Hadamard `qi_rotate256`: 130 → 38
+ms a layer). The 0.6B beside a generation at 1024 (8 steps): longest pause 5.9 → 0.41 s (5 → 94 of 220 tok/s; the image 26.9
 → 50.3 s), a new request's first token 1.07 → 0.12 s; beside an edit, 10.9 s on its thread before, now 0.32 s in its
 conditioning; a fresh process's first edit at a size tunes its new shapes in its first prefix and step blocks (3.1 and
 2.9 s in one call; spread, 0.57 and 0.51 s, the edit 38.5 → 39.9 s). The same bytes as the thread's

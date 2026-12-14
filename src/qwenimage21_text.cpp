@@ -78,16 +78,9 @@ bool bf(const zimage::SafeTensors& st, const std::string& name, size_t count, co
     return true;
 }
 
-/* y [T][out] = the ConvRot linear of x, the rows in pieces of about 40 ms of the int8 kernel's work (AGENTS.md: short launches; xr
- * the rotated input's scratch, [rows][in]) */
-void lin(const QLin& L, const float* x, int T, const float* H, float* xr, float* y) {
-    const int most = std::max(64, (int)(4e10 / ((double)L.out * L.in)) / 64 * 64);
-    const int pieces = (T + most - 1) / most, rows = (T + pieces - 1) / pieces;
-    for (int r0 = 0; r0 < T; r0 += rows) {
-        const int n = std::min(rows, T - r0);
-        sddev::linear_convrot(x + (size_t)r0 * L.in, n, L.W, L.s, H, L.in, L.out, xr, y + (size_t)r0 * L.out);
-    }
-}
+/* y [T][out] = the ConvRot linear of x (sddev::linear_convrot keeps its launches short; xr the rotated input's scratch, [T][in], for
+ * its F32 path) */
+void lin(const QLin& L, const float* x, int T, float* xr, float* y) { sddev::linear_convrot(x, T, L.W, L.s, L.in, L.out, xr, y); }
 
 const int kImagePad = 151655;
 
@@ -111,7 +104,7 @@ struct Text21Encode::State {
     bool finished = false;
     std::vector<int> pads;  /* the image pads' rows, in order */
     const float* ds = nullptr;
-    DevBuf H, X, cs, sn, xr, h, q, k, v, att, o, g, u, d;
+    DevBuf X, cs, sn, xr, h, q, k, v, att, o, g, u, d;
 };
 
 Text21Encode::Text21Encode() = default;
@@ -149,10 +142,6 @@ std::unique_ptr<Text21Encode> Text21Encode::begin(const zimage::SafeTensors& st,
         Hd.swap(K);
         n *= 4;
     }
-    std::vector<float> Hf(256 * 256);
-    for (size_t i = 0; i < Hf.size(); ++i) Hf[i] = (float)(Hd[i] / 16.0);
-    s.H = DevBuf((size_t)256 * 256);
-    std::memcpy(s.H.get(), Hf.data(), Hf.size() * 4);
 
     /* the embedding rows: W[r] = (q[r] s[r]) H (the rotation along the hidden dimension), gathered for the T tokens on the host */
     const int8_t* Eq = nullptr;
@@ -229,22 +218,22 @@ bool Text21Encode::run(int n) {
             return false;
         /* attention */
         sddev::rms_norm(s.X.get(), T, HID, ln1, EPS, s.h.get());
-        lin(wq, s.h.get(), T, s.H.get(), s.xr.get(), s.q.get());
-        lin(wk, s.h.get(), T, s.H.get(), s.xr.get(), s.k.get());
-        lin(wv, s.h.get(), T, s.H.get(), s.xr.get(), s.v.get());
+        lin(wq, s.h.get(), T, s.xr.get(), s.q.get());
+        lin(wk, s.h.get(), T, s.xr.get(), s.k.get());
+        lin(wv, s.h.get(), T, s.xr.get(), s.v.get());
         sddev::rms_norm(s.q.get(), T * HEADS, HD, qn, EPS, s.q.get());
         sddev::rms_norm(s.k.get(), T * KV, HD, kn, EPS, s.k.get());
         sddev::rope_half(s.q.get(), T, HEADS, s.cs.get(), s.sn.get());
         sddev::rope_half(s.k.get(), T, KV, s.cs.get(), s.sn.get());
         causal(s.q.get(), s.k.get(), s.v.get(), T, s.att.get());
-        lin(wo, s.att.get(), T, s.H.get(), s.xr.get(), s.o.get());
+        lin(wo, s.att.get(), T, s.xr.get(), s.o.get());
         sddev::add(s.X.get(), s.o.get(), (size_t)T * HID);
         /* SwiGLU */
         sddev::rms_norm(s.X.get(), T, HID, ln2, EPS, s.h.get());
-        lin(wg, s.h.get(), T, s.H.get(), s.xr.get(), s.g.get());
-        lin(wu, s.h.get(), T, s.H.get(), s.xr.get(), s.u.get());
+        lin(wg, s.h.get(), T, s.xr.get(), s.g.get());
+        lin(wu, s.h.get(), T, s.xr.get(), s.u.get());
         sddev::swiglu(s.g.get(), s.u.get(), s.g.get(), (size_t)T * MLP);
-        lin(wd, s.g.get(), T, s.H.get(), s.xr.get(), s.d.get());
+        lin(wd, s.g.get(), T, s.xr.get(), s.d.get());
         sddev::add(s.X.get(), s.d.get(), (size_t)T * HID);
         /* the deepstack features at the pads after the first layers (_deepstack_process) */
         if (s.ds && l < 3)

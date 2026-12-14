@@ -233,6 +233,16 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      numbers). A fresh process's first image at 1024: a Qwen-Image 2.1 edit's longest tuning piece 3.06 → 0.57 s (the edit
      38.5 → 39.9 s; later edits 28.6 s either way), Z-Image's longest block 2.55 → 0.91 s. `SD_BLT_TUNE=once` keeps the
      first-call tuning (the default outside the server).
+   - Done (2026-12-14): Qwen-Image 2.1's int8 ConvRot linears on the matrix units (`qi_linear_i8_wmma`: the NVFP4 kernel's
+     128 x 128 tile, the int8 weights read in place and decoded to BF16 exactly, the rotated input as two BF16 parts, so about
+     the F32 kernel's precision). The rotation is the fast transform (`qi_rotate256`: four radix-4 stages of H4, against a
+     256 x 256 matrix product), and `linear_convrot` splits its own launches (no H argument; `SD_CONVROT_FP32=1` keeps the F32
+     tile). The text encoder's linears at 1064 tokens: 130 → 38 ms a layer (4.7 → 1.4 s over 36 layers; 9 to 14 TFLOPS, 5 for
+     4096 → 1024); at 200 tokens 0.36 s in all. An edit at 1024, warm: its conditioning 8.30 → 5.16 s, the edit 28.2 → 25.2 s
+     (the first 39.3 → 36.2 s). Checks: the layer against the exact quantized one 1.5e-5 (F32 kernel 1.6e-6; the bar 1e-4); the
+     text embeddings against diffusers 3.4e-5 → 2.2e-4 (the bar 2e-3), the images 47.28 → 47.22 dB and 54.75 → 54.72 dB.
+     Left: the narrow shapes (4096 → 1024 at 5 TFLOPS, 12288 → 4096 at about 10 in one launch against 14 in two of 532
+     tokens: not explained); one BF16 part would halve the products at a precision cost (not tried).
    - Not done:
      - The other staged runs still take a whole step a turn: sd-turbo (one step), AudioLDM 2 (a DDIM step); their text
        stages and FLUX.2's and Z-Image-Turbo's (`f2_job_begin`: 0.2 s for klein 4B, Z-Image's 0.2 s; dev's Mistral stack not
@@ -246,8 +256,6 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
        the same with the tuning in one call). Possible: grow the pools ahead (a helper thread at the job's start, or at the load), or
        pinned memory from huge-page `/dev/shm` with `hipHostRegister` (28 GB/s on the weights). The gain is small: once a
        process and size, and the first image's worst piece would still be the tuning's first block (0.91 s for Z-Image).
-     - Qwen-Image 2.1's text encoder: its int8 ConvRot linears run at about 3 TFLOPS (`qi_linear_i8`; 5 s of an edit's 8.5 s
-       conditioning at 1024, 0.6 s of a prompt's); the DiT takes hipBLASLt's BF16 path.
      - Memory: a model that does not fit waits for or evicts an idle one whole (`make_room`, least recently used: its weights and
        its KV caches); a busy one is never unloaded. An idle conversation's KV alone is not offloaded (the user's decision,
        2026-12-14, ▶ Next 1). Not measured: a third model while two run.

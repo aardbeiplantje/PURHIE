@@ -171,9 +171,10 @@ void avgdown_tok(const float* x, int Ho, int Wo, int Cin, int Cout, int ft, int 
 // the encoder's conv_in: the image [4][H][W] (FP32, channel-major) through BF16 weights [96][4][3][3] and bias [96] (in place) to y [H W][96]
 void conv_in4_tok(const float* img, int H, int W, const uint16_t* w, const uint16_t* b, float* y);
 bool linear_blt16(const uint16_t* xb, int T, const uint16_t* W, int in, int out, uint16_t* y);
-// Qwen-Image 2.1's ConvRot linear (sd_gpu.hip qi_hadamard256 and qi_linear_i8): int8 weights W [out][in] in place with per-row
-// scales, the input rotated by H (the regular Hadamard of 256, normalised) per block; xr: T * in floats of scratch (sddev::alloc)
-void linear_convrot(const float* x, int T, const int8_t* W, const float* wscale, const float* H, int in, int out, float* xr, float* y);
+// Qwen-Image 2.1's ConvRot linear (sd_gpu.hip qi_rotate256, qi_linear_i8_wmma): int8 weights W [out][in] in place with per-row
+// scales, the input rotated by the regular Hadamard of 256 (normalised) per block; xr: T * in floats of scratch (sddev::alloc), for the
+// F32 kernel's path
+void linear_convrot(const float* x, int T, const int8_t* W, const float* wscale, int in, int out, float* xr, float* y);
 // Qwen-Image 2.1 ops (sd_gpu.hip): the zero-centred RMS norm (BF16 weights, scale w + 1); the per-token modulation gather from the
 // two rows [2][C] (sel[j] > 0.5: row 1, the t = 0 row); x *= 1 + s; h += tanh(g) y; the attention with the text causal
 void zc_rms(const float* x, int T, int C, const uint16_t* w, float eps, float* y);

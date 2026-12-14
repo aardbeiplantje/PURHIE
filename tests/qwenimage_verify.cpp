@@ -275,12 +275,9 @@ int main(int argc, char** argv) {
                 ref_q[(size_t)t * N + o] = a;
                 ref_bf[(size_t)t * N + o] = bsum;
             }
-        sddev::Floats xd((size_t)T * K), xrd((size_t)T * K), yd((size_t)T * N), Hd(256 * 256);
+        sddev::Floats xd((size_t)T * K), xrd((size_t)T * K), yd((size_t)T * N);
         std::memcpy(xd.data(), x.data(), x.size() * 4);
-        std::vector<float> Hf(256 * 256);
-        for (size_t i = 0; i < Hf.size(); ++i) Hf[i] = (float)H[i];
-        std::memcpy(Hd.data(), Hf.data(), Hf.size() * 4);
-        sddev::linear_convrot(xd.data(), T, Wq, sc, Hd.data(), K, N, xrd.data(), yd.data());
+        sddev::linear_convrot(xd.data(), T, Wq, sc, K, N, xrd.data(), yd.data());
         std::vector<float> yv(yd.data(), yd.data() + (size_t)T * N);
         std::vector<float> rq(ref_q.begin(), ref_q.end()), rb(ref_bf.begin(), ref_bf.end());
         const Metrics mq = compare_rows(yv.data(), rq.data(), T, N);

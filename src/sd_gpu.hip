@@ -2095,18 +2095,39 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS) qv_upsample2_tok(const 
 }
 
 // Qwen-Image 2.1's ConvRot layers (int8 weights in place, symmetric per output row: W = q s[o], q in [-127, 127]). The activations
-// are rotated first by the same orthonormal regular Hadamard of 256 in blocks of the input dimension (qi_hadamard256). Y = X R Q^T:
-// the GEMM is the qi_linear_f8 tile with the int8 weights and the row scale applied to the accumulator.
+// are rotated first by the same orthonormal regular Hadamard of 256 in blocks of the input dimension (qi_rotate256). Y = X R Q^T:
+// the GEMM is qi_linear_i8_wmma (or the F32 tile qi_linear_i8) with the row scale applied to the accumulator.
+//
+// The rotation: each block of 256 inputs times the regular Hadamard of 256, the Kronecker power of H4 = [[1,1,1,-1],[1,1,-1,1],
+// [1,-1,1,1],[-1,1,1,1]] (symmetric) normalised by 1/16, as the fast transform: four radix-4 butterfly stages, one per base-4 digit
+// of the column (16 additions an output, against 256 multiply-adds for the matrix). One block of 256 threads per token and block of
+// the input (grid K / 256 x T). The result goes to xr (F32) when it is given, and as two BF16 parts when hi is given (hi = bf16(v),
+// lo = bf16(v - hi): v to about 2^-17, for qi_linear_i8_wmma).
 extern "C" __global__ void __launch_bounds__(256)
-qi_hadamard256(const float* __restrict__ x, int T, int K, const float* __restrict__ H, float* __restrict__ y) {
-    const int t = blockIdx.y;
-    const int k = blockIdx.x * 256 + threadIdx.x;  /* the output column; grid.x = K / 256 blocks of 256 threads */
-    if (t >= T || k >= K) return;
-    const int b0 = (k / 256) * 256, c = k - b0;
-    const float* xr = x + (size_t)t * K + b0;
-    float acc = 0.0f;
-    for (int j = 0; j < 256; ++j) acc += xr[j] * H[j * 256 + c];
-    y[(size_t)t * K + k] = acc;
+qi_rotate256(const float* __restrict__ x, int T, int K, float* __restrict__ xr, uint16_t* __restrict__ hi, uint16_t* __restrict__ lo) {
+    __shared__ float s[256];
+    const int t = blockIdx.y, c = threadIdx.x;
+    if (t >= T) return;
+    const size_t i = (size_t)t * K + (size_t)blockIdx.x * 256 + c;
+    s[c] = x[i];
+    __syncthreads();
+    float v = 0.0f;
+    for (int d = 1; d < 256; d *= 4) {
+        const int m = (c / d) & 3, base = c - m * d;  // this output's digit, and the four inputs that share the other digits
+        const float a = s[base], b = s[base + d], e = s[base + 2 * d], f = s[base + 3 * d];
+        // row m of H4: the minus sign is at column 3 - m
+        v = ((m == 3 ? -a : a) + (m == 2 ? -b : b)) + ((m == 1 ? -e : e) + (m == 0 ? -f : f));
+        __syncthreads();
+        s[c] = v;
+        __syncthreads();
+    }
+    v *= 0.0625f;
+    if (xr) xr[i] = v;
+    if (hi) {
+        const uint16_t h = f2bf(v);
+        hi[i] = h;
+        lo[i] = f2bf(v - __uint_as_float((uint32_t)h << 16));
+    }
 }
 
 // The 128 x 128 tile, eight outputs per thread in each direction (the 16 x 16 threads of a block); the k-loop runs in chunks of KC = 32,
@@ -2185,6 +2206,94 @@ qi_linear_i8(const float* __restrict__ x, int T, const int8_t* __restrict__ W, c
             if (t < T) y[(size_t)t * out + o] = s * acc[i][j];
         }
     }
+}
+
+// One k tile's operands of qi_linear_i8_wmma into registers: the 32 int8 weights of output row gm at k0 + h (4-byte loads), and the 32
+// rotated activations of token gn at k0 + h as their two BF16 parts (16-byte loads); zeros past the edges.
+__device__ __forceinline__ void fetch_i8_tile(const int8_t* __restrict__ W, const uint16_t* __restrict__ xh, const uint16_t* __restrict__ xl,
+                                              int T, int in, int out, int gm, int gn, int h, int k0, uint32_t (&wv)[8], u32x4_t (&vh)[4],
+                                              u32x4_t (&vl)[4]) {
+    for (int i = 0; i < 8; ++i) wv[i] = 0u;
+    if (gm < out) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(W + (long)gm * in + k0 + h);
+        for (int i = 0; i < 8; ++i) wv[i] = p[i];
+    }
+    for (int j = 0; j < 4; ++j) {
+        vh[j] = u32x4_t{0u, 0u, 0u, 0u};
+        vl[j] = u32x4_t{0u, 0u, 0u, 0u};
+    }
+    if (gn < T)
+        for (int j = 0; j < 4; ++j) {
+            vh[j] = *reinterpret_cast<const u32x4_t*>(xh + (long)gn * in + k0 + h + 8 * j);
+            vl[j] = *reinterpret_cast<const u32x4_t*>(xl + (long)gn * in + k0 + h + 8 * j);
+        }
+}
+
+// The ConvRot linear on the matrix units: qi_linear_fp4_wmma's 128 x 128 tile, waves and k tile of 64. The int8 weights (read in place)
+// decode to BF16 in LDS, exactly (|q| <= 128: at most eight significant bits); the rotated activations come as the two BF16 parts of
+// qi_rotate256, so each k step runs two WMMA products per tile (F32 accumulation): about the F32 kernel's precision. The output is the
+// row's scale times the sum. in % 64 == 0; W 4-byte aligned; blocks of 256 threads; LDS 3 x 18 KB.
+extern "C" __global__ void __launch_bounds__(256)
+qi_linear_i8_wmma(const int8_t* __restrict__ W, const float* __restrict__ wscale, const uint16_t* __restrict__ xh,
+                  const uint16_t* __restrict__ xl, int T, int in, int out, float* __restrict__ y) {
+    __shared__ __attribute__((aligned(16))) uint16_t As[128][72];
+    __shared__ __attribute__((aligned(16))) uint16_t Bh[128][72];
+    __shared__ __attribute__((aligned(16))) uint16_t Bl[128][72];
+    const int t = threadIdx.x, w = t >> 5, l = t & 31;
+    const int wm = w >> 1, wn = w & 1;  // wm 0..3 (32 output rows each), wn 0..1 (64 tokens each)
+    const int bm = blockIdx.y * 128, bn = blockIdx.x * 128;
+    f32x8_t acc[2][4];
+    for (int a = 0; a < 2; ++a)
+        for (int b = 0; b < 4; ++b)
+            for (int i = 0; i < 8; ++i) acc[a][b][i] = 0.0f;
+    const int r = t >> 1, h = (t & 1) * 32, gm = bm + r, gn = bn + r;
+    uint32_t wv[8];
+    u32x4_t vh[4], vl[4];
+    fetch_i8_tile(W, xh, xl, T, in, out, gm, gn, h, 0, wv, vh, vl);
+    for (int k0 = 0; k0 < in; k0 += 64) {
+        {  // the registers to LDS: the weights decoded to BF16, the activations as they are
+            uint16_t q[32];
+            for (int e = 0; e < 32; ++e) {
+                const float v = (float)(int8_t)((wv[e >> 2] >> (8 * (e & 3))) & 0xFFu);
+                q[e] = (uint16_t)(__float_as_uint(v) >> 16);
+            }
+            for (int j = 0; j < 4; ++j) {
+                uint4 v;
+                __builtin_memcpy(&v, &q[8 * j], sizeof v);
+                *reinterpret_cast<uint4*>(&As[r][h + 8 * j]) = v;
+                *reinterpret_cast<u32x4_t*>(&Bh[r][h + 8 * j]) = vh[j];
+                *reinterpret_cast<u32x4_t*>(&Bl[r][h + 8 * j]) = vl[j];
+            }
+        }
+        __syncthreads();
+        if (k0 + 64 < in) fetch_i8_tile(W, xh, xl, T, in, out, gm, gn, h, k0 + 64, wv, vh, vl);
+        for (int ks = 0; ks < 4; ++ks) {
+            bf16x16_t af[2], bhf[4], blf[4];
+            for (int mt = 0; mt < 2; ++mt) {
+                const int row = wm * 32 + mt * 16 + (l & 15);
+                __builtin_memcpy(&af[mt], &As[row][ks * 16], sizeof(bf16x16_t));
+            }
+            for (int nt = 0; nt < 4; ++nt) {
+                const int col = wn * 64 + nt * 16 + (l & 15);
+                __builtin_memcpy(&bhf[nt], &Bh[col][ks * 16], sizeof(bf16x16_t));
+                __builtin_memcpy(&blf[nt], &Bl[col][ks * 16], sizeof(bf16x16_t));
+            }
+            for (int mt = 0; mt < 2; ++mt)
+                for (int nt = 0; nt < 4; ++nt) {
+                    acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af[mt], bhf[nt], acc[mt][nt]);
+                    acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af[mt], blf[nt], acc[mt][nt]);
+                }
+        }
+        __syncthreads();
+    }
+    for (int mt = 0; mt < 2; ++mt)
+        for (int nt = 0; nt < 4; ++nt)
+            for (int i = 0; i < 8; ++i) {
+                const int o = bm + wm * 32 + mt * 16 + 2 * i + (l >> 4);
+                const int tok = bn + wn * 64 + nt * 16 + (l & 15);
+                if (o >= out || tok >= T) continue;
+                y[(long)tok * out + o] = wscale[o] * acc[mt][nt][i];
+            }
 }
 
 // Qwen-Image 2.1: the zero-centred RMS norm of the text projection (y = x rsqrt(mean(x^2) + eps) (w + 1), w BF16); one block per row

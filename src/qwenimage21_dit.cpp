@@ -113,20 +113,19 @@ bool bf(const zimage::SafeTensors& st, const std::string& name, size_t count, co
 /* y [T][out] = bf16 weight [out][in] applied to x (no bias; FP32 activations) */
 void lin_bf(const float* x, int T, const uint16_t* W, int in, int out, float* y) { sddev::linear_bf16_f32(x, T, W, in, out, y); }
 
-/* the block's linear over the weight's rows [row0, row0 + out): the BF16 product, or the ConvRot one (rotate x into xr, then the int8
- * GEMM); the tokens in pieces, so each launch stays short (AGENTS.md: the int8 kernel at about 2 TFLOPS gets about 40 ms of work,
- * hipBLASLt at most 8192 tokens, about 40 ms), split evenly (no small remainder: it would read the whole weight again) */
-void lin_q(const QLin& L, const float* x, int T, const float* H, float* xr, int row0, int out, float* y) {
-    const int most = L.Wb ? 8192 : std::max(64, (int)(4e10 / ((double)out * L.in)) / 64 * 64);
-    const int pieces = (T + most - 1) / most;
+/* the block's linear over the weight's rows [row0, row0 + out): the ConvRot one (sddev::linear_convrot: it keeps its launches short;
+ * xr its F32 path's scratch), or the BF16 product with the tokens in pieces of at most 8192 (hipBLASLt, about 40 ms: AGENTS.md, short
+ * launches), split evenly (no small remainder: it would read the whole weight again) */
+void lin_q(const QLin& L, const float* x, int T, float* xr, int row0, int out, float* y) {
+    if (!L.Wb) {
+        sddev::linear_convrot(x, T, L.W + (size_t)row0 * L.in, L.s + row0, L.in, out, xr, y);
+        return;
+    }
+    const int pieces = (T + 8191) / 8192;
     const int rows = (T + pieces - 1) / pieces;
     for (int r0 = 0; r0 < T; r0 += rows) {
         const int n = std::min(rows, T - r0);
-        if (L.Wb)
-            sddev::linear_bf16_via16(x + (size_t)r0 * L.in, n, L.Wb + (size_t)row0 * L.in, L.in, out, nullptr, y + (size_t)r0 * out);
-        else
-            sddev::linear_convrot(x + (size_t)r0 * L.in, n, L.W + (size_t)row0 * L.in, L.s + row0, H, L.in, out, xr,
-                                  y + (size_t)r0 * out);
+        sddev::linear_bf16_via16(x + (size_t)r0 * L.in, n, L.Wb + (size_t)row0 * L.in, L.in, out, nullptr, y + (size_t)r0 * out);
     }
 }
 
@@ -179,7 +178,6 @@ struct Dit21::Impl {
         const uint16_t *nq = nullptr, *nk = nullptr;
     };
     std::vector<Layer> layers;
-    DevBuf Hd;  /* the regular Hadamard of 256 (the ConvRot layers' rotation) */
     /* the prefix: its rows, the target's grid and RoPE, every block's keys and values of the prefix (BF16 [Pp][D] with the BF16 file,
      * FP32 [P][D] with the int8 one) */
     int P = 0, gh = 0, gw = 0, N = 0;
@@ -278,9 +276,9 @@ struct Dit21::Impl {
         need(xn, td), need(q, td), need(xr, (size_t)T * MLP);
         sddev::layer_norm_plain(X.get(), T, D, EPS, xn.get());
         sddev::mul_1p(xn.get(), sc1.get(), td);
-        lin_q(Ly.q, xn.get(), T, Hd.get(), xr.get(), 0, D, q.get());
-        lin_q(Ly.k, xn.get(), T, Hd.get(), xr.get(), 0, D, kf);
-        lin_q(Ly.v, xn.get(), T, Hd.get(), xr.get(), 0, D, vf);
+        lin_q(Ly.q, xn.get(), T, xr.get(), 0, D, q.get());
+        lin_q(Ly.k, xn.get(), T, xr.get(), 0, D, kf);
+        lin_q(Ly.v, xn.get(), T, xr.get(), 0, D, vf);
         sddev::rms_norm(q.get(), T * HEADS, HEAD, Ly.nq, EPS, q.get());
         sddev::rms_norm(kf, T * HEADS, HEAD, Ly.nk, EPS, kf);
         sddev::rope(q.get(), T, HEADS, rope);
@@ -288,16 +286,16 @@ struct Dit21::Impl {
         if (!mlp && !attn) return;
         need(att, td), need(o, td);
         attn();
-        lin_q(Ly.o, att.get(), T, Hd.get(), xr.get(), 0, D, o.get());
+        lin_q(Ly.o, att.get(), T, xr.get(), 0, D, o.get());
         sddev::gated_add(X.get(), gt1.get(), o.get(), td);
         if (!mlp) return;
         need(g1, (size_t)T * MLP), need(g2, (size_t)T * MLP), need(mo, td);
         sddev::layer_norm_plain(X.get(), T, D, EPS, xn.get());
         sddev::mul_1p(xn.get(), sc2.get(), td);
-        lin_q(Ly.gu, xn.get(), T, Hd.get(), xr.get(), 0, MLP, g1.get());
-        lin_q(Ly.gu, xn.get(), T, Hd.get(), xr.get(), MLP, MLP, g2.get());
+        lin_q(Ly.gu, xn.get(), T, xr.get(), 0, MLP, g1.get());
+        lin_q(Ly.gu, xn.get(), T, xr.get(), MLP, MLP, g2.get());
         sddev::swiglu(g1.get(), g2.get(), g1.get(), (size_t)T * MLP);
-        lin_q(Ly.dn, g1.get(), T, Hd.get(), xr.get(), 0, D, mo.get());
+        lin_q(Ly.dn, g1.get(), T, xr.get(), 0, D, mo.get());
         sddev::gated_add(X.get(), gt2.get(), mo.get(), td);
     }
 };
@@ -330,21 +328,6 @@ Dit21::Dit21(const zimage::SafeTensors& st) : p_(new Impl(st)) {
             fprintf(stderr, "qwenimage21 dit: the file mixes int8 and BF16 blocks\n");
             return;
         }
-    }
-    if (!p.bf16) {
-        /* the regular Hadamard of 256 (H4 Kronecker power, normalised by 1/16): the rotation of the ConvRot layers */
-        static const double H4[4][4] = {{1, 1, 1, -1}, {1, 1, -1, 1}, {1, -1, 1, 1}, {-1, 1, 1, 1}};
-        std::vector<double> H = {1.0};
-        int n = 1;
-        while (n < 256) {
-            std::vector<double> K((size_t)n * 4 * n * 4);
-            for (int a = 0; a < n; ++a) for (int b = 0; b < n; ++b) for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j)
-                K[(size_t)(a * 4 + i) * (n * 4) + (b * 4 + j)] = H[(size_t)a * n + b] * H4[i][j];
-            H.swap(K);
-            n *= 4;
-        }
-        p.Hd = DevBuf((size_t)256 * 256);
-        for (size_t i = 0; i < H.size(); ++i) p.Hd.get()[i] = (float)(H[i] / 16.0);
     }
     p.ok = true;
 }
