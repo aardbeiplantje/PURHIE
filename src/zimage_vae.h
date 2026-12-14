@@ -8,6 +8,7 @@
 #include "zimage_dit.h"
 
 #include <memory>
+#include <vector>
 
 namespace zimage {
 
@@ -41,6 +42,35 @@ public:
 
 private:
     VaeDecode();
+    std::unique_ptr<State> s_;
+};
+
+/* FLUX.2's VAE encoder (AutoencoderKLFlux2's encoder, quant_conv and the mean of the latent's distribution, as the pipeline's
+ * _encode_vae_image): the picture img [3][H][W] in [-1, 1] (host memory; H and W multiples of 16) -> the reference latent as the
+ * pipeline packs it, [128][H/16][W/16] (host memory): the mean's 2 x 2 patchify, then the batch-norm's normalisation. Exact
+ * convolutions, as the decoder's. Returns false on an error. */
+bool dev_vae2_encode(const SafeTensors& st, const float* img, int H, int W, float* packed);
+
+/* the same in pieces, for a caller that shares the device: begin takes the picture (copied to the device), run(n) the next n stages
+ * (the input convolution, a ResNet, a downsampling or the mid attention; each ends with the device idle), finish the packed latent
+ * once every stage has run. dev_vae2_encode is begin, run(stages()), finish. begin returns null on an error (and run, finish
+ * false). st must outlive it. */
+class VaeEncode {
+public:
+    static std::unique_ptr<VaeEncode> begin(const SafeTensors& st, const float* img, int H, int W);
+    ~VaeEncode();
+    VaeEncode(const VaeEncode&) = delete;
+    VaeEncode& operator=(const VaeEncode&) = delete;
+    int stages() const;
+    int done() const;
+    bool run(int n);
+    bool finish(float* packed);
+    /* the activation after the stages run so far, [C][H][W] (host copy; a stage check's): false before the first stage */
+    bool activation(std::vector<float>& out, int* C, int* H, int* W) const;
+    struct State;  /* (zimage_vae.cpp's) */
+
+private:
+    VaeEncode();
     std::unique_ptr<State> s_;
 };
 

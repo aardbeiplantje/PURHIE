@@ -321,4 +321,156 @@ bool dev_vae2_decode(const SafeTensors& st, const float* packed, int h, int w, f
     return d && d->run(d->stages()) && d->finish(out);
 }
 
+/* ---- FLUX.2's encoder ---- */
+
+struct VaeEncode::State {
+    explicit State(const SafeTensors& s) : st(s) {}
+    const SafeTensors& st;
+    DevBuf x{(size_t)0};
+    int C = 0, H = 0, W = 0;
+    std::vector<std::function<bool()>> stages;
+    size_t at = 0;
+    bool finished = false;
+};
+
+namespace {
+
+/* y = conv(x) with stride st and pad p (the named weight [cout][cin][k][k] and bias), exact: the decoder's convolution */
+bool conv_strided(const SafeTensors& st, const std::string& name, const float* x, int cin, int H, int W, int stride, int pad,
+                  DevBuf& y, int& Ho, int& Wo) {
+    const float *w = nullptr, *b = nullptr;
+    std::vector<size_t> sw, sb;
+    if (!weight(st, name + ".weight", w, sw) || !weight(st, name + ".bias", b, sb)) return false;
+    if (sw.size() != 4 || (int)sw[1] != cin) {
+        fprintf(stderr, "flux2 vae encoder: %s has the wrong input channels\n", name.c_str());
+        return false;
+    }
+    const int cout = (int)sw[0], k = (int)sw[2];
+    Ho = (H + 2 * pad - k) / stride + 1;
+    Wo = (W + 2 * pad - k) / stride + 1;
+    y = DevBuf((size_t)cout * Ho * Wo);
+    sddev::conv2d_f32_exact(x, cin, H, W, w, cout, b, k, pad, stride, y.get(), Ho, Wo);
+    return true;
+}
+
+/* the encoder's stages on the state: the input, the down blocks, the mid block */
+std::function<bool()> enc_resnet(VaeEncode::State* p, const std::string& name) {
+    return [p, name]() { return resnet(p->st, name, p->x, p->C, p->H, p->W, "conv_shortcut", true); };
+}
+
+}  // namespace
+
+VaeEncode::VaeEncode() = default;
+VaeEncode::~VaeEncode() = default;
+int VaeEncode::stages() const { return (int)s_->stages.size(); }
+int VaeEncode::done() const { return (int)s_->at; }
+
+std::unique_ptr<VaeEncode> VaeEncode::begin(const SafeTensors& st, const float* img, int H, int W) {
+    if (!sddev::enabled()) { fprintf(stderr, "flux2 vae encoder: no device\n"); return nullptr; }
+    if (!img || H < 16 || W < 16 || H % 16 || W % 16) {
+        fprintf(stderr, "flux2 vae encoder: the picture's sides must be multiples of 16\n");
+        return nullptr;
+    }
+    std::unique_ptr<VaeEncode> e(new VaeEncode());
+    e->s_.reset(new State(st));
+    State& s = *e->s_;
+    s.x = DevBuf((size_t)3 * H * W);
+    std::memcpy(s.x.get(), img, sizeof(float) * (size_t)3 * H * W);
+    s.C = 3;
+    s.H = H;
+    s.W = W;
+    State* p = &s;
+    /* conv_in, then the four down blocks (two ResNets each, a stride-2 convolution after the first three), then the mid block */
+    s.stages.push_back([p]() {
+        DevBuf y((size_t)0);
+        if (!conv_named(p->st, "encoder.conv_in", p->x.get(), p->C, p->H, p->W, y, true)) return false;
+        p->x = std::move(y);
+        p->C = 128;
+        return true;
+    });
+    for (int i = 0; i < 4; ++i) {
+        const std::string pre = "encoder.down_blocks." + std::to_string(i);
+        s.stages.push_back(enc_resnet(p, pre + ".resnets.0"));
+        s.stages.push_back(enc_resnet(p, pre + ".resnets.1"));
+        if (i < 3)
+            s.stages.push_back([p, pre]() {
+                /* diffusers' Downsample2D without padding: the pad (0, 1, 0, 1), then the 3 x 3 stride-2 convolution */
+                DevBuf padded((size_t)p->C * (p->H + 1) * (p->W + 1));
+                sddev::pad_br(p->x.get(), p->C, p->H, p->W, padded.get());
+                DevBuf y((size_t)0);
+                int Ho = 0, Wo = 0;
+                if (!conv_strided(p->st, pre + ".downsamplers.0.conv", padded.get(), p->C, p->H + 1, p->W + 1, 2, 0, y, Ho, Wo))
+                    return false;
+                p->x = std::move(y);
+                p->H = Ho;
+                p->W = Wo;
+                return true;
+            });
+    }
+    s.stages.push_back(enc_resnet(p, "encoder.mid_block.resnets.0"));
+    s.stages.push_back([p]() { return mid_attn_linear(p->st, "encoder.mid_block.attentions.0", p->x, p->C, p->H, p->W); });
+    s.stages.push_back(enc_resnet(p, "encoder.mid_block.resnets.1"));
+    return e;
+}
+
+bool VaeEncode::run(int n) {
+    State& s = *s_;
+    for (; n > 0 && s.at < s.stages.size(); --n, ++s.at)
+        if (!s.stages[s.at]()) return false;
+    return true;
+}
+
+bool VaeEncode::activation(std::vector<float>& out, int* C, int* H, int* W) const {
+    const State& s = *s_;
+    if (s.at == 0 || !C || !H || !W) return false;
+    out.resize((size_t)s.C * s.H * s.W);
+    std::memcpy(out.data(), s.x.get(), sizeof(float) * out.size());
+    *C = s.C;
+    *H = s.H;
+    *W = s.W;
+    return true;
+}
+
+bool VaeEncode::finish(float* packed) {
+    State& s = *s_;
+    if (!packed || s.finished || s.at < s.stages.size()) return false;
+    s.finished = true;
+    const int HW = s.H * s.W;
+    /* the output: GroupNorm, SiLU, conv_out (the 64 moments), quant_conv, then the mean (the first 32 channels) */
+    DevBuf g((size_t)0);
+    if (!norm_named(s.st, "encoder.conv_norm_out", s.x.get(), s.C, HW, g)) return false;
+    sddev::silu(g.get(), (size_t)s.C * HW);
+    DevBuf mo((size_t)0), q((size_t)0);
+    if (!conv_named(s.st, "encoder.conv_out", g.get(), s.C, s.H, s.W, mo, true)) return false;
+    if (!conv_named(s.st, "quant_conv", mo.get(), 64, s.H, s.W, q, true)) return false;
+    /* the mean [32][H][W] -> the pipeline's packed channels [128][H/16][W/16] (c * 4 + a * 2 + b at the pixel (2i + a, 2j + b) of the
+     * 2 x 2 patch), each normalised by the batch-norm's running statistics. On the host: the copy is the packing */
+    const float *mean = nullptr, *var = nullptr;
+    std::vector<size_t> sm, sv;
+    if (!weight(s.st, "bn.running_mean", mean, sm) || !weight(s.st, "bn.running_var", var, sv)) return false;
+    if (sm.size() != 1 || sm[0] != 128 || sv.size() != 1 || sv[0] != 128) {
+        fprintf(stderr, "flux2 vae encoder: the batch-norm statistics are not [128]\n");
+        return false;
+    }
+    const float bn_eps = 1e-4f;  /* the config's batch_norm_eps */
+    const float* lat = q.get();  /* the mean: the first 32 channels of quant_conv's 64 */
+    const int Hl = s.H, Wl = s.W, ph = s.H / 2, pw = s.W / 2;
+    for (int c = 0; c < 32; ++c)
+        for (int a = 0; a < 2; ++a)
+            for (int b = 0; b < 2; ++b) {
+                const int k = c * 4 + a * 2 + b;
+                const float sd = std::sqrt(var[k] + bn_eps), m = mean[k];
+                for (int i = 0; i < ph; ++i)
+                    for (int j = 0; j < pw; ++j)
+                        packed[((size_t)k * ph + i) * pw + j] = (lat[((size_t)c * Hl + (2 * i + a)) * Wl + (2 * j + b)] - m) / sd;
+            }
+    return true;
+}
+
+bool dev_vae2_encode(const SafeTensors& st, const float* img, int H, int W, float* packed) {
+    if (!packed) return false;
+    std::unique_ptr<VaeEncode> e = VaeEncode::begin(st, img, H, W);
+    return e && e->run(e->stages()) && e->finish(packed);
+}
+
 }  // namespace zimage

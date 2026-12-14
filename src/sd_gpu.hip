@@ -373,6 +373,15 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS) sd_upsample2(const floa
     y[i] = x[((long)c * H + h2 / 2) * W + w2 / 2];
 }
 
+// zero padding on the bottom and the right: x [C][H][W] -> y [C][H + 1][W + 1] (FLUX.2's encoder downsampling: pad (0, 1, 0, 1))
+extern "C" __global__ void __launch_bounds__(SD_THREADS) sd_pad_br(const float* x, int C, int H, int W, float* y) {
+    const long i = (long)blockIdx.x * SD_THREADS + threadIdx.x;
+    const long total = (long)C * (H + 1) * (W + 1);
+    if (i >= total) return;
+    const int q = (int)(i % (W + 1)), r = (int)((i / (W + 1)) % (H + 1)), c = (int)(i / ((long)(W + 1) * (H + 1)));
+    y[i] = (r < H && q < W) ? x[((long)c * H + r) * W + q] : 0.0f;
+}
+
 // softmax of each row of S [rows][N], in place
 extern "C" __global__ void __launch_bounds__(SD_THREADS) sd_softmax(float* S, int N) {
     __shared__ float red[SD_THREADS];

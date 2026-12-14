@@ -264,6 +264,8 @@ void group_norm(const float* x, int C, int HW, int groups, const uint16_t* gw, c
 void silu(float* x, size_t n);
 void add(float* out, const float* x, size_t n);
 void upsample2(const float* x, int C, int H, int W, float* y);
+// zero padding on the bottom and the right: x [C][H][W] -> y [C][H + 1][W + 1] (the input of a stride-2 convolution with pad (0, 1, 0, 1))
+void pad_br(const float* x, int C, int H, int W, float* y);
 void layer_norm(const float* x, int T, int C, const uint16_t* w, const uint16_t* b, float eps, float* y);
 // the same with BF16 weight and bias (sd_gpu.hip qv_layer_norm_bf16; the Qwen3-VL vision tower)
 void layer_norm_bf16(const float* x, int T, int C, const uint16_t* w, const uint16_t* b, float eps, float* y);

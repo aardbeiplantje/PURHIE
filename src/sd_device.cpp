@@ -44,7 +44,7 @@ int g_state = -1;  // -1: not tried, 0: host only, 1: device
 hipModule_t g_mod = nullptr;
 hipFunction_t f_audio_gemm = nullptr, f_audio_ln = nullptr, f_audio_attn = nullptr, f_audio_attn_g = nullptr, f_audio_gelu_erf = nullptr, f_audio_rms = nullptr, f_audio_gelu_mul = nullptr, f_audio_add_channel = nullptr, f_audio_copy = nullptr, f_audio_conv1d = nullptr, f_audio_convt1d = nullptr, f_audio_leaky = nullptr, f_audio_scale = nullptr, f_audio_tanh = nullptr, f_audio_upnear = nullptr;
 hipFunction_t f_gemm_ah = nullptr, f_gemm_af = nullptr, f_im2col = nullptr, f_gn_sum = nullptr, f_gn_sq = nullptr,
-              f_gn_apply = nullptr, f_silu = nullptr, f_add = nullptr, f_upsample2 = nullptr, f_softmax = nullptr,
+              f_gn_apply = nullptr, f_silu = nullptr, f_add = nullptr, f_upsample2 = nullptr, f_pad_br = nullptr, f_softmax = nullptr,
               f_layer_norm = nullptr, f_rms_norm = nullptr, f_zm_modulate = nullptr, f_zm_gate_add = nullptr, f_zm_swiglu = nullptr, f_zm_rope = nullptr, f_flux2_concat2 = nullptr, f_zm_ln_plain = nullptr, f_gn_f32 = nullptr, f_to_tok = nullptr, f_to_chw = nullptr, f_zq_rope = nullptr, f_zq_attn = nullptr, f_geglu = nullptr, f_gemm_bf = nullptr, f_gemm_wmma = nullptr, f_gemm_wmma128 = nullptr, f_softmax_bf16w = nullptr, f_flash = nullptr, f_gemm_wmma256 = nullptr, f_gemm_wmma256b = nullptr, f_gemm_wmma128bb = nullptr, f_transpose_pad_bf16 = nullptr,
               f_to_bf16 = nullptr, f_transpose_pad = nullptr, f_softmax_bf16 = nullptr, f_qi_linear_f8 = nullptr, f_qi_linear_f8_wmma = nullptr, f_qi_linear_f8_wmma256 = nullptr, f_qi_linear_fp4 = nullptr, f_qi_linear_fp4_wmma = nullptr, f_fp4_split = nullptr, f_qi_rms_f8 = nullptr, f_qi_affine = nullptr, f_qi_gelu = nullptr, f_qv_rms = nullptr, f_qv_patch = nullptr, f_qv_bias = nullptr, f_qv_upsample = nullptr, f_qi_rotate = nullptr, f_qi_linear_i8 = nullptr, f_qi_linear_i8_wmma = nullptr, f_qi21_zc = nullptr, f_qi21_gather = nullptr, f_qi21_mul = nullptr, f_qi21_gated = nullptr, f_qi21_attn = nullptr, f_qi21_lbf = nullptr, f_qi21_gemv = nullptr, f_qi21_attnrow = nullptr, f_qi21_gemvv = nullptr, f_qi21_gemvs = nullptr, f_qi21_sumsl = nullptr, f_qi21_dupup = nullptr, f_gemm_af128 = nullptr, f_conv_af128 = nullptr, f_conv_taps = nullptr, f_transpose_bf16 = nullptr, f_bias_cm = nullptr, f_zm_rms_mod_bf16 = nullptr, f_zm_swiglu_bf16 = nullptr, f_bf16_to_f32 = nullptr, f_round_bf16 = nullptr, f_gn_sum_part = nullptr, f_gn_var_part = nullptr, f_gn_apply_part = nullptr, f_im2col_bf16_tile = nullptr, f_hnr16 = nullptr, f_count_diff = nullptr, f_tp16 = nullptr, f_rga16 = nullptr, f_sw16 = nullptr, f_qv_patch16 = nullptr, f_qv_avgdown = nullptr, f_qv_lnb = nullptr, f_qv_convin4 = nullptr, f_qv_from16b = nullptr, f_qv_rms16 = nullptr;
 
@@ -141,7 +141,7 @@ bool init() {
         {&f_audio_scale, "audio_scale_f32"}, {&f_audio_tanh, "audio_tanh_f32"}, {&f_audio_upnear, "audio_upsample_nearest_f32"},
         {&f_transpose_pad, "sd_transpose_pad"}, {&f_softmax_bf16, "sd_softmax_bf16"}, {&f_softmax_bf16w, "sd_softmax_bf16_w"},
         {&f_gn_sum, "sd_gn_sum"},       {&f_gn_sq, "sd_gn_sq"},         {&f_gn_apply, "sd_gn_apply"},
-        {&f_silu, "sd_silu"},           {&f_add, "sd_add"},             {&f_upsample2, "sd_upsample2"},
+        {&f_silu, "sd_silu"},           {&f_add, "sd_add"},             {&f_upsample2, "sd_upsample2"}, {&f_pad_br, "sd_pad_br"},
         {&f_softmax, "sd_softmax"},     {&f_layer_norm, "sd_layer_norm"}, {&f_rms_norm, "sd_rms_norm"}, {&f_zm_modulate, "zimage_modulate"}, {&f_zm_gate_add, "zimage_gate_add"}, {&f_zm_swiglu, "zimage_swiglu"}, {&f_zm_rope, "zimage_rope"}, {&f_flux2_concat2, "flux2_concat2"}, {&f_zm_ln_plain, "zimage_layer_norm_plain"}, {&f_gn_f32, "zimage_group_norm_f32"}, {&f_to_tok, "zimage_to_tokens"}, {&f_to_chw, "zimage_to_chw"}, {&f_zq_rope, "zq_rope_half"}, {&f_zq_attn, "zq_causal_attn"}, {&f_geglu, "sd_geglu"},
         {&f_vis_pos_add, "vis_pos_add"}, {&f_ss_affine, "ss_affine"}, {&f_ss_gate_add, "ss_gate_add"}, {&f_ss_head_norm_rope, "ss_head_norm_rope"},
         {&f_ss_im2col3, "ss_im2col3"}, {&f_ss_gemm_f16w, "ss_gemm_f16w"}, {&f_ss_pixel_shuffle3, "ss_pixel_shuffle3"},
@@ -1711,6 +1711,13 @@ void upsample2(const float* x, int C, int H, int W, float* y) {
     const size_t total = (size_t)C * 2 * H * 2 * W;
     void* a[] = {(void*)&x, (void*)&C, (void*)&H, (void*)&W, (void*)&y};
     launch(f_upsample2, dim3(blocks(total), 1, 1), a);
+    sync();
+}
+
+void pad_br(const float* x, int C, int H, int W, float* y) {
+    const size_t total = (size_t)C * (H + 1) * (W + 1);
+    void* a[] = {(void*)&x, (void*)&C, (void*)&H, (void*)&W, (void*)&y};
+    launch(f_pad_br, dim3(blocks(total), 1, 1), a);
     sync();
 }
 
