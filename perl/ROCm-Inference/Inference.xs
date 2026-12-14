@@ -3195,6 +3195,39 @@ _f2_job_begin(h, prompt, seed, width, height, steps)
   OUTPUT:
     RETVAL
 
+void
+_f2_job_begin_edit(h, prompt, picture, seed, width, height, steps)
+    IV h
+    SV* prompt
+    SV* picture
+    UV seed
+    int width
+    int height
+    int steps
+  PPCODE:
+    /* a FLUX.2 klein edit by stages: the picture (PNG, JPEG, GIF or WebP bytes) is decoded here. Its output is the picture's shape at the
+     * pixel budget width x height, or, with width or height 0, the picture's own edit size (diffusers' default). Returns the job, its
+     * width and its height */
+    STRLEN len = 0;
+    const char* bytes = SvPVbyte(picture, len);
+    unsigned char* rgb = NULL;
+    int rw = 0, rh = 0, ow = 0, oh = 0, rc = 0;
+    f2_job_t* j = NULL;
+    if (image_decode_rgb((const unsigned char*)bytes, (size_t)len, &rgb, &rw, &rh) != 0) croak("ROCm::Inference: cannot decode the image");
+    if (width > 0 && height > 0) rc = f2_edit_size_within(rh, rw, height, width, &oh, &ow);
+    else rc = f2_edit_size(rh, rw, &oh, &ow);
+    if (rc != 0) {
+        image_free(rgb);
+        croak("ROCm::Inference: f2_edit_size: %s", f2_last_error());
+    }
+    j = f2_job_begin_edit(INT2PTR(f2_pipe_t*, h), SvPV_nolen(prompt), rgb, rh, rw, oh, ow, steps, (unsigned long long)seed, NULL);
+    image_free(rgb);
+    if (!j) croak("ROCm::Inference: f2_job_begin_edit: %s", f2_last_error());
+    EXTEND(SP, 3);
+    PUSHs(sv_2mortal(newSViv(PTR2IV(j))));
+    PUSHs(sv_2mortal(newSViv(ow)));
+    PUSHs(sv_2mortal(newSViv(oh)));
+
 int
 _f2_job_steps(j)
     IV j

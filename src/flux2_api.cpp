@@ -294,6 +294,17 @@ int f2_edit_size(int ref_h, int ref_w, int* height, int* width) {
     return 0;
 }
 
+int f2_edit_size_within(int ref_h, int ref_w, int budget_h, int budget_w, int* height, int* width) {
+    int ph = 0, pw = 0;
+    if (!height || !width || budget_h < 16 || budget_w < 16 || !flux2::edit_size_within(ref_h, ref_w, (long long)budget_h * budget_w, ph, pw)) {
+        g_error = "flux2: the reference picture and the size must be 16 pixels a side at least";
+        return -1;
+    }
+    *height = ph;
+    *width = pw;
+    return 0;
+}
+
 f2_job_t* f2_job_begin_edit(f2_pipe_t* pipe, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height, int width,
                             int steps, unsigned long long seed, const float* noise) {
     try {

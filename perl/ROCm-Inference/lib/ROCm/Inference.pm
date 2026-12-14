@@ -1769,6 +1769,25 @@ sub job {
     return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 0, width => $w, height => $h);
 }
 
+# $img->edit_job($prompt, picture => BYTES, size => 'WIDTHxHEIGHT', seed => N, steps => N): a ROCm::Inference::Flux2::Job that edits a
+# picture (PNG, JPEG, GIF or WebP bytes), as diffusers' Flux2KleinPipeline does with an image (klein 4B; the 9B pipelines are not checked
+# for it). Without size the output is the picture's own edit size (its shape at most 1024 x 1024 pixels); with size it keeps the picture's
+# shape at that many pixels (each side a multiple of 16 from 64 to 1024). The job's width and height are the output's.
+sub edit_job {
+    my ($img, $prompt, %o) = @_;
+    die "edit: no picture\n" unless defined $o{picture} && length $o{picture};
+    my ($w, $h) = (0, 0);
+    if (defined $o{size}) {
+        ($w, $h) = $o{size} =~ /\A(\d+)x(\d+)\z/ or die "size: WIDTHxHEIGHT, not '$o{size}'\n";
+        die "size: multiples of 16 from 64 to 1024, not ${w}x$h\n"
+            unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % 16 == 0 && $h % 16 == 0;
+    }
+    my $steps = $o{steps} // 4;
+    die "steps: 1 to 50, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
+    my ($handle, $ow, $oh) = ROCm::Inference::_f2_job_begin_edit($img->{h}, $prompt, $o{picture}, $o{seed} // 0, $w, $h, $steps);
+    return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 0, width => $ow, height => $oh);
+}
+
 # $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N): PNG bytes (1024 x 1024 and four steps by default)
 sub generate {
     my ($img, $prompt, %o) = @_;

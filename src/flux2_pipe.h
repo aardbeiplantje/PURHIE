@@ -21,6 +21,9 @@ namespace flux2 {
 bool edit_reference_pixels(const unsigned char* rgb, int h, int w, std::vector<float>& out, int& ph, int& pw);
 /* the same sizes alone (the default output size of an edit of a picture h x w) */
 bool edit_size(int h, int w, int& ph, int& pw);
+/* an edit's output with a pixel budget: the picture's shape at about pixels pixels (its sides scaled by sqrt(pixels / (h w)), then floored
+ * to multiples of 16; the picture is scaled up as well as down). Returns false on an error (a side under 16 pixels). */
+bool edit_size_within(int h, int w, long long pixels, int& ph, int& pw);
 
 /* the pipeline's schedule for N image tokens and steps steps: sigmas = linspace(1, 1 / steps, steps), shifted by the exponential
  * time shift exp(mu) / (exp(mu) + (1 / sigma - 1)) with mu = compute_empirical_mu(N, steps); sigmas gets the terminal 0 appended

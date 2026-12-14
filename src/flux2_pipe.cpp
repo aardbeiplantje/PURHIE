@@ -83,6 +83,14 @@ bool edit_size(int h, int w, int& ph, int& pw) {
     return ph >= 16 && pw >= 16;
 }
 
+bool edit_size_within(int h, int w, long long pixels, int& ph, int& pw) {
+    if (h < 16 || w < 16 || pixels < 1) return false;
+    const double s = std::sqrt((double)pixels / ((double)w * h));
+    ph = ((int)(h * s) / 16) * 16;
+    pw = ((int)(w * s) / 16) * 16;
+    return ph >= 16 && pw >= 16;
+}
+
 bool edit_reference_pixels(const unsigned char* rgb, int h, int w, std::vector<float>& out, int& ph, int& pw) {
     if (!rgb || !edit_size(h, w, ph, pw)) return false;
     int H = 0, W = 0;

@@ -43,6 +43,9 @@ int f2_generate_noise_steps(f2_pipe_t* pipe, const char* prompt, int height, int
  * reference works at (the default output size). height and width: the output's (multiples of 16 from 64 to 2048); the steps; the seed draws
  * the noise as f2_generate_steps does. f2_generate_edit_steps: the whole edit, 0, or -1 (f2_last_error). */
 int f2_edit_size(int ref_h, int ref_w, int* height, int* width);
+/* the output of a picture h x w with a pixel budget (budget_h x budget_w pixels): the picture's shape at about that area (see
+ * flux2::edit_size_within), the output size the job takes: the server's size of an edit given. Returns 0, or -1. */
+int f2_edit_size_within(int ref_h, int ref_w, int budget_h, int budget_w, int* height, int* width);
 int f2_generate_edit_steps(f2_pipe_t* pipe, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height, int width,
                            int steps, unsigned long long seed, unsigned char* rgb);
 
