@@ -400,16 +400,43 @@ void patch_embed(const SafeTensors& st, const std::vector<float>& tokens, int N,
 
 /* ---- device path ---- */
 namespace {
+/* a device buffer of count floats, released at its end (every temporary of the device path: a raw sddev::alloc that is
+ * never released stays out of the pool, and a small one can hold a large cached block) */
+struct DevBuf {
+    float* p = nullptr;
+    size_t n = 0;
+    DevBuf() = default;
+    explicit DevBuf(size_t count, bool zero = false) { make(count, zero); }
+    void make(size_t count, bool zero = false) {
+        if (p) sddev::release(p, sizeof(float) * n);
+        n = count;
+        p = static_cast<float*>(sddev::alloc(sizeof(float) * count, zero));
+    }
+    ~DevBuf() { if (p) sddev::release(p, sizeof(float) * n); }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+};
+
+/* BF16 device-only memory (sddev::dalloc): the GEMM inputs the host never reads */
+struct DevHalf {
+    uint16_t* p = nullptr;
+    size_t n = 0;
+    explicit DevHalf(size_t count) : n(count) { p = static_cast<uint16_t*>(sddev::dalloc(sizeof(uint16_t) * count)); }
+    ~DevHalf() { if (p) sddev::drelease(p, sizeof(uint16_t) * n); }
+    DevHalf(const DevHalf&) = delete;
+    DevHalf& operator=(const DevHalf&) = delete;
+};
+
 /* a BF16 bias as floats in sddev::alloc memory (small: one row of the output) */
-bool bias_f32(const SafeTensors& st, const std::string& name, int n, float*& out) {
+bool bias_f32(const SafeTensors& st, const std::string& name, int n, DevBuf& out) {
     const uint16_t* p = nullptr;
     std::vector<size_t> s;
     if (!st.bf16_in_place(name, p, s) || (int)s.size() != 1 || (int)s[0] != n) {
         fprintf(stderr, "zimage: %s missing or not [%d]\n", name.c_str(), n);
         return false;
     }
-    out = static_cast<float*>(sddev::alloc(sizeof(float) * (size_t)n, false));
-    for (int i = 0; i < n; ++i) out[i] = bf16_to_f32(p[i]);
+    out.make((size_t)n);
+    for (int i = 0; i < n; ++i) out.p[i] = bf16_to_f32(p[i]);
     return true;
 }
 bool weight_in_place(const SafeTensors& st, const std::string& name, int out_dim, int in_dim, const uint16_t*& w) {
@@ -425,45 +452,45 @@ bool weight_in_place(const SafeTensors& st, const std::string& name, int out_dim
 bool dev_timestep_embed(const SafeTensors& st, float t, float* out256) {
     if (!sddev::enabled()) { fprintf(stderr, "zimage: no device\n"); return false; }
     const uint16_t *w0 = nullptr, *w2 = nullptr;
-    float *b0 = nullptr, *b2 = nullptr;
+    DevBuf b0, b2;
     if (!weight_in_place(st, "t_embedder.mlp.0.weight", 1024, 256, w0) ||
         !weight_in_place(st, "t_embedder.mlp.2.weight", 256, 1024, w2) ||
         !bias_f32(st, "t_embedder.mlp.0.bias", 1024, b0) || !bias_f32(st, "t_embedder.mlp.2.bias", 256, b2))
         return false;
     /* the frequencies (t x 1000, cos then sin of 128 frequencies), written into shared memory */
-    float* freq = static_cast<float*>(sddev::alloc(sizeof(float) * 256, false));
+    DevBuf freq(256);
     const double arg_scale = (double)t * 1000.0;
     for (int i = 0; i < 128; ++i) {
         const double f = std::exp(-std::log(10000.0) * (double)i / 128.0);
-        freq[i] = (float)std::cos(arg_scale * f);
-        freq[128 + i] = (float)std::sin(arg_scale * f);
+        freq.p[i] = (float)std::cos(arg_scale * f);
+        freq.p[128 + i] = (float)std::sin(arg_scale * f);
     }
-    float* h = static_cast<float*>(sddev::alloc(sizeof(float) * 1024, false));
-    sddev::linear_bf16(freq, 1, w0, 256, 1024, b0, h);
-    sddev::silu(h, 1024);
-    sddev::linear_bf16(h, 1, w2, 1024, 256, b2, out256);
+    DevBuf h(1024);
+    sddev::linear_bf16(freq.p, 1, w0, 256, 1024, b0.p, h.p);
+    sddev::silu(h.p, 1024);
+    sddev::linear_bf16(h.p, 1, w2, 1024, 256, b2.p, out256);
     return true;
 }
 
 bool dev_patch_embed(const SafeTensors& st, const float* latent, int C, int H, int W, float** out, int& N) {
     if (!sddev::enabled()) { fprintf(stderr, "zimage: no device\n"); return false; }
     const uint16_t* w = nullptr;
-    float* b = nullptr;
+    DevBuf b;
     const int in = 2 * 2 * C, dim = 3840;
     if (!weight_in_place(st, "x_embedder.weight", dim, in, w) || !bias_f32(st, "x_embedder.bias", dim, b)) return false;
     N = (H / 2) * (W / 2);
     /* the patches written straight into shared memory (the GEMM reads them there) */
-    float* tokens = static_cast<float*>(sddev::alloc(sizeof(float) * (size_t)N * in, false));
+    DevBuf tokens((size_t)N * in);
     for (int ht = 0; ht < H / 2; ++ht)
         for (int wt = 0; wt < W / 2; ++wt) {
-            float* tok = tokens + (size_t)(ht * (W / 2) + wt) * in;
+            float* tok = tokens.p + (size_t)(ht * (W / 2) + wt) * in;
             for (int ph = 0; ph < 2; ++ph)
                 for (int pw = 0; pw < 2; ++pw)
                     for (int c = 0; c < C; ++c)
                         tok[(ph * 2 + pw) * C + c] = latent[((size_t)c * H + ht * 2 + ph) * W + wt * 2 + pw];
         }
     if (!*out) *out = static_cast<float*>(sddev::alloc(sizeof(float) * (size_t)N * dim, false));  /* (or the caller's rows) */
-    sddev::linear_bf16(tokens, N, w, in, dim, b, *out);
+    sddev::linear_bf16(tokens.p, N, w, in, dim, b.p, *out);
     return true;
 }
 
@@ -472,44 +499,25 @@ bool dev_caption_embed(const SafeTensors& st, const float* cap, int L, float** o
     if (!sddev::enabled()) { fprintf(stderr, "zimage: no device\n"); return false; }
     const int D = 2560, dim = 3840;
     const uint16_t *wn = nullptr, *w = nullptr;
-    float* b = nullptr;
+    DevBuf b;
     std::vector<size_t> s;
     if (!st.bf16_in_place("cap_embedder.0.weight", wn, s) || s.size() != 1 || (int)s[0] != D ||
         !weight_in_place(st, "cap_embedder.1.weight", dim, D, w) || !bias_f32(st, "cap_embedder.1.bias", dim, b))
         return false;
     Lpad = L + (32 - L % 32) % 32;
     /* the caption rows padded to a multiple of 32 by repeating the last row, written into shared memory */
-    float* padded = static_cast<float*>(sddev::alloc(sizeof(float) * (size_t)Lpad * D, false));
-    for (int t = 0; t < Lpad; ++t) memcpy(padded + (size_t)t * D, cap + (size_t)(t < L ? t : L - 1) * D, sizeof(float) * D);
-    float* normed = static_cast<float*>(sddev::alloc(sizeof(float) * (size_t)Lpad * D, false));
-    sddev::rms_norm(padded, Lpad, D, wn, 1e-5f, normed);
+    DevBuf padded((size_t)Lpad * D);
+    for (int t = 0; t < Lpad; ++t) memcpy(padded.p + (size_t)t * D, cap + (size_t)(t < L ? t : L - 1) * D, sizeof(float) * D);
+    DevBuf normed((size_t)Lpad * D);
+    sddev::rms_norm(padded.p, Lpad, D, wn, 1e-5f, normed.p);
     if (!*out) *out = static_cast<float*>(sddev::alloc(sizeof(float) * (size_t)Lpad * dim, false));  /* (or the caller's rows) */
-    sddev::linear_bf16(normed, Lpad, w, D, dim, b, *out);
+    sddev::linear_bf16(normed.p, Lpad, w, D, dim, b.p, *out);
     return true;
 }
 
 
 /* ---- one noise refiner block on the device ---- */
 namespace {
-/* a device buffer of count floats, released at its end */
-struct DevBuf {
-    float* p = nullptr;
-    size_t n = 0;
-    explicit DevBuf(size_t count, bool zero = false) : n(count) { p = static_cast<float*>(sddev::alloc(sizeof(float) * count, zero)); }
-    ~DevBuf() { if (p) sddev::release(p, sizeof(float) * n); }
-    DevBuf(const DevBuf&) = delete;
-    DevBuf& operator=(const DevBuf&) = delete;
-};
-
-/* BF16 device-only memory (sddev::dalloc): the GEMM inputs the host never reads */
-struct DevHalf {
-    uint16_t* p = nullptr;
-    size_t n = 0;
-    explicit DevHalf(size_t count) : n(count) { p = static_cast<uint16_t*>(sddev::dalloc(sizeof(uint16_t) * count)); }
-    ~DevHalf() { if (p) sddev::drelease(p, sizeof(uint16_t) * n); }
-    DevHalf(const DevHalf&) = delete;
-    DevHalf& operator=(const DevHalf&) = delete;
-};
 bool named(const SafeTensors& st, const std::string& name, std::vector<size_t> shape, const uint16_t*& ptr) {
     std::vector<size_t> s;
     if (!st.bf16_in_place(name, ptr, s) || s != shape) {
@@ -678,21 +686,21 @@ bool dev_output(const SafeTensors& st, const float* J, const float* t256, float*
     if (!named(st, "final_layer.adaLN_modulation.1.weight", {dim, 256}, wada) ||
         !named(st, "final_layer.linear.weight", {C, dim}, wlin))
         return false;
-    float *bada = nullptr, *blin = nullptr;
+    DevBuf bada, blin;
     if (!bias_f32(st, "final_layer.adaLN_modulation.1.bias", dim, bada) || !bias_f32(st, "final_layer.linear.bias", C, blin))
         return false;
     /* the modulation: scale = 1 + Linear(SiLU(t)) */
     DevBuf silu_t(256);
     for (int i = 0; i < 256; ++i) silu_t.p[i] = t256[i] / (1.0f + std::exp(-t256[i]));
     DevBuf scale(dim);
-    sddev::linear_bf16(silu_t.p, 1, wada, 256, dim, bada, scale.p);
+    sddev::linear_bf16(silu_t.p, 1, wada, 256, dim, bada.p, scale.p);
     for (int c = 0; c < dim; ++c) scale.p[c] += 1.0f;
     /* norm_final (LayerNorm without affine), the scale, then the linear to 64 values per token */
     DevBuf y(static_cast<size_t>(Npix) * dim);
     sddev::layer_norm_plain(J, Npix, dim, 1e-6f, y.p);
     sddev::modulate(y.p, Npix, dim, scale.p);
     DevBuf tok(static_cast<size_t>(Npix) * C);
-    sddev::linear_bf16(y.p, Npix, wlin, dim, C, blin, tok.p);
+    sddev::linear_bf16(y.p, Npix, wlin, dim, C, blin.p, tok.p);
     /* unpatchify (the inverse of patchify): tok [16 x 16 tokens][(ph, pw, c)] -> lat [c][32][32] */
     const int H = 2 * gh, W = 2 * gw, Wt = gw;
     for (int ht = 0; ht < gh; ++ht)
@@ -726,13 +734,16 @@ bool dev_dit_forward(const SafeTensors& st, const float* lat, const float* cap, 
     /* the caption padded to a multiple of 32 (the reference pads by repeating the pad token rows) */
     const int LC = (L + 31) / 32 * 32, S = NI + LC;
     /* the latent [16][2 gh][2 gw] as the patch embedding reads it (the sampler's latent, shared memory) */
-    float* J = static_cast<float*>(sddev::alloc(sizeof(float) * (size_t)S * DIM, false));
+    DevBuf Jb((size_t)S * DIM);
+    float* J = Jb.p;
     float* jx = J;
     int nx = 0;
     if (!dev_patch_embed(st, lat, 16, 2 * gh, 2 * gw, &jx, nx)) return false;
-    float* jt = static_cast<float*>(sddev::alloc(sizeof(float) * 256, false));
+    DevBuf jtb(256);
+    float* jt = jtb.p;
     if (!dev_timestep_embed(st, t, jt)) return false;
-    float* fri = static_cast<float*>(sddev::alloc(sizeof(float) * NI * 64 * 2, false));
+    DevBuf frib((size_t)NI * 64 * 2);
+    float* fri = frib.p;
     rope_table_image(gh, gw, LC + 1, fri);
     /* the RoPE tables in BF16, as diffusers computes them (1024 px vs ComfyUI: 30.16 dB in FP32, 31.92 dB in BF16);
      * ZI_ROPE_FP32=1 keeps FP32 */
@@ -749,7 +760,8 @@ bool dev_dit_forward(const SafeTensors& st, const float* lat, const float* cap, 
     dev_caption_pad_rows(st, jc, L, LC);
     std::vector<int> ids((size_t)LC * 3);
     for (int r = 0; r < LC; ++r) { ids[r * 3] = 1 + r; ids[r * 3 + 1] = 0; ids[r * 3 + 2] = 0; }
-    float* frc = static_cast<float*>(sddev::alloc(sizeof(float) * LC * 64 * 2, false));
+    DevBuf frcb((size_t)LC * 64 * 2);
+    float* frc = frcb.p;
     rope_table_ids(ids.data(), LC, frc);
     if (rope_bf16) sddev::round_bf16_inplace(frc, (size_t)LC * 64 * 2);
     if (!dev_refiner_block(st, "context_refiner.0", jc, LC, nullptr, frc, false)) return false;
@@ -759,7 +771,8 @@ bool dev_dit_forward(const SafeTensors& st, const float* lat, const float* cap, 
     std::vector<int> idj((size_t)S * 3);
     for (int r = 0; r < NI; ++r) { idj[r * 3] = LC + 1; idj[r * 3 + 1] = r / gw; idj[r * 3 + 2] = r % gw; }
     for (int r = 0; r < LC; ++r) { idj[(NI + r) * 3] = 1 + r; idj[(NI + r) * 3 + 1] = 0; idj[(NI + r) * 3 + 2] = 0; }
-    float* frj = static_cast<float*>(sddev::alloc(sizeof(float) * S * 64 * 2, false));
+    DevBuf frjb((size_t)S * 64 * 2);
+    float* frj = frjb.p;
     rope_table_ids(idj.data(), S, frj);
     if (rope_bf16) sddev::round_bf16_inplace(frj, (size_t)S * 64 * 2);
     for (int layer = 0; layer < 30; ++layer) {
