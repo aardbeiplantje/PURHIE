@@ -189,6 +189,12 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      read-only file mapping. A forced readahead reads about 2 MB a call (`force_page_cache_ra`), and looped it leaves 4 KB
      folios. Populating lets go of `mmap_lock` while it waits for the disk (a thread populating stalled the server's thread's
      `mmap` 61 ms at worst, against 3,248 ms under a cold `hipHostRegister`).
+   - Done (2026-12-14): the read ahead skips the tensors the CPU reads only a few rows of (`cpu_rows_only` in
+     `src/inference.cpp`: the PLE table, and the token embeddings when `output.weight` is its own tensor; staging skips the
+     same), and the server sums the bytes read (`Load::bytes`) instead of the files' sizes. A cold Qwen4-35B-A3B start took
+     34.4 s to read 43.5 GB (1.3 GB/s), 21.8 GB of it the PLE table, and left 25,454 MB of the mapping resident against
+     18,460 MB warm; its read is now 19.4 GB of the 41.7 GB file. The 1.3 GB/s is not understood: the 27B read 14.56 GB in
+     2.2 s (6.6 GB/s) from the same disk.
    - Left: the rest of the load (0.3 s for the 27B; the 123 GB Flash not measured) on the server's thread.
    - The KV block store is on in the deployment and on disk: `serve.sh` sets `ROCM_STORE_DIR` (`/mnt/data3/rocm-kvstore`, an ext4
      990 Pro), `run.sh` mounts it at `/kvstore`, and `app.sh` passes `--store /kvstore` with `--store-max 32` (checked 2026-12-14:

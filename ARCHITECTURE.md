@@ -425,7 +425,9 @@ GB) loads in 3.3 s from the disk and in 0.36 s from the page cache, Gemma 4 26B 
 the GGUF as `load_model` does, and `prefetch_begin` for its vision tower's file) and returns `defer()` (`ahead_wait`; a
 client that leaves ends its request, the read goes on). The engine reads the mapping in 16 MB pieces with
 `MADV_POPULATE_READ` (after `MADV_HUGEPAGE`, so the page cache keeps 2 MB folios), sent to io_uring as `IORING_OP_MADVISE`,
-four in flight: io_uring runs them on its own kernel workers. Each round the tick (`ahead_drive`) takes the pieces done and
+four in flight: io_uring runs them on its own kernel workers. It skips the tensors the CPU reads only a few rows of
+(the PLE table, and the token embeddings when the LM head is its own tensor; `cpu_rows_only`, which staging skips too):
+Qwen4-35B-A3B reads 19.4 GB of its 41.7 GB file. Each round the tick (`ahead_drive`) takes the pieces done and
 sends the next (`Load::step`, microseconds), and the loop's wait ends when the ring has more done (Web::Route's `wake`: the
 ring's descriptor, `Load::fd`), so the other requests' work goes on at its own pace while the disk reads. Without io_uring
 (a seccomp filter, `kernel.io_uring_disabled`, a kernel before 5.18, `INFERENCE_LOAD_URING=0`) the tick reads the pieces

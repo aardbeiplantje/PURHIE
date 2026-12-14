@@ -1624,6 +1624,15 @@ progress(h)
   OUTPUT:
     RETVAL
 
+double
+bytes(h)
+    SV* h
+  CODE:
+    /* the bytes it reads in (not the tensors the CPU reads rows of, such as a PLE table); 0: it reads none ahead */
+    RETVAL = (double)inference_load_bytes(load_ptr(aTHX_ h, 0));
+  OUTPUT:
+    RETVAL
+
 int
 fd(h)
     SV* h

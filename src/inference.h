@@ -77,6 +77,7 @@ inference_load_t* inference_prefetch_begin(const char* path);
 int inference_load_step(inference_load_t* load, double budget_ms);
 int inference_load_fd(const inference_load_t* load);  // readable when pieces are done; -1: none (read in the steps)
 double inference_load_progress(const inference_load_t* load);  // the part read in, 0 to 1
+size_t inference_load_bytes(const inference_load_t* load);     // the bytes it reads in (0: it reads none ahead)
 inference_model_t* inference_load_finish(inference_load_t* load);
 void inference_load_free(inference_load_t* load);
 

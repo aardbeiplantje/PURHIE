@@ -869,10 +869,10 @@ sub read_ahead {
         $LOG->warn_(model => $r->{id}, event => 'read-ahead', msg => 'cannot read in steps: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
         return 1;
     }
-    my @jobs = ([ $load, -s $path // 0 ]);
+    my @jobs = ([ $load, $load->bytes ]);  # (what it reads: not the tensors the CPU reads rows of, such as a PLE table)
     for my $f (@also) {  # (a tower that cannot be read ahead is read by its load)
         my $j = eval { prefetch_begin($f) } or next;
-        push @jobs, [ $j, -s $f // 0 ];
+        push @jobs, [ $j, $j->bytes ];
     }
     my $bytes = 0;
     $bytes += $_->[1] for @jobs;

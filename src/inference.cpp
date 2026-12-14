@@ -1305,15 +1305,20 @@ int inference_model_info(const char* path, inference_model_info_t* out) {
     return 0;
 }
 
-// The tensors staged (inference_load_opts.stage_dir): what the GPU reads. Not the PLE table, nor the token
-// embeddings when the LM head is a tensor of its own (the CPU decodes their rows), nor the MTP (nextn) blocks after
-// the decoder stack
+// The tensors the CPU reads a few rows of, never whole: the PLE table, and the token embeddings when the LM head is a
+// tensor of its own (the CPU decodes their rows). Neither staged nor read ahead (Qwen4-35B-A3B's PLE table is 21.8 GB
+// of its 41.7 GB file)
+static bool cpu_rows_only(gguf_model_t* g, const char* name) {
+    if (!strcmp(name, "per_layer_token_embd.weight")) return true;
+    return !strcmp(name, "token_embd.weight") && find_tensor_index(g, "output.weight") >= 0;
+}
+
+// The tensors staged (inference_load_opts.stage_dir): what the GPU reads. Not the tensors the CPU reads rows of
+// (cpu_rows_only), nor the MTP (nextn) blocks after the decoder stack
 static void stage_model_tensors(inference_model* m, const char* dir) {
-    const bool own_head = find_tensor_index(m->gguf, "output.weight") >= 0;
     const int n_layer = m->n_layer;
     auto keep = [&](const char* name) {
-        if (!strcmp(name, "per_layer_token_embd.weight")) return false;
-        if (own_head && !strcmp(name, "token_embd.weight")) return false;
+        if (cpu_rows_only(m->gguf, name)) return false;
         int blk = -1;
         if (sscanf(name, "blk.%d.", &blk) == 1 && blk >= n_layer) return false;
         return true;
@@ -1637,11 +1642,32 @@ inference_load_t* inference_load_begin(const char* gguf_path, const inference_lo
     inference_load* l = load_new(gguf_path);
     l->gguf = g;
     if (opts && opts->stage_dir) l->stage_dir = opts->stage_dir;
+    /* the file's mappings, less the tensors the CPU reads a few rows of (cpu_rows_only: the load does not read them
+     * whole either), cut at whole pages: the pages they share with their neighbours are read */
+    std::vector<std::pair<uintptr_t, uintptr_t>> skip;
+    const uintptr_t P = 4096;
+    for (int64_t i = 0; i < gguf_n_tensors(g); ++i) {
+        const char* name = gguf_tensor_name(g, i);
+        if (!cpu_rows_only(g, name)) continue;
+        size_t n = 0;
+        const uintptr_t p = (uintptr_t)gguf_get_tensor_ptr(g, name, &n);
+        const uintptr_t a = (p + P - 1) & ~(P - 1), b = (p + n) & ~(P - 1);
+        if (p && b > a) skip.push_back({a, b});
+    }
+    std::sort(skip.begin(), skip.end());
     std::vector<std::pair<char*, size_t>> ranges;
     for (int i = 0; i < gguf_n_maps(g); ++i) {
         size_t sz = 0;
-        const void* p = gguf_map_at(g, i, &sz);
-        if (p && sz) ranges.push_back({(char*)p, sz});
+        const void* m = gguf_map_at(g, i, &sz);
+        if (!m || !sz) continue;
+        uintptr_t at = (uintptr_t)m;
+        const uintptr_t end = at + sz;
+        for (const auto& s : skip) {
+            if (s.second <= at || s.first >= end) continue;
+            if (s.first > at) ranges.push_back({(char*)at, s.first - at});
+            at = std::max(at, s.second);
+        }
+        if (end > at) ranges.push_back({(char*)at, end - at});
     }
     plan_reading(l, ranges);
     return l;
@@ -1787,6 +1813,8 @@ int inference_load_fd(const inference_load_t* l) { return l ? l->ring.fd : -1; }
 double inference_load_progress(const inference_load_t* l) {
     return !l || l->total == 0 ? 1.0 : (double)l->read / (double)l->total;
 }
+
+size_t inference_load_bytes(const inference_load_t* l) { return l ? l->total : 0; }
 
 inference_model_t* inference_load_finish(inference_load_t* l) {
     clear_error();

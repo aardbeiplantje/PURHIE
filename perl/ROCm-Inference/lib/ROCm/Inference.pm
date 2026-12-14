@@ -2408,11 +2408,13 @@ fails); C<< $l->fd >> is the ring's descriptor, readable when pieces are done (a
 C<IO::Select>; do not close it). Where io_uring cannot be had (C<INFERENCE_LOAD_URING=0>, a seccomp filter, an
 older kernel), C<< $l->fd >> is -1 and C<< $l->step($ms) >> reads pieces on this thread for about C<$ms>
 milliseconds (10 by default; 7 ms at most a piece from an NVMe disk). C<< $l->progress >> is the part read, 0 to
-1; C<< $l->finish >> loads the model from the same mapping (what C<load_model> does after its read: 0.05 s of
-registration for that file read in) and returns it, as C<load_model> would; called before the last step, it reads
-the rest itself. C<prefetch_begin> reads another file in the same way (a vision tower), loads nothing, and its
-pages stay cached when the object goes, for the load that maps the file next. A file larger than 3/4 of the memory
-is not read ahead (its first step says all is read). C<$ENV{GGUF_RECACHE}> applies at C<load_begin> and
+1, and C<< $l->bytes >> how much it reads (not the tensors the CPU reads a few rows of, such as a PLE
+table: 21.8 GB of Qwen4-35B-A3B's 41.7 GB file; 0 when it reads none ahead); C<< $l->finish >> loads the model
+from the same mapping (what C<load_model> does after its read: 0.05 s of registration for that file read in) and
+returns it, as C<load_model> would; called before the last step, it reads the rest itself. C<prefetch_begin>
+reads another file in the same way (a vision tower), loads nothing, and its pages stay cached when the object
+goes, for the load that maps the file next. A file larger than 3/4 of the memory is not read ahead (its first
+step says all is read). C<$ENV{GGUF_RECACHE}> applies at C<load_begin> and
 C<prefetch_begin>. The server reads a model so (C<--no-readahead>: as before).
 
     my $l = load_begin($path);
