@@ -21,16 +21,18 @@ bool dev_vae_decode(const SafeTensors& st, const float* latent, float* out, int 
  * on linear layers) -> out [3][16h][16w] (host memory): the raw decoder output, as vae.decode returns it. */
 bool dev_vae2_decode(const SafeTensors& st, const float* packed, int h, int w, float* out);
 
-/* the same decode in pieces, for a caller that shares the device: begin runs the unpatchify, post_quant_conv and conv_in, run(n) the
- * next n stages (a resnet, the mid attention or an upsampling; each ends with the device idle), finish the output (the norm and
- * conv_out) into out once every stage has run. dev_vae2_decode is begin, run(stages()), finish: the same kernels in the same order.
- * st must outlive it; begin returns null on an error, run and finish false. */
-class Vae2Decode {
+/* either decode in pieces, for a caller that shares the device: begin (dev_vae_decode's: the scaling and conv_in) or begin2
+ * (dev_vae2_decode's: the unpatchify, post_quant_conv and conv_in) runs the input, run(n) the next n stages (a resnet, the mid attention
+ * or an upsampling: 18; each ends with the device idle), finish the output (the norm and conv_out) into out once every stage has run.
+ * dev_vae_decode and dev_vae2_decode are begin, run(stages()), finish: the same kernels in the same order. begin reads its latent; st
+ * must outlive it. begin returns null on an error, run and finish false. */
+class VaeDecode {
 public:
-    static std::unique_ptr<Vae2Decode> begin(const SafeTensors& st, const float* packed, int h, int w);
-    ~Vae2Decode();
-    Vae2Decode(const Vae2Decode&) = delete;
-    Vae2Decode& operator=(const Vae2Decode&) = delete;
+    static std::unique_ptr<VaeDecode> begin(const SafeTensors& st, const float* latent, int H0, int W0);
+    static std::unique_ptr<VaeDecode> begin2(const SafeTensors& st, const float* packed, int h, int w);
+    ~VaeDecode();
+    VaeDecode(const VaeDecode&) = delete;
+    VaeDecode& operator=(const VaeDecode&) = delete;
     int stages() const;
     int done() const;
     bool run(int n);
@@ -38,7 +40,7 @@ public:
     struct State;  /* (zimage_vae.cpp's) */
 
 private:
-    Vae2Decode();
+    VaeDecode();
     std::unique_ptr<State> s_;
 };
 

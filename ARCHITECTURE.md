@@ -468,11 +468,15 @@ which could be another model's whole step. Measured 2026-12-14, Qwen3-0.6B strea
 A new request to the small model during the 27B's prefill has its first token in 0.1 s. A FLUX.2 run takes the device in
 pieces of about `--share-step-ms` too (`Flux2::Job->part`, `f2_job_part`, `f2dev_job_part`): a sampler step is a transformer
 pass, which `flux2::DitPass` runs a few blocks at a time (klein 4B: 5 double-stream and 20 single-stream blocks, about 210
-ms each at 1024 x 1024), and the decode is `zimage::Vae2Decode`'s 18 stages (a resnet, the mid attention, an upsampling).
+ms each at 1024 x 1024), and the decode is `zimage::VaeDecode`'s 18 stages (a resnet, the mid attention, an upsampling).
 A step at 1024 x 1024 is 5.5 s whole (the decode 2.8 s); before, the 0.6B beside it streamed in bursts with pauses of up
 to 5.7 s. In pieces its longest pause is 0.33 s (94 of 219 tok/s on average; the image 24.9 → 48.3 s), a new request
 beside an image has its first token in 45 ms, and the pieces give the same bytes as whole steps (the same kernels in the
-same order; `t/78-flux2.t`). A shorter target costs the large
+same order; `t/78-flux2.t`). Z-Image-Turbo the same way (`ZImage::Job->part`, `zi_gen_part`): `zimage::DitPass` runs a
+step's 34 blocks (two noise refiners, two context refiners, 30 layers; at most 96 ms each at 1024 x 1024, warm) and
+`zimage::VaeDecode` the Flux VAE's 18 stages (at most 326 ms). A step is 2.35 s whole; the 0.6B beside it: longest pause
+2.36 → 0.52 s (94 of 220 tok/s; the image 23.6 → 45.0 s), a new request's first token 0.77 → 0.21 s; the same bytes
+(`t/68-zimage.t`). A fresh process's first image runs two blocks of about 2.5 s (the first use of the step's shapes). A shorter target costs the large
 prefill more (the 27B's took 45 s at 100 ms: smaller chunks prefill less efficiently, 650 tok/s at 64 against 1150 at
 256 on the 35B). Not in the share: the serial path (`--parallel 1` runs a chat inside its request), and the work on a
 model's own thread (qwen-image, OCR, transcription, a MiniMax-H3-Image run), which the GPU interleaves as before.

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -135,6 +136,27 @@ bool dev_output(const SafeTensors& st, const float* J, const float* t256, float*
 /* One forward of the DiT on the device: lat [16][32][32] (the latent: the sampler's), cap [L][2560] the caption's embeddings
  * (L 1 to 32; the rows past L take the pad token), t the model's timestep (1 - sigma), vel [16][32][32] the velocity (host) */
 bool dev_dit_forward(const SafeTensors& st, const float* lat, const float* cap, int L, float t, float* vel, int gh = 16, int gw = 16);
+
+/* The same forward in pieces, for a caller that shares the device: begin runs the embeddings (the patches, the timestep, the caption)
+ * and the RoPE tables, run(n) the next n blocks (the two noise refiners, the two context refiners, the 30 layers: 34; each ends with
+ * the device idle), finish the output into vel once every block has run. dev_dit_forward is begin, run(blocks()), finish: the same
+ * result. begin reads lat and cap; st must outlive it. begin returns null on an error, run and finish false. */
+class DitPass {
+public:
+    static std::unique_ptr<DitPass> begin(const SafeTensors& st, const float* lat, const float* cap, int L, float t, int gh, int gw);
+    ~DitPass();
+    DitPass(const DitPass&) = delete;
+    DitPass& operator=(const DitPass&) = delete;
+    int blocks() const;
+    int done() const;
+    bool run(int n);
+    bool finish(float* vel);
+    struct State;  /* (zimage_dit.cpp's) */
+
+private:
+    DitPass();
+    std::unique_ptr<State> s_;
+};
 
 /* The sampler: the flow-matching Euler steps from the noise [16][32][32]; sigmas linspace(1, 1/steps, steps) shifted by shift,
  * then 0; each step's velocity is negated (the pipeline's convention) and x += (sigma_next - sigma) * (-velocity). out: the final

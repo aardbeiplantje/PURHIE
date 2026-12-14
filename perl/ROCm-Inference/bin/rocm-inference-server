@@ -3288,8 +3288,9 @@ sub stage_drive {
     if ($run->can('logs')) {  # (MiniMax-H3-Image: the lines its thread wrote since the last round: its phases and steps, as they come)
         $LOG->info('model', model => $j->{model}, event => $_->[0], msg => $_->[1]) for $run->logs;
     }
-    if ($run->can('part')) {  # (FLUX.2: the run in pieces of about --share-step-ms, the steps' blocks and the decode's stages, so the
-                              # chats between them wait no longer than that; a step at 1024 x 1024 is 5.5 s whole on klein 4B)
+    if ($run->can('part')) {  # (FLUX.2, Z-Image-Turbo: the run in pieces of about --share-step-ms, the steps' blocks and the decode's
+                              # stages, so the chats between them wait no longer than that; a step at 1024 x 1024 is 5.5 s whole on
+                              # klein 4B, 2.35 s on Z-Image-Turbo)
         my $ready = eval { $run->part($SHARE->target_ms) };
         return stage_end($j, undef, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) unless defined $ready;
         @$j{qw(step percent stage)} = ($run->done, $run->percent, $run->done < $run->steps ? 'sampling' : 'decode');
@@ -4844,8 +4845,9 @@ larger: the big prompt is in sooner. Measured 2026-12-14 with Qwen3-0.6B streami
 Qwen3.8-27B it went from 2 to 95 tok/s during the prefill, its longest pause 0.84 to 0.22 s (the 27B's prefill 12.2 s
 alone, 28.1 s shared; 45 s at 100); beside qwen4-35b-a3b from 6 to 99 tok/s (its prefill 3.7 s alone, 7.4 s shared).
 A new request to the small model had its first token in 0.1 s during the 27B's prefill.
-A FLUX.2 image job takes the device in pieces of about MS too (a few blocks of a sampler step, or a stage of the decode): the
-0.6B beside a klein 4B image at 1024 x 1024 pauses 0.33 s at most (a whole step is 5.5 s), and the pieces give the same image.
+A FLUX.2 or Z-Image-Turbo image job takes the device in pieces of about MS too (a few blocks of a sampler step, or a stage of
+the decode): the 0.6B beside a klein 4B image at 1024 x 1024 pauses 0.33 s at most (a whole step is 5.5 s), beside a
+Z-Image-Turbo image 0.52 s (2.36 s with whole steps), and the pieces give the same image.
 
 =item --swa-ring N
 

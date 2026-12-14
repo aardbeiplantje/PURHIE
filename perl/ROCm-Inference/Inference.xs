@@ -2407,6 +2407,25 @@ _zi_gen_step(g)
   CODE:
     if (zi_gen_step(INT2PTR(zi_gen_t*, g)) != 0) croak("ROCm::Inference: zi_gen_step: %s", zi_last_error());
 
+int
+_zi_gen_part(g, ms)
+    IV g
+    double ms
+  CODE:
+    /* the run in pieces: about ms milliseconds of it; 1 when the image is decoded, 0 while more is left */
+    RETVAL = zi_gen_part(INT2PTR(zi_gen_t*, g), ms);
+    if (RETVAL < 0) croak("ROCm::Inference: zi_gen_part: %s", zi_last_error());
+  OUTPUT:
+    RETVAL
+
+double
+_zi_gen_progress(g)
+    IV g
+  CODE:
+    RETVAL = zi_gen_progress(INT2PTR(const zi_gen_t*, g));
+  OUTPUT:
+    RETVAL
+
 SV*
 _zi_gen_finish_png(g, width, height)
     IV g

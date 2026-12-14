@@ -44,6 +44,13 @@ int zi_gen_steps(const zi_gen_t* g);
 int zi_gen_done(const zi_gen_t* g);
 int zi_gen_step(zi_gen_t* g);
 int zi_gen_finish(zi_gen_t* g, unsigned char* rgb);
+/* The run in pieces, for a caller that shares the device: zi_gen_part runs about ms milliseconds of it (at least one block of the
+ * next sampler step, or once every step has run one stage of the decode; each ends with the device idle). Returns 1 when the image
+ * is decoded (zi_gen_finish then only writes the pixels), 0 while more is left, -1 on an error. The pieces give the image of the
+ * steps and the finish exactly; zi_gen_step and zi_gen_finish run the rest of a step or a decode a piece began. zi_gen_progress: the
+ * steps done with the part of the one begun, then the decode's part: from 0 to steps + 1. */
+int zi_gen_part(zi_gen_t* g, double ms);
+double zi_gen_progress(const zi_gen_t* g);
 void zi_gen_free(zi_gen_t* g);
 
 #ifdef __cplusplus

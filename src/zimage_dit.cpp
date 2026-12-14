@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <utility>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -727,61 +728,107 @@ static void dit_dump(const char* name, const float* rows, size_t n) {
     }
 }
 
-bool dev_dit_forward(const SafeTensors& st, const float* lat, const float* cap, int L, float t, float* vel, int gh, int gw) {
-    if (!sddev::enabled()) { fprintf(stderr, "zimage: no device\n"); return false; }
+struct DitPass::State {
+    explicit State(const SafeTensors& s) : st(s) {}
+    const SafeTensors& st;
+    int gh = 0, gw = 0;
+    DevBuf J, jt, fri, frc, frj;  /* the token stream (the image rows, then the caption's), the timestep vector, the RoPE tables */
+    std::vector<std::function<bool()>> blocks;
+    size_t at = 0;
+    bool finished = false;
+};
+
+DitPass::DitPass() = default;
+DitPass::~DitPass() = default;
+int DitPass::blocks() const { return (int)s_->blocks.size(); }
+int DitPass::done() const { return (int)s_->at; }
+
+std::unique_ptr<DitPass> DitPass::begin(const SafeTensors& st, const float* lat, const float* cap, int L, float t, int gh, int gw) {
+    if (!sddev::enabled()) { fprintf(stderr, "zimage: no device\n"); return nullptr; }
+    if (!lat || !cap || gh < 1 || gw < 1) return nullptr;
     const int NI = gh * gw, DIM = 3840;
-    if (L < 1) { fprintf(stderr, "zimage: the caption has no rows\n"); return false; }
+    if (L < 1) { fprintf(stderr, "zimage: the caption has no rows\n"); return nullptr; }
+    std::unique_ptr<DitPass> d(new DitPass());
+    d->s_.reset(new State(st));
+    State& s = *d->s_;
+    s.gh = gh;
+    s.gw = gw;
     /* the caption padded to a multiple of 32 (the reference pads by repeating the pad token rows) */
     const int LC = (L + 31) / 32 * 32, S = NI + LC;
     /* the latent [16][2 gh][2 gw] as the patch embedding reads it (the sampler's latent, shared memory) */
-    DevBuf Jb((size_t)S * DIM);
-    float* J = Jb.p;
-    float* jx = J;
+    s.J.make((size_t)S * DIM);
+    float* jx = s.J.p;
     int nx = 0;
-    if (!dev_patch_embed(st, lat, 16, 2 * gh, 2 * gw, &jx, nx)) return false;
-    DevBuf jtb(256);
-    float* jt = jtb.p;
-    if (!dev_timestep_embed(st, t, jt)) return false;
-    DevBuf frib((size_t)NI * 64 * 2);
-    float* fri = frib.p;
-    rope_table_image(gh, gw, LC + 1, fri);
+    if (!dev_patch_embed(st, lat, 16, 2 * gh, 2 * gw, &jx, nx)) return nullptr;
+    s.jt.make(256);
+    if (!dev_timestep_embed(st, t, s.jt.p)) return nullptr;
+    s.fri.make((size_t)NI * 64 * 2);
+    rope_table_image(gh, gw, LC + 1, s.fri.p);
     /* the RoPE tables in BF16, as diffusers computes them (1024 px vs ComfyUI: 30.16 dB in FP32, 31.92 dB in BF16);
      * ZI_ROPE_FP32=1 keeps FP32 */
     const bool rope_bf16 = std::getenv("ZI_ROPE_FP32") == nullptr;
-    if (rope_bf16) sddev::round_bf16_inplace(fri, (size_t)NI * 64 * 2);
-    if (!dev_refiner_block(st, "noise_refiner.0", J, NI, jt, fri)) return false;
-    dit_dump("nr0", J, (size_t)NI * DIM);
-    if (!dev_refiner_block(st, "noise_refiner.1", J, NI, jt, fri)) return false;
-    dit_dump("nr1", J, (size_t)NI * DIM);
-    float* jc = J + (size_t)NI * DIM;
+    if (rope_bf16) sddev::round_bf16_inplace(s.fri.p, (size_t)NI * 64 * 2);
+    /* the caption rows after the image's (the noise refiners read only the image rows) */
+    float* jc = s.J.p + (size_t)NI * DIM;
     int lc = 0;
-    if (!dev_caption_embed(st, cap, L, &jc, lc) || lc != LC) return false;
+    if (!dev_caption_embed(st, cap, L, &jc, lc) || lc != LC) return nullptr;
     /* the caption rows past L take the pad token (the reference's padding) */
     dev_caption_pad_rows(st, jc, L, LC);
     std::vector<int> ids((size_t)LC * 3);
     for (int r = 0; r < LC; ++r) { ids[r * 3] = 1 + r; ids[r * 3 + 1] = 0; ids[r * 3 + 2] = 0; }
-    DevBuf frcb((size_t)LC * 64 * 2);
-    float* frc = frcb.p;
-    rope_table_ids(ids.data(), LC, frc);
-    if (rope_bf16) sddev::round_bf16_inplace(frc, (size_t)LC * 64 * 2);
-    if (!dev_refiner_block(st, "context_refiner.0", jc, LC, nullptr, frc, false)) return false;
-    dit_dump("cr0", jc, (size_t)LC * DIM);
-    if (!dev_refiner_block(st, "context_refiner.1", jc, LC, nullptr, frc, false)) return false;
-    dit_dump("cr1", jc, (size_t)LC * DIM);
+    s.frc.make((size_t)LC * 64 * 2);
+    rope_table_ids(ids.data(), LC, s.frc.p);
+    if (rope_bf16) sddev::round_bf16_inplace(s.frc.p, (size_t)LC * 64 * 2);
     std::vector<int> idj((size_t)S * 3);
     for (int r = 0; r < NI; ++r) { idj[r * 3] = LC + 1; idj[r * 3 + 1] = r / gw; idj[r * 3 + 2] = r % gw; }
     for (int r = 0; r < LC; ++r) { idj[(NI + r) * 3] = 1 + r; idj[(NI + r) * 3 + 1] = 0; idj[(NI + r) * 3 + 2] = 0; }
-    DevBuf frjb((size_t)S * 64 * 2);
-    float* frj = frjb.p;
-    rope_table_ids(idj.data(), S, frj);
-    if (rope_bf16) sddev::round_bf16_inplace(frj, (size_t)S * 64 * 2);
-    for (int layer = 0; layer < 30; ++layer) {
-        if (!dev_refiner_block(st, "layers." + std::to_string(layer), J, S, jt, frj, true)) return false;
-        char name[16];
-        std::snprintf(name, sizeof name, "L%02d", layer);
-        dit_dump(name, J, (size_t)S * DIM);
-    }
-    return dev_output(st, J, jt, vel, gh, gw);
+    s.frj.make((size_t)S * 64 * 2);
+    rope_table_ids(idj.data(), S, s.frj.p);
+    if (rope_bf16) sddev::round_bf16_inplace(s.frj.p, (size_t)S * 64 * 2);
+    /* the blocks: the noise refiners on the image rows, the context refiners on the caption rows, the layers on all */
+    State* p = &s;
+    for (int i = 0; i < 2; ++i)
+        s.blocks.push_back([p, NI, i]() {
+            if (!dev_refiner_block(p->st, "noise_refiner." + std::to_string(i), p->J.p, NI, p->jt.p, p->fri.p)) return false;
+            dit_dump(i ? "nr1" : "nr0", p->J.p, (size_t)NI * DIM);
+            return true;
+        });
+    for (int i = 0; i < 2; ++i)
+        s.blocks.push_back([p, NI, LC, i]() {
+            float* rows = p->J.p + (size_t)NI * DIM;
+            if (!dev_refiner_block(p->st, "context_refiner." + std::to_string(i), rows, LC, nullptr, p->frc.p, false)) return false;
+            dit_dump(i ? "cr1" : "cr0", rows, (size_t)LC * DIM);
+            return true;
+        });
+    for (int layer = 0; layer < 30; ++layer)
+        s.blocks.push_back([p, S, layer]() {
+            if (!dev_refiner_block(p->st, "layers." + std::to_string(layer), p->J.p, S, p->jt.p, p->frj.p, true)) return false;
+            char name[16];
+            std::snprintf(name, sizeof name, "L%02d", layer);
+            dit_dump(name, p->J.p, (size_t)S * DIM);
+            return true;
+        });
+    return d;
+}
+
+bool DitPass::run(int n) {
+    State& s = *s_;
+    for (; n > 0 && s.at < s.blocks.size(); --n, ++s.at)
+        if (!s.blocks[s.at]()) return false;
+    return true;
+}
+
+bool DitPass::finish(float* vel) {
+    State& s = *s_;
+    if (!vel || s.finished || s.at < s.blocks.size()) return false;
+    s.finished = true;
+    return dev_output(s.st, s.J.p, s.jt.p, vel, s.gh, s.gw);
+}
+
+bool dev_dit_forward(const SafeTensors& st, const float* lat, const float* cap, int L, float t, float* vel, int gh, int gw) {
+    if (!vel) return false;
+    std::unique_ptr<DitPass> d = DitPass::begin(st, lat, cap, L, t, gh, gw);
+    return d && d->run(d->blocks()) && d->finish(vel);
 }
 
 bool dev_sample(const SafeTensors& st, const float* noise, const float* cap, int L, int steps, float shift, float* out, int gh, int gw) {

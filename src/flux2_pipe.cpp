@@ -112,7 +112,7 @@ bool DevGen::decode_part(double ms, float* image_out, bool* decoded) {
     const auto t0 = std::chrono::steady_clock::now();
     auto spent = [&t0]() { return 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     if (!dec_) {
-        dec_ = zimage::Vae2Decode::begin(*vae_, x_.data(), h_, w_);
+        dec_ = zimage::VaeDecode::begin2(*vae_, x_.data(), h_, w_);
         if (!dec_) return false;
     }
     do {  /* (a call ends with the decode's output, so a stage is left here) */

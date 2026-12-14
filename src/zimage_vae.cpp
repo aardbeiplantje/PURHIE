@@ -174,43 +174,9 @@ bool mid_attn_linear(const SafeTensors& st, const std::string& pre, DevBuf& x, i
 
 }  // namespace
 
-bool dev_vae_decode(const SafeTensors& st, const float* latent, float* out, int H0, int W0) {
-    if (!sddev::enabled()) { fprintf(stderr, "zimage vae: no device\n"); return false; }
-    const float scale = 0.3611f, shift = 0.1159f;  /* the Flux autoencoder's scaling and shift (its config) */
-    DevBuf x((size_t)16 * H0 * W0);
-    for (size_t i = 0; i < x.size(); ++i) x.get()[i] = latent[i] / scale + shift;
-    int C = 16, H = H0, W = W0;
-    DevBuf c_in((size_t)0);
-    if (!conv_named(st, "decoder.conv_in", x.get(), 16, H, W, c_in)) return false;
-    x = std::move(c_in);
-    C = 512;
-    if (!resnet(st, "decoder.mid.block_1", x, C, H, W) || !mid_attn(st, x, C, H, W) || !resnet(st, "decoder.mid.block_2", x, C, H, W))
-        return false;
-    for (int up = 3; up >= 0; --up) {
-        for (int b = 0; b < 3; ++b)
-            if (!resnet(st, "decoder.up." + std::to_string(up) + ".block." + std::to_string(b), x, C, H, W)) return false;
-        if (up != 0) {
-            DevBuf u((size_t)C * 4 * H * W);
-            sddev::upsample2(x.get(), C, H, W, u.get());
-            H *= 2;
-            W *= 2;
-            DevBuf c_up((size_t)0);
-            if (!conv_named(st, "decoder.up." + std::to_string(up) + ".upsample.conv", u.get(), C, H, W, c_up)) return false;
-            x = std::move(c_up);
-        }
-    }
-    DevBuf g((size_t)0);
-    if (!norm_named(st, "decoder.norm_out", x.get(), C, H * W, g)) return false;
-    sddev::silu(g.get(), (size_t)C * H * W);
-    DevBuf o((size_t)0);
-    if (!conv_named(st, "decoder.conv_out", g.get(), C, H, W, o)) return false;
-    std::memcpy(out, o.get(), sizeof(float) * (size_t)3 * H * W);
-    return true;
-}
-
-/* a decode's state between its pieces: the activation and its shape, and the stages still to run (each a resnet, the mid attention or
- * an upsampling, on x) */
-struct Vae2Decode::State {
+/* a decode's state between its pieces: the activation and its shape, the stages still to run (each a resnet, the mid attention or
+ * an upsampling, on x), and the layout's names: the Flux VAE's (begin) or FLUX.2's (begin2) */
+struct VaeDecode::State {
     explicit State(const SafeTensors& s) : st(s) {}
     const SafeTensors& st;
     DevBuf x{(size_t)0};
@@ -218,14 +184,62 @@ struct Vae2Decode::State {
     std::vector<std::function<bool()>> stages;
     size_t at = 0;
     bool finished = false;
+    std::string norm_out = "decoder.conv_norm_out";
+    bool exact = true;  /* the exact convolution (FLUX.2's), else the fast one (the Flux VAE's) */
 };
 
-Vae2Decode::Vae2Decode() = default;
-Vae2Decode::~Vae2Decode() = default;
-int Vae2Decode::stages() const { return (int)s_->stages.size(); }
-int Vae2Decode::done() const { return (int)s_->at; }
+namespace {
+/* the upsampling stage: nearest 2x, then the named 3x3 convolution */
+std::function<bool()> upsample_stage(VaeDecode::State* p, const std::string& conv) {
+    return [p, conv]() {
+        DevBuf u((size_t)p->C * 4 * p->H * p->W);
+        sddev::upsample2(p->x.get(), p->C, p->H, p->W, u.get());
+        p->H *= 2;
+        p->W *= 2;
+        DevBuf c_up((size_t)0);
+        if (!conv_named(p->st, conv, u.get(), p->C, p->H, p->W, c_up, p->exact)) return false;
+        p->x = std::move(c_up);
+        return true;
+    };
+}
+}  // namespace
 
-std::unique_ptr<Vae2Decode> Vae2Decode::begin(const SafeTensors& st, const float* packed, int h, int w) {
+VaeDecode::VaeDecode() = default;
+VaeDecode::~VaeDecode() = default;
+int VaeDecode::stages() const { return (int)s_->stages.size(); }
+int VaeDecode::done() const { return (int)s_->at; }
+
+std::unique_ptr<VaeDecode> VaeDecode::begin(const SafeTensors& st, const float* latent, int H0, int W0) {
+    if (!sddev::enabled()) { fprintf(stderr, "zimage vae: no device\n"); return nullptr; }
+    if (!latent || H0 < 1 || W0 < 1) return nullptr;
+    const float scale = 0.3611f, shift = 0.1159f;  /* the Flux autoencoder's scaling and shift (its config) */
+    std::unique_ptr<VaeDecode> d(new VaeDecode());
+    d->s_.reset(new State(st));
+    State& s = *d->s_;
+    s.norm_out = "decoder.norm_out";
+    s.exact = false;
+    DevBuf x((size_t)16 * H0 * W0);
+    for (size_t i = 0; i < x.size(); ++i) x.get()[i] = latent[i] / scale + shift;
+    if (!conv_named(st, "decoder.conv_in", x.get(), 16, H0, W0, s.x)) return nullptr;
+    s.C = 512;
+    s.H = H0;
+    s.W = W0;
+    /* the stages: the mid block, then the up levels from the lowest resolution (up.3) to up.0, three resnets each and an upsampling
+     * after the first three */
+    State* p = &s;
+    auto res = [p](const std::string& name) { return [p, name]() { return resnet(p->st, name, p->x, p->C, p->H, p->W); }; };
+    s.stages.push_back(res("decoder.mid.block_1"));
+    s.stages.push_back([p]() { return mid_attn(p->st, p->x, p->C, p->H, p->W); });
+    s.stages.push_back(res("decoder.mid.block_2"));
+    for (int up = 3; up >= 0; --up) {
+        const std::string pre = "decoder.up." + std::to_string(up);
+        for (int b = 0; b < 3; ++b) s.stages.push_back(res(pre + ".block." + std::to_string(b)));
+        if (up != 0) s.stages.push_back(upsample_stage(p, pre + ".upsample.conv"));
+    }
+    return d;
+}
+
+std::unique_ptr<VaeDecode> VaeDecode::begin2(const SafeTensors& st, const float* packed, int h, int w) {
     if (!sddev::enabled()) { fprintf(stderr, "flux2 vae: no device\n"); return nullptr; }
     if (!packed || h < 1 || w < 1) return nullptr;
     const float *mean = nullptr, *var = nullptr;
@@ -235,7 +249,7 @@ std::unique_ptr<Vae2Decode> Vae2Decode::begin(const SafeTensors& st, const float
         fprintf(stderr, "flux2 vae: the batch-norm statistics are not [128]\n");
         return nullptr;
     }
-    std::unique_ptr<Vae2Decode> d(new Vae2Decode());
+    std::unique_ptr<VaeDecode> d(new VaeDecode());
     d->s_.reset(new State(st));
     State& s = *d->s_;
     const float bn_eps = 1e-4f;  /* the config's batch_norm_eps */
@@ -270,44 +284,40 @@ std::unique_ptr<Vae2Decode> Vae2Decode::begin(const SafeTensors& st, const float
     for (int up = 0; up < 4; ++up) {
         const std::string pre = "decoder.up_blocks." + std::to_string(up);
         for (int b = 0; b < 3; ++b) s.stages.push_back(res(pre + ".resnets." + std::to_string(b)));
-        if (up != 3)
-            s.stages.push_back([p, pre]() {
-                DevBuf u((size_t)p->C * 4 * p->H * p->W);
-                sddev::upsample2(p->x.get(), p->C, p->H, p->W, u.get());
-                p->H *= 2;
-                p->W *= 2;
-                DevBuf c_up((size_t)0);
-                if (!conv_named(p->st, pre + ".upsamplers.0.conv", u.get(), p->C, p->H, p->W, c_up, true)) return false;
-                p->x = std::move(c_up);
-                return true;
-            });
+        if (up != 3) s.stages.push_back(upsample_stage(p, pre + ".upsamplers.0.conv"));
     }
     return d;
 }
 
-bool Vae2Decode::run(int n) {
+bool VaeDecode::run(int n) {
     State& s = *s_;
     for (; n > 0 && s.at < s.stages.size(); --n, ++s.at)
         if (!s.stages[s.at]()) return false;
     return true;
 }
 
-bool Vae2Decode::finish(float* out) {
+bool VaeDecode::finish(float* out) {
     State& s = *s_;
     if (!out || s.finished || s.at < s.stages.size()) return false;
     s.finished = true;
     DevBuf g((size_t)0);
-    if (!norm_named(s.st, "decoder.conv_norm_out", s.x.get(), s.C, s.H * s.W, g)) return false;
+    if (!norm_named(s.st, s.norm_out, s.x.get(), s.C, s.H * s.W, g)) return false;
     sddev::silu(g.get(), (size_t)s.C * s.H * s.W);
     DevBuf o((size_t)0);
-    if (!conv_named(s.st, "decoder.conv_out", g.get(), s.C, s.H, s.W, o, true)) return false;
+    if (!conv_named(s.st, "decoder.conv_out", g.get(), s.C, s.H, s.W, o, s.exact)) return false;
     std::memcpy(out, o.get(), sizeof(float) * (size_t)3 * s.H * s.W);
     return true;
 }
 
+bool dev_vae_decode(const SafeTensors& st, const float* latent, float* out, int H0, int W0) {
+    if (!out) return false;
+    std::unique_ptr<VaeDecode> d = VaeDecode::begin(st, latent, H0, W0);
+    return d && d->run(d->stages()) && d->finish(out);
+}
+
 bool dev_vae2_decode(const SafeTensors& st, const float* packed, int h, int w, float* out) {
     if (!out) return false;
-    std::unique_ptr<Vae2Decode> d = Vae2Decode::begin(st, packed, h, w);
+    std::unique_ptr<VaeDecode> d = VaeDecode::begin2(st, packed, h, w);
     return d && d->run(d->stages()) && d->finish(out);
 }
 

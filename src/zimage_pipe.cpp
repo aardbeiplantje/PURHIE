@@ -9,6 +9,7 @@
 #include "zimage_text.h"
 #include "zimage_vae.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -46,6 +47,11 @@ struct zi_gen {
     std::vector<float> x;    /* the latent [16][height / 8][width / 8]: the sampler's state, then the decoder's input */
     std::vector<float> vel;  /* the DiT's output for the step */
     std::vector<double> sig; /* the sigmas: steps + 1 (the last is 0) */
+    /* the pieces (zi_gen_part): the DiT pass of the step begun, the decode begun, its output once decoded */
+    std::unique_ptr<zimage::DitPass> pass;
+    std::unique_ptr<zimage::VaeDecode> dec;
+    std::vector<float> pix;  /* [3][height][width] in [-1, 1] */
+    bool decoded = false;
 };
 
 extern "C" {
@@ -126,31 +132,78 @@ zi_gen* gen_begin(zi_pipe_t* pipe, const char* prompt, int height, int width, in
     return g.release();
 }
 
-/* the next sampler step: the DiT at sigma (the model's timestep is 1 - sigma), then the Euler update; throws */
-void gen_step(zi_gen* g) {
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+/* about ms milliseconds of the next sampler step (at least one block): the DiT at sigma (the model's timestep is 1 - sigma), begun or
+ * resumed, then at its end the Euler update; true when the step ended; throws */
+bool gen_part(zi_gen* g, double ms) {
     if (g->done >= g->steps) throw std::runtime_error("every step has run");
+    const auto t0 = std::chrono::steady_clock::now();
     const int i = g->done;
-    if (!zimage::dev_dit_forward(g->pipe->dit, g->x.data(), g->cap.data(), g->L, (float)(1.0 - g->sig[i]), g->vel.data(), g->height / 16,
-                                 g->width / 16))
-        throw std::runtime_error("the sampler failed");
+    if (!g->pass) {
+        g->pass = zimage::DitPass::begin(g->pipe->dit, g->x.data(), g->cap.data(), g->L, (float)(1.0 - g->sig[i]), g->height / 16,
+                                         g->width / 16);
+        if (!g->pass) throw std::runtime_error("the sampler failed");
+    }
+    do {
+        if (!g->pass->run(1)) {
+            g->pass.reset();
+            throw std::runtime_error("the sampler failed");
+        }
+    } while (g->pass->done() < g->pass->blocks() && ms_since(t0) < ms);
+    if (g->pass->done() < g->pass->blocks()) return false;
+    const bool ok = g->pass->finish(g->vel.data());
+    g->pass.reset();  /* (its buffers go) */
+    if (!ok) throw std::runtime_error("the sampler failed");
     const float dt = (float)(g->sig[i + 1] - g->sig[i]);
     for (size_t k = 0; k < g->x.size(); ++k) g->x[k] += dt * (-g->vel[k]);  /* the pipeline negates the output */
     ++g->done;
+    return true;
+}
+
+/* the next sampler step (or the rest of the one a piece began); throws */
+void gen_step(zi_gen* g) { gen_part(g, HUGE_VAL); }
+
+/* about ms milliseconds of the VAE decoder (at least one stage) once every step has run, into g->pix; true when decoded; throws */
+bool gen_decode_part(zi_gen* g, double ms) {
+    if (g->decoded) return true;
+    if (g->done < g->steps) throw std::runtime_error("the steps have not all run");
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!g->dec) {
+        const int LH = 2 * (g->height / 16), LW = 2 * (g->width / 16);
+        /* ZI_DUMP_LATENT=path: the sampler's latent [16][LH][LW] (float32, before the VAE) for a comparison with ComfyUI's */
+        if (const char* dump = std::getenv("ZI_DUMP_LATENT")) {
+            if (FILE* df = std::fopen(dump, "wb")) {
+                std::fwrite(g->x.data(), sizeof(float), g->x.size(), df);
+                std::fclose(df);
+            }
+        }
+        g->dec = zimage::VaeDecode::begin(g->pipe->vae, g->x.data(), LH, LW);
+        if (!g->dec) throw std::runtime_error("the decoder failed");
+    }
+    do {  /* (a call ends with the decode's output, so a stage is left here) */
+        if (!g->dec->run(1)) {
+            g->dec.reset();
+            throw std::runtime_error("the decoder failed");
+        }
+    } while (g->dec->done() < g->dec->stages() && ms_since(t0) < ms);
+    if (g->dec->done() < g->dec->stages()) return false;
+    g->pix.assign((size_t)3 * g->height * g->width, 0.0f);
+    const bool ok = g->dec->finish(g->pix.data());
+    g->dec.reset();
+    if (!ok) throw std::runtime_error("the decoder failed");
+    g->decoded = true;
+    return true;
 }
 
 /* the VAE decoder and the 8-bit RGB (height * width * 3, channel-last); throws */
 void gen_finish(zi_gen* g, unsigned char* rgb) {
     if (g->done < g->steps) throw std::runtime_error("the steps have not all run");
-    const int height = g->height, width = g->width, LH = 2 * (height / 16), LW = 2 * (width / 16);
-    /* ZI_DUMP_LATENT=path: the sampler's latent [16][LH][LW] (float32, before the VAE) for a comparison with ComfyUI's */
-    if (const char* dump = std::getenv("ZI_DUMP_LATENT")) {
-        if (FILE* df = std::fopen(dump, "wb")) {
-            std::fwrite(g->x.data(), sizeof(float), g->x.size(), df);
-            std::fclose(df);
-        }
-    }
-    std::vector<float> pix((size_t)3 * height * width);
-    if (!zimage::dev_vae_decode(g->pipe->vae, g->x.data(), pix.data(), LH, LW)) throw std::runtime_error("the decoder failed");
+    const int height = g->height, width = g->width;
+    gen_decode_part(g, HUGE_VAL);  /* (the whole decode, or the rest of the one a piece began) */
+    const std::vector<float>& pix = g->pix;
     /* [-1, 1] floats (channel-major) to 8-bit HWC, rounded and clamped */
     for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x)
@@ -243,6 +296,30 @@ int zi_gen_finish(zi_gen_t* g, unsigned char* rgb) {
         return -1;
     }
     return 0;
+}
+
+int zi_gen_part(zi_gen_t* g, double ms) {
+    if (!g) {
+        g_error = "zimage: a generator is needed";
+        return -1;
+    }
+    try {
+        if (g->done < g->steps) {
+            gen_part(g, ms);
+            return 0;
+        }
+        return gen_decode_part(g, ms) ? 1 : 0;
+    } catch (const std::exception& e) {
+        g_error = std::string("zimage: ") + e.what();
+        return -1;
+    }
+}
+
+double zi_gen_progress(const zi_gen_t* g) {
+    if (!g) return 0.0;
+    if (g->decoded) return g->steps + 1.0;
+    if (g->done < g->steps) return g->done + (g->pass ? (double)g->pass->done() / (g->pass->blocks() + 1) : 0.0);
+    return g->steps + (g->dec ? (double)g->dec->done() / (g->dec->stages() + 1) : 0.0);
 }
 
 void zi_gen_free(zi_gen_t* g) { delete g; }

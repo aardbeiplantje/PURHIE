@@ -43,4 +43,31 @@ eval { $job->png };
 like($@, qr/taken already/, 'the image is taken once');
 is($job_png, $img->generate($prompt, size => '256x256', seed => 0, steps => 4), 'the job PNG is the generate PNG');
 
+# the run in pieces (part: the server's share of the device): one block or decode stage a piece (a budget of 1 ms), the same bytes
+my $pjob = $img->job($prompt, size => '256x256', seed => 0, steps => 4);
+my ($pieces, $up, $last, $before) = (0, 1, -1, 100);
+while (1) {
+    my $ready = $pjob->part(1);
+    ++$pieces;
+    my $p = $pjob->percent;
+    $before = $last;
+    $up = 0 if $p < $last;
+    $last = $p;
+    last if $ready || $pieces > 1000;
+}
+is($pieces, 4 * 34 + 18, "in pieces: $pieces of them (the 34 blocks of each of the four steps, the decode's 18 stages)");
+ok($up, 'the percent only goes up');
+cmp_ok($before, '<', 100, "before the last piece: $before%");
+is($last, 100, 'decoded: 100%');
+is($pjob->png, $job_png, 'the pieces give the same bytes as whole steps');
+eval { $pjob->part(1) };
+like($@, qr/taken already/, 'no piece after the image is taken');
+my $mix = $img->job($prompt, size => '256x256', seed => 0, steps => 4);
+$mix->part(1);  # (a block of the first step, then its rest)
+$mix->step;
+$mix->part(1);
+$mix->step while $mix->done < $mix->steps;
+$mix->part(1);  # (a stage of the decode, then its rest in png)
+is($mix->png, $job_png, 'pieces and whole steps mixed: the same bytes');
+
 done_testing;

@@ -68,7 +68,7 @@ private:
     float guidance_ = 0.0f;
     std::vector<float> sigmas_, timesteps_, x_, v_;
     std::unique_ptr<DitPass> pass_;  /* the step begun by part, until its end */
-    std::unique_ptr<zimage::Vae2Decode> dec_;  /* the decode begun by decode_part, until its end */
+    std::unique_ptr<zimage::VaeDecode> dec_;  /* the decode begun by decode_part, until its end */
 };
 
 }  // namespace flux2
