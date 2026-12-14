@@ -63,6 +63,10 @@ die "--share-step-ms: more than 0, not $o{'share-step-ms'}\n" unless $o{'share-s
 # least of it steps; %IMG_SHARE is the image run's record in it
 my $SHARE = ROCm::Inference::Share->new(target_ms => $o{'share-step-ms'});
 my %IMG_SHARE = (id => 'images');
+# The device's hipBLASLt plans tune a new shape's algorithm over its calls, a little at a time, rather than all in its first
+# call (an image model's first image at a size paused the chats about 3 s a new shape; the outputs are the same either way).
+# The engine reads it at its first product; SD_BLT_TUNE=once in the environment keeps the first-call tuning.
+$ENV{SD_BLT_TUNE} //= 'spread';
 pod2usage("--model, --models-dir, --whisper, --nemotron, --tts, --sd, --minimax, --zimage, --qwen-image, --flux2, --flux2-9b-nvfp4, --flux2-9b, --flux2-dev, --ocr, --audioldm2 or --trellis2 is required\n") unless $o{model} || $o{'models-dir'} || $o{whisper} || $o{nemotron} || $o{tts} || $o{sd} || $o{minimax} || $o{zimage} || $o{'qwen-image'} || $o{flux2} || $o{'flux2-9b-nvfp4'} || $o{'flux2-9b'} || $o{'flux2-dev'} || $o{ocr} || $o{audioldm2} || $o{trellis2};
 ROCm::Inference::_require_minijinja()
     or die "rocm-inference-server needs the Minijinja module $ROCm::Inference::MINIJINJA_VERSION\n";

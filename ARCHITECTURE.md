@@ -476,8 +476,11 @@ same order; `t/78-flux2.t`). Z-Image-Turbo the same way (`ZImage::Job->part`, `z
 step's 34 blocks (two noise refiners, two context refiners, 30 layers; at most 96 ms each at 1024 x 1024, warm) and
 `zimage::VaeDecode` the Flux VAE's 18 stages (at most 326 ms). A step is 2.35 s whole; the 0.6B beside it: longest pause
 2.36 → 0.52 s (94 of 220 tok/s; the image 23.6 → 45.0 s), a new request's first token 0.77 → 0.21 s; the same bytes
-(`t/68-zimage.t`). A fresh process's first image runs two blocks of about 2.5 s (the first use of the step's shapes:
-hipBLASLt's plans, `blt::plan_for`, time the heuristic's candidates on a shape's first call). Qwen-Image 2.1, generations
+(`t/68-zimage.t`). A fresh process's first image tunes the step's new shapes (hipBLASLt's plans, `blt::plan_for` and
+`gemm_impl`, time the heuristic's candidates): in one call that made two blocks of about 2.5 s; the server spreads it over
+the shapes' calls (`SD_BLT_TUNE=spread`, `blt::tune_round`: about 40 ms of candidates a call, the best one so far run
+meanwhile, and a candidate whose bits differ from the first one's never chosen, so the bytes are the same), and the longest
+block is 0.91 s (the first decode's stages 14 and 15 still 1.0 to 1.5 s, not tuning). Qwen-Image 2.1, generations
 and edits (`QwenImage21::Job->part`, `qi21_job_part`): first the conditioning's pieces, the text encoder's 36 layers
 (`qwenimage21::Text21Encode`) and, for an edit, before them the vision tower's 27 blocks (`VisionEncode`, Alpamayo 2's
 tower too) and after them the VAE encoder's 17 stages (`Vae21Encode`); then the DiT's prefix (the text and condition rows'
@@ -486,9 +489,10 @@ edit's conditioning at 1024 x 1024 was one 11.7 s call (the text encoder over 10
 take at most 173 ms warm, 8.5 s in all (the text encoder's causal attention moved to `alp_attention`: 98.6 → 28.5 ms a
 layer). The 0.6B beside a generation at 1024 (8 steps): longest pause 5.9 → 0.41 s (5 → 94 of 220 tok/s; the image 26.9
 → 50.3 s), a new request's first token 1.07 → 0.12 s; beside an edit, 10.9 s on its thread before, now 0.32 s in its
-conditioning, but once 3 s (a fresh process's first edit at a size: its first prefix and step blocks tune their new shapes,
-3.1 and 2.9 s). The same bytes as the thread's (`t/73-qwenimage21-job.t`). A shorter target costs the large prefill more
-(the 27B's took 45 s at 100 ms: smaller chunks prefill less efficiently, 650 tok/s at 64 against 1150 at 256 on the 35B).
+conditioning; a fresh process's first edit at a size tunes its new shapes in its first prefix and step blocks (3.1 and
+2.9 s in one call; spread, 0.57 and 0.51 s, the edit 38.5 → 39.9 s). The same bytes as the thread's
+(`t/73-qwenimage21-job.t`). A shorter target costs the large prefill more (the 27B's took 45 s at 100 ms: smaller chunks
+prefill less efficiently, 650 tok/s at 64 against 1150 at 256 on the 35B).
 Not in the share: the serial path (`--parallel 1` runs a chat inside its request), and the work on a model's own thread
 (qwen-image-1, OCR, transcription, a MiniMax-H3-Image run), which the GPU interleaves as before.
 `t/03-share.t` (the share, simulated), `t/65-share.t` (two models served: the small one's rate and pauses during the

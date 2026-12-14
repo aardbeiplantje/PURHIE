@@ -225,15 +225,22 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      a new request's first token 1.07 s, pauses up to 10.9 s during an edit. The same bytes as the thread's
      (`t/73-qwenimage21-job.t`: 155 pieces at 256, 201 for an edit). `t/75-qwenimage21-cancel.t` read the chunked answer raw
      (its test 6 failed at the previous commit too): fixed.
+   - Done (2026-12-14): a new shape's hipBLASLt tuning spread over its calls (`SD_BLT_TUNE=spread`, the server's default;
+     `blt::tune_round`, for the BF16 plans `plan_for` and the FP32 products `gemm_impl`). A call times candidates for about
+     40 ms (always until the reference, the first candidate that runs, is known) and runs the best one so far; each round runs
+     the reference again first, so a candidate is compared on the same operands, and one whose bits differ is never chosen.
+     The bytes are the same (a Qwen-Image 2.1 edit gives the same PNG either way; the image oracle checks give the same
+     numbers). A fresh process's first image at 1024: a Qwen-Image 2.1 edit's longest tuning piece 3.06 → 0.57 s (the edit
+     38.5 → 39.9 s; later edits 28.6 s either way), Z-Image's longest block 2.55 → 0.91 s. `SD_BLT_TUNE=once` keeps the
+     first-call tuning (the default outside the server).
    - Not done:
      - The other staged runs still take a whole step a turn: sd-turbo (one step), AudioLDM 2 (a DDIM step); their text
        stages and FLUX.2's and Z-Image-Turbo's (`f2_job_begin`: 0.2 s for klein 4B, Z-Image's 0.2 s; dev's Mistral stack not
        measured) too. Not measured beside a chat.
-     - A shape's first call tunes its hipBLASLt plan in one go (`blt::plan_for` times the heuristic's candidates), so a fresh
-       process's first image at a size pauses the chats about 3 s once a new shape: Z-Image's two blocks of about 2.5 s, a
-       Qwen-Image 2.1 edit's first prefix and step blocks (3.1 and 2.9 s at 1024). The tuning could run a candidate or two a
-       call (a candidate whose bits differ is never chosen, so the output does not change), or the plans could be kept in a
-       file across processes.
+     - A fresh process's first image at a size still has slow pieces that are not tuning: Z-Image's decode stages 14 and 15
+       (1.0 to 1.5 s, 0.2 and 0.3 s warm), a Qwen-Image 2.1 edit's decode stages 18 and 11 at 1024 (0.73 and 0.51 s, under
+       0.23 s warm). The same with the tuning in one call or spread (Z-Image's are calibrated products, `blt_calib.h`); likely
+       the first large device allocations (not measured).
      - Qwen-Image 2.1's text encoder: its int8 ConvRot linears run at about 3 TFLOPS (`qi_linear_i8`; 5 s of an edit's 8.5 s
        conditioning at 1024, 0.6 s of a prompt's); the DiT takes hipBLASLt's BF16 path.
      - Memory: a model that does not fit waits for or evicts an idle one whole (`make_room`, least recently used: its weights and

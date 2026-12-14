@@ -1009,17 +1009,103 @@ void* device_scratch(size_t bytes) {
  * the library takes it: C (out x T) = W^T (out x in: the weights as stored) times xb^T (in x T). One plan per shape (and
  * whether there is a bias); its algorithm is chosen once, by timing the heuristic's candidates on that shape: the first
  * candidate ran at a quarter of the best one's speed on the DiT's shapes (PLAN.md). SD_LINEAR_KERNEL=256b keeps the
- * kernel. A plan that fails leaves the kernel in charge of that shape. */
+ * kernel. A plan that fails leaves the kernel in charge of that shape.
+ * The timing is a shape's first call's (all its candidates: up to 3.5 s for the large ones), or with SD_BLT_TUNE=spread (the
+ * server's, which shares the device with the chats) spread over the shape's calls: a call times candidates for about 40 ms
+ * (at least one), and takes the best one so far meanwhile; a shape called once a block of a 32-block pass is tuned within
+ * the pass. Every candidate that can be chosen gives the first one's bits, so the outputs are the same either way; only the
+ * time differs. */
 namespace blt {
+
+/* a plan's tuning: the heuristic's candidates, the next one to time, the reference (the first that ran: its bits are the
+ * plan's), the best so far and its time (ms) */
+struct Tuning {
+    std::vector<hipblasLtMatmulHeuristicResult_t> cands;
+    int next = 0, ref_i = -1, best_i = -1;
+    double best = 1e30;
+};
 
 struct Plan {
     hipblasLtMatmulDesc_t desc = nullptr;
     hipblasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
     hipblasLtMatmulPreference_t pref = nullptr;
-    hipblasLtMatmulAlgo_t algo{};
+    hipblasLtMatmulAlgo_t algo{};  /* the best candidate so far (the chosen one once tuned) */
     size_t ws = 0;
+    Tuning tu;
     bool tuned = false, failed = false;
 };
+
+/* SD_BLT_TUNE=spread: the tuning spread over the calls (see above) */
+bool tune_spread() {
+    static const bool on = [] {
+        const char* e = std::getenv("SD_BLT_TUNE");
+        return e && std::strcmp(e, "spread") == 0;
+    }();
+    return on;
+}
+
+/* the spread tuning's time a call (ms) */
+const double kTuneMs = 40.0;
+
+unsigned diff_words(const void* a, const void* b, size_t bytes);
+
+/* one round of a plan's tuning on a call's operands. run(i) runs candidate i into out (its first nbytes compared); a round runs
+ * the reference again first (once one is known), then the next candidates: all of them, or with SD_BLT_TUNE=spread for about
+ * kTuneMs (and always until the reference is known). Each candidate: a warm-up run (the library loads its kernels then), its
+ * bits compared with the reference's (a candidate whose bits differ is never chosen: the algorithms differ in their numerics, and
+ * the choice must not depend on the timing), then a timed run; skip_slow: not timed when its warm-up is 2.5 times the best's
+ * time. all_timed (calibration): no comparison, every candidate timed. report(i, ms or -1 for other numerics, -2 for warm-up
+ * only) logs. Returns false when the tuning has ended with no candidate (the plan fails); tu.next == size: the tuning ended. */
+template <typename Run, typename Report>
+bool tune_round(Tuning& tu, Run run, void* out, size_t nbytes, bool skip_slow, bool all_timed, bool spread, Report report) {
+    const int n = (int)tu.cands.size();
+    const auto r0 = std::chrono::steady_clock::now();
+    auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+    void* ref = dalloc(nbytes);
+    bool have_ref = false;
+    if (tu.ref_i >= 0 && !all_timed) {
+        if (!run(tu.ref_i)) {
+            drelease(ref, nbytes);
+            return false;
+        }
+        (void)hipDeviceSynchronize();
+        (void)hipMemcpy(ref, out, nbytes, hipMemcpyDeviceToDevice);
+        have_ref = true;
+    }
+    while (tu.next < n && (!spread || tu.ref_i < 0 || ms_since(r0) < kTuneMs)) {
+        const int i = tu.next++;
+        auto w0 = std::chrono::steady_clock::now();
+        if (!run(i)) continue;
+        (void)hipDeviceSynchronize();
+        double t = ms_since(w0);
+        if (!have_ref) {
+            (void)hipMemcpy(ref, out, nbytes, hipMemcpyDeviceToDevice);
+            have_ref = true;
+            tu.ref_i = i;
+        } else if (!all_timed && diff_words(out, ref, nbytes) != 0) {
+            report(i, -1.0);
+            continue;
+        }
+        if (skip_slow && tu.best_i >= 0 && t > 2.5 * tu.best) {
+            report(i, -2.0 - t);
+            continue;
+        }
+        w0 = std::chrono::steady_clock::now();
+        run(i);
+        (void)hipDeviceSynchronize();
+        t = ms_since(w0);
+        report(i, t);
+        if (t < tu.best) {
+            tu.best = t;
+            tu.best_i = i;
+        }
+    }
+    drelease(ref, nbytes);
+    if (std::getenv("SD_BLT_LOG")) std::fprintf(stderr, "blt: a round to candidate %d of %d in %.1f ms\n", tu.next, n, ms_since(r0));
+    return tu.next < n || tu.best_i >= 0;
+}
 
 hipblasLtHandle_t g_handle = nullptr;
 bool g_init_failed = false;
@@ -1114,72 +1200,57 @@ Plan* plan_for(int out, int T, int in, bool has_bias, bool out16, const uint16_t
     }
     Plan& p = it->second;
     if (p.failed || p.tuned) return p.failed ? nullptr : &p;
-    /* the heuristic's candidates, each timed on this call's operands (the results overwrite y, which the call overwrites anyway) */
-    hipblasLtMatmulHeuristicResult_t heur[32];
-    int n = 0;
-    if (hipblasLtMatmulAlgoGetHeuristic(g_handle, p.desc, p.la, p.lb, p.lc, p.lc, p.pref, 32, heur, &n) != HIPBLAS_STATUS_SUCCESS || n < 1) {
-        p.failed = true;
-        return nullptr;
-    }
-    size_t maxws = 0;
-    for (int i = 0; i < n; ++i) maxws = std::max(maxws, (size_t)heur[i].workspaceSize);
-    if (!ensure_workspace(std::max<size_t>(maxws, 1))) {
-        p.failed = true;
-        return nullptr;
+    const auto h0 = std::chrono::steady_clock::now();
+    if (p.tu.cands.empty()) {
+        /* the heuristic's candidates, each to be timed on a call's operands (the results overwrite y, which the call overwrites
+         * anyway) */
+        hipblasLtMatmulHeuristicResult_t heur[32];
+        int n = 0;
+        if (hipblasLtMatmulAlgoGetHeuristic(g_handle, p.desc, p.la, p.lb, p.lc, p.lc, p.pref, 32, heur, &n) != HIPBLAS_STATUS_SUCCESS ||
+            n < 1) {
+            p.failed = true;
+            return nullptr;
+        }
+        size_t maxws = 0;
+        for (int i = 0; i < n; ++i) maxws = std::max(maxws, (size_t)heur[i].workspaceSize);
+        if (!ensure_workspace(std::max<size_t>(maxws, 1))) {
+            p.failed = true;
+            return nullptr;
+        }
+        p.tu.cands.assign(heur, heur + n);
+        if (std::getenv("SD_BLT_LOG"))
+            std::fprintf(stderr, "blt: out %d T %d in %d bias %d out16 %d: %d candidates in %.1f ms\n", out, T, in, has_bias ? 1 : 0,
+                         out16 ? 1 : 0, n, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count());
     }
     const void* bias_ptr = b;
-    /* the candidates' outputs: the first candidate's is the reference, and a candidate whose bits differ is never chosen (the
-     * algorithms differ in their numerics; the choice must not depend on the timing) */
-    const size_t nbytes = (size_t)out * T * (out16 ? 2 : 4);
-    void* ref = dalloc(nbytes);
-    bool have_ref = false;
-    double best = 1e30;
-    int best_i = -1;
-    for (int i = 0; i < n; ++i) {
-        p.ws = heur[i].workspaceSize;
-        /* one warm-up run (the library loads the algorithm's kernels then), then one timed run; a candidate whose warm-up is
-         * already well behind the best is not timed again (the tuning is a one-time cost of the first call) */
-        const auto w0 = std::chrono::steady_clock::now();
-        if (!run_once(p, heur[i].algo, W, xb, y, bias_ptr, has_bias)) continue;
-        (void)hipDeviceSynchronize();
-        double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
-        if (!have_ref) {
-            (void)hipMemcpy(ref, y, nbytes, hipMemcpyDeviceToDevice);
-            have_ref = true;
-        } else if (diff_words(y, ref, nbytes) != 0) {
-            if (std::getenv("SD_BLT_LOG"))
-                std::fprintf(stderr, "blt: out %d T %d in %d bias %d out16 %d candidate %d: other numerics, not chosen\n", out, T, in,
-                             has_bias ? 1 : 0, out16 ? 1 : 0, i);
-            continue;
-        }
-        if (best < 1e30 && t > 2.5 * best) {
-            if (std::getenv("SD_BLT_LOG"))
-                std::fprintf(stderr, "blt: out %d T %d in %d bias %d candidate %d: %.2f ms (warm-up only)\n", out, T, in,
-                             has_bias ? 1 : 0, i, t * 1e3);
-            continue;
-        }
-        {
-            const auto t0 = std::chrono::steady_clock::now();
-            run_once(p, heur[i].algo, W, xb, y, bias_ptr, has_bias);
-            (void)hipDeviceSynchronize();
-            t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        }
-        if (std::getenv("SD_BLT_LOG"))
+    auto run_c = [&](int i) {
+        p.ws = p.tu.cands[i].workspaceSize;
+        return run_once(p, p.tu.cands[i].algo, W, xb, y, bias_ptr, has_bias);
+    };
+    auto report = [&](int i, double ms) {
+        if (!std::getenv("SD_BLT_LOG")) return;
+        if (ms == -1.0)
+            std::fprintf(stderr, "blt: out %d T %d in %d bias %d out16 %d candidate %d: other numerics, not chosen\n", out, T, in,
+                         has_bias ? 1 : 0, out16 ? 1 : 0, i);
+        else if (ms <= -2.0)
+            std::fprintf(stderr, "blt: out %d T %d in %d bias %d candidate %d: %.2f ms (warm-up only)\n", out, T, in, has_bias ? 1 : 0,
+                         i, -2.0 - ms);
+        else
             std::fprintf(stderr, "blt: out %d T %d in %d bias %d out16 %d candidate %d: %.2f ms (workspace %zu)\n", out, T, in,
-                         has_bias ? 1 : 0, out16 ? 1 : 0, i, t * 1e3, (size_t)heur[i].workspaceSize);
-        if (t < best) {
-            best = t;
-            best_i = i;
-        }
-    }
-    drelease(ref, nbytes);
-    if (best_i < 0) {
+                         has_bias ? 1 : 0, out16 ? 1 : 0, i, ms, (size_t)p.tu.cands[i].workspaceSize);
+    };
+    if (!tune_round(p.tu, run_c, y, (size_t)out * T * (out16 ? 2 : 4), true, false, tune_spread(), report)) {
         p.failed = true;
         return nullptr;
     }
-    p.algo = heur[best_i].algo;
-    p.ws = heur[best_i].workspaceSize;
-    p.tuned = true;
+    if (p.tu.best_i >= 0) {
+        p.algo = p.tu.cands[p.tu.best_i].algo;
+        p.ws = p.tu.cands[p.tu.best_i].workspaceSize;
+    }
+    if (p.tu.next >= (int)p.tu.cands.size()) {
+        p.tuned = true;
+        p.tu = Tuning();
+    }
     return &p;
 }
 
@@ -1187,14 +1258,16 @@ Plan* plan_for(int out, int T, int in, bool has_bias, bool out16, const uint16_t
 
 namespace blt {
 /* the FP32 product C[m][n] = alpha sum_k A[m][k] B(k, n) with the strides of gemm<float> (A rows contiguous in k: lda; B(k, n)
- * at k sbk + n sbn; C at m cs_m + n, cs_n == 1), by hipBLASLt in FP32 (its algorithm tuned once per shape, as the BF16 plans).
- * The attention's two products (sd_device attention_f32) take it. */
+ * at k sbk + n sbn; C at m cs_m + n, cs_n == 1), by hipBLASLt in FP32 (its algorithm tuned per shape as the BF16 plans', or taken
+ * from the calibration table, blt_calib.h). The attention's two products (sd_device attention_f32) and the convolutions'
+ * (conv2d_blt_bf16) take it. */
 struct PlanF32 {
     hipblasLtMatmulDesc_t desc = nullptr;
     hipblasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
     hipblasLtMatmulPreference_t pref = nullptr;
-    hipblasLtMatmulAlgo_t algo{};
+    hipblasLtMatmulAlgo_t algo{};  /* the best candidate so far (the chosen one once tuned) */
     size_t ws = 0;
+    Tuning tu;
     bool tuned = false, failed = false;
 };
 std::map<std::array<long, 8>, PlanF32> g_f32_plans;
@@ -1237,7 +1310,8 @@ bool gemm_impl(bool bf16, int M, int N, int K, const void* A, long lda, const vo
         return hipblasLtMatmul(g_handle, p.desc, &alpha, B, p.la, A, p.lb, &beta, C, p.lc, C, p.lc, &algo, g_ws, wsz, nullptr) ==
                HIPBLAS_STATUS_SUCCESS;
     };
-    if (!p.tuned) {
+    const bool calib_mode = std::getenv("SD_BLT_CALIBRATE") != nullptr;
+    if (!p.tuned && p.tu.cands.empty()) {
         hipblasLtMatmulHeuristicResult_t heur[16];
         int n = 0;
         if (hipblasLtMatmulAlgoGetHeuristic(g_handle, p.desc, p.la, p.lb, p.lc, p.lc, p.pref, 16, heur, &n) != HIPBLAS_STATUS_SUCCESS ||
@@ -1252,7 +1326,6 @@ bool gemm_impl(bool bf16, int M, int N, int K, const void* A, long lda, const vo
             return false;
         }
         /* the calibrated algorithm of this shape (blt_calib.h), when the heuristic offers it */
-        const bool calib_mode = std::getenv("SD_BLT_CALIBRATE") != nullptr;
         if (!calib_mode && !std::getenv("SD_BLT_NOCALIB")) {
             for (const BltCalib& ce : kBltCalib) {
                 if (ce.M != M || ce.N != N || ce.K != K || ce.lda != lda || ce.ldb != ldb || ce.opN != (opN ? 1L : 0L) ||
@@ -1269,49 +1342,36 @@ bool gemm_impl(bool bf16, int M, int N, int K, const void* A, long lda, const vo
                 break;
             }
         }
-        if (!p.tuned) {
-            /* the candidates' outputs: the first candidate's is the reference; a candidate whose bits differ is never chosen (the
-             * choice must not depend on the timing). The span: the rows M of cs_m words. (Calibration: every candidate is timed.) */
-            const size_t span = (size_t)M * (size_t)cs_m * sizeof(float);
-            void* ref = dalloc(span);
-            bool have_ref = false;
-            double best = 1e30;
-            int best_i = -1;
-            for (int i = 0; i < n; ++i) {
-                if (!run(heur[i].algo, heur[i].workspaceSize)) continue;
-                (void)hipDeviceSynchronize();
-                if (!have_ref) {
-                    (void)hipMemcpy(ref, C, span, hipMemcpyDeviceToDevice);
-                    have_ref = true;
-                } else if (!calib_mode && diff_words(C, ref, span) != 0) {
-                    continue;
-                }
-                const auto t0 = std::chrono::steady_clock::now();
-                run(heur[i].algo, heur[i].workspaceSize);
-                (void)hipDeviceSynchronize();
-                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                if (calib_mode) {
-                    std::fprintf(stderr, "calib: M %ld N %ld K %ld lda %ld ldb %ld opN %d cs_m %ld bf16 %d candidate %d: %.3f ms algo ",
-                                 (long)M, (long)N, (long)K, lda, ldb, opN ? 1 : 0, cs_m, bf16 ? 1 : 0, i, t * 1e3);
-                    for (int b = 0; b < 16; ++b) std::fprintf(stderr, "%02x", heur[i].algo.data[b]);
-                    std::fprintf(stderr, "\n");
-                } else if (std::getenv("SD_BLT_LOG")) {
-                    std::fprintf(stderr, "blt product: M %d N %d K %d lda %ld ldb %ld cs_m %ld bf16 %d candidate %d: %.3f ms\n", M, N, K,
-                                 lda, ldb, cs_m, bf16 ? 1 : 0, i, t * 1e3);
-                }
-                if (t < best) {
-                    best = t;
-                    best_i = i;
-                }
+        if (!p.tuned) p.tu.cands.assign(heur, heur + n);
+    }
+    if (!p.tuned) {
+        /* the candidates' outputs: the first candidate's is the reference; a candidate whose bits differ is never chosen (the
+         * choice must not depend on the timing). The span: the rows M of cs_m words. Calibration: every candidate is timed, in
+         * one call. */
+        auto run_c = [&](int i) { return run(p.tu.cands[i].algo, p.tu.cands[i].workspaceSize); };
+        auto report = [&](int i, double ms) {
+            if (calib_mode) {
+                std::fprintf(stderr, "calib: M %ld N %ld K %ld lda %ld ldb %ld opN %d cs_m %ld bf16 %d candidate %d: %.3f ms algo ",
+                             (long)M, (long)N, (long)K, lda, ldb, opN ? 1 : 0, cs_m, bf16 ? 1 : 0, i, ms);
+                for (int b = 0; b < 16; ++b) std::fprintf(stderr, "%02x", p.tu.cands[i].algo.data[b]);
+                std::fprintf(stderr, "\n");
+            } else if (ms >= 0.0 && std::getenv("SD_BLT_LOG")) {
+                std::fprintf(stderr, "blt product: M %d N %d K %d lda %ld ldb %ld cs_m %ld bf16 %d candidate %d: %.3f ms\n", M, N, K, lda,
+                             ldb, cs_m, bf16 ? 1 : 0, i, ms);
             }
-            drelease(ref, span);
-            if (best_i < 0) {
-                p.failed = true;
-                return false;
-            }
-            p.algo = heur[best_i].algo;
-            p.ws = heur[best_i].workspaceSize;
+        };
+        if (!tune_round(p.tu, run_c, C, (size_t)M * (size_t)cs_m * sizeof(float), false, calib_mode, tune_spread() && !calib_mode,
+                        report)) {
+            p.failed = true;
+            return false;
+        }
+        if (p.tu.best_i >= 0) {
+            p.algo = p.tu.cands[p.tu.best_i].algo;
+            p.ws = p.tu.cands[p.tu.best_i].workspaceSize;
+        }
+        if (p.tu.next >= (int)p.tu.cands.size()) {
             p.tuned = true;
+            p.tu = Tuning();
         }
     }
     if (!ensure_workspace(std::max<size_t>(p.ws, 1))) return false;
