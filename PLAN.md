@@ -10,7 +10,11 @@ How the work runs: each open item is a package with its check. The main session 
 
 ## ▶ Next
 
-Refreshed 2026-12-13. Each item names its open part only.
+Refreshed 2026-12-14. Each item names its open part only.
+
+0. **Done 2026-12-14: model loads off the request path (item 9).** A cold model is read in steps on io_uring while the server
+   answers the others (`fe3b35c`; a stream keeps 198 of 223 tok/s while a cold 27B loads, and pauses 0.29 s at the finish). Left
+   in item 9: the finish itself (0.3 s) on the server's thread, and the "Not done" list there.
 
 1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s; not profiled).
 2. **GLM-5.3: dropped by the user (2026-12-06).** Its open points are under Tabled.
@@ -54,7 +58,7 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
   Qwen3.6 and Gemma 4 read only `enable_thinking`. No Nemotron chat GGUF is on this host to check.
 - **Deployment:** the image is built from this repository (`docker-bake.hcl`) from GitHub `main`; the user's watcher restarts the
   container from each new image; a build starts when `.build-trigger` is touched, and `build-watch.log` has each result. The last one
-  finished 2026-12-13 14:14 (exit 0), from `d3cac8d`; one for the Gemma 4 KV cache change was triggered after it. aicli was last
+  finished 2026-12-14 09:53 (exit 0), from `fe3b35c` (the load in steps on io_uring). aicli was last
   deployed 2026-12-13 11:11 (`76357ec`).
 - **Tests:** `make regress` (quick tier) passed 47 of 47 on 2026-11-16 (not rerun since).
   The 2026-12-07 checks: the rocm-hip suite (`prove -I lib -I blib/arch`, 44 files, 1571 tests) passes, with the whisper files on
