@@ -1,5 +1,5 @@
 -- access_by_lua_file: runs FIRST, captures the POST body and rewrites it through the internal Perl
--- /fixup location (lib/perl/llama.pm) before it is sent off to the proxy
+-- /fixup location (lib/perl/app.pm, inference::fixup) before it is sent off to the proxy
 if ngx.req.get_method() == "POST" then
   -- 1. Read request body into memory
   ngx.req.read_body()

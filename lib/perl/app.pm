@@ -1,4 +1,4 @@
-package llama;
+package inference;
 
 use strict; use warnings;
 
