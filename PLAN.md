@@ -237,10 +237,14 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      - The other staged runs still take a whole step a turn: sd-turbo (one step), AudioLDM 2 (a DDIM step); their text
        stages and FLUX.2's and Z-Image-Turbo's (`f2_job_begin`: 0.2 s for klein 4B, Z-Image's 0.2 s; dev's Mistral stack not
        measured) too. Not measured beside a chat.
-     - A fresh process's first image at a size still has slow pieces that are not tuning: Z-Image's decode stages 14 and 15
-       (1.0 to 1.5 s, 0.2 and 0.3 s warm), a Qwen-Image 2.1 edit's decode stages 18 and 11 at 1024 (0.73 and 0.51 s, under
-       0.23 s warm). The same with the tuning in one call or spread (Z-Image's are calibrated products, `blt_calib.h`); likely
-       the first large device allocations (not measured).
+     - A fresh process's first image at a size still has slow pieces that are not tuning: the first decode's allocations
+       (measured 2026-12-14, an LD_PRELOAD timer on the HIP calls). Z-Image at 1024: stage 14 allocates 2 x 1.07 GB pinned
+       (`hipHostMalloc`, 0.28 s each: about 3.9 GB/s) and a 4.8 GB device buffer (`hipMalloc`, 0.22 s), so 1.0 s against
+       0.2 s warm; the first decode allocates about 6.5 GB pinned and 8 GB device, about 2 s over stages 1 to 15 (the pools
+       keep them: none in later images). A Qwen-Image 2.1 edit's decode stages 18 and 11 at 1024 (0.73 and 0.51 s, under
+       0.23 s warm): likely the same. Possible: grow the pools ahead (a helper thread at the job's start, or at the load), or
+       pinned memory from huge-page `/dev/shm` with `hipHostRegister` (28 GB/s on the weights). The gain is small: once a
+       process and size, and the first image's worst piece would still be the tuning's first block (0.91 s for Z-Image).
      - Qwen-Image 2.1's text encoder: its int8 ConvRot linears run at about 3 TFLOPS (`qi_linear_i8`; 5 s of an edit's 8.5 s
        conditioning at 1024, 0.6 s of a prompt's); the DiT takes hipBLASLt's BF16 path.
      - Memory: a model that does not fit waits for or evicts an idle one whole (`make_room`, least recently used: its weights and
