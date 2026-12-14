@@ -38,11 +38,27 @@ int f2_generate_steps(f2_pipe_t* pipe, const char* prompt, int height, int width
 /* the same with the initial noise given: [128][height / 16][width / 16] floats (channel-major). Returns 0, or -1. */
 int f2_generate_noise_steps(f2_pipe_t* pipe, const char* prompt, int height, int width, int steps, const float* noise, unsigned char* rgb);
 
+/* an image edit (FLUX.2 klein): the reference picture (rgb, ref_h x ref_w x 3 bytes, 8 bits) is prepared as diffusers' Flux2KleinPipeline does
+ * (over 1024 x 1024 pixels resized to that area, its sides floored to multiples of 16, centre-cropped). f2_edit_size gives the size the
+ * reference works at (the default output size). height and width: the output's (multiples of 16 from 64 to 2048); the steps; the seed draws
+ * the noise as f2_generate_steps does. f2_generate_edit_steps: the whole edit, 0, or -1 (f2_last_error). */
+int f2_edit_size(int ref_h, int ref_w, int* height, int* width);
+int f2_generate_edit_steps(f2_pipe_t* pipe, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height, int width,
+                           int steps, unsigned long long seed, unsigned char* rgb);
+
+typedef struct f2_job f2_job_t;
+
+/* the edit run by stages (the job API below, with its reference): f2_job_begin_edit encodes nothing yet: the text stage runs, the noise is
+ * drawn (or copied from noise) and the reference's encoder is set up. f2_job_part runs the reference's encoder stages in its budget, then
+ * the sampler's steps and the decode, as f2_job_begin's job; f2_job_step and f2_job_finish run what is left. The job copies the noise and
+ * the reference's pixels are copied to the device: free it before the pipeline is closed. Returns NULL (or -1) on error, with f2_last_error. */
+f2_job_t* f2_job_begin_edit(f2_pipe_t* pipe, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height, int width,
+                            int steps, unsigned long long seed, const float* noise);
+
 /* the same run by stages, for the server's progress (see flux2_dev_api.h's f2dev_job_*): f2_job_begin runs the text stage and takes the
  * noise (the given one, or, when noise is NULL, the one drawn from seed); f2_job_step runs the next sampler step; f2_job_finish decodes
  * once every step has run and writes the 8-bit pixels. The job keeps the text and the latents: free it before the pipeline is closed.
  * Returns NULL (or -1) on error, with f2_last_error. */
-typedef struct f2_job f2_job_t;
 f2_job_t* f2_job_begin(f2_pipe_t* pipe, const char* prompt, int height, int width, int steps, unsigned long long seed, const float* noise);
 int f2_job_steps(const f2_job_t* job);
 int f2_job_done(const f2_job_t* job);

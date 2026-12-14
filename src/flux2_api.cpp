@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
@@ -42,8 +43,16 @@ struct f2_pipe {
 struct f2_job {
     f2_pipe_t* pipe = nullptr;
     int height = 0, width = 0, steps = 0;
+    int L = 0;  /* the text's tokens */
     std::vector<float> text;
-    std::unique_ptr<flux2::DevGen> gen;
+    std::unique_ptr<flux2::DevGen> gen;  /* (an edit's: null until its reference's latent is packed) */
+    /* an edit (f2_job_begin_edit): the reference picture's encoder runs in pieces before the sampler, which starts from the noise
+     * (copied here) and the packed reference latent [128][ref_rows][ref_cols] */
+    bool edit = false;
+    std::unique_ptr<zimage::VaeEncode> enc;
+    std::vector<float> noise, ref_packed;
+    int gh = 0, gw = 0, ref_rows = 0, ref_cols = 0;
+    std::vector<flux2::RefLatent> refs;
     std::chrono::steady_clock::time_point t_sample;  /* the sampler's start */
     double sampled = 0.0;  /* the seconds of the sampler, once its last step has run */
     bool finished = false;
@@ -204,6 +213,40 @@ int run(f2_pipe_t* pipe, const char* prompt, int height, int width, int steps, c
     return 0;
 }
 
+/* an edit's sampler start: the reference's encoder stages run (about ms milliseconds of them, or all of them when whole), and once the
+ * reference's latent is packed the sampler begins. False on an error (g_error) */
+bool encode_reference(f2_job* job, double ms, bool whole) {
+    if (!job->enc) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (job->enc->done() < job->enc->stages()) {
+        if (!job->enc->run(1)) {
+            g_error = "flux2: the reference's encoder failed";
+            return false;
+        }
+        const double spent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!whole && spent >= ms) break;
+    }
+    if (job->enc->done() < job->enc->stages()) return true;
+    if (!job->enc->finish(job->ref_packed.data())) {
+        g_error = "flux2: the reference's encoder failed";
+        return false;
+    }
+    job->enc.reset();
+    flux2::RefLatent ref;
+    ref.h = job->ref_rows;
+    ref.w = job->ref_cols;
+    ref.packed = job->ref_packed.data();
+    job->refs.assign(1, ref);
+    job->gen = flux2::DevGen::begin(job->pipe->dit, job->pipe->vae, job->text.data(), job->L, job->noise.data(), job->gh, job->gw,
+                                    job->steps, job->pipe->window, 0.0f, &job->refs);
+    if (!job->gen) {
+        g_error = "flux2: the sampler refuses the transformer";
+        return false;
+    }
+    job->t_sample = std::chrono::steady_clock::now();
+    return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -238,6 +281,71 @@ int f2_generate_noise_steps(f2_pipe_t* pipe, const char* prompt, int height, int
         return -1;
     }
     return run(pipe, prompt, height, width, steps, noise, rgb);
+}
+
+int f2_edit_size(int ref_h, int ref_w, int* height, int* width) {
+    int ph = 0, pw = 0;
+    if (!height || !width || !flux2::edit_size(ref_h, ref_w, ph, pw)) {
+        g_error = "flux2: the reference picture must be 16 pixels a side at least";
+        return -1;
+    }
+    *height = ph;
+    *width = pw;
+    return 0;
+}
+
+f2_job_t* f2_job_begin_edit(f2_pipe_t* pipe, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height, int width,
+                            int steps, unsigned long long seed, const float* noise) {
+    try {
+        if (!pipe || !prompt || !ref_rgb) throw std::runtime_error("a pipeline, a prompt and a reference picture are needed");
+        if (height < 64 || width < 64 || height > 2048 || width > 2048 || height % 16 || width % 16 || steps < 1)
+            throw std::runtime_error("the size must be multiples of 16 from 64 to 2048, and the steps at least 1");
+        std::vector<float> pix;
+        int ph = 0, pw = 0;
+        if (!flux2::edit_reference_pixels(ref_rgb, ref_h, ref_w, pix, ph, pw))
+            throw std::runtime_error("the reference picture must be 16 pixels a side at least");
+        const std::vector<int> ids = prompt_ids(pipe, prompt);
+        const int L = (int)ids.size();
+        std::unique_ptr<f2_job> job(new f2_job());
+        job->edit = true;
+        job->pipe = pipe;
+        job->height = height;
+        job->width = width;
+        job->steps = steps;
+        job->L = L;
+        job->text.resize((size_t)L * pipe->text_dim);
+        const auto t_text = std::chrono::steady_clock::now();
+        if (!zimage::dev_text_encode_stack(*pipe->text, ids.data(), L, kLayers, 3, job->text.data()))
+            throw std::runtime_error("the text encoder failed");
+        fprintf(stderr, "flux2: text stage, %d tokens, %.1f s\n", L,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count());
+        job->gh = height / 16;
+        job->gw = width / 16;
+        job->noise.resize((size_t)128 * job->gh * job->gw);
+        if (noise) std::memcpy(job->noise.data(), noise, sizeof(float) * job->noise.size());
+        else torch_randn(seed, job->noise.data(), job->noise.size());  /* torch.randn after manual_seed(seed): the CPU generator */
+        job->ref_rows = ph / 16;
+        job->ref_cols = pw / 16;
+        job->ref_packed.assign((size_t)128 * job->ref_rows * job->ref_cols, 0.0f);
+        job->enc = zimage::VaeEncode::begin(pipe->vae, pix.data(), ph, pw);
+        if (!job->enc) throw std::runtime_error("the reference's encoder refuses the picture");
+        fprintf(stderr, "flux2: edit of a %dx%d picture (reference %dx%d), output %dx%d\n", ref_w, ref_h, pw, ph, width, height);
+        return job.release();
+    } catch (const std::exception& e) {
+        g_error = std::string("flux2: ") + e.what();
+        return nullptr;
+    }
+}
+
+int f2_generate_edit_steps(f2_pipe_t* pipe, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height, int width,
+                           int steps, unsigned long long seed, unsigned char* rgb) {
+    f2_job_t* job = f2_job_begin_edit(pipe, prompt, ref_rgb, ref_h, ref_w, height, width, steps, seed, nullptr);
+    if (!job) return -1;
+    int rc = 0;
+    for (int i = 0; i < steps && rc == 0; ++i) rc = f2_job_step(job);
+    if (rc == 0) rc = f2_job_finish(job, rgb);
+    f2_job_free(job);
+    return rc;
 }
 
 f2_job_t* f2_job_begin(f2_pipe_t* pipe, const char* prompt, int height, int width, int steps, unsigned long long seed, const float* noise) {
@@ -280,7 +388,12 @@ int f2_job_steps(const f2_job_t* job) { return job ? job->steps : 0; }
 int f2_job_done(const f2_job_t* job) { return job && job->gen ? job->gen->done() : 0; }
 
 int f2_job_step(f2_job_t* job) {
-    if (!job || !job->gen) {
+    if (!job) {
+        g_error = "flux2: a job is needed";
+        return -1;
+    }
+    if (!encode_reference(job, 0.0, true)) return -1;  /* (an edit: its reference is encoded first, then the sampler starts) */
+    if (!job->gen) {
         g_error = "flux2: a job is needed";
         return -1;
     }
@@ -301,6 +414,7 @@ int f2_job_step(f2_job_t* job) {
 }
 
 int f2_job_finish(f2_job_t* job, unsigned char* rgb) {
+    if (job && !encode_reference(job, 0.0, true)) return -1;
     try {
         if (!job || !job->gen || !rgb) throw std::runtime_error("a job and an output are needed");
         if (job->finished) throw std::runtime_error("the job is finished");
@@ -322,12 +436,17 @@ int f2_job_finish(f2_job_t* job, unsigned char* rgb) {
 }
 
 int f2_job_part(f2_job_t* job, double ms) {
-    if (!job || !job->gen) {
+    if (!job) {
         g_error = "flux2: a job is needed";
         return -1;
     }
     if (job->finished) {
         g_error = "flux2: the job is finished";
+        return -1;
+    }
+    if (job->enc) return encode_reference(job, ms, false) ? 0 : -1;  /* an edit: the reference's encoder, in pieces, then the sampler */
+    if (!job->gen) {
+        g_error = "flux2: a job is needed";
         return -1;
     }
     if (job->decoded) return 1;
