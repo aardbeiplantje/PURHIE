@@ -1624,6 +1624,15 @@ progress(h)
   OUTPUT:
     RETVAL
 
+int
+fd(h)
+    SV* h
+  CODE:
+    /* the io_uring's descriptor, readable when pieces are done (step then); -1: the steps read on this thread */
+    RETVAL = inference_load_fd(load_ptr(aTHX_ h, 0));
+  OUTPUT:
+    RETVAL
+
 SV*
 finish(h)
     SV* h

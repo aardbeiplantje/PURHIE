@@ -830,12 +830,14 @@ sub make_room {
 # A model's load in steps. A cold load is nearly all its disk read (Qwen3.8-27B, 14.5 GB: 3.3 s cold, 0.36 s with the file in
 # the page cache; Gemma 4 26B: 5.0 s and 0.49 s), and a load runs on the server's thread, so every other request waited for it.
 # A request for a model that is not loaded therefore starts the engine's load in steps (load_begin: the GGUF opened and mapped)
-# and a prefetch of its vision tower's file, and is deferred. Each round the tick reads the next pieces in (16 MB each,
-# MADV_POPULATE_READ: 7 ms at most from the disk) for --load-step-ms (10; 50 in a round with nothing else to do), so the other
-# requests go on between them. Once all is read, the request's next run finishes the load on the same mapping (the
-# registration of a file read in: 0.05 s for that 27B). No thread and no child: hipHostRegister holds the process's memory map
-# while it faults a cold file in, but reading the pages in first lets go of it while it waits for the disk (engine: inference.h,
-# inference_load_begin). --no-readahead: the load reads the files itself, at once, as before.
+# and a prefetch of its vision tower's file, and is deferred. The engine sends the file's pieces (16 MB each,
+# MADV_POPULATE_READ) to io_uring, which reads them on its own kernel workers; each round the tick takes the pieces done and
+# sends the next, and the loop's wait ends when the ring has more done (wake: the ring's descriptor), so the other requests'
+# work goes on at its own pace meanwhile. Without io_uring the tick reads the pieces itself, for --load-step-ms a round (10;
+# 50 in a round with nothing else to do). Once all is read, the request's next run finishes the load on the same mapping
+# (the registration of a file read in: 0.05 s for that 27B). No thread of ours and no child: hipHostRegister holds the
+# process's memory map while it faults a cold file in, but reading the pages in first lets go of it while it waits for the
+# disk (engine: inference.h, inference_load_begin). --no-readahead: the load reads the files itself, at once, as before.
 sub ahead_files { my ($r) = @_; my $mm = $r->{info}{kind} eq 'chat' ? mmproj_of($r) : undef; ($r->{path}, defined $mm ? $mm : ()) }
 
 # true when r can be loaded now: loaded already, read in, or not to be read ahead; false while its files are being read (the
@@ -878,8 +880,10 @@ sub ahead_progress {
     return $t ? $n / $t : 1;
 }
 
-# Each round (tick): the next pieces of the files being read, for --load-step-ms in all (50 ms in a round with nothing else
-# to do: $others is the round's other work). True while there is more to read: work, so the loop does not wait between rounds
+# Each round (tick): the pieces of the files being read that are done taken, and the next ones sent (io_uring); or, without
+# it, the next pieces read here, for --load-step-ms in all (50 ms in a round with nothing else to do: $others is the round's
+# other work). Returns the reads done here that have more to read: work, so the loop does not wait between rounds (a read on
+# io_uring wakes the loop itself: ahead_handles)
 sub ahead_drive {
     my ($others) = @_;
     my $now = Time::HiRes::time();
@@ -911,11 +915,23 @@ sub ahead_drive {
         my $s = $ah->{done} - $ah->{t0};
         $LOG->info('model', model => $r->{id}, event => 'read-ahead',
                    msg => sprintf('read in %.1f s (%.1f GB/s); the load follows', $s, $ah->{bytes} / 1e9 / ($s || 1e-3)));
-        $ah->{progress} = 1;
         $ah->{jobs} = [];  # (the tower's pages stay cached for its load; the model's load is kept for the finish)
     }
-    return scalar grep { $_->{ahead} && !$_->{ahead}{done} } values %M;
+    return scalar grep { my $j = ahead_job($_); $j && $j->fd < 0 } values %M;
 }
+
+# r's file being read now (a ROCm::Inference::Load), if any
+sub ahead_job {
+    my ($r) = @_;
+    my $ah = $r->{ahead} or return undef;
+    return undef if $ah->{done};
+    my $j = $ah->{jobs}[ $ah->{ji} ] or return undef;
+    return $j->[0];
+}
+
+# The loop's wake handles: the io_uring descriptors of the files being read (readable when pieces are done; the tick takes
+# them). Numbers, not handles: the engine owns and closes them
+sub ahead_handles { grep { $_ >= 0 } map { my $j = ahead_job($_); $j ? $j->fd : () } values %M }
 
 # A request whose model's files are being read ahead waits (deferred); its client leaving ends it (the read goes on)
 sub ahead_wait {
@@ -4558,8 +4574,8 @@ sub tick {
     # a staged run whose step is a sampler step on the device (its steps run in the tick, one a round: about 0.3 to 0.5 s) is work too,
     # so the loop does not wait for the next round. Not MiniMax-H3-Image: its step only polls its own thread, which would spin the loop
     $n++ if defined $QI21{job} && ($IMG_JOB{ $QI21{job} } // {})->{staged} && ($QI21{aux} // '') ne 'minimax';
-    # a model's files being read in steps: the next pieces (a short step while the round has other work); its request is
-    # held, and runs after the round in which the read ends
+    # a model's files being read in steps: the pieces done taken and the next sent (or, without io_uring, read here: a short
+    # step while the round has other work); its request is held, and runs after the round in which the read ends
     $n += ahead_drive($n);
     return $n;
 }
@@ -4585,7 +4601,7 @@ if ($JOBS3D) {
 }
 job3d_load() if $JOBS3D && $AUX{trellis2};
 run(listen => $o{listen}, log => $LOG->enabled('info') ? \&access_line : 0, defined $o{mode} ? (mode => oct $o{mode}) : (),
-    (tick => \&tick, max_body => 64 << 20));  # (a tick is a no-op for a model with no queued job; max_body: a chat with pictures)
+    (tick => \&tick, wake => \&ahead_handles, max_body => 64 << 20));  # (a tick is a no-op for a model with no queued job; max_body: a chat with pictures)
 # the server stops: a load in steps not finished is dropped (its mapping and its file closed)
 delete $_->{ahead} for values %M;
 # the server stops: an image being made is cancelled (its model closes after its current step, not after the whole image; its
@@ -4711,19 +4727,21 @@ by another program first); the pages stay cached that way for later starts. Cost
 =item --no-readahead
 
 A request for a model that is not loaded (one of C<--models-dir>) starts the engine's load in steps (C<load_begin>):
-the model's file, and its vision tower's, are mapped and read in piece by piece (16 MB each), a few each round of
-the server's loop, between the other requests' work; the request waits meanwhile, and the server answers the
-others. The load then finishes on the pages read in, so it holds the server only for the GPU registration
-(Qwen3.8-27B, 14.5 GB: about 0.05 s, against 3.3 s reading the file itself). The model is listed C<loading>, with
-the part read in as C<progress>, while its files are read. With C<--recache> the cached pages are dropped as the
-files are opened. C<--no-readahead>: the load reads the files itself, at once, on the server's thread, as before. A
-C<--model> given at the start is loaded before the server serves, without it.
+the model's file, and its vision tower's, are mapped and read in piece by piece (16 MB each) by io_uring's kernel
+workers, while the server's loop goes on with the other requests' work and takes the pieces done each round; the
+request waits meanwhile, and the server answers the others. The load then finishes on the pages read in, so it
+holds the server only for the GPU registration and the KV cache (Qwen3.8-27B, 14.5 GB: about 0.3 s, against 3.3 s
+reading the file itself). The model is listed C<loading>, with the part read in as C<progress>, while its files
+are read. With C<--recache> the cached pages are dropped as the files are opened. C<--no-readahead>: the load reads
+the files itself, at once, on the server's thread, as before. A C<--model> given at the start is loaded before the
+server serves, without it.
 
 =item --load-step-ms MS
 
-The time a round of the server's loop gives a load in steps when it has other work (open chats, other requests;
-default 10). A round with nothing else to do reads for 50 ms. More: the model loads sooner, the other chats' tokens
-come slower while it reads.
+Where io_uring cannot be had (a seccomp filter, C<kernel.io_uring_disabled>, an older kernel;
+C<INFERENCE_LOAD_URING=0>), the server's loop reads the pieces itself: the time a round gives them when it has other
+work (open chats, other requests; default 10). A round with nothing else to do reads for 50 ms. More: the model
+loads sooner, the other chats' tokens come slower while it reads.
 
 =item --kv-type auto|f16|q8_0|q4_0
 

@@ -2276,18 +2276,25 @@ C<--recache>).
 
 A load in steps, for a program that goes on with other work while the model's file comes in from the disk (most of
 a cold load: Qwen3.8-27B, 14.5 GB, 3.3 s cold against 0.36 s from the page cache). C<load_begin> opens and maps
-the GGUF and returns a C<ROCm::Inference::Load>; C<< $l->step($ms) >> reads the next pieces in (16 MB each, 7 ms at
-most from an NVMe disk) for about C<$ms> milliseconds (10 by default) and returns 1 once all is read, 0 while there
-is more (it dies when a read fails); C<< $l->progress >> is the part read, 0 to 1; C<< $l->finish >> loads the model
-from the same mapping (what C<load_model> does after its read: 0.05 s of registration for that file read in) and
-returns it, as C<load_model> would; called before the last step, it reads the rest itself. C<prefetch_begin> reads
-another file in the same way (a vision tower), loads nothing, and its pages stay cached when the object goes, for
-the load that maps the file next. A file larger than 3/4 of the memory is not read ahead (its first step says all
-is read). C<$ENV{GGUF_RECACHE}> applies at C<load_begin> and C<prefetch_begin>. The server reads a model so
-(C<--no-readahead>: as before).
+the GGUF and returns a C<ROCm::Inference::Load>. The file is read in 16 MB pieces (C<MADV_POPULATE_READ>), sent to
+io_uring a few at a time, which reads them on its own kernel workers: C<< $l->step >> takes the pieces done and
+sends the next (it does not wait), and returns 1 once all is read, 0 while there is more (it dies when a read
+fails); C<< $l->fd >> is the ring's descriptor, readable when pieces are done (a number for C<select> or
+C<IO::Select>; do not close it). Where io_uring cannot be had (C<INFERENCE_LOAD_URING=0>, a seccomp filter, an
+older kernel), C<< $l->fd >> is -1 and C<< $l->step($ms) >> reads pieces on this thread for about C<$ms>
+milliseconds (10 by default; 7 ms at most a piece from an NVMe disk). C<< $l->progress >> is the part read, 0 to
+1; C<< $l->finish >> loads the model from the same mapping (what C<load_model> does after its read: 0.05 s of
+registration for that file read in) and returns it, as C<load_model> would; called before the last step, it reads
+the rest itself. C<prefetch_begin> reads another file in the same way (a vision tower), loads nothing, and its
+pages stay cached when the object goes, for the load that maps the file next. A file larger than 3/4 of the memory
+is not read ahead (its first step says all is read). C<$ENV{GGUF_RECACHE}> applies at C<load_begin> and
+C<prefetch_begin>. The server reads a model so (C<--no-readahead>: as before).
 
     my $l = load_begin($path);
-    until ($l->step(10)) { ... other work ... }
+    until ($l->step(10)) {
+        ... other work, or, with nothing to do, wait for the ring:
+        IO::Select->new($l->fd)->can_read(0.1) if $l->fd >= 0;
+    }
     my $m = $l->finish;
 
 =item model_info($path)

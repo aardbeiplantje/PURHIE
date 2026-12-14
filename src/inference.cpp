@@ -34,6 +34,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/io_uring.h>
 #include <algorithm>
 
 // Global RNG seed for reproducible sampling
@@ -1465,37 +1467,159 @@ static inference_model_t* load_opened(gguf_model_t* gguf, const inference_load_o
 // readahead(2) and MADV_WILLNEED read about 2 MB a call (the device's readahead window), and looped they leave 4 KB
 // folios. While pages are read in this way the process's memory map is free (the fault lets go of it as it waits for
 // the disk), unlike under hipHostRegister.
+//
+// The pieces go to io_uring as IORING_OP_MADVISE (MADV_POPULATE_READ), a few in flight: io_uring runs each on its own
+// kernel worker, so the disk reads while the caller works, and a step only takes the pieces done and sends the next
+// ones. Measured on that file with a 4.5 ms round of other work: read in 2.07 s with 4 in flight, the rounds at 221 a
+// second (222 without the read), against 2.79 s and 63 a second populating 10 ms a round on the caller's thread. Where
+// io_uring is not there (an older kernel, a seccomp filter, kernel.io_uring_disabled; INFERENCE_LOAD_URING=0), the
+// pieces are read on the caller's thread for each step's budget.
 
 #ifndef MADV_POPULATE_READ
 #define MADV_POPULATE_READ 22
 #endif
+#ifndef IORING_TIMEOUT_ETIME_SUCCESS
+#define IORING_TIMEOUT_ETIME_SUCCESS (1U << 5)
+#endif
+#ifndef IORING_SETUP_SUBMIT_ALL
+#define IORING_SETUP_SUBMIT_ALL (1U << 7)
+#endif
+
+namespace {
+// A minimal io_uring (no liburing): the rings mapped, MADVISE and TIMEOUT sent, completions taken
+struct Uring {
+    int fd = -1;
+    void *sq_map = nullptr, *cq_map = nullptr, *sqe_map = nullptr;
+    size_t sq_len = 0, cq_len = 0, sqe_len = 0;
+    unsigned *sq_head = nullptr, *sq_tail = nullptr, *sq_mask = nullptr, *sq_array = nullptr;
+    unsigned *cq_head = nullptr, *cq_tail = nullptr, *cq_mask = nullptr;
+    io_uring_sqe* sqes = nullptr;
+    io_uring_cqe* cqes = nullptr;
+
+    bool open(unsigned entries) {
+        io_uring_params p;
+        memset(&p, 0, sizeof p);
+        p.flags = IORING_SETUP_SUBMIT_ALL;  // (every request sent, a failed one as its completion; Linux 5.18)
+        fd = (int)syscall(__NR_io_uring_setup, entries, &p);
+        if (fd < 0) return false;
+        sq_len = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+        cq_len = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
+        const bool single = p.features & IORING_FEAT_SINGLE_MMAP;
+        if (single) sq_len = cq_len = std::max(sq_len, cq_len);
+        sq_map = mmap(nullptr, sq_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+        if (sq_map == MAP_FAILED) { sq_map = nullptr; close_all(); return false; }
+        if (single) cq_map = sq_map;
+        else {
+            cq_map = mmap(nullptr, cq_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+            if (cq_map == MAP_FAILED) { cq_map = nullptr; close_all(); return false; }
+        }
+        sqe_len = p.sq_entries * sizeof(io_uring_sqe);
+        sqe_map = mmap(nullptr, sqe_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+        if (sqe_map == MAP_FAILED) { sqe_map = nullptr; close_all(); return false; }
+        char* s = (char*)sq_map;
+        char* c = (char*)cq_map;
+        sq_head = (unsigned*)(s + p.sq_off.head);
+        sq_tail = (unsigned*)(s + p.sq_off.tail);
+        sq_mask = (unsigned*)(s + p.sq_off.ring_mask);
+        sq_array = (unsigned*)(s + p.sq_off.array);
+        cq_head = (unsigned*)(c + p.cq_off.head);
+        cq_tail = (unsigned*)(c + p.cq_off.tail);
+        cq_mask = (unsigned*)(c + p.cq_off.ring_mask);
+        cqes = (io_uring_cqe*)(c + p.cq_off.cqes);
+        sqes = (io_uring_sqe*)sqe_map;
+        return true;
+    }
+    io_uring_sqe* next_sqe() {  // (the caller keeps fewer in flight than the ring holds)
+        const unsigned tail = *sq_tail, i = tail & *sq_mask;
+        io_uring_sqe* e = &sqes[i];
+        memset(e, 0, sizeof *e);
+        sq_array[i] = i;
+        __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
+        return e;
+    }
+    void madvise_sqe(void* p, size_t n, unsigned long long tag) {
+        io_uring_sqe* e = next_sqe();
+        e->opcode = IORING_OP_MADVISE;
+        e->addr = (unsigned long long)(uintptr_t)p;
+        e->len = (unsigned)n;
+        e->fadvise_advice = MADV_POPULATE_READ;
+        e->user_data = tag;
+    }
+    // a pause before the next request (linked to it; its expiry does not cancel that one)
+    void delay_sqe(__kernel_timespec* ts, unsigned long long tag) {
+        io_uring_sqe* e = next_sqe();
+        e->opcode = IORING_OP_TIMEOUT;
+        e->addr = (unsigned long long)(uintptr_t)ts;
+        e->len = 1;
+        e->timeout_flags = IORING_TIMEOUT_ETIME_SUCCESS;
+        e->flags = IOSQE_IO_LINK;
+        e->user_data = tag;
+    }
+    long submit(unsigned n, unsigned wait) {  // n sent, then a wait for `wait` completions: the number sent, or -errno
+        for (;;) {
+            const long r = syscall(__NR_io_uring_enter, fd, n, wait, wait ? IORING_ENTER_GETEVENTS : 0, nullptr, 0);
+            if (r >= 0) return r;
+            if (errno != EINTR || n) return -errno;
+        }
+    }
+    template <class F> void reap(F&& each) {  // the completions there now
+        unsigned h = *cq_head;
+        const unsigned t = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+        for (; h != t; ++h) each(cqes[h & *cq_mask]);
+        __atomic_store_n(cq_head, h, __ATOMIC_RELEASE);
+    }
+    void close_all() {
+        if (sqe_map) munmap(sqe_map, sqe_len);
+        if (cq_map && cq_map != sq_map) munmap(cq_map, cq_len);
+        if (sq_map) munmap(sq_map, sq_len);
+        if (fd >= 0) ::close(fd);
+        *this = Uring();
+    }
+};
+}  // namespace
+
+static const unsigned long long DELAY_TAG = ~0ULL;
 
 struct inference_load {
     gguf_model_t* gguf = nullptr;  // a model's load: its GGUF, opened (inference_load_finish hands it to the model)
     void* map = nullptr;           // a prefetch: the file's own mapping (unmapped at inference_load_free)
     size_t map_len = 0;
     std::string path, stage_dir;
-    std::vector<std::pair<char*, size_t>> ranges;  // what is to be read in
-    size_t ri = 0, off = 0;                        // where the reading is
+    std::vector<std::pair<char*, size_t>> pieces;  // what is to be read in, 16 MB a piece
+    size_t next = 0, done = 0;                     // the pieces sent (or read), and those read
     size_t total = 0, read = 0;
     bool touch = false;  // no MADV_POPULATE_READ (a kernel before 5.14): a byte a page instead
+    Uring ring;          // the pieces in flight on io_uring (fd -1: read on the caller's thread)
+    unsigned inflight = 0;
+    bool ring_off = false;     // a piece the ring could not read: no more are sent to it, and it closes once empty
+    std::string failed;        // a piece that could not be read at all: every later step says so
+    __kernel_timespec delay{};  // INFERENCE_LOAD_SLOW_MS's pause, before each piece sent to the ring
 };
 
-// The ranges to read: all of them, unless the file is larger than 3/4 of the memory (make_expert_pager's line), which
-// is not read in whole
-static void plan_reading(inference_load* l) {
+static const size_t LOAD_PIECE = (size_t)16 << 20;
+static const unsigned LOAD_INFLIGHT = 4;
+
+// The pieces to read: all of the ranges, unless they come to more than 3/4 of the memory (make_expert_pager's line),
+// which is not read in whole; and the ring, unless INFERENCE_LOAD_URING=0
+static void plan_reading(inference_load* l, const std::vector<std::pair<char*, size_t>>& ranges) {
     size_t total_kb = 0;
     if (FILE* f = fopen("/proc/meminfo", "r")) {
         char line[128];
         while (fgets(line, sizeof line, f) && sscanf(line, "MemTotal: %zu kB", &total_kb) != 1) {}
         fclose(f);
     }
-    for (const auto& r : l->ranges) l->total += r.second;
-    if (total_kb && l->total > (total_kb << 10) / 4 * 3) {
-        INFER_LOG("[LOAD] %s: %zu MB, more than 3/4 of the memory: not read ahead\n", l->path.c_str(), l->total >> 20);
-        l->ranges.clear();
-        l->total = 0;
+    size_t total = 0;
+    for (const auto& r : ranges) total += r.second;
+    if (total_kb && total > (total_kb << 10) / 4 * 3) {
+        INFER_LOG("[LOAD] %s: %zu MB, more than 3/4 of the memory: not read ahead\n", l->path.c_str(), total >> 20);
+        return;
     }
+    l->total = total;
+    for (const auto& r : ranges)
+        for (size_t o = 0; o < r.second; o += LOAD_PIECE) l->pieces.push_back({r.first + o, std::min(LOAD_PIECE, r.second - o)});
+    const char* u = getenv("INFERENCE_LOAD_URING");
+    if (!l->pieces.empty() && !(u && !strcmp(u, "0")) && !l->ring.open(16))
+        INFER_LOG("[LOAD] %s: no io_uring (%s): read on the caller's thread\n", l->path.c_str(), strerror(errno));
 }
 
 static inference_load* load_new(const char* path) {
@@ -1513,12 +1637,13 @@ inference_load_t* inference_load_begin(const char* gguf_path, const inference_lo
     inference_load* l = load_new(gguf_path);
     l->gguf = g;
     if (opts && opts->stage_dir) l->stage_dir = opts->stage_dir;
+    std::vector<std::pair<char*, size_t>> ranges;
     for (int i = 0; i < gguf_n_maps(g); ++i) {
         size_t sz = 0;
         const void* p = gguf_map_at(g, i, &sz);
-        if (p && sz) l->ranges.push_back({(char*)p, sz});
+        if (p && sz) ranges.push_back({(char*)p, sz});
     }
-    plan_reading(l);
+    plan_reading(l, ranges);
     return l;
 }
 
@@ -1546,18 +1671,18 @@ inference_load_t* inference_prefetch_begin(const char* path) {
     inference_load* l = load_new(path);
     l->map = r;
     l->map_len = size + A;
-    l->ranges.push_back({(char*)m, size});
-    plan_reading(l);
+    plan_reading(l, {{(char*)m, size}});
     return l;
 }
 
-// One piece read in: MADV_POPULATE_READ, or a byte a page where the kernel has none
+// One piece read in on the caller's thread: MADV_POPULATE_READ, or a byte a page where the kernel has none
 static bool read_piece(inference_load* l, char* p, size_t n) {
     while (!l->touch) {
         if (madvise(p, n, MADV_POPULATE_READ) == 0) return true;
         if (errno == EINTR) continue;
         if (errno != EINVAL) {
-            set_error("%s: reading it in: %s", l->path.c_str(), strerror(errno));
+            l->failed = l->path + ": reading it in: " + strerror(errno);
+            set_error("%s", l->failed.c_str());
             return false;
         }
         l->touch = true;
@@ -1568,33 +1693,96 @@ static bool read_piece(inference_load* l, char* p, size_t n) {
     return true;
 }
 
+// The ring's completions: a piece read, or one it could not read, read here instead (and the ring is not sent more)
+static bool ring_reap(inference_load* l) {
+    bool ok = true;
+    l->ring.reap([&](const io_uring_cqe& c) {
+        if (c.user_data == DELAY_TAG) return;
+        --l->inflight;
+        const auto& pc = l->pieces[(size_t)c.user_data];
+        if (c.res < 0) {
+            if (!l->ring_off)
+                INFER_LOG("[LOAD] %s: io_uring: %s: read on the caller's thread\n", l->path.c_str(), strerror(-c.res));
+            l->ring_off = true;
+            if (!ok || !read_piece(l, pc.first, pc.second)) { ok = false; return; }
+        }
+        ++l->done;
+        l->read += pc.second;
+    });
+    return ok;
+}
+
+// The ring emptied: every piece sent has come back (a finish or a free must not leave one reading the mapping)
+static void ring_close(inference_load* l) {
+    if (l->ring.fd < 0) return;
+    while (l->inflight) {
+        if (l->ring.submit(0, l->inflight) < 0) break;
+        ring_reap(l);
+    }
+    l->ring.close_all();
+}
+
 int inference_load_step(inference_load_t* l, double budget_ms) {
     clear_error();
     if (!l) { set_error("NULL load"); return -1; }
-    const size_t piece = (size_t)16 << 20;
+    if (!l->failed.empty()) { set_error("%s", l->failed.c_str()); return -1; }
     const char* slow = getenv("INFERENCE_LOAD_SLOW_MS");
-    const long slow_us = slow ? (long)(atof(slow) * 1000) : 0;
+    const double slow_ms = slow ? atof(slow) : 0;
+    if (l->ring.fd >= 0) {
+        if (!ring_reap(l)) return -1;
+        if (!l->ring_off) {
+            // the next pieces sent (one at a time, each after a pause, for INFERENCE_LOAD_SLOW_MS)
+            const unsigned depth = slow_ms > 0 ? 1 : LOAD_INFLIGHT;
+            unsigned n = 0, batch = 0;  // requests and pieces
+            while (l->inflight < depth && l->next < l->pieces.size()) {
+                if (slow_ms > 0) {
+                    l->delay.tv_sec = (long long)(slow_ms / 1000);
+                    l->delay.tv_nsec = (long long)((slow_ms - 1000.0 * l->delay.tv_sec) * 1e6);
+                    l->ring.delay_sqe(&l->delay, DELAY_TAG);
+                    ++n;
+                }
+                l->ring.madvise_sqe(l->pieces[l->next].first, l->pieces[l->next].second, l->next);
+                ++l->next;
+                ++l->inflight;
+                ++n;
+                ++batch;
+            }
+            const long r = n ? l->ring.submit(n, 0) : 0;
+            const unsigned sent = r <= 0 ? 0 : slow_ms > 0 ? (unsigned)r / 2 : (unsigned)r;
+            if (sent < batch) {  // (not sent: those pieces are read here instead, once the ring is empty)
+                INFER_LOG("[LOAD] %s: io_uring_enter: %s: read on the caller's thread\n", l->path.c_str(),
+                          r < 0 ? strerror((int)-r) : "not all sent");
+                l->ring_off = true;
+                l->inflight -= batch - sent;
+                l->next -= batch - sent;
+            }
+        }
+        if (l->ring_off && l->inflight == 0) l->ring.close_all();
+        if (l->ring.fd >= 0) {
+            if (l->done < l->pieces.size()) return 0;
+            l->ring.close_all();
+            return 1;
+        }
+    }
+    // on the caller's thread: pieces until budget_ms has gone (each at least INFERENCE_LOAD_SLOW_MS)
     const auto t0 = std::chrono::steady_clock::now();
-    while (l->ri < l->ranges.size()) {
-        const auto& r = l->ranges[l->ri];
-        if (l->off >= r.second) {
-            ++l->ri;
-            l->off = 0;
-            continue;
-        }
-        const size_t n = std::min(piece, r.second - l->off);
+    while (l->next < l->pieces.size()) {
+        const auto& pc = l->pieces[l->next];
         const auto tp = std::chrono::steady_clock::now();
-        if (!read_piece(l, r.first + l->off, n)) return -1;
-        if (slow_us > 0) {
-            const long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tp).count();
-            if (us < slow_us) usleep((useconds_t)(slow_us - us));
+        if (!read_piece(l, pc.first, pc.second)) return -1;
+        if (slow_ms > 0) {
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tp).count();
+            if (us < slow_ms * 1000) usleep((useconds_t)(slow_ms * 1000 - us));
         }
-        l->off += n;
-        l->read += n;
+        ++l->next;
+        ++l->done;
+        l->read += pc.second;
         if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() >= budget_ms) break;
     }
-    return l->ri >= l->ranges.size() ? 1 : 0;
+    return l->done >= l->pieces.size() ? 1 : 0;
 }
+
+int inference_load_fd(const inference_load_t* l) { return l ? l->ring.fd : -1; }
 
 double inference_load_progress(const inference_load_t* l) {
     return !l || l->total == 0 ? 1.0 : (double)l->read / (double)l->total;
@@ -1604,6 +1792,7 @@ inference_model_t* inference_load_finish(inference_load_t* l) {
     clear_error();
     if (!l) { set_error("NULL load"); return nullptr; }
     if (!l->gguf) { set_error("%s: %s", l->path.c_str(), l->map ? "a prefetch loads no model" : "finished already"); return nullptr; }
+    ring_close(l);
     gguf_model_t* g = l->gguf;
     l->gguf = nullptr;
     inference_load_opts o{};
@@ -1613,6 +1802,7 @@ inference_model_t* inference_load_finish(inference_load_t* l) {
 
 void inference_load_free(inference_load_t* l) {
     if (!l) return;
+    ring_close(l);
     if (l->gguf) close_gguf(l->gguf);
     if (l->map) munmap(l->map, l->map_len);
     delete l;

@@ -142,28 +142,33 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      A TERM during a `--model` load now waits for the load.
    - Done (2026-12-14): a model's load in steps (ARCHITECTURE.md section 11, "Model loads"). A request for a model that is not
      loaded starts the engine's load in steps (`inference_load_begin`: the GGUF opened and mapped; `inference_prefetch_begin` for
-     the vision tower) and waits deferred; the tick reads 16 MB pieces in (`MADV_POPULATE_READ` after `MADV_HUGEPAGE`) for
-     `--load-step-ms` (10; 50 when the round has nothing else), and the request's next run finishes the load on the same mapping.
-     It is the image jobs' pattern (begin, step, finish, driven by the tick). It replaced a first version the same day (bacef18),
-     a child `dd` reading the files into `/dev/null`. Live, a Qwen3-0.6B chat stream (223 tok/s alone) while a cold Qwen3.8-27B
-     (14.56 GB) is asked for:
+     the vision tower) and waits deferred. The engine sends 16 MB pieces (`MADV_POPULATE_READ` after `MADV_HUGEPAGE`) to io_uring
+     as `IORING_OP_MADVISE`, four in flight, which runs them on its own kernel workers; the tick takes the pieces done and sends
+     the next, and the loop wakes on the ring's descriptor (`inference_load_fd`, Web::Route's `wake`). Without io_uring the tick
+     reads the pieces itself for `--load-step-ms`. The request's next run finishes the load on the same mapping. It is the image
+     jobs' pattern (begin, step, finish, driven by the tick). It replaced a first version the same day (bacef18), a child `dd`
+     reading the files into `/dev/null`, then the reading on the server's thread (7238bf3). Live, a Qwen3-0.6B chat stream
+     (223 tok/s alone) while a cold Qwen3.8-27B (14.56 GB) is asked for:
 
-     | Way | 27B answered | The stream meanwhile | Its longest pause |
+     | Way | 27B answered | The stream during the read | Its longest pause |
      |---|---|---|---|
-     | in steps, `--load-step-ms 10` | 4.0 s (read 2.9 s, load 0.3 s) | 51 tok/s | 0.29 s |
-     | in steps, `--load-step-ms 25` | 3.4 s (read 2.4 s) | 28 tok/s | 0.31 s |
+     | io_uring (now) | 3.2 s (read 2.2 s, load 0.3 s) | 198 tok/s | 0.29 s |
+     | on the server's thread, `--load-step-ms 10` | 4.0 s (read 3.0 s) | 58 tok/s | 0.28 s |
+     | on the server's thread, `--load-step-ms 25` | 3.4 s (read 2.4 s) | 28 tok/s | 0.31 s |
      | `dd` child (bacef18) | 3.3 to 4.1 s | about 170 tok/s | 0.46 s |
      | `--no-readahead` | 4.0 s | 5 tok/s | 3.4 s |
 
-     The pause is the load's finish (registration and KV cache, 0.3 s). The other streams slow while the read goes on: the read
-     waits for the disk on the server's thread, so each round's budget is time they do not get (the `dd` read on another core).
-     The finished model's mapping is all resident now (13,885 of 13,885 MB on 2 MB pages, against 13,243 MB that the load alone
-     faults in): the server counts the larger figure against its memory.
+     The pause is the load's finish (registration and KV cache, 0.3 s). The finished model's mapping is all resident now
+     (13,885 of 13,885 MB on 2 MB pages, against 13,243 MB that the load alone faults in): the server counts the larger figure
+     against its memory. io_uring is open here and in `run.sh`'s container (`seccomp=unconfined`); Docker's default seccomp
+     profile blocks it, and the server then reads on its own thread.
    - The kernel ways to read a file in, measured on the cold 27B (then `load_model`'s page sizes):
 
      | Way | Read | Folios | Load after |
      |---|---|---|---|
      | `mmap`, `MADV_HUGEPAGE`, then `MADV_POPULATE_READ` (or `mlock`, or a byte a page) | 2.04 s | 2 MB | 0.35 s |
+     | the same on io_uring (`IORING_OP_MADVISE`, 16 MB pieces, 4 in flight; the caller's 4.5 ms rounds at 221 a second, 222 alone) | 2.07 s | 2 MB | 0.3 s |
+     | the same in 16 MB pieces on the caller's thread, 10 ms a round (its rounds at 63 a second) | 2.79 s | 2 MB | 0.3 s |
      | `dd` into `/dev/null` | 2.1 to 2.7 s | 2 MB | 0.36 s |
      | `MAP_POPULATE` or `MAP_LOCKED \| MAP_NORESERVE` | 6.2 s | 4 KB | 0.57 s |
      | `readahead(2)` looped in 2 MB steps | 2.05 s | 4 KB | 1.12 s |
@@ -174,11 +179,7 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      read-only file mapping. A forced readahead reads about 2 MB a call (`force_page_cache_ra`), and looped it leaves 4 KB
      folios. Populating lets go of `mmap_lock` while it waits for the disk (a thread populating stalled the server's thread's
      `mmap` 61 ms at worst, against 3,248 ms under a cold `hipHostRegister`).
-   - Next, if the other streams' speed during a load matters: the same populate off the server's thread without a thread of
-     ours, as `IORING_OP_MADVISE` (io_uring runs it on its own kernel worker; io_uring works here and in `run.sh`'s container,
-     which is `seccomp=unconfined`): the tick would submit pieces and reap them, and the disk would read while the streams
-     decode. Not measured yet. Also left: the rest of the load (0.3 s for the 27B; the 123 GB Flash not measured) on the
-     server's thread.
+   - Left: the rest of the load (0.3 s for the 27B; the 123 GB Flash not measured) on the server's thread.
    - Not done: a disk tier for the store; the store on by default in `run.sh`; several models generating at once; fairness and queue
      limits per user; llama-server on the same GPU.
 

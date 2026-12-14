@@ -421,20 +421,27 @@ with them unblocked (`unheld`). Any other Perl program that loads the engine and
 GB) loads in 3.3 s from the disk and in 0.36 s from the page cache, Gemma 4 26B in 5.0 s and 0.49 s. So a request for a
 `--models-dir` model that is not loaded starts the engine's load in steps (`read_ahead`: `load_begin`, which opens and maps
 the GGUF as `load_model` does, and `prefetch_begin` for its vision tower's file) and returns `defer()` (`ahead_wait`; a
-client that leaves ends its request, the read goes on). Each round, the tick (`ahead_drive`) reads the next pieces in
-(`Load::step`: `MADV_POPULATE_READ` of 16 MB pieces, after `MADV_HUGEPAGE`; 7 ms at most a piece cold) for
-`--load-step-ms` (10 ms; 50 ms in a round with nothing else to do), and the other requests' work goes on between them. The
-model is listed `loading`, with the part read in as `progress`. Once all is read, the request's next run finishes the load
-on the same mapping (`Load::finish`: the binding, the registration of the pages read in, 0.05 s for the 27B, and the KV
-cache). No thread, no child and no copy: the pages are read into the page cache on 2 MB folios, as the load's own read
-leaves them. A load in steps not used within a minute is dropped (its pages stay cached); a stop drops one in progress.
-With `--recache` the cached pages are dropped as the files are opened. A loader thread would not do: `hipHostRegister`
-holds the process's memory map (`mmap_lock`) while it faults a cold file in, so any `mmap` or `munmap` on the server's
-thread would wait for the whole registration (3.2 s for the 27B in one range; 60 ms a piece in 64 MB pieces), while the
-fault path of a populate lets go of it as it waits for the disk. The ways measured (`MAP_POPULATE`, `MAP_LOCKED`,
-`readahead(2)`, `posix_fadvise`, a `dd` child) are in `PLAN.md` item 9. The pattern is the image jobs' (`f2_job_begin`,
-`step`, `finish`, driven by the tick). `t/13-load-steps.t` (the binding) and `t/65-readahead.t` (the server; the engine's
-`INFERENCE_LOAD_SLOW_MS` pads each piece so the read can be watched).
+client that leaves ends its request, the read goes on). The engine reads the mapping in 16 MB pieces with
+`MADV_POPULATE_READ` (after `MADV_HUGEPAGE`, so the page cache keeps 2 MB folios), sent to io_uring as `IORING_OP_MADVISE`,
+four in flight: io_uring runs them on its own kernel workers. Each round the tick (`ahead_drive`) takes the pieces done and
+sends the next (`Load::step`, microseconds), and the loop's wait ends when the ring has more done (Web::Route's `wake`: the
+ring's descriptor, `Load::fd`), so the other requests' work goes on at its own pace while the disk reads. Without io_uring
+(a seccomp filter, `kernel.io_uring_disabled`, a kernel before 5.18, `INFERENCE_LOAD_URING=0`) the tick reads the pieces
+itself for `--load-step-ms` a round (10 ms; 50 ms in a round with nothing else to do). The model is listed `loading`, with
+the part read in as `progress`. Once all is read, the request's next run finishes the load on the same mapping
+(`Load::finish`: the binding, the registration of the pages read in, 0.05 s for the 27B, and the KV cache: 0.3 s in all).
+A load in steps not used within a minute is dropped (its pages stay cached); a stop drops one in progress (after the
+pieces in flight). With `--recache` the cached pages are dropped as the files are opened. Measured live (2026-12-14), a
+Qwen3-0.6B chat stream (223 tok/s alone) while a cold Qwen3.8-27B is asked for: on io_uring the 27B answers in 3.2 s (read
+2.2 s), the stream runs at 198 tok/s during the read and pauses 0.29 s at most (the finish); reading on the server's thread
+it is 4.0 s, 58 tok/s and 0.28 s; `--no-readahead` 4.0 s and a 3.4 s pause. No thread of ours and no child:
+`hipHostRegister` holds the process's memory map (`mmap_lock`) while it faults a cold file in, so a loader thread would
+stall any `mmap` or `munmap` on the server's thread for the whole registration (3.2 s for the 27B in one range; 60 ms a
+piece in 64 MB pieces), while a populate lets go of it as it waits for the disk. The other ways measured (`MAP_POPULATE`,
+`MAP_LOCKED`, `readahead(2)`, `posix_fadvise`, a `dd` child) are in `PLAN.md` item 9. The pattern is the image jobs'
+(`f2_job_begin`, `step`, `finish`, driven by the tick). `t/13-load-steps.t` (the binding, both ways) and
+`t/65-readahead.t` (the server, both ways, and that it does not spin while it waits; the engine's
+`INFERENCE_LOAD_SLOW_MS` paces the pieces so the read can be watched).
 
 **Two ways to get an image (qwen-image-2.1).** The synchronous answers (`POST /v1/images/generations`, `/v1/images/edits`)
 hold the request until the image is made: a pull response, so its JSON or PNG goes out in 256 KB slices with

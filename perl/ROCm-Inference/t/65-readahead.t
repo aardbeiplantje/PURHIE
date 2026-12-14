@@ -7,13 +7,15 @@ use IO::Socket::UNIX;
 use Socket qw(SOCK_STREAM);
 use JSON::PP ();
 use Time::HiRes qw(sleep time);
+use POSIX ();
 
 # bin/rocm-inference-server --models-dir: a request for a model that is not loaded starts the engine's load in steps
 # (load_begin) and waits; each round of the server's loop reads the next pieces of the file in, the server answers
 # other requests meanwhile and lists the model as loading (with its progress), and the request's load finishes once
 # the file is read. Here INFERENCE_LOAD_SLOW_MS pads each 16 MB piece to 40 ms, so the read (a 0.6 GB model: about
 # 40 pieces) is long enough to watch. Also: a client that leaves while it waits (the read goes on, and the next request
-# loads at once), --no-readahead (no reading in steps), and a SIGTERM during a read (the server exits at once).
+# loads at once), --no-readahead (no reading in steps), a SIGTERM during a read (the server exits at once), and the
+# reading without io_uring (INFERENCE_LOAD_URING=0: the tick reads the pieces itself).
 my $path = $ENV{ROCM_INFERENCE_TEST_MODEL};
 plan skip_all => 'set ROCM_INFERENCE_TEST_MODEL to a GGUF model to run' unless $path && -f $path;
 plan skip_all => 'Web::Route is not installed' unless eval { require Web::Route; 1 };
@@ -98,29 +100,49 @@ sub stop {
     return $?;
 }
 
-# 1. A chat for alpha: read in steps (about 1.5 s), answered after; meanwhile the server answers and lists alpha loading
-{
-    my ($pid, $srv) = start();
+# the server's CPU time so far (s)
+sub cpu_s {
+    my ($pid) = @_;
+    open my $f, '<', "/proc/$pid/stat" or return 0;
+    my @f = split ' ', (scalar <$f>) =~ s/^.*\) //sr;  # (after "pid (name) ": utime and stime are the 12th and 13th)
+    return ($f[11] + $f[12]) / POSIX::sysconf(POSIX::_SC_CLK_TCK());
+}
+
+# 1. A chat for alpha: read in steps (about 1.5 s), answered after; meanwhile the server answers, lists alpha loading,
+# and does not spin (the reads on io_uring wake it: its CPU time while it waits)
+sub watch_read {
+    my ($way, $pid) = @_;
     my $t0 = time;
     my $c = chat_req('alpha');
-    sleep 0.5;
+    sleep 0.2;
+    my $cpu0 = cpu_s($pid);
+    sleep 0.6;
+    my $cpu = cpu_s($pid) - $cpu0;
+    cmp_ok($cpu, '<', 0.25, sprintf('%s: the server does not spin during the read (%.2f s of CPU in 0.6 s)', $way, $cpu));
     my $t1 = time;
     my $m = models();
     my $list_s = time - $t1;
-    cmp_ok($list_s, '<', 0.5, sprintf('/v1/models answers during the read (%.2f s)', $list_s));
-    is($m->{alpha}{status}{value}, 'loading', 'alpha is listed loading while its file is read');
+    cmp_ok($list_s, '<', 0.5, sprintf('%s: /v1/models answers during the read (%.2f s)', $way, $list_s));
+    is($m->{alpha}{status}{value}, 'loading', "$way: alpha is listed loading while its file is read");
     my $p = $m->{alpha}{status}{progress} // -1;
-    ok($p > 0 && $p < 1, "with the part read in ($p)");
-    is($m->{beta}{status}{value}, 'unloaded', 'beta unloaded');
-    ok(!exists $m->{beta}{status}{progress}, 'without a progress');
+    ok($p > 0 && $p < 1, "$way: with the part read in ($p)");
+    is($m->{beta}{status}{value}, 'unloaded', "$way: beta unloaded");
+    ok(!exists $m->{beta}{status}{progress}, "$way: without a progress");
     my ($st, $body) = answer($c);
     my $took = time - $t0;
-    is($st, 200, 'the chat is answered once alpha is loaded') or diag($body);
-    cmp_ok($took, '>=', 1.2, sprintf('after the read (%.2f s)', $took));
-    is(reads('alpha'), 1, 'the log says the read in steps started') or diag(server_log());
-    is(read_ends('alpha'), 1, 'and that it ended');
-    is(scalar lines('alpha', 'wait', qr/files to be read/), 1, 'and that the request waited for it, once');
-    is(models()->{alpha}{status}{value}, 'loaded', 'alpha loaded');
+    is($st, 200, "$way: the chat is answered once alpha is loaded") or diag($body);
+    cmp_ok($took, '>=', 1.2, sprintf('%s: after the read (%.2f s)', $way, $took));
+    cmp_ok($took, '<', 4, "$way: and soon after it");
+    is(reads('alpha'), 1, "$way: the log says the read in steps started") or diag(server_log());
+    is(read_ends('alpha'), 1, "$way: and that it ended");
+    is(scalar lines('alpha', 'wait', qr/files to be read/), 1, "$way: and that the request waited for it, once");
+    is(models()->{alpha}{status}{value}, 'loaded', "$way: alpha loaded");
+}
+
+{
+    my ($pid, $srv) = start();
+    watch_read('io_uring', $pid);
+    my $st;
 
     # 2. alpha again: loaded, no new read
     ($st) = answer(chat_req('alpha'));
@@ -134,7 +156,7 @@ sub stop {
     for (1 .. 50) { last if read_ends('beta'); sleep 0.1 }
     is(read_ends('beta'), 1, 'the read for beta ended after its client left');
     is(models()->{beta}{status}{value}, 'unloaded', 'beta is not loaded for a client that left');
-    $t0 = time;
+    my $t0 = time;
     ($st) = answer(chat_req('beta'));
     is($st, 200, 'the next chat for beta is answered');
     is(reads('beta'), 1, 'without a second read (the file was read)');
@@ -151,7 +173,15 @@ sub stop {
     close $c3;
 }
 
-# 5. --no-readahead: the load reads the file itself, at once, not in steps
+# 5. Without io_uring (INFERENCE_LOAD_URING=0): the tick reads the pieces itself, the same as seen from outside
+{
+    local $ENV{INFERENCE_LOAD_URING} = 0;
+    my ($pid, $srv) = start();
+    watch_read('without io_uring', $pid);
+    stop($pid, $srv);
+}
+
+# 6. --no-readahead: the load reads the file itself, at once, not in steps
 {
     my ($pid, $srv) = start('--no-readahead');
     my ($st) = answer(chat_req('alpha'));

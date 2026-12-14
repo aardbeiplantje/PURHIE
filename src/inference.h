@@ -52,25 +52,30 @@ typedef struct inference_load_opts {
 inference_model_t* inference_load_model_ex(const char* gguf_path, const inference_load_opts* opts);
 
 // A load in steps, for a caller that goes on with other work while a model's file comes in from the disk: that read is
-// most of a cold load (Qwen3.8-27B, 14.5 GB: 3.3 s cold, 0.36 s with the file in the page cache), and each step holds
-// the caller for about budget_ms only. inference_load_begin opens and maps the GGUF (its header read); each
-// inference_load_step reads the next pieces of the mapping in (madvise MADV_POPULATE_READ, 16 MB a piece: 7 ms at most
-// from an NVMe disk, 0.1 ms cached) until budget_ms has gone, and returns 1 once all of it is read, 0 while there is
-// more, -1 on an error (a read that failed); inference_load_finish does the rest of inference_load_model_ex on the same
-// mapping (binding, the tokenizer, the registration: 0.05 s of registration for that file once read in) and returns the
-// model, or NULL (inference_get_last_error); it may come before the last step (the load reads the rest itself). Why
-// not one call on a thread: hipHostRegister holds the process's memory map while it faults a cold file in (an mmap on
-// another thread waited 3.2 s for that file), while reading the pages in first lets go of it as it waits for the disk.
-// A file larger than 3/4 of the memory is not read ahead (the expert pager's case): its first step reports all read,
-// and finish loads as inference_load_model_ex does. GGUF_RECACHE (see inference_stage_info) applies at begin.
-// inference_prefetch_begin reads another file in the same way (a model's vision tower): nothing is loaded, and its
-// pages stay in the page cache after inference_load_free, for the load that maps the file next. Free each with
-// inference_load_free (a finished load too: the model is the caller's). INFERENCE_LOAD_SLOW_MS (tests): each piece
-// takes at least that long.
+// most of a cold load (Qwen3.8-27B, 14.5 GB: 3.3 s cold, 0.36 s with the file in the page cache). inference_load_begin
+// opens and maps the GGUF (its header read). The mapping is read in 16 MB pieces (madvise MADV_POPULATE_READ: 7 ms at
+// most from an NVMe disk, 0.1 ms cached), sent to io_uring a few at a time: io_uring reads them on its own kernel
+// workers, so each inference_load_step only takes the pieces done and sends the next (microseconds), and
+// inference_load_fd is the ring's file descriptor, readable when pieces are done: wait on it (poll, select) and step
+// then. Where io_uring cannot be had (INFERENCE_LOAD_URING=0, a seccomp filter, kernel.io_uring_disabled, a kernel
+// before 5.18), inference_load_fd is -1 and each step reads pieces on the caller's thread until budget_ms has gone.
+// A step returns 1 once all of it is read, 0 while there is more, -1 on an error (a read that failed).
+// inference_load_finish does the rest of inference_load_model_ex on the same mapping (binding, the tokenizer, the
+// registration: 0.05 s of registration for that file once read in) and returns the model, or NULL
+// (inference_get_last_error); it may come before the last step (it waits for the pieces in flight, and the load reads
+// the rest itself). Why not one call on a thread: hipHostRegister holds the process's memory map while it faults a cold
+// file in (an mmap on another thread waited 3.2 s for that file), while reading the pages in first lets go of it as it
+// waits for the disk. A file larger than 3/4 of the memory is not read ahead (the expert pager's case): its first step
+// reports all read, and finish loads as inference_load_model_ex does. GGUF_RECACHE (see inference_stage_info) applies
+// at begin. inference_prefetch_begin reads another file in the same way (a model's vision tower): nothing is loaded,
+// and its pages stay in the page cache after inference_load_free, for the load that maps the file next. Free each with
+// inference_load_free (a finished load too: the model is the caller's; it waits for the pieces in flight).
+// INFERENCE_LOAD_SLOW_MS (tests): each piece takes at least that long (on io_uring, one in flight after a pause).
 typedef struct inference_load inference_load_t;
 inference_load_t* inference_load_begin(const char* gguf_path, const inference_load_opts* opts);
 inference_load_t* inference_prefetch_begin(const char* path);
 int inference_load_step(inference_load_t* load, double budget_ms);
+int inference_load_fd(const inference_load_t* load);  // readable when pieces are done; -1: none (read in the steps)
 double inference_load_progress(const inference_load_t* load);  // the part read in, 0 to 1
 inference_model_t* inference_load_finish(inference_load_t* load);
 void inference_load_free(inference_load_t* load);
