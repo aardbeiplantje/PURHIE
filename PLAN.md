@@ -193,7 +193,9 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      `src/inference.cpp`: the PLE table, and the token embeddings when `output.weight` is its own tensor; staging skips the
      same), and the server sums the bytes read (`Load::bytes`) instead of the files' sizes. A cold Qwen4-35B-A3B start took
      34.4 s to read 43.5 GB (1.3 GB/s), 21.8 GB of it the PLE table, and left 25,454 MB of the mapping resident against
-     18,460 MB warm; its read is now 19.4 GB of the 41.7 GB file. The 1.3 GB/s is not understood: the 27B read 14.56 GB in
+     18,460 MB warm; its read is now 19.4 GB of the 41.7 GB file. Live after the build (cold, with its 1.8 GB
+     vision tower): 21.1 GB read in 7.3 s (2.9 GB/s), load 1.1 s, 15,876 of 18,466 MB on 2 MB pages; about 8.5 s to the model
+     against 38 s before. The 1.3 GB/s is not understood: the 27B read 14.56 GB in
      2.2 s (6.6 GB/s) from the same disk.
    - Left: the rest of the load (0.3 s for the 27B; the 123 GB Flash not measured) on the server's thread.
    - The KV block store is on in the deployment and on disk: `serve.sh` sets `ROCM_STORE_DIR` (`/mnt/data3/rocm-kvstore`, an ext4
