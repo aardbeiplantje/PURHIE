@@ -465,14 +465,19 @@ which could be another model's whole step. Measured 2026-12-14, Qwen3-0.6B strea
 | qwen4-35b-a3b, before | 6 tok/s | 0.28 s | 3.7 / 3.9 s | 54.8 / 46.0 tok/s, small 46 tok/s |
 | qwen4-35b-a3b, shared | 99 tok/s | 0.21 s | 3.7 / 7.4 s | 61.6 / 30.4 tok/s, small 95 tok/s |
 
-A new request to the small model during the 27B's prefill has its first token in 0.1 s. An image's sampler step is one
-turn, and it is long: FLUX.2 klein 4B at 1024 x 1024 takes 5.5 s a step (the decode 2.8 s), so the 0.6B beside it
-streams in bursts, 90 tok/s on average with pauses of up to 5.7 s (the image 24.6 → 46 s). A shorter target costs the large
+A new request to the small model during the 27B's prefill has its first token in 0.1 s. A FLUX.2 run takes the device in
+pieces of about `--share-step-ms` too (`Flux2::Job->part`, `f2_job_part`, `f2dev_job_part`): a sampler step is a transformer
+pass, which `flux2::DitPass` runs a few blocks at a time (klein 4B: 5 double-stream and 20 single-stream blocks, about 210
+ms each at 1024 x 1024), and the decode is `zimage::Vae2Decode`'s 18 stages (a resnet, the mid attention, an upsampling).
+A step at 1024 x 1024 is 5.5 s whole (the decode 2.8 s); before, the 0.6B beside it streamed in bursts with pauses of up
+to 5.7 s. In pieces its longest pause is 0.33 s (94 of 219 tok/s on average; the image 24.9 → 48.3 s), a new request
+beside an image has its first token in 45 ms, and the pieces give the same bytes as whole steps (the same kernels in the
+same order; `t/78-flux2.t`). A shorter target costs the large
 prefill more (the 27B's took 45 s at 100 ms: smaller chunks prefill less efficiently, 650 tok/s at 64 against 1150 at
 256 on the 35B). Not in the share: the serial path (`--parallel 1` runs a chat inside its request), and the work on a
 model's own thread (qwen-image, OCR, transcription, a MiniMax-H3-Image run), which the GPU interleaves as before.
 `t/03-share.t` (the share, simulated), `t/65-share.t` (two models served: the small one's rate and pauses during the
-large one's prefill).
+large one's prefill; with `ROCM_INFERENCE_TEST_FLUX2`, beside a klein 4B image job).
 
 **Two ways to get an image (qwen-image-2.1).** The synchronous answers (`POST /v1/images/generations`, `/v1/images/edits`)
 hold the request until the image is made: a pull response, so its JSON or PNG goes out in 256 KB slices with
@@ -524,7 +529,8 @@ There are two kinds of run:
 
 - **Staged runs** (`stage_start`, `stage_drive`, `stage_end`): FLUX.2 (klein 4B, klein 9B, dev), Z-Image-Turbo, sd-turbo,
   MiniMax-H3-Image and AudioLDM 2. The model's job object gives the run. `stage_start` does the text stage; then each round
-  `stage_drive` runs one sampler step, and after the last one the decode. `stage_end` stores the answer (the PNG, or the WAV of
+  `stage_drive` runs one sampler step, and after the last one the decode (FLUX.2: a piece of about `--share-step-ms` of
+  them, section 11). `stage_end` stores the answer (the PNG, or the WAV of
   an audio job) with `img_store`. A cancel ends the run at its next round. MiniMax's run is on its own thread (`mm_gen_*`):
   its step polls that thread, and the lines the thread logged reach the server's log each round.
 - **Model jobs** of qwen-image-2.1 and qwen-image-1 (`%QI21`): the model's background thread makes the image, and `img_drive`

@@ -41,6 +41,9 @@ int f2dev_job_steps(const f2dev_job_t* job);
 int f2dev_job_done(const f2dev_job_t* job);
 int f2dev_job_step(f2dev_job_t* job);
 int f2dev_job_finish(f2dev_job_t* job, unsigned char* rgb);
+/* the run in pieces (see flux2_api.h's f2_job_part and f2_job_progress) */
+int f2dev_job_part(f2dev_job_t* job, double ms);
+double f2dev_job_progress(const f2dev_job_t* job);
 void f2dev_job_free(f2dev_job_t* job);
 
 #ifdef __cplusplus

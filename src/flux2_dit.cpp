@@ -30,6 +30,7 @@ const double THETA = 2000.0;   /* rope_theta */
 /* a device buffer of floats (shared memory), released at its end; movable */
 class DevBuf {
 public:
+    DevBuf() = default;
     explicit DevBuf(size_t count, bool zero = false) : n_(count) { p_ = static_cast<float*>(sddev::alloc(sizeof(float) * count, zero)); }
     DevBuf(DevBuf&& o) noexcept : p_(o.p_), n_(o.n_) { o.p_ = nullptr; o.n_ = 0; }
     DevBuf& operator=(DevBuf&& o) noexcept {
@@ -477,24 +478,51 @@ std::vector<std::string> dit_tensor_names(const zimage::SafeTensors& st, const O
     return names;
 }
 
-bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const float* packed, int h, int w, float t, float* out,
-             Taps* taps, const Options& opt) {
-    if (!sddev::enabled()) { fprintf(stderr, "flux2 dit: no device\n"); return false; }
-    if (!text || !packed || !out || T < 1 || h < 1 || w < 1) return false;
+/* a pass's state between its pieces: the dimensions, the weights' views, the windows (declared before the buffers, so the buffers go
+ * first at the end, as in one call), and the device buffers the blocks read: the modulations, the joint stream, the RoPE table */
+struct DitPass::State {
+    State(const zimage::SafeTensors& s, const Options& o) : st(s), opt(o), win(s, o.window) {}
+    const zimage::SafeTensors& st;
+    Options opt;
+    Taps* taps = nullptr;
     Cfg c;
-    if (!read_cfg(st, c)) { fprintf(stderr, "flux2 dit: the file is neither FLUX.2 klein (diffusers' names) nor BFL's layout\n"); return false; }
-    if (opt.window && !c.bfl) { fprintf(stderr, "flux2 dit: windowed residency is for the BFL layout\n"); return false; }
-    const int D = c.D, MLP = c.MLP, CTX = c.CTX, H = c.H;
-    const int NDB = opt.double_blocks > 0 ? std::min(opt.double_blocks, c.NDB) : c.NDB;
-    const int NSB = opt.single_blocks > 0 ? std::min(opt.single_blocks, c.NSB) : c.NSB;
-    const int N = h * w, S = T + N;
     Weights W;
-    if (!load(st, c, W)) return false;
-    Windows win(st, opt.window);
+    int T = 0, h = 0, w = 0, N = 0, S = 0, NDB = 0, NSB = 0, at = 0;
+    bool finished = false;
+    Windows win;
     std::vector<std::string> names;
-    bfl_top_names(st, c.guidance, names);
-    if (!win.open(names)) return false;  /* the embedders and the modulations: used before the blocks */
-    DevBuf zeros((size_t)(3 * D + 2 * MLP), true);  /* the bias of every BF16 linear: none (zeros) */
+    DevBuf zeros, mod_i, mod_t, mod_s, mod_o, joint, fr;
+};
+
+DitPass::DitPass() = default;
+DitPass::~DitPass() = default;
+int DitPass::blocks() const { return s_->NDB + s_->NSB; }
+int DitPass::done() const { return s_->at; }
+
+std::unique_ptr<DitPass> DitPass::begin(const zimage::SafeTensors& st, const float* text, int T, const float* packed, int h, int w,
+                                        float t, Taps* taps, const Options& opt) {
+    if (!sddev::enabled()) { fprintf(stderr, "flux2 dit: no device\n"); return nullptr; }
+    if (!text || !packed || T < 1 || h < 1 || w < 1) return nullptr;
+    std::unique_ptr<DitPass> p(new DitPass());
+    p->s_.reset(new State(st, opt));
+    State& s = *p->s_;
+    Cfg& c = s.c;
+    if (!read_cfg(st, c)) { fprintf(stderr, "flux2 dit: the file is neither FLUX.2 klein (diffusers' names) nor BFL's layout\n"); return nullptr; }
+    if (opt.window && !c.bfl) { fprintf(stderr, "flux2 dit: windowed residency is for the BFL layout\n"); return nullptr; }
+    const int D = c.D, MLP = c.MLP, CTX = c.CTX;
+    s.taps = taps;
+    s.T = T;
+    s.h = h;
+    s.w = w;
+    s.NDB = opt.double_blocks > 0 ? std::min(opt.double_blocks, c.NDB) : c.NDB;
+    s.NSB = opt.single_blocks > 0 ? std::min(opt.single_blocks, c.NSB) : c.NSB;
+    const int N = s.N = h * w, S = s.S = T + N;
+    Weights& W = s.W;
+    if (!load(st, c, W)) return nullptr;
+    bfl_top_names(st, c.guidance, s.names);
+    if (!s.win.open(s.names)) return nullptr;  /* the embedders and the modulations: used before the blocks */
+    s.zeros = DevBuf((size_t)(3 * D + 2 * MLP), true);  /* the bias of every BF16 linear: none (zeros) */
+    const float* zeros = s.zeros.get();
 
     /* the inputs in shared memory: the packed latent's tokens [N][128] and the conditioning [T][CTX] */
     DevBuf pk((size_t)IN * N), tok((size_t)N * IN), txt_in((size_t)T * CTX);
@@ -506,137 +534,184 @@ bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const floa
     DevBuf te((size_t)TEMB);
     sinusoid(t, te.get());
     DevBuf t1((size_t)D), temb((size_t)D), st_((size_t)D);
-    apply(te.get(), 1, W.t1, TEMB, D, zeros.get(), t1.get());
+    apply(te.get(), 1, W.t1, TEMB, D, zeros, t1.get());
     sddev::silu(t1.get(), D);
-    apply(t1.get(), 1, W.t2, D, D, zeros.get(), temb.get());
+    apply(t1.get(), 1, W.t2, D, D, zeros, temb.get());
     if (c.guidance) {
         DevBuf ge((size_t)TEMB), g1((size_t)D), gemb((size_t)D);
         sinusoid(opt.guidance, ge.get());
-        apply(ge.get(), 1, W.g1, TEMB, D, zeros.get(), g1.get());
+        apply(ge.get(), 1, W.g1, TEMB, D, zeros, g1.get());
         sddev::silu(g1.get(), D);
-        apply(g1.get(), 1, W.g2, D, D, zeros.get(), gemb.get());
+        apply(g1.get(), 1, W.g2, D, D, zeros, gemb.get());
         for (int i = 0; i < D; ++i) temb.get()[i] += gemb.get()[i];
     }
     std::memcpy(st_.get(), temb.get(), sizeof(float) * D);
     sddev::silu(st_.get(), D);  /* the modulations are linear layers of silu(temb) */
-    DevBuf mod_i((size_t)6 * D), mod_t((size_t)6 * D), mod_s((size_t)3 * D), mod_o((size_t)2 * D);
-    apply(st_.get(), 1, W.mod_img, D, 6 * D, zeros.get(), mod_i.get());
-    apply(st_.get(), 1, W.mod_txt, D, 6 * D, zeros.get(), mod_t.get());
-    apply(st_.get(), 1, W.mod_single, D, 3 * D, zeros.get(), mod_s.get());
-    apply(st_.get(), 1, W.norm_out, D, 2 * D, zeros.get(), mod_o.get());
+    s.mod_i = DevBuf((size_t)6 * D);
+    s.mod_t = DevBuf((size_t)6 * D);
+    s.mod_s = DevBuf((size_t)3 * D);
+    s.mod_o = DevBuf((size_t)2 * D);
+    apply(st_.get(), 1, W.mod_img, D, 6 * D, zeros, s.mod_i.get());
+    apply(st_.get(), 1, W.mod_txt, D, 6 * D, zeros, s.mod_t.get());
+    apply(st_.get(), 1, W.mod_single, D, 3 * D, zeros, s.mod_s.get());
+    apply(st_.get(), 1, W.norm_out, D, 2 * D, zeros, s.mod_o.get());
 
     /* the joint stream: the text rows, then the image rows, in one buffer */
-    DevBuf joint((size_t)S * D);
-    float* txt = joint.get();
-    float* img = joint.get() + (size_t)T * D;
-    apply(txt_in.get(), T, W.ctx_emb, CTX, D, zeros.get(), txt);
-    apply(tok.get(), N, W.x_emb, IN, D, zeros.get(), img);
-    DevBuf fr((size_t)S * PAIRS * 2);
-    rope_table(T, h, w, fr.get());
+    s.joint = DevBuf((size_t)S * D);
+    float* txt = s.joint.get();
+    float* img = s.joint.get() + (size_t)T * D;
+    apply(txt_in.get(), T, W.ctx_emb, CTX, D, zeros, txt);
+    apply(tok.get(), N, W.x_emb, IN, D, zeros, img);
+    s.fr = DevBuf((size_t)S * PAIRS * 2);
+    rope_table(T, h, w, s.fr.get());
     if (taps) {
         copy_out(img, (size_t)N * D, &taps->img_embed);
         copy_out(txt, (size_t)T * D, &taps->txt_embed);
         copy_out(temb.get(), D, &taps->temb);
     }
+    return p;
+}
 
-    /* the double-stream blocks */
-    const float *mi = mod_i.get(), *mt = mod_t.get();
-    for (int l = 0; l < NDB; ++l) {
-        if (opt.window) {
-            names.clear();
-            bfl_double_names(st, l, names);
-            if (!win.open(names)) return false;
-        }
-        const DoubleW& b = W.dbl[l];
-        /* the chunks: (shift, scale, gate) of the attention, then of the feed-forward */
-        const float *sh_a = mi, *sc_a = mi + D, *g_a = mi + 2 * D, *sh_f = mi + 3 * D, *sc_f = mi + 4 * D, *g_f = mi + 5 * D;
-        const float *csh_a = mt, *csc_a = mt + D, *cg_a = mt + 2 * D, *csh_f = mt + 3 * D, *csc_f = mt + 4 * D, *cg_f = mt + 5 * D;
-        DevBuf xn((size_t)N * D), cn((size_t)T * D);
-        sddev::layer_norm_plain(img, N, D, EPS, xn.get());
-        sddev::affine(xn.get(), N, D, sc_a, sh_a);
-        sddev::layer_norm_plain(txt, T, D, EPS, cn.get());
-        sddev::affine(cn.get(), T, D, csc_a, csh_a);
-        DevBuf Q((size_t)S * D), K((size_t)S * D), V((size_t)S * D);
-        apply(cn.get(), T, b.waq, D, D, zeros.get(), Q.get());
-        apply(xn.get(), N, b.wq, D, D, zeros.get(), Q.get() + (size_t)T * D);
-        apply(cn.get(), T, b.wak, D, D, zeros.get(), K.get());
-        apply(xn.get(), N, b.wk, D, D, zeros.get(), K.get() + (size_t)T * D);
-        apply(cn.get(), T, b.wav, D, D, zeros.get(), V.get());
-        apply(xn.get(), N, b.wv, D, D, zeros.get(), V.get() + (size_t)T * D);
-        sddev::rms_norm(Q.get(), T * H, HDIM, b.naq, EPS, Q.get());
-        sddev::rms_norm(Q.get() + (size_t)T * D, N * H, HDIM, b.nq, EPS, Q.get() + (size_t)T * D);
-        sddev::rms_norm(K.get(), T * H, HDIM, b.nak, EPS, K.get());
-        sddev::rms_norm(K.get() + (size_t)T * D, N * H, HDIM, b.nk, EPS, K.get() + (size_t)T * D);
-        sddev::rope(Q.get(), S, H, fr.get());
-        sddev::rope(K.get(), S, H, fr.get());
-        DevBuf A((size_t)S * D);
-        sddev::attention(Q.get(), S, K.get(), V.get(), S, D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
-        DevBuf ao((size_t)N * D), at((size_t)T * D);
-        apply(A.get() + (size_t)T * D, N, b.wo, D, D, zeros.get(), ao.get());
-        if (taps && l == 0) copy_out(ao.get(), (size_t)N * D, &taps->dbl0_attn);
-        apply(A.get(), T, b.woadd, D, D, zeros.get(), at.get());
-        sddev::gate_add(img, N, D, g_a, ao.get());
-        sddev::gate_add(txt, T, D, cg_a, at.get());
-        feed_forward(img, N, D, MLP, sc_f, sh_f, g_f, b.ffin, b.ffo, zeros.get(), taps && l == 0 ? &taps->dbl0_ff : nullptr);
-        feed_forward(txt, T, D, MLP, csc_f, csh_f, cg_f, b.cffin, b.cffo, zeros.get());
-        if (taps && l == 0) {
-            copy_out(img, (size_t)N * D, &taps->dbl0_img);
-            copy_out(txt, (size_t)T * D, &taps->dbl0_txt);
-        }
-    }
-    if (taps && NDB > 0) {
-        copy_out(img, (size_t)N * D, &taps->dblN_img);
-        copy_out(txt, (size_t)T * D, &taps->dblN_txt);
-    }
+namespace {
 
-    /* the single-stream blocks on the joint stream */
-    for (int l = 0; l < NSB; ++l) {
-        if (opt.window) {
-            names.clear();
-            bfl_single_names(st, l, names);
-            if (!win.open(names)) return false;
-        }
-        const SingleW& s = W.sgl[l];
-        const float *sh = mod_s.get(), *sc = mod_s.get() + D, *g = mod_s.get() + 2 * D;
-        DevBuf xn((size_t)S * D);
-        sddev::layer_norm_plain(joint.get(), S, D, EPS, xn.get());
-        sddev::affine(xn.get(), S, D, sc, sh);
-        DevBuf Q((size_t)S * D), K((size_t)S * D), V((size_t)S * D), ga((size_t)S * MLP), gu((size_t)S * MLP), g2((size_t)S * MLP);
-        apply(xn.get(), S, s.wq, D, D, zeros.get(), Q.get());
-        apply(xn.get(), S, s.wk, D, D, zeros.get(), K.get());
-        apply(xn.get(), S, s.wv, D, D, zeros.get(), V.get());
-        apply(xn.get(), S, s.wga, D, MLP, zeros.get(), ga.get());
-        apply(xn.get(), S, s.wgu, D, MLP, zeros.get(), gu.get());
-        sddev::swiglu(ga.get(), gu.get(), g2.get(), (size_t)S * MLP);
-        sddev::rms_norm(Q.get(), S * H, HDIM, s.nq, EPS, Q.get());
-        sddev::rms_norm(K.get(), S * H, HDIM, s.nk, EPS, K.get());
-        sddev::rope(Q.get(), S, H, fr.get());
-        sddev::rope(K.get(), S, H, fr.get());
-        DevBuf A((size_t)S * D);
-        sddev::attention(Q.get(), S, K.get(), V.get(), S, D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
-        DevBuf cat((size_t)S * (D + MLP)), o((size_t)S * D);
-        sddev::concat2_rows(cat.get(), A.get(), D, g2.get(), MLP, S);
-        apply(cat.get(), S, s.wo, D + MLP, D, zeros.get(), o.get());
-        sddev::gate_add(joint.get(), S, D, g, o.get());
-        if (taps && l == 0) copy_out(joint.get(), (size_t)S * D, &taps->sgl0);
+/* double-stream block l of the pass (its windows opened first when windowed) */
+bool double_block(DitPass::State& s, int l) {
+    const Cfg& c = s.c;
+    const int D = c.D, MLP = c.MLP, H = c.H, T = s.T, N = s.N, S = s.S;
+    Taps* taps = s.taps;
+    if (s.opt.window) {
+        s.names.clear();
+        bfl_double_names(s.st, l, s.names);
+        if (!s.win.open(s.names)) return false;
     }
-    if (taps && NSB > 0) copy_out(joint.get(), (size_t)S * D, &taps->sglN);
+    const float* zeros = s.zeros.get();
+    float* txt = s.joint.get();
+    float* img = s.joint.get() + (size_t)T * D;
+    const float* fr = s.fr.get();
+    const DoubleW& b = s.W.dbl[l];
+    const float *mi = s.mod_i.get(), *mt = s.mod_t.get();
+    /* the chunks: (shift, scale, gate) of the attention, then of the feed-forward */
+    const float *sh_a = mi, *sc_a = mi + D, *g_a = mi + 2 * D, *sh_f = mi + 3 * D, *sc_f = mi + 4 * D, *g_f = mi + 5 * D;
+    const float *csh_a = mt, *csc_a = mt + D, *cg_a = mt + 2 * D, *csh_f = mt + 3 * D, *csc_f = mt + 4 * D, *cg_f = mt + 5 * D;
+    DevBuf xn((size_t)N * D), cn((size_t)T * D);
+    sddev::layer_norm_plain(img, N, D, EPS, xn.get());
+    sddev::affine(xn.get(), N, D, sc_a, sh_a);
+    sddev::layer_norm_plain(txt, T, D, EPS, cn.get());
+    sddev::affine(cn.get(), T, D, csc_a, csh_a);
+    DevBuf Q((size_t)S * D), K((size_t)S * D), V((size_t)S * D);
+    apply(cn.get(), T, b.waq, D, D, zeros, Q.get());
+    apply(xn.get(), N, b.wq, D, D, zeros, Q.get() + (size_t)T * D);
+    apply(cn.get(), T, b.wak, D, D, zeros, K.get());
+    apply(xn.get(), N, b.wk, D, D, zeros, K.get() + (size_t)T * D);
+    apply(cn.get(), T, b.wav, D, D, zeros, V.get());
+    apply(xn.get(), N, b.wv, D, D, zeros, V.get() + (size_t)T * D);
+    sddev::rms_norm(Q.get(), T * H, HDIM, b.naq, EPS, Q.get());
+    sddev::rms_norm(Q.get() + (size_t)T * D, N * H, HDIM, b.nq, EPS, Q.get() + (size_t)T * D);
+    sddev::rms_norm(K.get(), T * H, HDIM, b.nak, EPS, K.get());
+    sddev::rms_norm(K.get() + (size_t)T * D, N * H, HDIM, b.nk, EPS, K.get() + (size_t)T * D);
+    sddev::rope(Q.get(), S, H, fr);
+    sddev::rope(K.get(), S, H, fr);
+    DevBuf A((size_t)S * D);
+    sddev::attention(Q.get(), S, K.get(), V.get(), S, D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
+    DevBuf ao((size_t)N * D), at((size_t)T * D);
+    apply(A.get() + (size_t)T * D, N, b.wo, D, D, zeros, ao.get());
+    if (taps && l == 0) copy_out(ao.get(), (size_t)N * D, &taps->dbl0_attn);
+    apply(A.get(), T, b.woadd, D, D, zeros, at.get());
+    sddev::gate_add(img, N, D, g_a, ao.get());
+    sddev::gate_add(txt, T, D, cg_a, at.get());
+    feed_forward(img, N, D, MLP, sc_f, sh_f, g_f, b.ffin, b.ffo, zeros, taps && l == 0 ? &taps->dbl0_ff : nullptr);
+    feed_forward(txt, T, D, MLP, csc_f, csh_f, cg_f, b.cffin, b.cffo, zeros);
+    if (taps && l == 0) {
+        copy_out(img, (size_t)N * D, &taps->dbl0_img);
+        copy_out(txt, (size_t)T * D, &taps->dbl0_txt);
+    }
+    return true;
+}
 
+/* single-stream block l of the pass, on the joint stream */
+bool single_block(DitPass::State& s, int l) {
+    const Cfg& c = s.c;
+    const int D = c.D, MLP = c.MLP, H = c.H, S = s.S;
+    if (s.opt.window) {
+        s.names.clear();
+        bfl_single_names(s.st, l, s.names);
+        if (!s.win.open(s.names)) return false;
+    }
+    const float* zeros = s.zeros.get();
+    const float* fr = s.fr.get();
+    const SingleW& b = s.W.sgl[l];
+    const float *sh = s.mod_s.get(), *sc = s.mod_s.get() + D, *g = s.mod_s.get() + 2 * D;
+    DevBuf xn((size_t)S * D);
+    sddev::layer_norm_plain(s.joint.get(), S, D, EPS, xn.get());
+    sddev::affine(xn.get(), S, D, sc, sh);
+    DevBuf Q((size_t)S * D), K((size_t)S * D), V((size_t)S * D), ga((size_t)S * MLP), gu((size_t)S * MLP), g2((size_t)S * MLP);
+    apply(xn.get(), S, b.wq, D, D, zeros, Q.get());
+    apply(xn.get(), S, b.wk, D, D, zeros, K.get());
+    apply(xn.get(), S, b.wv, D, D, zeros, V.get());
+    apply(xn.get(), S, b.wga, D, MLP, zeros, ga.get());
+    apply(xn.get(), S, b.wgu, D, MLP, zeros, gu.get());
+    sddev::swiglu(ga.get(), gu.get(), g2.get(), (size_t)S * MLP);
+    sddev::rms_norm(Q.get(), S * H, HDIM, b.nq, EPS, Q.get());
+    sddev::rms_norm(K.get(), S * H, HDIM, b.nk, EPS, K.get());
+    sddev::rope(Q.get(), S, H, fr);
+    sddev::rope(K.get(), S, H, fr);
+    DevBuf A((size_t)S * D);
+    sddev::attention(Q.get(), S, K.get(), V.get(), S, D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
+    DevBuf cat((size_t)S * (D + MLP)), o((size_t)S * D);
+    sddev::concat2_rows(cat.get(), A.get(), D, g2.get(), MLP, S);
+    apply(cat.get(), S, b.wo, D + MLP, D, zeros, o.get());
+    sddev::gate_add(s.joint.get(), S, D, g, o.get());
+    if (s.taps && l == 0) copy_out(s.joint.get(), (size_t)S * D, &s.taps->sgl0);
+    return true;
+}
+
+}  // namespace
+
+bool DitPass::run(int n) {
+    State& s = *s_;
+    const int D = s.c.D, T = s.T, N = s.N, S = s.S;
+    for (; n > 0 && s.at < s.NDB + s.NSB; --n) {
+        const int l = s.at;
+        if (l < s.NDB ? !double_block(s, l) : !single_block(s, l - s.NDB)) return false;
+        ++s.at;
+        if (s.taps && s.at == s.NDB && s.NDB > 0) {  /* the streams after the last double-stream block */
+            copy_out(s.joint.get() + (size_t)T * D, (size_t)N * D, &s.taps->dblN_img);
+            copy_out(s.joint.get(), (size_t)T * D, &s.taps->dblN_txt);
+        }
+        if (s.taps && s.at == s.NDB + s.NSB && s.NSB > 0) copy_out(s.joint.get(), (size_t)S * D, &s.taps->sglN);
+    }
+    return true;
+}
+
+bool DitPass::finish(float* out) {
+    State& s = *s_;
+    if (!out || s.finished || s.at < s.NDB + s.NSB) return false;
+    s.finished = true;
+    const Cfg& c = s.c;
+    const int D = c.D, N = s.N;
+    const float* img = s.joint.get() + (size_t)s.T * D;
     /* the output: AdaLN, then the projection to the 128 channels. The linear's halves are (scale, shift) in klein, (shift, scale) in BFL's */
-    const float *sc_o = c.bfl ? mod_o.get() + D : mod_o.get(), *sh_o = c.bfl ? mod_o.get() : mod_o.get() + D;
+    const float *sc_o = c.bfl ? s.mod_o.get() + D : s.mod_o.get(), *sh_o = c.bfl ? s.mod_o.get() : s.mod_o.get() + D;
     DevBuf nf((size_t)N * D), pr((size_t)N * IN), outd((size_t)IN * N);
     sddev::layer_norm_plain(img, N, D, EPS, nf.get());
     sddev::affine(nf.get(), N, D, sc_o, sh_o);
-    if (taps) copy_out(nf.get(), (size_t)N * D, &taps->norm_out);
-    if (opt.window) {
-        names.clear();
-        linear_names(st, "final_layer.linear.weight", names);
-        if (!win.open(names)) return false;
+    if (s.taps) copy_out(nf.get(), (size_t)N * D, &s.taps->norm_out);
+    if (s.opt.window) {
+        s.names.clear();
+        linear_names(s.st, "final_layer.linear.weight", s.names);
+        if (!s.win.open(s.names)) return false;
     }
-    apply(nf.get(), N, W.proj_out, D, IN, zeros.get(), pr.get());
+    apply(nf.get(), N, s.W.proj_out, D, IN, s.zeros.get(), pr.get());
     sddev::to_chw(pr.get(), IN, N, outd.get());
     std::memcpy(out, outd.get(), sizeof(float) * (size_t)IN * N);
     return true;
+}
+
+bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const float* packed, int h, int w, float t, float* out,
+             Taps* taps, const Options& opt) {
+    if (!out) return false;
+    std::unique_ptr<DitPass> p = DitPass::begin(st, text, T, packed, h, w, t, taps, opt);
+    return p && p->run(p->blocks()) && p->finish(out);
 }
 
 }  // namespace flux2

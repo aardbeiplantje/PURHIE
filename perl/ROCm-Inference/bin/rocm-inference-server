@@ -3288,7 +3288,14 @@ sub stage_drive {
     if ($run->can('logs')) {  # (MiniMax-H3-Image: the lines its thread wrote since the last round: its phases and steps, as they come)
         $LOG->info('model', model => $j->{model}, event => $_->[0], msg => $_->[1]) for $run->logs;
     }
-    if ($run->done < $run->steps) {
+    if ($run->can('part')) {  # (FLUX.2: the run in pieces of about --share-step-ms, the steps' blocks and the decode's stages, so the
+                              # chats between them wait no longer than that; a step at 1024 x 1024 is 5.5 s whole on klein 4B)
+        my $ready = eval { $run->part($SHARE->target_ms) };
+        return stage_end($j, undef, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) unless defined $ready;
+        @$j{qw(step percent stage)} = ($run->done, $run->percent, $run->done < $run->steps ? 'sampling' : 'decode');
+        return 1 unless $ready;
+    }
+    elsif ($run->done < $run->steps) {
         eval { $run->step; 1 } or return stage_end($j, undef, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
         @$j{qw(step percent stage)} = ($run->done, $run->percent, $run->done < $run->steps ? 'sampling' : 'decode');
         return 1;
@@ -4653,8 +4660,11 @@ run(listen => $o{listen}, log => $LOG->enabled('info') ? \&access_line : 0, defi
 # the server stops: a load in steps not finished is dropped (its mapping and its file closed)
 delete $_->{ahead} for values %M;
 # the server stops: an image being made is cancelled (its model closes after its current step, not after the whole image; its
-# image job ends as cancelled, and a queued one stays queued, lost with the process)
-if ($QI21{running} && $QI21{aux} && $AUX{$QI21{aux}} && $AUX{$QI21{aux}}{m}) { $AUX{$QI21{aux}}{m}->cancel }
+# image job ends as cancelled, and a queued one stays queued, lost with the process). A staged run (FLUX.2, Z-Image-Turbo, sd-turbo)
+# has no thread to cancel: it runs only in the tick, so it ends here with the process
+if ($QI21{running} && $QI21{aux} && $AUX{$QI21{aux}} && $AUX{$QI21{aux}}{m} && $AUX{$QI21{aux}}{m}->can('cancel')) {
+    $AUX{$QI21{aux}}{m}->cancel;
+}
 
 # SIGINT / SIGTERM: the stores closed before the exit, so that the snapshots held in memory (--store-snapshots lazy)
 # are written (the exit's own clean-up runs in no set order)
@@ -4834,6 +4844,8 @@ larger: the big prompt is in sooner. Measured 2026-12-14 with Qwen3-0.6B streami
 Qwen3.8-27B it went from 2 to 95 tok/s during the prefill, its longest pause 0.84 to 0.22 s (the 27B's prefill 12.2 s
 alone, 28.1 s shared; 45 s at 100); beside qwen4-35b-a3b from 6 to 99 tok/s (its prefill 3.7 s alone, 7.4 s shared).
 A new request to the small model had its first token in 0.1 s during the 27B's prefill.
+A FLUX.2 image job takes the device in pieces of about MS too (a few blocks of a sampler step, or a stage of the decode): the
+0.6B beside a klein 4B image at 1024 x 1024 pauses 0.33 s at most (a whole step is 5.5 s), and the pieces give the same image.
 
 =item --swa-ring N
 

@@ -59,6 +59,10 @@ struct f2dev_job {
     std::chrono::steady_clock::time_point t_sample;  /* the sampler's start */
     double sampled = 0.0;  /* the seconds of the sampler, once its last step has run */
     bool finished = false;
+    /* the decode in pieces (f2dev_job_part): its output, its start, and whether it has ended */
+    std::vector<float> pix;
+    std::chrono::steady_clock::time_point t_dec;
+    bool decoding = false, decoded = false;
 };
 
 extern "C" {
@@ -252,18 +256,68 @@ int f2dev_job_finish(f2dev_job_t* job, unsigned char* rgb) {
         if (!job || !job->gen || !rgb) throw std::runtime_error("a job and an output are needed");
         if (job->finished) throw std::runtime_error("the job is finished");
         if (job->gen->done() < job->steps) throw std::runtime_error("the steps have not all run");
-        const auto t_dec = std::chrono::steady_clock::now();
-        std::vector<float> pix((size_t)3 * job->height * job->width);
-        if (!job->gen->decode(pix.data())) throw std::runtime_error("the decoder failed");
-        fprintf(stderr, "flux2: %d steps sampled in %.1f s, decoded in %.1f s\n", job->steps, job->sampled,
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec).count());
-        to_rgb(pix.data(), job->height, job->width, rgb);
+        if (!job->decoded) {  /* (not decoded in pieces by f2dev_job_part: the whole decode, or the rest of it, now) */
+            const auto t_dec = std::chrono::steady_clock::now();
+            job->pix.resize((size_t)3 * job->height * job->width);
+            if (!job->gen->decode(job->pix.data())) throw std::runtime_error("the decoder failed");
+            fprintf(stderr, "flux2: %d steps sampled in %.1f s, decoded in %.1f s\n", job->steps, job->sampled,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec).count());
+        }
+        to_rgb(job->pix.data(), job->height, job->width, rgb);
         job->finished = true;
     } catch (const std::exception& e) {
         g_error = std::string("flux2 dev: ") + e.what();
         return -1;
     }
     return 0;
+}
+
+int f2dev_job_part(f2dev_job_t* job, double ms) {
+    if (!job || !job->gen) {
+        g_error = "flux2 dev: a job is needed";
+        return -1;
+    }
+    if (job->finished) {
+        g_error = "flux2 dev: the job is finished";
+        return -1;
+    }
+    if (job->decoded) return 1;
+    if (job->gen->done() < job->steps) {
+        bool stepped = false;
+        if (!job->gen->part(ms, &stepped)) {
+            g_error = "flux2 dev: the sampler failed";
+            return -1;
+        }
+        if (stepped) {
+            const int i = job->gen->done();
+            const double at = std::chrono::duration<double>(std::chrono::steady_clock::now() - job->t_sample).count();
+            fprintf(stderr, "flux2: step %d/%d, %.1f s\n", i, job->steps, at);
+            if (i == job->steps) job->sampled = at;
+        }
+        return 0;
+    }
+    if (!job->decoding) {
+        job->decoding = true;
+        job->t_dec = std::chrono::steady_clock::now();
+        job->pix.assign((size_t)3 * job->height * job->width, 0.0f);
+    }
+    bool decoded = false;
+    if (!job->gen->decode_part(ms, job->pix.data(), &decoded)) {
+        g_error = "flux2 dev: the decoder failed";
+        return -1;
+    }
+    if (!decoded) return 0;
+    job->decoded = true;
+    fprintf(stderr, "flux2: %d steps sampled in %.1f s, decoded in %.1f s (in pieces)\n", job->steps, job->sampled,
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - job->t_dec).count());
+    return 1;
+}
+
+double f2dev_job_progress(const f2dev_job_t* job) {
+    if (!job || !job->gen) return 0.0;
+    if (job->decoded || job->finished) return job->steps + 1.0;
+    if (job->gen->done() < job->steps) return job->gen->done() + job->gen->partial();
+    return job->steps + job->gen->decode_partial();
 }
 
 void f2dev_job_free(f2dev_job_t* job) { delete job; }

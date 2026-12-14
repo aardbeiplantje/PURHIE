@@ -66,24 +66,66 @@ std::unique_ptr<DevGen> DevGen::begin(const zimage::SafeTensors& dit, const zima
 }
 
 bool DevGen::step() {
+    bool stepped = false;
+    return part(HUGE_VAL, &stepped) && stepped;  /* (no limit: the whole step, or the rest of the one begun) */
+}
+
+bool DevGen::part(double ms, bool* stepped) {
+    if (stepped) *stepped = false;
     if (done_ >= steps_) return false;
-    Options opt;
-    opt.window = window_;
-    opt.guidance = guidance_;  /* the guidance embedding (dev's file only; klein has none, and ignores it) */
-    /* the transformer gets the pipeline's timestep / 1000, which is the sigma (it multiplies by 1000 itself) */
-    if (!dev_dit(*dit_, text_, T_, x_.data(), h_, w_, sigmas_[(size_t)done_], v_.data(), nullptr, opt)) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto spent = [&t0]() { return 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    auto fail = [this]() {
         fprintf(stderr, "flux2 sampler: step %d failed\n", done_);
+        pass_.reset();
         return false;
+    };
+    if (!pass_) {
+        Options opt;
+        opt.window = window_;
+        opt.guidance = guidance_;  /* the guidance embedding (dev's file only; klein has none, and ignores it) */
+        /* the transformer gets the pipeline's timestep / 1000, which is the sigma (it multiplies by 1000 itself) */
+        pass_ = DitPass::begin(*dit_, text_, T_, x_.data(), h_, w_, sigmas_[(size_t)done_], nullptr, opt);
+        if (!pass_) return fail();
     }
+    do {
+        if (!pass_->run(1)) return fail();
+    } while (pass_->done() < pass_->blocks() && spent() < ms);
+    if (pass_->done() < pass_->blocks()) return true;
+    if (!pass_->finish(v_.data())) return fail();
+    pass_.reset();  /* (its buffers and a windowed pass's last window go) */
     const float dt = sigmas_[(size_t)done_ + 1] - sigmas_[(size_t)done_];
     for (size_t k = 0; k < x_.size(); ++k) x_[k] += dt * v_[k];
     ++done_;
+    if (stepped) *stepped = true;
     return true;
 }
 
 bool DevGen::decode(float* image_out) {
+    bool decoded = false;
+    return decode_part(HUGE_VAL, image_out, &decoded) && decoded;  /* (no limit: the whole decode, or the rest of the one begun) */
+}
+
+bool DevGen::decode_part(double ms, float* image_out, bool* decoded) {
+    if (decoded) *decoded = false;
     if (!image_out || done_ < steps_) return false;
-    return zimage::dev_vae2_decode(*vae_, x_.data(), h_, w_, image_out);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto spent = [&t0]() { return 1000.0 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    if (!dec_) {
+        dec_ = zimage::Vae2Decode::begin(*vae_, x_.data(), h_, w_);
+        if (!dec_) return false;
+    }
+    do {  /* (a call ends with the decode's output, so a stage is left here) */
+        if (!dec_->run(1)) {
+            dec_.reset();
+            return false;
+        }
+    } while (dec_->done() < dec_->stages() && spent() < ms);
+    if (dec_->done() < dec_->stages()) return true;
+    const bool ok = dec_->finish(image_out);
+    dec_.reset();
+    if (ok && decoded) *decoded = true;
+    return ok;
 }
 
 bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,

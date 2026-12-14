@@ -48,6 +48,13 @@ int f2_job_steps(const f2_job_t* job);
 int f2_job_done(const f2_job_t* job);
 int f2_job_step(f2_job_t* job);
 int f2_job_finish(f2_job_t* job, unsigned char* rgb);
+/* the run in pieces, for a caller that shares the device (the server runs another model between two): runs about ms milliseconds
+ * of it (at least one block of the next sampler step, or once every step has run one stage of the decode; each ends with the device
+ * idle). Returns 1 when the image is decoded (f2_job_finish then only writes the pixels), 0 while more is left, -1 on an error. The
+ * pieces give the image of the steps and the finish exactly. f2_job_progress: the steps done with the part of the one begun, then the
+ * decode's part: from 0 to steps + 1. */
+int f2_job_part(f2_job_t* job, double ms);
+double f2_job_progress(const f2_job_t* job);
 void f2_job_free(f2_job_t* job);
 
 #ifdef __cplusplus

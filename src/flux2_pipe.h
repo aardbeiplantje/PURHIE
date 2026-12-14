@@ -4,7 +4,9 @@
 #ifndef FLUX2_PIPE_H
 #define FLUX2_PIPE_H
 
+#include "flux2_dit.h"
 #include "zimage_dit.h"
+#include "zimage_vae.h"
 
 #include <memory>
 #include <vector>
@@ -36,10 +38,23 @@ public:
                                          const float* noise, int h, int w, int steps, bool window, float guidance);
     int steps() const { return steps_; }
     int done() const { return done_; }
-    /* runs the next step (the sigma of step done()); false on an error, and the generator is then not used further */
+    /* runs the next step (the sigma of step done()), or the rest of one begun by part; false on an error, and the generator is
+     * then not used further */
     bool step();
+    /* the next step in pieces, for a caller that shares the device: runs the transformer's blocks until ms milliseconds have gone
+     * (at least one; each block ends with the device idle), never past the step's end, whose last piece also runs the output and the
+     * Euler update. *stepped (when given): whether the step ended in this call. False on an error, as step's. The pieces of a step
+     * give step's latents exactly (the same kernels in the same order). */
+    bool part(double ms, bool* stepped = nullptr);
+    /* the part of the current step run so far (its blocks done over all), 0 between steps */
+    double partial() const { return pass_ ? (double)pass_->done() / pass_->blocks() : 0.0; }
     /* the VAE's output [3][16h][16w] (host): needs every step run; false on an error */
     bool decode(float* image_out);
+    /* the decode in pieces (as part's steps): runs the VAE's stages until ms milliseconds have gone (at least one), the last piece
+     * also its output into image_out; *decoded: whether it ended in this call. False on an error */
+    bool decode_part(double ms, float* image_out, bool* decoded);
+    /* the part of the decode run so far (its stages done over all), 0 before it begins */
+    double decode_partial() const { return dec_ ? (double)dec_->done() / (dec_->stages() + 1) : 0.0; }
     /* the latents [128][h][w] (host), after the steps run so far */
     const std::vector<float>& latents() const { return x_; }
 
@@ -52,6 +67,8 @@ private:
     bool window_ = false;
     float guidance_ = 0.0f;
     std::vector<float> sigmas_, timesteps_, x_, v_;
+    std::unique_ptr<DitPass> pass_;  /* the step begun by part, until its end */
+    std::unique_ptr<zimage::Vae2Decode> dec_;  /* the decode begun by decode_part, until its end */
 };
 
 }  // namespace flux2

@@ -1839,7 +1839,22 @@ sub step {
     return $job->done;
 }
 
-# the image as PNG bytes, once every step has run
+# the run in pieces, for a caller that shares the device: about $ms milliseconds of it (at least one block of the next sampler step,
+# or once every step has run one stage of the decode); true when the image is decoded (png then only writes it). The pieces give the
+# image of step and png exactly
+sub part {
+    my ($job, $ms) = @_;
+    die "flux2 job: the image is taken already\n" if $job->{finished};
+    return $job->{dev} ? ROCm::Inference::_f2dev_job_part($job->{handle}, $ms) : ROCm::Inference::_f2_job_part($job->{handle}, $ms);
+}
+
+# the steps done, with the part of the one begun, then the decode's part: from 0 to steps + 1
+sub progress {
+    my ($job) = @_;
+    return $job->{dev} ? ROCm::Inference::_f2dev_job_progress($job->{handle}) : ROCm::Inference::_f2_job_progress($job->{handle});
+}
+
+# the image as PNG bytes, once every step has run (the decode runs here, or its rest when part began it)
 sub png {
     my ($job) = @_;
     die "flux2 job: the steps have not all run\n" if $job->done < $job->steps;
@@ -1851,11 +1866,13 @@ sub png {
     return $png;
 }
 
-# the run's percent for a progress display: the text stage is done when the job exists (5), the steps take 5 to 95, the decode 95 to 100
+# the run's percent for a progress display: the text stage is done when the job exists (5), the steps take 5 to 95, the decode 95 to
+# 100 (a step or the decode begun by part counts its part)
 sub percent {
     my ($job) = @_;
     return 100 if $job->{finished};
-    return 5 + 90 * $job->done / $job->steps;
+    my ($at, $n) = ($job->progress, $job->steps);
+    return $at <= $n ? 5 + 90 * $at / $n : 95 + 5 * ($at - $n);
 }
 
 sub DESTROY {

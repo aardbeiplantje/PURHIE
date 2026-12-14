@@ -17,8 +17,9 @@ Refreshed 2026-12-14. Each item names its open part only.
    in item 9: the finish itself (0.3 s) on the server's thread, and the "Not done" list there.
    **Done 2026-12-14: several models generating at once (item 9).** The device is shared by time: a small model streams at about
    half its speed beside a large one's prefill or decode (95 of 220 tok/s beside the 27B's prefill, against 2), the large one
-   at about half of its own. Next in item 9: an image's sampler step in pieces (a FLUX.2 klein step at 1024 is one 5.5 s turn,
-   so a chat beside it streams in bursts), then the memory side (an idle conversation's KV offloaded to the store to make room).
+   at about half of its own. A FLUX.2 image takes the device in pieces of about 200 ms too (a chat beside a klein 4B image at
+   1024 pauses 0.33 s at most, against 5.7 s). Next in item 9: the memory side (an idle conversation's KV offloaded to the store
+   to make room).
 
 1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s; not profiled).
 2. **GLM-5.3: dropped by the user (2026-12-06).** Its open points are under Tabled.
@@ -199,11 +200,18 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      a 3000-word prompt: during Qwen3.8-27B's prefill 2 → 95 tok/s (longest pause 0.84 → 0.22 s; the 27B's prefill 12.2 → 28.1 s,
      45 s at a 100 ms target); during qwen4-35b-a3b's 6 → 99 tok/s (its prefill 3.7 → 7.4 s); the decodes split in half (the 35B
      30.4 tok/s, the 0.6B 95). A new 0.6B request during the 27B's prefill: first token in 0.1 s.
+   - Done (2026-12-14): a FLUX.2 run in pieces (klein 4B, klein 9B, dev: one sampler). A sampler step is a transformer pass,
+     and `flux2::DitPass` runs it a block at a time (begin: the embeddings and modulations; run(n); finish: the output); the
+     decode is `zimage::Vae2Decode` (18 stages). `f2_job_part` / `f2dev_job_part` run blocks or stages for about a given time;
+     the server gives each piece `--share-step-ms`. The pieces give the same bytes as whole steps (`t/78-flux2.t`: 118 pieces
+     at 256 x 256, and a mix of pieces and whole steps). Klein 4B at 1024 x 1024 beside a Qwen3-0.6B stream: its longest pause
+     5.7 → 0.33 s (94 of 219 tok/s; the image 24.9 → 48.3 s); a new request beside the image: first token in 45 ms. At 512 x 512
+     `t/65-share.t` checks it (pause 0.27 s, first token 0.13 s; with whole steps 1.36 s and 1.0 s). A stop during a staged
+     image exited 255 (the stop called `cancel`, which only the threaded image models have); it exits 0 now.
    - Not done:
-     - An image's sampler step is one turn of the share, and a whole DiT pass: FLUX.2 klein 4B at 1024 x 1024 takes 5.5 s a step
-       (the decode 2.8 s; measured 2026-12-14), so a chat beside it streams in bursts (the 0.6B at 90 of 220 tok/s on average,
-       pauses of up to 5.7 s; the image 24.6 → 46 s). It was so before the share too (lockstep). Next: the DiT pass in pieces
-       (`f2_job_step` and the others running a few blocks a call, as the load reads in pieces), and the decode likewise.
+     - The other staged runs still take a whole step a turn: Z-Image-Turbo, sd-turbo (one step), AudioLDM 2 (a DDIM step);
+       their text stages and FLUX.2's (`f2_job_begin`: 0.2 s for klein 4B; dev's Mistral stack not measured) too. Not
+       measured beside a chat.
      - Memory: a model that does not fit waits for or evicts an idle one (`make_room`); a busy one is never unloaded. Next: offload
        an idle conversation's KV to the store (its blocks are on disk already) to make room, and take a third model while two run.
      - A model that waits on the disk (a model larger than memory, paged from the file) holds the device for its whole step; its

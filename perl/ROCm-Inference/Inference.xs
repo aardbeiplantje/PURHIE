@@ -2996,6 +2996,25 @@ _f2dev_job_step(j)
   CODE:
     if (f2dev_job_step(INT2PTR(f2dev_job_t*, j)) != 0) croak("ROCm::Inference: f2dev_job_step: %s", f2dev_last_error());
 
+int
+_f2dev_job_part(j, ms)
+    IV j
+    double ms
+  CODE:
+    /* the run in pieces: about ms milliseconds of it; 1 when the image is decoded, 0 while more is left */
+    RETVAL = f2dev_job_part(INT2PTR(f2dev_job_t*, j), ms);
+    if (RETVAL < 0) croak("ROCm::Inference: f2dev_job_part: %s", f2dev_last_error());
+  OUTPUT:
+    RETVAL
+
+double
+_f2dev_job_progress(j)
+    IV j
+  CODE:
+    RETVAL = f2dev_job_progress(INT2PTR(const f2dev_job_t*, j));
+  OUTPUT:
+    RETVAL
+
 SV*
 _f2dev_job_finish_png(j, width, height)
     IV j
@@ -3064,6 +3083,25 @@ _f2_job_step(j)
     IV j
   CODE:
     if (f2_job_step(INT2PTR(f2_job_t*, j)) != 0) croak("ROCm::Inference: f2_job_step: %s", f2_last_error());
+
+int
+_f2_job_part(j, ms)
+    IV j
+    double ms
+  CODE:
+    /* the run in pieces: about ms milliseconds of it; 1 when the image is decoded, 0 while more is left */
+    RETVAL = f2_job_part(INT2PTR(f2_job_t*, j), ms);
+    if (RETVAL < 0) croak("ROCm::Inference: f2_job_part: %s", f2_last_error());
+  OUTPUT:
+    RETVAL
+
+double
+_f2_job_progress(j)
+    IV j
+  CODE:
+    RETVAL = f2_job_progress(INT2PTR(const f2_job_t*, j));
+  OUTPUT:
+    RETVAL
 
 SV*
 _f2_job_finish_png(j, width, height)

@@ -9,6 +9,7 @@
 
 #include "zimage_dit.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,29 @@ std::vector<std::string> dit_tensor_names(const zimage::SafeTensors& st, const O
  * Returns false on an error. */
 bool dev_dit(const zimage::SafeTensors& st, const float* text, int T, const float* packed, int h, int w, float t, float* out,
              Taps* taps = nullptr, const Options& opt = Options());
+
+/* the same pass in pieces, for a caller that shares the device (the server runs another model's step between two pieces): begin runs
+ * the embeddings and the modulations, run(n) the next n blocks (the double-stream ones, then the single-stream ones; each ends with
+ * the device idle), finish the output's AdaLN and projection into out (as dev_dit's) once every block has run. dev_dit is begin,
+ * run(blocks()), finish: the same kernels in the same order. The pass keeps references: st and the taps must outlive it; a windowed
+ * pass keeps its last window registered until it ends. begin returns null on an error (as dev_dit's false); run and finish false. */
+class DitPass {
+public:
+    static std::unique_ptr<DitPass> begin(const zimage::SafeTensors& st, const float* text, int T, const float* packed, int h, int w,
+                                          float t, Taps* taps = nullptr, const Options& opt = Options());
+    ~DitPass();
+    DitPass(const DitPass&) = delete;
+    DitPass& operator=(const DitPass&) = delete;
+    int blocks() const;  /* the blocks of a pass: double-stream and single-stream */
+    int done() const;    /* the blocks run so far */
+    bool run(int n);
+    bool finish(float* out);
+    struct State;  /* (flux2_dit.cpp's) */
+
+private:
+    DitPass();
+    std::unique_ptr<State> s_;
+};
 
 }  // namespace flux2
 
