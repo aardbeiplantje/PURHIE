@@ -1238,7 +1238,9 @@ my %IMAGE_INFO = (
             seed => { type => 'integer', default => 0, min => 0, note => 'the same prompt, size, steps and seed give the same image' } },
     },
     'flux2-klein-4b' => {
-        description => 'Text to image with FLUX.2 klein 4B (flux2-klein-4b/ in --models-dir, or --flux2 DIR). Four steps, no guidance, the default size 1024 x 1024.',
+        description => 'Text to image with FLUX.2 klein 4B (flux2-klein-4b/ in --models-dir, or --flux2 DIR). Four steps, no guidance, the default size 1024 x 1024. '
+                     . 'It also edits a picture: POST /v1/images/edits (or POST /v1/images/jobs) with the picture in base64 (image) and the prompt. '
+                     . 'The size is the output\'s pixel budget (the picture\'s shape kept); without it the output is the picture\'s own edit size.',
         usage => 'POST /v1/images/generations {"model":"flux2-klein-4b","prompt":"a red lego minifigure holding a sign that says HELLO","size":"1024x1024","steps":4,"seed":0}',
         parameters => { %IMAGE_COMMON,
             size => { type => 'string', default => '1024x1024', note => 'WIDTHxHEIGHT, multiples of 16 from 64 to 1024' },
@@ -2562,11 +2564,41 @@ route::post '/v1/images/edits' => sub {
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
     my $model = $p->{model} // 'qwen-image-2.1';
-    error(400, "edits: the model is qwen-image-2.1, not '$model'") unless $model eq 'qwen-image-2.1';
+    return flux2_edit($req, $p) if $model eq 'flux2-klein-4b';
+    error(400, "edits: the model is qwen-image-2.1 or flux2-klein-4b, not '$model'") unless $model eq 'qwen-image-2.1';
     error(503, 'no image model that edits: start the server with --qwen-image DIR', 'server_error') unless $AUX{qwenimage21};
     my $image = qi21_picture($p);
     return qi21_staged($req, $p, $image);
 };
+# POST /v1/images/edits with flux2-klein-4b: the picture edited by the prompt (four steps by default), a staged run as the FLUX.2
+# generations are (stage_request). The size is the output's pixel budget (edit_size_check); with none the picture's own edit size.
+sub flux2_edit {
+    my ($req, $p) = @_;
+    my ($f) = grep { $_->{id} eq 'flux2-klein-4b' } values %AUX;
+    error(503, 'flux2-klein-4b is not served: its files are in --models-dir or given by --flux2 DIR', 'server_error') unless $f;
+    job3d_busy($req);
+    my $prompt = $p->{prompt};
+    error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
+    error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
+    my $image = qi21_picture($p);
+    my $o = stage_options($p, $f, undef, 1);
+    return stage_request($req, $f, $prompt, $o->{size}, $o->{seed}, $o->{steps}, undef, $o->{response_format}, { image => $image });
+}
+# an edit's picture for a staged model (stage_job, flux2_edit): flux2-klein-4b edits, the other models take no 'image'. undef when the
+# request has none; else the picture's bytes, as qi21_picture checks them
+sub staged_edit_picture {
+    my ($p, $f) = @_;
+    return undef unless defined $p->{image};
+    error(400, "image: $f->{id} takes no picture (only flux2-klein-4b edits)") unless $f->{aux} eq 'flux2-4b';
+    return qi21_picture($p);
+}
+# an edit's size, the output's pixel budget: multiples of 16 from 64 to 1024 a side (the output keeps the picture's shape)
+sub edit_size_check {
+    my ($size) = @_;
+    my ($w, $h) = split /x/, $size;
+    error(400, "size: multiples of 16 from 64 to 1024, not $size")
+        unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % 16 == 0 && $h % 16 == 0;
+}
 
 # OpenAI's image generation: a JSON body with the prompt, the size (WIDTHxHEIGHT, multiples of 8 from 64 to 1024; 512x512 by
 # default; z-image-turbo: multiples of 16, 1024x1024 by default), steps (z-image-turbo: 9 by default), n (1: one image per request) and response_format (b64_json: the PNG in base64 in data[0].b64_json; or png: the
@@ -3253,12 +3285,14 @@ sub stage_size_check {
 # response_format; the steps (4 for klein, 9 for Z-Image-Turbo, 50 for dev, one for sd-turbo) and the guidance (dev only) for the others;
 # for MiniMax-H3-Image neither (its pipeline has its own), but its fast linears (see minimax_fast). Checked as the answers check them.
 sub stage_options {
-    my ($p, $f, $ratio) = @_;
+    my ($p, $f, $ratio, $edit) = @_;  # ($edit: an edit's options; its size is the output's pixel budget, none by default)
     my $dev = $f->{id} eq 'flux2-dev';
     my $mm = $f->{aux} eq 'minimax';
-    my $size = $p->{size} // ($mm && $ratio ? ROCm::Inference::Expand::ratio_size($ratio) : $f->{aux} eq 'sd' ? '512x512' : '1024x1024');
-    error(400, "size: WIDTHxHEIGHT, not '$size'") unless $size =~ /\A\d+x\d+\z/;
-    stage_size_check($f, $size);
+    my $size = $p->{size} // ($mm && $ratio ? ROCm::Inference::Expand::ratio_size($ratio) : $f->{aux} eq 'sd' ? '512x512' : $edit ? undef : '1024x1024');
+    if (defined $size) {
+        error(400, "size: WIDTHxHEIGHT, not '$size'") unless $size =~ /\A\d+x\d+\z/;
+        if ($edit) { edit_size_check($size) } else { stage_size_check($f, $size) }
+    }
     my $seed = $p->{seed} // 0;
     error(400, 'seed: a whole number') unless $seed =~ /\A\d+\z/;
     my $fmt = $p->{response_format} // 'b64_json';
@@ -3287,7 +3321,9 @@ sub stage_start {
     my $o = $j->{options};
     my %g = map { $_ => $o->{$_} } grep { defined $o->{$_} } qw(size seed steps guidance fast seconds negative);  # (the model's defaults for the rest)
     $g{image} = $j->{image} if defined $j->{image};  # (qwen-image-2.1's edit: the picture's bytes)
-    my $run = eval { $F->job($j->{prompt}, %g) } or return img_fail($j, "$j->{model}: " . (($@ // 'no run') =~ s/ at \S+ line \d+\.?\n?\z//r));
+    my $run = eval { $j->{kind} =~ /\Aflux2-/ && defined $j->{image}  # (FLUX.2's edit: the picture's bytes, decoded by the job)
+        ? $F->edit_job($j->{prompt}, picture => $j->{image}, %g) : $F->job($j->{prompt}, %g) }
+        or return img_fail($j, "$j->{model}: " . (($@ // 'no run') =~ s/ at \S+ line \d+\.?\n?\z//r));
     @$j{qw(status t0 run step steps_total stage percent)} = ('in_progress', Time::HiRes::time(), $run, 0, $run->steps, 'sampling', $run->percent);
     delete $j->{image};
     %QI21 = (running => 1, t0 => $j->{t0}, job => $j->{id}, model => $j->{model}, aux => $j->{kind});
@@ -3296,7 +3332,7 @@ sub stage_start {
         $a->{used} = ++$stamp;
     }
     $LOG->info('request', event => img_audio($j) ? 'audio' : 'image', msg => sprintf('%s: %s started, %s, %d steps', $j->{id}, $j->{model},
-        img_audio($j) ? "$o->{seconds} s" : $o->{size} // '1024x1024', $run->steps));
+        img_audio($j) ? "$o->{seconds} s" : $o->{size} // "the picture's size", $run->steps));
     return 1;
 }
 # stage_drive($j): one round of the running job: a cancelled one ends; else its next sampler step; once every step has run, its decode
@@ -3390,26 +3426,29 @@ sub stage_job {
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
     error(400, "prompt: at most $max characters") if length $prompt > $max;
     error(400, 'expand: true needs --expander (for minimax-h3-image)') if $p->{expand} && !($EXP && $mm);
+    my $image = staged_edit_picture($p, $f);
     img_drive();
     my $open = grep { $IMG_JOB{$_}{status} =~ /\A(?:queued|in_progress)\z/ } @IMG_ORDER;
     error(429, "$open image jobs are queued or running (at most $IMG_OPEN_MAX): try again when one is done", 'rate_limit_error')
         if $open >= $IMG_OPEN_MAX;
     my ($revised, $ratio);
     ($prompt, $revised, $ratio) = minimax_expand($p, $prompt) if $mm;
-    my $options = stage_options($p, $f, $ratio);
+    my $options = stage_options($p, $f, $ratio, defined $image ? 1 : 0);
+    $options->{edit} = JSON::PP::true if defined $image;
     my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
     my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $f->{id}, kind => $f->{aux},
                               staged => 1, prompt => $prompt, options => $options };
     $j->{revised} = $revised if defined $revised;
+    $j->{image} = $image if defined $image;  # (an edit: its picture's bytes, taken by stage_start)
     push @IMG_ORDER, $id;
-    $LOG->info('request', event => 'image', msg => "$id: $f->{id} queued ($options->{size}"
-        . (defined $options->{steps} ? ", $options->{steps} steps" : '') . ')');
+    $LOG->info('request', event => 'image', msg => "$id: $f->{id} queued (" . ($options->{size} // "the picture's size")
+        . (defined $options->{steps} ? ", $options->{steps} steps" : '') . ($image ? ', an edit' : '') . ')');
     img_drive();
     img_prune();
     return json(img_entry($j), 202);
 }
 
-# POST /v1/images/jobs: the body of /v1/images/generations (or /v1/images/edits with an "image", qwen-image-2.1 only): 202 with the
+# POST /v1/images/jobs: the body of /v1/images/generations (or /v1/images/edits with an "image": qwen-image-2.1, or flux2-klein-4b): 202 with the
 # job's state at once; its answer is GET /v1/images/jobs/ID/content when its state is completed. model: qwen-image-2.1 (by default,
 # when it is served, else qwen-image-1), qwen-image-1, or a staged model (z-image-turbo, minimax-h3-image, the sd-turbo file's name, or a
 # FLUX.2 model: a run by stages).
@@ -4961,11 +5000,13 @@ of 2048 tokens took about 60 s and its captions were no better in the test of 20
 
 =item --flux2 F<dir>
 
-FLUX.2 klein 4B, text to image (four steps, no guidance, 1024 x 1024 by default). The directory holds C<transformer.safetensors>
+FLUX.2 klein 4B, text to image (four steps, no guidance, 1024 x 1024 by default) and an edit of a picture. The directory holds C<transformer.safetensors>
 (the klein repository's transformer), C<vae.safetensors> (flux2-vae.safetensors), C<text_encoder.safetensors> (Qwen3-4B: the
 ComfyUI file) and C<tokenizer/tokenizer.json> (the klein repository's). Its name is C<flux2-klein-4b>, served at
-C</v1/images/generations>. The weights are read in place: about 16 GB resident with the text encoder. Without the flag it is found
-in --models-dir as F<flux2-klein-4b/>; it loads on its first request and unloads when another model needs the room.
+C</v1/images/generations>. Its edit: C</v1/images/edits> (or C</v1/images/jobs>) with the picture in base64 (C<image>, as the
+qwen-image edits take it) and the prompt; C<size> is the output's pixel budget with the picture's shape kept, and without it the
+picture's own edit size (at most 1024 x 1024 pixels). The 9B and dev models do not edit yet. The weights are read in place: about
+16 GB resident with the text encoder. Without the flag it is found in --models-dir as F<flux2-klein-4b/>; it loads on its first request and unloads when another model needs the room.
 
 =item --flux2-9b-nvfp4 F<file>
 
