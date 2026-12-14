@@ -19,10 +19,10 @@ Refreshed 2026-12-14. Each item names its open part only.
    half its speed beside a large one's prefill or decode (95 of 220 tok/s beside the 27B's prefill, against 2), the large one
    at about half of its own. FLUX.2, Z-Image-Turbo and Qwen-Image 2.1 images (and edits) take the device in pieces of about
    200 ms too (a chat beside a klein 4B image at 1024 pauses 0.33 s at most, against 5.7 s; beside Z-Image-Turbo 0.52 s,
-   against 2.36 s; beside Qwen-Image 2.1 0.41 s, against 5.9 s on its thread). Next in item 9: the memory side (an idle conversation's KV offloaded
-   to the store to make room).
+   against 2.36 s; beside Qwen-Image 2.1 0.41 s, against 5.9 s on its thread). Offloading an idle conversation's KV is dropped
+   (▶ Next 1); item 9's "Not done" list has what is open.
 
-1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s; not profiled).
+1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s; not profiled). The user dropped offloading an idle conversation's KV to make room (2026-12-14): a model's KV caches are allocated at its load for all its conversations (at most `--kv-budget`, 16 GB; 3.1 to 4.5 GB at full context for Qwen3.6-35B, Qwen3.8-Flash-Next and Nemotron-3, only Gemma 4 26B at the 16 GB), so an idle conversation's blocks freed nothing, and a few GB is small against the weights (13.6 to 114 GB); the conversations are in the store already, and an idle model is evicted whole (LRU, its KV with it). It may matter only for a model whose KV is large: its cache could grow with its conversations rather than be taken whole at the load (not needed so far).
 2. **GLM-5.3: dropped by the user (2026-12-06).** Its open points are under Tabled.
 3. **Open, not scheduled:** OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30).
 4. **FLUX.2 and the image jobs (item 18; MiniMax is item 7).** The open parts are listed under item 18. Next: dev's 50-step default through the server (not run; at 256 px, 50 steps take 145.9 s, 2026-12-07). The aicli progress bar (`e99f2c3`) is deployed (in the 2026-12-13 deploy of aicli `76357ec`).
@@ -236,8 +236,9 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
        file across processes.
      - Qwen-Image 2.1's text encoder: its int8 ConvRot linears run at about 3 TFLOPS (`qi_linear_i8`; 5 s of an edit's 8.5 s
        conditioning at 1024, 0.6 s of a prompt's); the DiT takes hipBLASLt's BF16 path.
-     - Memory: a model that does not fit waits for or evicts an idle one (`make_room`); a busy one is never unloaded. Next: offload
-       an idle conversation's KV to the store (its blocks are on disk already) to make room, and take a third model while two run.
+     - Memory: a model that does not fit waits for or evicts an idle one whole (`make_room`, least recently used: its weights and
+       its KV caches); a busy one is never unloaded. An idle conversation's KV alone is not offloaded (the user's decision,
+       2026-12-14, ▶ Next 1). Not measured: a third model while two run.
      - A model that waits on the disk (a model larger than memory, paged from the file) holds the device for its whole step; its
        step would need to give way while it waits (its own thread, or the reads in steps as the load does).
      - A request to an idle small model that comes more than 2 s after its last waits up to one large step (0.69 s for the 27B
