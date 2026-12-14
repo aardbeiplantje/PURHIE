@@ -18,8 +18,10 @@ lib/ROCm/Inference/SafeTensors.pm
 lib/ROCm/Inference/Expand.pm
 lib/ROCm/Inference/Log.pm
 lib/ROCm/Inference/Multipart.pm
+lib/ROCm/Inference/Share.pm
 lib/ROCm/Inference/Store.pm
 t/00-load.t
+t/03-share.t
 t/05-log.t
 t/10-generate.t
 t/12-scratch-private.t
@@ -47,6 +49,7 @@ t/69-speech-formats.t
 t/62-server-log.t
 t/65-models-dir.t
 t/65-readahead.t
+t/65-share.t
 t/70-stage.t
 t/79-expand.t
 t/80-seq.t

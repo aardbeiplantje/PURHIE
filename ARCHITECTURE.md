@@ -445,6 +445,35 @@ piece in 64 MB pieces), while a populate lets go of it as it waits for the disk.
 `t/65-readahead.t` (the server, both ways, and that it does not spin while it waits; the engine's
 `INFERENCE_LOAD_SLOW_MS` paces the pieces so the read can be watched).
 
+**Several models at once: the device shared by time.** With `--parallel` 2 or more, every loaded chat model's jobs run in
+the tick, and so does a staged image run's sampler steps (FLUX.2, Z-Image-Turbo, sd-turbo). Each round one of them takes a
+step on the device: the one that has had the least device time (`ROCm::Inference::Share`: fair queuing by measured step
+time; one that just got work starts at the others' time, so an idle while earns it nothing). Before, every model with
+work stepped each round, so a small model's token waited for a large model's whole step (a 256-token prefill chunk of
+Qwen3.8-27B is 0.69 s). Now two models each get about half the device, three a third, and a small model takes as many of
+its short steps as fit in a large one's. While shared, a model's prompt is prefilled in chunks whose step takes about
+`--share-step-ms` (200 ms: the base chunk halved, not below 32 tokens, from the model's measured time per prompt token,
+64 before that is known), and for 2 s after the others' work ends (an agent's next request comes right after its last). A
+finished stream's response ends in the round of its last piece (a SCALAR piece from the pull), not one round later,
+which could be another model's whole step. Measured 2026-12-14, Qwen3-0.6B streaming (220 tok/s alone) beside a
+3000-word prompt and its reply:
+
+| beside | small model during the prefill | its longest pause | big prefill alone / with it | big decode alone / with it |
+|---|---|---|---|---|
+| Qwen3.8-27B, before | 2 tok/s | 0.84 s | 12.9 / 12.9 s | 13.7 / 13.3 tok/s, small 13 tok/s |
+| Qwen3.8-27B, shared | 95 tok/s | 0.22 s | 12.2 / 28.1 s | 14.1 / 6.8 tok/s, small 100 tok/s |
+| qwen4-35b-a3b, before | 6 tok/s | 0.28 s | 3.7 / 3.9 s | 54.8 / 46.0 tok/s, small 46 tok/s |
+| qwen4-35b-a3b, shared | 99 tok/s | 0.21 s | 3.7 / 7.4 s | 61.6 / 30.4 tok/s, small 95 tok/s |
+
+A new request to the small model during the 27B's prefill has its first token in 0.1 s. An image's sampler step is one
+turn, and it is long: FLUX.2 klein 4B at 1024 x 1024 takes 5.5 s a step (the decode 2.8 s), so the 0.6B beside it
+streams in bursts, 90 tok/s on average with pauses of up to 5.7 s (the image 24.6 → 46 s). A shorter target costs the large
+prefill more (the 27B's took 45 s at 100 ms: smaller chunks prefill less efficiently, 650 tok/s at 64 against 1150 at
+256 on the 35B). Not in the share: the serial path (`--parallel 1` runs a chat inside its request), and the work on a
+model's own thread (qwen-image, OCR, transcription, a MiniMax-H3-Image run), which the GPU interleaves as before.
+`t/03-share.t` (the share, simulated), `t/65-share.t` (two models served: the small one's rate and pauses during the
+large one's prefill).
+
 **Two ways to get an image (qwen-image-2.1).** The synchronous answers (`POST /v1/images/generations`, `/v1/images/edits`)
 hold the request until the image is made: a pull response, so its JSON or PNG goes out in 256 KB slices with
 `Transfer-Encoding: chunked` (`Web::Route` closes a pull with more than 1 MB unsent). The asynchronous jobs
@@ -507,7 +536,8 @@ nothing running, not busy), so a model with a job is never unloaded under it. A 
 another image holds the device, and 503 while a 3D generation, a transcription or an OCR run holds it.
 
 Chat generations are not held by another model's image: they share the GPU and are slower while it runs (during a 40-step
-qwen-image, a chat completion took 54 s, against 0.1 s without it). Only a MiniMax-H3-Image run holds them (`mm_defer`).
+qwen-image, a chat completion took 54 s, against 0.1 s without it). A staged run's steps take turns with the chat models'
+by device time (section 11, "Several models at once"). Only a MiniMax-H3-Image run holds them (`mm_defer`).
 
 **OCR jobs** (`%OCRJOB`, `ocr_job_queue`, `ocr_job_drive` in `tick`, before the image jobs). `POST /v1/ocr/jobs` queues a job
 and answers 202. At most 8 are open and 32 finished are kept (429 beyond the open limit). The model's own thread does the
