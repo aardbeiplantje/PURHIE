@@ -321,7 +321,8 @@ sub _listen {
 # run(listen => $socket, %options): serves the routes until SIGINT / SIGTERM. A request is read and dispatched as it
 # comes; a pull response stays open and is served by the loop together with the others (non-blocking writes), with
 # tick => sub { ... } called once per round (true: it did work, so do not wait for the sockets); with no pull open, a round
-# waits for a request at most tick_every seconds (1), so the tick runs on its own while the server is idle.
+# waits for a request at most tick_every seconds (1), so the tick runs on its own while the server is idle. wake => sub
+# { handles } (the program's own, a child's pipe say): one that turns readable ends a round's wait.
 sub run {
     my %o = (backlog => 128, timeout => 30, max_header => 65536, max_body => 16 << 20, log => 0,
                 max_pending => 1 << 20, stall => 30, tick_every => 1, @_);
@@ -406,6 +407,11 @@ sub run {
         # new connections: wait for one while nothing is open (at most tick_every seconds when there is a tick), else
         # only take what is waiting
         my $sel = IO::Select->new($srv, map { $_->{c} } @live);
+        # the program's own handles (a child's pipe, say): one that turns readable ends the wait, so the next round's tick
+        # sees it at once; the program reads them, the loop does not
+        my @wake = $o{wake} ? grep { defined } eval { $o{wake}->() } : ();
+        warn "Web::Route: wake: $@" if $@;
+        $sel->add(@wake);
         my $wait = @live || $o{tick} || @held ? ($busy ? 0 : @live ? 0.005 : $o{tick_every}) : undef;  # undef: a connection
         POSIX::sigprocmask(POSIX::SIG_UNBLOCK(), $taken) if $taken;  # (a held stop signal runs its handler here)
         my @ready = $stop ? () : defined $wait || $taken ? $sel->can_read($wait) : ($srv);
@@ -418,7 +424,7 @@ sub run {
                 my ($req, $status, $msg) = _read_request($c, \%o);
                 $serve->($c, $req, $status, $msg, $t0);
             } else {  # an open response's client: readable means it closed (or sent more, which is ignored)
-                my ($l) = grep { $_->{c} == $r } @live;
+                my ($l) = grep { $_->{c} == $r } @live or next;  # (else a wake handle: the program's to read)
                 my $n = sysread($r, my $junk, 4096);
                 $l->{gone} = 1 if defined $n && $n == 0;
             }
@@ -617,7 +623,9 @@ C<0660> for a group nginx is in), C<backlog> (128), C<timeout> (seconds to wait 
 C<max_header> (64 KB), C<max_body> (16 MB; 413 above), C<max_pending> (1 MB) and C<stall> (30 s): a pull response whose client takes no bytes (more than max_pending unsent, or none taken for stall seconds while output is pending) is closed off as if the client had left, so on_close runs. C<log> (a line per request on STDERR), C<on_start>
 (called with the listening socket), C<tick> (called once per round, with or without an open C<pull> response; returning
 true means it did work, so the loop does not wait on the sockets; with none open, a round waits at most C<tick_every>
-seconds (1) for a request). Requests are read and dispatched one at a time
+seconds (1) for a request) and C<wake> (called once per round, returns handles of the program's own, a child's pipe say:
+one that turns readable ends that round's wait, so the next C<tick> sees it at once instead of after C<tick_every>; the
+loop never reads them, so the tick must, or close them, or the rounds go on without waiting). Requests are read and dispatched one at a time
 as they come; only C<pull> bodies are served concurrently. A handler that works long (a generation, token by
 token) calls C<pump> to let the loop look at the sockets meanwhile. Request bodies come with a C<Content-Length>: nginx sends them so with
 C<proxy_request_buffering on> (the default); a chunked request body gets 501.

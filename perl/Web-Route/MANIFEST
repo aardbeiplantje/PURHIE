@@ -13,6 +13,7 @@ t/35-stall.t
 t/36-pump.t
 t/37-chunked.t
 t/40-defer.t
+t/41-wake.t
 t/50-signals.t
 xt/pod-coverage.t
 xt/pod.t

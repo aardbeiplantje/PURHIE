@@ -417,6 +417,22 @@ sockets; the requests running are then cancelled and the server exits with 0. A 
 with them unblocked (`unheld`). Any other Perl program that loads the engine and sets `%SIG` handlers needs the same.
 `t/61-server-signals.t` checks each thread's blocked set; `t/50-signals.t` (Web-Route) the loop.
 
+**Model loads: the files read ahead.** A load runs on the server's thread, and a cold one is nearly all its disk read: Qwen3.8-27B
+(14.5 GB) loads in 3.3 s from the disk and in 0.36 s from the page cache, Gemma 4 26B in 5.0 s and 0.49 s. So a request for a
+`--models-dir` model that is not loaded first has a child read the model's file and its vision tower's into the page cache
+(`read_ahead`: `sh -c` running `dd if=FILE of=/dev/null bs=16M`, in a process group of its own), and returns `defer()`
+(`ahead_wait`; a client that leaves ends its request, the read goes on). The server answers the others meanwhile, lists the
+model `loading`, and wakes as the child ends (Web::Route's `wake`: the child's pipe); the request's next run loads from the
+cached pages. Nothing is copied: the pages `dd` read stay cached, and the load maps those same pages, on 2 MB folios as the
+engine's own read leaves them (13,230 of 13,243 MB). With `--recache` the child drops the cached pages first, and the load
+does not drop them again. A stop kills the child's process group. Measured on a live server (2026-12-14), a
+Qwen3-0.6B chat stream while a cold Qwen3.8-27B is asked for: its longest pause 0.46 s (the load itself), against 3.3 to 3.7 s
+with `--no-readahead`, and the 27B's answer 3.3 s against 4.0 to 4.4 s. A loader thread in the engine would not do better:
+`hipHostRegister` holds the process's memory map (`mmap_lock`) while it faults the file in, so any `mmap` or `munmap` on the
+server's thread waits for the whole registration (3.2 s for the 27B in one range; 60 ms a piece in 64 MB pieces), while the GPU's
+work is never stalled by it. The kernel ways that could replace `dd` are in `PLAN.md` item 9. `t/65-readahead.t` (a `dd`
+wrapper on `PATH` that waits 1.5 s) and `t/41-wake.t` (Web-Route).
+
 **Two ways to get an image (qwen-image-2.1).** The synchronous answers (`POST /v1/images/generations`, `/v1/images/edits`)
 hold the request until the image is made: a pull response, so its JSON or PNG goes out in 256 KB slices with
 `Transfer-Encoding: chunked` (`Web::Route` closes a pull with more than 1 MB unsent). The asynchronous jobs

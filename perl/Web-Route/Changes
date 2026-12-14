@@ -1,6 +1,8 @@
 Revision history for Web-Route
 
 0.01  unreleased
+    - run: wake => sub { handles } (the program's own, a child's pipe say): one that turns readable ends the round's wait,
+      so a request deferred until a child ends is answered as it ends, not a tick_every later (t/41-wake.t)
     - run: SIGINT / SIGTERM that the caller holds blocked (so that threads its libraries start never run Perl's handler)
       are taken while the loop waits on the sockets, on its own thread (t/50-signals.t)
     - pull: a reference to a string is the last piece (the body ends in that round; t/31-pull-last.t)

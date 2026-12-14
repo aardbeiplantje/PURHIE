@@ -34,6 +34,7 @@ use Scalar::Util ();
 use MIME::Base64 qw(encode_base64 decode_base64);
 use Pod::Usage qw(pod2usage);
 use Time::HiRes ();
+use IO::Select ();
 use File::Temp ();
 use File::Spec ();
 use ROCm::Inference qw(:all);
@@ -44,10 +45,10 @@ use ROCm::Inference::Multipart;
 use ROCm::Inference::Expand;
 use Web::Route;
 
-my %o = (listen => './rocm-inference.sock', max_tokens => 0, 'models-margin' => 4, 'kv-budget' => 16,
+my %o = (listen => './rocm-inference.sock', readahead => 1, max_tokens => 0, 'models-margin' => 4, 'kv-budget' => 16,
          'thinking-low' => 2048, 'thinking-medium' => 8192, 'thinking-high' => 0, 'store-max' => 16);  # thinking budgets by reasoning_effort (0: none)
 GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'kv-budget=f', 'listen=s', 'mode=s', 'ctx=i',
-           'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'kv-type=s',
+           'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'readahead!', 'kv-type=s',
            'parallel=i', 'prefill-chunk=i', 'prefill-chunk-live=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
            'thinking-low=i', 'thinking-medium=i', 'thinking-high=i',
            'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'nemotron=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'flux2-9b-nvfp4=s', 'flux2-9b=s', 'flux2-9b-text=s', 'flux2-dev=s', 'flux2-dev-text=s', 'flux2-dev-tokenizer=s', 'flux2-vae=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'minimax-fast!', 'help')
@@ -827,15 +828,99 @@ sub make_room {
     }
 }
 
+# Reading a model's files ahead of its load. A cold load is nearly all the disk read (Qwen3.8-27B, 14.5 GB: 3.3 s cold,
+# 0.36 s with the file in the page cache; Gemma 4 26B: 5.0 s and 0.49 s), and a load runs on the server's thread, so
+# every other request waited for it. A request for a model that is not loaded therefore first has a child read the files
+# into the page cache (dd into /dev/null: nothing is copied anywhere, the pages stay cached), and is deferred until the
+# child ends; the server serves the others meanwhile, and the load then maps the cached pages. A thread in the library
+# would not do better: hipHostRegister holds the process's memory map for as long as it reads the disk, so the server's
+# own mmap and munmap would wait on it. (A hack that works; PLAN.md item 9 has the kernel ways to look at instead.)
+# --no-readahead: the load reads the files itself, as before.
+sub ahead_files { my ($r) = @_; my $mm = $r->{info}{kind} eq 'chat' ? mmproj_of($r) : undef; ($r->{path}, defined $mm ? $mm : ()) }
+
+# true when r can be loaded now: loaded already, read ahead, or not to be read ahead; false while its files are being read
+# (the child started here at the first call: after make_room, so that what it reads is not pushed out by the models
+# that are to go)
+sub read_ahead {
+    my ($r) = @_;
+    return 1 if $r->{m} || !$o{readahead};
+    my $ah = $r->{ahead};
+    return $ah->{done} ? 1 : 0 if $ah;
+    $r->{cfg} = model_config($r);
+    make_room($r);
+    my @files = ahead_files($r);
+    # --recache: each file's cached pages are dropped first (as GGUF_RECACHE does at the load, which then does not)
+    my $script = 'for f; do ' . ($o{recache} ? 'dd if="$f" iflag=nocache count=0 status=none && ' : '')
+               . 'dd if="$f" of=/dev/null bs=16M status=none || exit 1; done 2>&1';
+    my ($fh, $why);
+    my $pid = unheld {  # (the child takes SIGTERM: the stop ends it)
+        my $p = open $fh, '-|';
+        if (defined $p && !$p) {  # the child: a process group of its own (the stop ends sh and its dd together), then sh
+            setpgrp(0, 0);
+            open STDERR, '>&', \*STDOUT;
+            { exec 'sh', '-c', $script, 'sh', @files }
+            POSIX::_exit(127);  # (exec failed)
+        }
+        $why = $!;
+        $p;
+    };
+    if (!$pid) {
+        $LOG->warn_(model => $r->{id}, event => 'read-ahead', msg => "cannot run sh: $why; the load reads the files itself");
+        return 1;
+    }
+    my $bytes = 0;
+    $bytes += -s $_ // 0 for @files;
+    $r->{ahead} = { fh => $fh, pid => $pid, t0 => Time::HiRes::time(), bytes => $bytes, said => '' };
+    $LOG->info('model', model => $r->{id}, event => 'read-ahead',
+               msg => sprintf('reading %.1f GB ahead of the load (%s)', $bytes / 1e9, join ', ', map { basename($_) } @files));
+    return 0;
+}
+
+# Each round (tick): a read-ahead child that ended is reaped, and its model can be loaded
+sub ahead_poll {
+    for my $r (grep { $_->{ahead} && $_->{ahead}{fh} } values %M) {
+        my $ah = $r->{ahead};
+        next unless IO::Select->new($ah->{fh})->can_read(0);
+        my $n = sysread($ah->{fh}, my $buf, 4096);
+        if ($n) { $ah->{said} .= $buf; next }  # (dd's complaint: its end comes after)
+        close $ah->{fh};  # (waits for the child: $? is its status)
+        my $st = $?;
+        my $s = Time::HiRes::time() - $ah->{t0};
+        @$ah{qw(fh pid done)} = (undef, undef, 1);
+        if ($st) {
+            (my $said = $ah->{said}) =~ s/\s+\z//;
+            $LOG->warn_(model => $r->{id}, event => 'read-ahead',
+                        msg => "failed (status " . ($st >> 8) . ($said ne '' ? ": $said" : '') . "): the load reads the files itself");
+        } else {
+            $LOG->info('model', model => $r->{id}, event => 'read-ahead',
+                       msg => sprintf('read in %.1f s (%.1f GB/s); the load follows', $s, $ah->{bytes} / 1e9 / ($s || 1e-3)));
+        }
+    }
+}
+
+# The read-ahead children's pipes: one that ends wakes the loop (Web::Route's wake), so the load follows at once
+sub ahead_handles { map { $_->{ahead}{fh} } grep { $_->{ahead} && $_->{ahead}{fh} } values %M }
+
+# A request whose model's files are being read ahead waits (deferred); its client leaving ends it (the read goes on)
+sub ahead_wait {
+    my ($req, $p) = @_;
+    error(499, 'client closed the request') if req_gone($req);
+    $LOG->info('request', model => $p->{model} // '-', event => 'wait', msg => 'waits for the model\'s files to be read')
+        unless $req->{ahead_logged}++;
+    return Web::Route::defer();
+}
+
 sub load {
     my ($r) = @_;
     return $r if $r->{m};
     $r->{cfg} = model_config($r);  # the settings as the sidecar and the host rules give them now
     make_room($r);
     my ($ctx, $kvt) = settings($r);
+    my $ahead = delete $r->{ahead};  # (read ahead: the files are in the page cache as they are to be)
     # --recache: drop the model file's cached pages first, so that it is read again as 2 MB pages (the GPU reads the
-    # weights in place: fewer TLB misses; it pays where the page cache holds the file in 4 KB pages)
-    local $ENV{GGUF_RECACHE} = $o{recache} ? 1 : $ENV{GGUF_RECACHE};
+    # weights in place: fewer TLB misses; it pays where the page cache holds the file in 4 KB pages); not after a read
+    # ahead, which did it (dropping them now would throw that read away)
+    local $ENV{GGUF_RECACHE} = $ahead ? undef : $o{recache} ? 1 : $ENV{GGUF_RECACHE};
     delete $ENV{GGUF_RECACHE} unless defined $ENV{GGUF_RECACHE};
     my $t_load = Time::HiRes::time();
     # (the memory available is logged at each load: a load that fails on hipHostRegister is not a memory shortage)
@@ -977,7 +1062,8 @@ sub check_prompt {
 }
 
 # The model a request is for (loaded): its 'model' if the server knows it, else the default of the kind. With
-# --models-dir an unknown name is an error; with --model alone any name gets the model, as before.
+# --models-dir an unknown name is an error; with --model alone any name gets the model, as before. Undef while the
+# model's files are being read ahead of its load: the route then returns ahead_wait (deferred), and is run again.
 sub pick {
     my ($p, $kind) = @_;
     scan();
@@ -1002,11 +1088,13 @@ sub pick {
         error(400, "$r->{id} is an embedding model: use /v1/embeddings") if $kind eq 'chat';
         error(400, "$r->{id} is not an embedding model (start the server with --embedding-model)");
     }
-    if (!eval { load($r); 1 }) {
+    my $ready;  # (the read ahead too: it reads the model's settings, whose errors are the load's)
+    if (!eval { $ready = read_ahead($r); load($r) if $ready; 1 }) {
         my $why = $@ =~ s/\n\z//r;
         $LOG->error(model => $r->{id}, event => 'load', msg => "failed: $why");  # the server log keeps it too
         error(500, $why, 'server_error');
     }
+    return undef unless $ready;
     $r->{used} = ++$stamp;
     $default{$kind} = $r if $r->{dir} || !$default{$kind};  # (the last used, for requests that name none)
     return $r;
@@ -1034,7 +1122,7 @@ sub model_entry {
     my ($r) = @_;
     my ($ctx) = $r->{m} ? $r->{ctx} : settings($r);
     return { id => $r->{id}, object => 'model', created => $created, owned_by => 'rocm-inference',
-             status => { value => $r->{m} ? 'loaded' : 'unloaded' }, kind => $r->{info}{kind}, arch => $r->{info}{arch},
+             status => { value => $r->{m} ? 'loaded' : $r->{ahead} && $r->{ahead}{fh} ? 'loading' : 'unloaded' }, kind => $r->{info}{kind}, arch => $r->{info}{arch},
              endpoints => $ENDPOINTS{ $r->{info}{kind} }, capabilities => capabilities($r), limits => model_limits($r->{info}{kind}), parallel => seqs($r), context_length => $ctx, n_ctx_train => $r->{info}{n_ctx_train},
              bytes => $r->{info}{bytes} };
 }
@@ -1278,7 +1366,7 @@ route::post '/models/load' => sub {
     ref $p eq 'HASH' && defined $p->{model} or error(400, "expected {\"model\": id}");
     scan();
     my $r = $M{ $p->{model} } or error(404, "no model '$p->{model}'", 'not_found_error');
-    pick($p, $r->{info}{kind});
+    pick($p, $r->{info}{kind}) // return ahead_wait($req, $p);
     { success => JSON::PP::true, model => model_entry($r) };
 };
 route::post '/models/unload' => sub {
@@ -1485,7 +1573,7 @@ route::post '/v1/embeddings' => sub {
     my ($req) = @_;
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
-    my $r = pick($p, 'embedding');
+    my $r = pick($p, 'embedding') // return ahead_wait($req, $p);
     my $E = $r->{m};
     my $in = $p->{input};
     my @inputs = !ref $in                                        ? ($in)
@@ -3853,7 +3941,7 @@ route::post '/v1/chat/completions' => sub {
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
     ordered_fields($req, $p, qw(messages tools));
     return mm_defer($req) if mm_busy();  # a minimax-h3-image is being made: the request waits until it is done
-    my $r = pick($p, 'chat');
+    my $r = pick($p, 'chat') // return ahead_wait($req, $p);
     my ($m, $name) = @$r{qw(m id)};
     my $q = request_ctx($req, $r);
     my $id = $q->{req};
@@ -4062,7 +4150,7 @@ route::post '/v1/completions' => sub {
     my $p = $req->{json};
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
     return mm_defer($req) if mm_busy();  # a minimax-h3-image is being made: the request waits until it is done
-    my $r = pick($p, 'chat');
+    my $r = pick($p, 'chat') // return ahead_wait($req, $p);
     my ($m, $name) = @$r{qw(m id)};
     error(400, "'prompt' is the text the model continues (or an array of them, or token ids)") unless defined $p->{prompt};
     my $prompts = raw_prompts($m, $p->{prompt});
@@ -4383,6 +4471,7 @@ sub job_error {
 # One round: a 3D job's progress and end (its log lines do not wait for a request), then for every loaded model, start what
 # waits (free sequences), then one token for each of its running jobs
 sub tick {
+    ahead_poll();  # (a model's files read ahead: its load follows, in its request's next run)
     job3d_reap() if defined $JOB3D_RUN;
     ocr_job_drive();  # (the OCR jobs: a poll, and the next one when the device is free; before the image jobs, which wait for it)
     img_drive();  # (the image jobs: a poll, and the next one when the device is free)
@@ -4476,7 +4565,12 @@ if ($JOBS3D) {
 }
 job3d_load() if $JOBS3D && $AUX{trellis2};
 run(listen => $o{listen}, log => $LOG->enabled('info') ? \&access_line : 0, defined $o{mode} ? (mode => oct $o{mode}) : (),
-    (tick => \&tick, max_body => 64 << 20));  # (a tick is a no-op for a model with no queued job; max_body: a chat with pictures)
+    (tick => \&tick, wake => \&ahead_handles, max_body => 64 << 20));  # (a tick is a no-op for a model with no queued job; max_body: a chat with pictures)
+# the server stops: a read ahead in progress ends with it (dd is told to stop; its pipe closed, which waits for it)
+for my $r (grep { $_->{ahead} && $_->{ahead}{fh} } values %M) {
+    kill '-TERM', $r->{ahead}{pid};  # (its process group: sh and its dd)
+    close $r->{ahead}{fh};
+}
 # the server stops: an image being made is cancelled (its model closes after its current step, not after the whole image; its
 # image job ends as cancelled, and a queued one stays queued, lost with the process)
 if ($QI21{running} && $QI21{aux} && $AUX{$QI21{aux}} && $AUX{$QI21{aux}}{m}) { $AUX{$QI21{aux}}{m}->cancel }
@@ -4596,6 +4690,16 @@ Read the model file again into the page cache before using it: dropped first, th
 GPU reads the weights through with fewer TLB misses (a 27B BF16 model's short prompts +35-45%). Worth it once when
 the startup line C<model memory: X of Y MB on 2 MB pages> shows few (the file was cached as 4 KB pages, e.g. read
 by another program first); the pages stay cached that way for later starts. Costs one read of the file from disk.
+
+=item --no-readahead
+
+A request for a model that is not loaded (one of C<--models-dir>) first has a child process read the model's file,
+and its vision tower's, into the page cache (C<dd> into F</dev/null>: no copy is kept, the pages stay cached); the
+request waits meanwhile, and the server answers the others. The load then maps the cached pages, so it holds the
+server only for the GPU registration (Qwen3.8-27B, 14.5 GB: 0.36 s, against 3.3 s reading the file itself). The
+model is listed C<loading> while its files are read. With C<--recache> the child drops the cached pages first.
+C<--no-readahead>: the load reads the files itself, on the server's thread, as before. A C<--model> given at the
+start is loaded before the server serves, without it.
 
 =item --kv-type auto|f16|q8_0|q4_0
 

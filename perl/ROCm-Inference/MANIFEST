@@ -45,6 +45,7 @@ t/67-image.t
 t/69-speech-formats.t
 t/62-server-log.t
 t/65-models-dir.t
+t/65-readahead.t
 t/70-stage.t
 t/79-expand.t
 t/80-seq.t

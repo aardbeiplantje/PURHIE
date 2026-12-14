@@ -140,8 +140,25 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      with them unblocked (`unheld`). After: 0 of 16 under `timeout` and 0 of 12 under gdb, each ending with the three requests
      cancelled; `t/61-server-signals.t` checks that each thread but the server's holds both, and that two TERMs stop it with 0.
      A TERM during a `--model` load now waits for the load.
-   - Not done: a disk tier for the store; the store on by default in `run.sh`; several models generating at once; loads off the request
-     path (a request during a cold load waits minutes); fairness and queue limits per user; llama-server on the same GPU.
+   - Done (2026-12-14), as a hack: a model's files are read ahead of its load. A request for a model that is not loaded has a child
+     `dd` the files into `/dev/null` (the pages stay in the page cache), waits deferred, and loads from the cache: the server holds
+     only for the warm load (Qwen3.8-27B 0.36 s; Gemma 4 0.49 s), not the disk read (3.3 s; 5.0 s). Live: another chat stream's
+     longest pause 0.46 s, against 3.3 to 3.7 s before (ARCHITECTURE.md section 11, "Model loads"). Measured on the way: a loader
+     thread alone would not help, as `hipHostRegister` holds the process's `mmap_lock` while it faults the file in (any `mmap` on the
+     server's thread waits 3.2 s for the 27B; 60 ms a 64 MB piece), though it never stalls the GPU's work.
+   - To investigate: kernel ways to replace the `dd` child (the user asked, 2026-12-14). Each to be measured for what it blocks, how
+     fast it reads (`dd`: 5.4 to 7.1 GB/s from the 990 Pro), and whether the folios are 2 MB (`stage_info`):
+     - `posix_fadvise(POSIX_FADV_WILLNEED)` or `readahead(2)` from the engine: the kernel reads with no process, but the call may
+       block while it queues the I/O, and how much of a 14.5 GB range one call reads is to be checked.
+     - io_uring (`IORING_OP_FADVISE`, or reads, run by the kernel's own workers): the completion queue's fd as Web::Route's `wake`
+       handle, so no thread and no child.
+     - `cachestat(2)` (Linux 6.5): how much of a file is already cached, to skip the read (a cached 14.5 GB file costs `dd` 0.53 s)
+       and to show progress in the `loading` status; to check that Docker's seccomp profile allows it.
+     - The warm part left on the server's thread (0.36 s for the 27B; a few seconds for the 123 GB Flash, not measured):
+       registering in pieces, one a round (`INFERENCE_PIN_CHUNK_MB` exists; a warm piece takes about a millisecond), which needs a
+       load in steps; or why the amdgpu registration holds `mmap_lock` for the whole range, and whether it needs to.
+   - Not done: a disk tier for the store; the store on by default in `run.sh`; several models generating at once; fairness and queue
+     limits per user; llama-server on the same GPU.
 
 10. **Server identity and logging.** With `--parallel`, the done line's store counters (the `kv` line) are the model's over the request,
     so another job's blocks can show in them. Identity: the user (nginx `X-Remote-User`; the harness's login token later, item 15 i),
