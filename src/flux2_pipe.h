@@ -23,19 +23,22 @@ void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<fl
  * [3][16h][16w] (the decoder's raw output, host). Returns false on an error. dit: the transformer's weights, vae: the VAE's. window:
  * the transformer's tensors are registered block by block (dev_dit's windowed residency; the caller registers nothing of the
  * transformer), else the whole transformer must be registered already (SafeTensors::register_device; refused otherwise). guidance:
- * FLUX.2 dev's guidance scale (the pipeline's guidance tensor, one pass with the guidance embedding; klein ignores it). */
+ * FLUX.2 dev's guidance scale (the pipeline's guidance tensor, one pass with the guidance embedding; klein ignores it). refs: an
+ * image edit's reference images' packed latents (flux2_dit.h's RefLatent; copied), none for a text to image. */
 bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,
-                  int w, int steps, float* latents_out, float* image_out, bool window = false, float guidance = 0.0f);
+                  int w, int steps, float* latents_out, float* image_out, bool window = false, float guidance = 0.0f,
+                  const std::vector<RefLatent>* refs = nullptr);
 
 /* the same sampler by steps, for the server's progress: begin takes the text conditioning and the start noise, step runs the next Euler
  * step (one transformer pass), decode runs the VAE on the latents once every step has run. dev_generate is begin, the steps, decode.
  * The generator keeps references: dit, vae and the text [T][CTX] must outlive it (the caller keeps the text's buffer). */
 class DevGen {
 public:
-    /* the arguments as dev_generate's (the noise is copied: [128][h][w]); null when the transformer is refused (not windowed and not
-     * registered) or an argument is wrong */
+    /* the arguments as dev_generate's (the noise and the references are copied: [128][h][w] each); null when the transformer is refused
+     * (not windowed and not registered) or an argument is wrong */
     static std::unique_ptr<DevGen> begin(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T,
-                                         const float* noise, int h, int w, int steps, bool window, float guidance);
+                                         const float* noise, int h, int w, int steps, bool window, float guidance,
+                                         const std::vector<RefLatent>* refs = nullptr);
     int steps() const { return steps_; }
     int done() const { return done_; }
     /* runs the next step (the sigma of step done()), or the rest of one begun by part; false on an error, and the generator is
@@ -67,6 +70,8 @@ private:
     bool window_ = false;
     float guidance_ = 0.0f;
     std::vector<float> sigmas_, timesteps_, x_, v_;
+    std::vector<float> refs_data_;  /* the references' packed latents, copied (refs_ points into it) */
+    std::vector<RefLatent> refs_;
     std::unique_ptr<DitPass> pass_;  /* the step begun by part, until its end */
     std::unique_ptr<zimage::VaeDecode> dec_;  /* the decode begun by decode_part, until its end */
 };

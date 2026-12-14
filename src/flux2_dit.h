@@ -24,12 +24,21 @@ struct Taps {
     std::vector<float> dbl0_attn, dbl0_ff;  /* [N][D]: double block 0, the image stream's attention output and feed-forward output */
 };
 
+/* a reference image's packed latent ([128][h][w], channel-major, as the noise's): an image edit's extra tokens. They follow the noise's
+ * tokens in order, at the time coordinate 10 * (k + 1) for the k-th image (diffusers' Flux2KleinPipeline); the output is the noise's
+ * velocity only. packed: host memory, read when the pass begins */
+struct RefLatent {
+    int h = 0, w = 0;
+    const float* packed = nullptr;
+};
+
 /* the options of a run: the guidance (dev only: its guidance embedding's value, the pipeline's guidance scale), and how many blocks run
- * (0: all of them; a stage check at a smaller depth) */
+ * (0: all of them; a stage check at a smaller depth), and the reference images of an edit (none: a text to image) */
 struct Options {
     float guidance = 0.f;
     int double_blocks = 0;
     int single_blocks = 0;
+    std::vector<RefLatent> refs;
     /* windowed residency (dev, for a file larger than the process's registration limit): the caller registers nothing; dev_dit
      * registers the tensors of each block just before it runs, and releases them after the device is idle */
     bool window = false;

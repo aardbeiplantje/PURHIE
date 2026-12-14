@@ -6,6 +6,8 @@
 //   REF      the oracle's directory (ref_pix.f32, ref_packed.f32, meta.txt; default /data/flux2-edit-ref/a)
 //   WEIGHTS  flux2-vae.safetensors (default /comfyui/vae/flux2-vae.safetensors)
 // Run from build/co (the kernels), as the other device checks.
+#include "flux2_dit.h"
+#include "flux2_pipe.h"
 #include "zimage_vae.h"
 
 #include <algorithm>
@@ -39,10 +41,28 @@ static double max_diff(const std::vector<float>& a, const std::vector<float>& b,
     return m;
 }
 
+/* the RMS error relative to the oracle's RMS (the existing transformer checks' criterion) */
+static double rms_rel(const std::vector<float>& got, const std::vector<float>& want) {
+    double sd = 0, sr = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        const double d = (double)got[i] - (double)want[i];
+        sd += d * d;
+        sr += (double)want[i] * want[i];
+    }
+    return sr > 0 ? std::sqrt(sd / sr) : 0.0;
+}
+
 static int failures = 0;
 static void check(const char* what, double diff, double bar, double ms) {
     const bool ok = diff <= bar;
     printf("[%s] %s: max |diff| %.3g (bar %.3g), %.0f ms\n", ok ? "PASS" : "FAIL", what, diff, bar, ms);
+    if (!ok) ++failures;
+}
+static void check_rms(const char* what, const std::vector<float>& got, const std::vector<float>& want, double bar, double ms) {
+    const double rel = got.size() == want.size() ? rms_rel(got, want) : 1e9;
+    const double worst = got.size() == want.size() ? max_diff(got, want, nullptr) : 1e9;
+    const bool ok = rel <= bar;
+    printf("[%s] %s: RMS relative %.3g (bar %.3g; max |diff| %.3g), %.0f ms\n", ok ? "PASS" : "FAIL", what, rel, bar, worst, ms);
     if (!ok) ++failures;
 }
 
@@ -125,6 +145,66 @@ int main(int argc, char** argv) {
             size_t at = 0;
             const double d = max_diff(got, want_tap, &at);
             printf("  stage %2d: [%d][%d][%d], max |diff| %.3g%s\n", k, C, H, W, d, d > 1e-3 ? "  <-" : "");
+        }
+    }
+
+    /* the transformer with the reference tokens, and the sampler (four steps, the decode): the oracle's velocity of the first step, and
+     * its latents and image. The reference's latent is the oracle's (the encoder is checked above) */
+    std::vector<float> noise, velocity0, timesteps, latents_want, image_want, text;
+    if (!read_all(ref + "/noise.f32", noise) || !read_all(ref + "/velocity0.f32", velocity0) || !read_all(ref + "/timesteps.f32", timesteps) ||
+        !read_all(ref + "/latents.f32", latents_want) || !read_all(ref + "/image.f32", image_want) ||
+        !read_all("/data/flux2-klein-ref/text-b/stack.f32", text) || noise.size() != (size_t)128 * rh * rw) {
+        printf("[FAIL] the oracle's sampler files in %s\n", ref.c_str());
+        return 1;
+    }
+    /* (the sizes: the noise is the output's grid, which is the reference's here; text has 26 rows of 7680) */
+    const int h = rh, w = rw, T = (int)(text.size() / 7680);
+    const std::string dit_path = "/data/flux2-klein-4b/transformer.safetensors";
+    zimage::SafeTensors dit(dit_path), vae_st(weights);
+    if (!dit.ok() || !dit.register_device() || !vae_st.ok() || !vae_st.register_device()) {
+        printf("[FAIL] the transformer or the VAE: %s%s\n", dit.error().c_str(), vae_st.error().c_str());
+        return 1;
+    }
+    flux2::RefLatent ref_img;
+    ref_img.h = rh;
+    ref_img.w = rw;
+    ref_img.packed = want_packed.data();
+    std::vector<flux2::RefLatent> refs = {ref_img};
+    {
+        flux2::Options opt;
+        opt.refs = refs;
+        std::vector<float> vel((size_t)128 * h * w);
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = flux2::dev_dit(dit, text.data(), T, noise.data(), h, w, timesteps[0] / 1000.0f, vel.data(), nullptr, opt);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::vector<float> velocity_noref;
+        if (read_all(ref + "/velocity_noref.f32", velocity_noref)) {  /* (the same noise without the reference: the base pass) */
+            flux2::Options none;
+            std::vector<float> vn((size_t)128 * h * w);
+            if (!flux2::dev_dit(dit, text.data(), T, noise.data(), h, w, timesteps[0] / 1000.0f, vn.data(), nullptr, none)) ++failures;
+            check_rms("the transformer's velocity without a reference (the base pass)", vn, velocity_noref, 1e-2, 0);
+        }
+        if (!ok) {
+            printf("[FAIL] the transformer pass with the reference tokens failed\n");
+            ++failures;
+        } else {
+            check_rms("the transformer's velocity with the reference tokens (the first step)", vel, velocity0, 1e-2, ms);
+        }
+    }
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::unique_ptr<flux2::DevGen> g = flux2::DevGen::begin(dit, vae_st, text.data(), T, noise.data(), h, w, 4, false, 0.0f, &refs);
+        bool ok = g != nullptr;
+        for (int i = 0; ok && i < 4; ++i) ok = g->step();
+        std::vector<float> image((size_t)3 * 16 * h * 16 * w);
+        ok = ok && g->decode(image.data());
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!ok) {
+            printf("[FAIL] the sampler with the reference failed\n");
+            ++failures;
+        } else {
+            check_rms("the sampler's latents (four steps with the reference)", g->latents(), latents_want, 0.05, ms);
+            check_rms("the edited image (the decoder's raw output)", image, image_want, 0.05, ms);
         }
     }
 

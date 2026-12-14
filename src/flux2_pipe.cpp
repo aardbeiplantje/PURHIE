@@ -41,8 +41,12 @@ void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<fl
 }
 
 std::unique_ptr<DevGen> DevGen::begin(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T,
-                                      const float* noise, int h, int w, int steps, bool window, float guidance) {
+                                      const float* noise, int h, int w, int steps, bool window, float guidance,
+                                      const std::vector<RefLatent>* refs) {
     if (!text || !noise || T < 1 || h < 1 || w < 1 || steps < 1) return nullptr;
+    if (refs)
+        for (const RefLatent& r : *refs)
+            if (!r.packed || r.h < 1 || r.w < 1) return nullptr;
     /* a transformer that is not windowed must be registered whole already: a kernel reading an unregistered mapping hangs the GPU */
     if (!window && !dit.device_registered()) {
         fprintf(stderr, "flux2 sampler: the transformer is not registered (window false)\n");
@@ -62,6 +66,21 @@ std::unique_ptr<DevGen> DevGen::begin(const zimage::SafeTensors& dit, const zima
     klein_schedule(N, steps, g->sigmas_, g->timesteps_);
     g->x_.assign(noise, noise + (size_t)C * N);
     g->v_.assign((size_t)C * N, 0.0f);
+    if (refs) {  /* the references' latents, copied into one buffer first (refs_ points into it: it does not grow after) */
+        size_t total = 0;
+        for (const RefLatent& r : *refs) total += (size_t)C * r.h * r.w;
+        g->refs_data_.reserve(total);
+        for (const RefLatent& r : *refs) g->refs_data_.insert(g->refs_data_.end(), r.packed, r.packed + (size_t)C * r.h * r.w);
+        size_t off = 0;
+        for (const RefLatent& r : *refs) {
+            RefLatent c;
+            c.h = r.h;
+            c.w = r.w;
+            c.packed = g->refs_data_.data() + off;
+            off += (size_t)C * r.h * r.w;
+            g->refs_.push_back(c);
+        }
+    }
     return g;
 }
 
@@ -84,6 +103,7 @@ bool DevGen::part(double ms, bool* stepped) {
         Options opt;
         opt.window = window_;
         opt.guidance = guidance_;  /* the guidance embedding (dev's file only; klein has none, and ignores it) */
+        opt.refs = refs_;  /* an edit's reference images (none: a text to image) */
         /* the transformer gets the pipeline's timestep / 1000, which is the sigma (it multiplies by 1000 itself) */
         pass_ = DitPass::begin(*dit_, text_, T_, x_.data(), h_, w_, sigmas_[(size_t)done_], nullptr, opt);
         if (!pass_) return fail();
@@ -129,9 +149,10 @@ bool DevGen::decode_part(double ms, float* image_out, bool* decoded) {
 }
 
 bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,
-                  int w, int steps, float* latents_out, float* image_out, bool window, float guidance) {
+                  int w, int steps, float* latents_out, float* image_out, bool window, float guidance,
+                  const std::vector<RefLatent>* refs) {
     if (!text || !noise || !image_out || T < 1 || h < 1 || w < 1 || steps < 1) return false;
-    std::unique_ptr<DevGen> g = DevGen::begin(dit, vae, text, T, noise, h, w, steps, window, guidance);
+    std::unique_ptr<DevGen> g = DevGen::begin(dit, vae, text, T, noise, h, w, steps, window, guidance, refs);
     if (!g) return false;
     const auto t0 = std::chrono::steady_clock::now();
     auto elapsed = [&t0]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };

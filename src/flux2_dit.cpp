@@ -341,16 +341,32 @@ void feed_forward(float* x, int n, int D, int MLP, const float* sc, const float*
 }
 
 /* the RoPE table [S][64][2] = (cos, sin) per token and pair: the four 32-dimensional axes of the position ids (the text's (0, 0, 0,
- * l), the image's (0, i, j, 0)) with 16 frequencies theta^(-2k/32) each */
-void rope_table(int T, int h, int w, float* fr) {
-    const int S = T + h * w;
-    for (int s = 0; s < S; ++s) {
+ * l), the image's (0, i, j, 0), a reference image's (10 * (k + 1), i, j, 0) after the noise's tokens) with 16 frequencies
+ * theta^(-2k/32) each */
+void rope_table(int T, int h, int w, const std::vector<RefLatent>& refs, float* fr) {
+    const int S = T + h * w;  /* (the references' tokens follow, counted here) */
+    int S_all = S;
+    for (const RefLatent& r : refs) S_all += r.h * r.w;
+    for (int s = 0; s < S_all; ++s) {
         double pos[4] = {0, 0, 0, 0};
         if (s < T) {
             pos[3] = s;
-        } else {
+        } else if (s < S) {
             pos[1] = (s - T) / w;
             pos[2] = (s - T) % w;
+        } else {
+            int q = s - S;
+            for (size_t k = 0; k < refs.size(); ++k) {
+                const int n = refs[k].h * refs[k].w;
+                if (q >= n) {
+                    q -= n;
+                    continue;
+                }
+                pos[0] = 10.0 * (double)(k + 1);
+                pos[1] = q / refs[k].w;
+                pos[2] = q % refs[k].w;
+                break;
+            }
         }
         for (int p = 0; p < PAIRS; ++p) {
             const int a = p / 16, k = p % 16;
@@ -487,7 +503,7 @@ struct DitPass::State {
     Taps* taps = nullptr;
     Cfg c;
     Weights W;
-    int T = 0, h = 0, w = 0, N = 0, S = 0, NDB = 0, NSB = 0, at = 0;
+    int T = 0, h = 0, w = 0, N = 0, Nn = 0, S = 0, NDB = 0, NSB = 0, at = 0;  /* Nn: the noise's tokens (the first of the N) */
     bool finished = false;
     Windows win;
     std::vector<std::string> names;
@@ -516,7 +532,17 @@ std::unique_ptr<DitPass> DitPass::begin(const zimage::SafeTensors& st, const flo
     s.w = w;
     s.NDB = opt.double_blocks > 0 ? std::min(opt.double_blocks, c.NDB) : c.NDB;
     s.NSB = opt.single_blocks > 0 ? std::min(opt.single_blocks, c.NSB) : c.NSB;
-    const int N = s.N = h * w, S = s.S = T + N;
+    /* the image tokens: the noise's h * w, then each reference image's (an edit's), and the joint stream's T + N */
+    const int Nn = s.Nn = h * w;
+    int Nr = 0;
+    for (const RefLatent& r : opt.refs) {
+        if (!r.packed || r.h < 1 || r.w < 1) {
+            fprintf(stderr, "flux2 dit: a reference image is empty\n");
+            return nullptr;
+        }
+        Nr += r.h * r.w;
+    }
+    const int N = s.N = Nn + Nr, S = s.S = T + N;
     Weights& W = s.W;
     if (!load(st, c, W)) return nullptr;
     bfl_top_names(st, c.guidance, s.names);
@@ -525,9 +551,17 @@ std::unique_ptr<DitPass> DitPass::begin(const zimage::SafeTensors& st, const flo
     const float* zeros = s.zeros.get();
 
     /* the inputs in shared memory: the packed latent's tokens [N][128] and the conditioning [T][CTX] */
-    DevBuf pk((size_t)IN * N), tok((size_t)N * IN), txt_in((size_t)T * CTX);
-    std::memcpy(pk.get(), packed, sizeof(float) * (size_t)IN * N);
-    sddev::to_tokens(pk.get(), IN, N, tok.get());
+    DevBuf pk((size_t)IN * Nn), tok((size_t)N * IN), txt_in((size_t)T * CTX);
+    std::memcpy(pk.get(), packed, sizeof(float) * (size_t)IN * Nn);
+    sddev::to_tokens(pk.get(), IN, Nn, tok.get());
+    int at_tok = Nn;
+    for (const RefLatent& r : opt.refs) {
+        const int Nk = r.h * r.w;
+        DevBuf pr((size_t)IN * Nk);  /* (to_tokens synchronises: the buffer may go after it) */
+        std::memcpy(pr.get(), r.packed, sizeof(float) * (size_t)IN * Nk);
+        sddev::to_tokens(pr.get(), IN, Nk, tok.get() + (size_t)at_tok * IN);
+        at_tok += Nk;
+    }
     std::memcpy(txt_in.get(), text, sizeof(float) * (size_t)T * CTX);
 
     /* the timestep embedding, then two linears with a SiLU; dev adds the guidance embedding (the same shape, its own linears) */
@@ -563,7 +597,7 @@ std::unique_ptr<DitPass> DitPass::begin(const zimage::SafeTensors& st, const flo
     apply(txt_in.get(), T, W.ctx_emb, CTX, D, zeros, txt);
     apply(tok.get(), N, W.x_emb, IN, D, zeros, img);
     s.fr = DevBuf((size_t)S * PAIRS * 2);
-    rope_table(T, h, w, s.fr.get());
+    rope_table(T, h, w, opt.refs, s.fr.get());
     if (taps) {
         copy_out(img, (size_t)N * D, &taps->img_embed);
         copy_out(txt, (size_t)T * D, &taps->txt_embed);
@@ -688,7 +722,7 @@ bool DitPass::finish(float* out) {
     if (!out || s.finished || s.at < s.NDB + s.NSB) return false;
     s.finished = true;
     const Cfg& c = s.c;
-    const int D = c.D, N = s.N;
+    const int D = c.D, N = s.Nn;  /* the velocity: the noise's rows (the references' are not output) */
     const float* img = s.joint.get() + (size_t)s.T * D;
     /* the output: AdaLN, then the projection to the 128 channels. The linear's halves are (scale, shift) in klein, (shift, scale) in BFL's */
     const float *sc_o = c.bfl ? s.mod_o.get() + D : s.mod_o.get(), *sh_o = c.bfl ? s.mod_o.get() : s.mod_o.get() + D;
