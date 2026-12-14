@@ -3,6 +3,8 @@
  * with mu, and the terminal 0 is appended. The Euler step is the scheduler's: x += (sigma_next - sigma) v. */
 #include "flux2_pipe.h"
 
+#include "qwenimage21_pipe.h"
+
 #include "flux2_dit.h"
 #include "zimage_vae.h"
 
@@ -38,6 +40,66 @@ void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<fl
         timesteps[(size_t)i] = (float)(shifted * 1000.0);
     }
     sigmas[(size_t)steps] = 0.0f;  /* the terminal sigma */
+}
+
+namespace {
+
+/* the picture (rgb, w x h) resized to ow x oh as PIL's LANCZOS does it: the Qwen-Image resize with an opaque alpha (the premultiplication
+ * leaves an opaque picture as it is) */
+std::vector<unsigned char> resize_rgb(const unsigned char* rgb, int w, int h, int ow, int oh) {
+    std::vector<unsigned char> rgba((size_t)w * h * 4);
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+        rgba[i * 4] = rgb[i * 3];
+        rgba[i * 4 + 1] = rgb[i * 3 + 1];
+        rgba[i * 4 + 2] = rgb[i * 3 + 2];
+        rgba[i * 4 + 3] = 255;
+    }
+    const std::vector<unsigned char> r = qwenimage21::resize_condition(rgba.data(), w, h, ow, oh);
+    std::vector<unsigned char> out((size_t)ow * oh * 3);
+    for (size_t i = 0; i < (size_t)ow * oh; ++i)
+        for (int c = 0; c < 3; ++c) out[i * 3 + c] = r[i * 4 + c];
+    return out;
+}
+
+/* the picture's sides after the area rule (diffusers' _resize_to_target_area, when the picture is over 1024 x 1024) */
+void area_rule(int h, int w, int& H, int& W) {
+    H = h;
+    W = w;
+    if ((long long)w * h > 1024LL * 1024) {
+        const double scale = std::sqrt((1024.0 * 1024.0) / ((double)w * h));
+        W = (int)(w * scale);
+        H = (int)(h * scale);
+    }
+}
+
+}  // namespace
+
+bool edit_size(int h, int w, int& ph, int& pw) {
+    if (h < 16 || w < 16) return false;
+    int H = 0, W = 0;
+    area_rule(h, w, H, W);
+    ph = (H / 16) * 16;
+    pw = (W / 16) * 16;
+    return ph >= 16 && pw >= 16;
+}
+
+bool edit_reference_pixels(const unsigned char* rgb, int h, int w, std::vector<float>& out, int& ph, int& pw) {
+    if (!rgb || !edit_size(h, w, ph, pw)) return false;
+    int H = 0, W = 0;
+    area_rule(h, w, H, W);
+    std::vector<unsigned char> pic;
+    if (H != h || W != w) pic = resize_rgb(rgb, w, h, W, H);
+    const unsigned char* src = H != h || W != w ? pic.data() : rgb;
+    /* the centre crop (Flux2ImageProcessor's _resize_and_crop: a window of the picture, no resampling) */
+    const int x0 = (W - pw) / 2, y0 = (H - ph) / 2;
+    out.resize((size_t)3 * ph * pw);
+    for (int y = 0; y < ph; ++y)
+        for (int x = 0; x < pw; ++x)
+            for (int c = 0; c < 3; ++c) {
+                const unsigned char v = src[(((size_t)(y + y0) * W) + (x + x0)) * 3 + c];
+                out[((size_t)c * ph + y) * pw + x] = 2.0f * (v / 255.0f) - 1.0f;  /* (the normalisation: 2 x - 1) */
+            }
+    return true;
 }
 
 std::unique_ptr<DevGen> DevGen::begin(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T,

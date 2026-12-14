@@ -61,12 +61,14 @@ def main():
     ap.add_argument("--w", type=int, default=0, help="the output's packed width (0: the reference's)")
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--prep-only", action="store_true", help="only the reference's preprocessing (ref.png, ref_pix.f32, meta)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
     img = Image.open(a.image).convert("RGB") if a.image else Image.fromarray(picture(a.ref_h, a.ref_w))
     img.save(os.path.join(a.out, "ref.png"))
     proc = Flux2ImageProcessor(vae_scale_factor=16)  # (the pipeline's: vae_scale_factor * 2)
+    orig_w, orig_h = img.width, img.height
     if img.width * img.height > 1024 * 1024:  # the pipeline's rule: the picture above the target area is resized to it
         img = proc._resize_to_target_area(img, 1024 * 1024)
     multiple_of = 16
@@ -75,6 +77,12 @@ def main():
     pix = proc.preprocess(img, height=H16, width=W16, resize_mode="crop")  # [1][3][H16][W16] in [-1, 1]
     ph, pw = H16, W16
     rh, rw = ph // 16, pw // 16
+    if a.prep_only:
+        write(a.out, "ref_pix.f32", pix[0].numpy())
+        with open(os.path.join(a.out, "meta.txt"), "w") as f:
+            f.write(f"ref_orig {orig_w} {orig_h}\nph {ph}\npw {pw}\nrh {rh}\nrw {rw}\n")
+        print(f"reference {orig_h}x{orig_w} -> {ph}x{pw} (grid {rh}x{rw}), written to {a.out}")
+        return
     h = a.h or rh
     w = a.w or rw
     N = h * w
@@ -158,7 +166,7 @@ def main():
     write(a.out, "latents.f32", latents[0].numpy())
     write(a.out, "image.f32", image[0].numpy())
     with open(os.path.join(a.out, "meta.txt"), "w") as f:
-        f.write(f"ref {img.width} {img.height} ref_orig {Image.open(os.path.join(a.out, 'ref.png')).size}\n")
+        f.write(f"ref_orig {orig_w} {orig_h}\n")
         f.write(f"ph {ph}\npw {pw}\nrh {rh}\nrw {rw}\nh {h}\nw {w}\nN {N}\nT {TXT_T}\nsteps {a.steps}\nseed {a.seed}\nmu {mu:.9f}\n")
     print(f"reference {ph}x{pw} -> {rh}x{rw} tokens, output {16 * h}x{16 * w}, image {tuple(image.shape)}, written to {a.out}")
 

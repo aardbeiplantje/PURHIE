@@ -13,6 +13,15 @@
 
 namespace flux2 {
 
+/* an image edit's reference picture (rgb, h x w x 3 bytes), prepared as diffusers' Flux2KleinPipeline does: a picture over 1024 x 1024
+ * pixels is resized to that area (LANCZOS, the sides int(side * sqrt(area / (w h)))), then its sides are floored to multiples of 16 and
+ * the picture is centre-cropped to them (Flux2ImageProcessor's _resize_and_crop: a window, no resampling). out: [3][ph][pw] in [-1, 1]
+ * (channel-major); ph, pw:
+ * the sizes (the edit's default output size). Returns false on an error (a picture under 16 pixels a side). */
+bool edit_reference_pixels(const unsigned char* rgb, int h, int w, std::vector<float>& out, int& ph, int& pw);
+/* the same sizes alone (the default output size of an edit of a picture h x w) */
+bool edit_size(int h, int w, int& ph, int& pw);
+
 /* the pipeline's schedule for N image tokens and steps steps: sigmas = linspace(1, 1 / steps, steps), shifted by the exponential
  * time shift exp(mu) / (exp(mu) + (1 / sigma - 1)) with mu = compute_empirical_mu(N, steps); sigmas gets the terminal 0 appended
  * (steps + 1 values), timesteps = 1000 sigma (steps values) */

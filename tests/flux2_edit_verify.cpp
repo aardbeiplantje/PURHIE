@@ -7,6 +7,7 @@
 //   WEIGHTS  flux2-vae.safetensors (default /comfyui/vae/flux2-vae.safetensors)
 // Run from build/co (the kernels), as the other device checks.
 #include "flux2_dit.h"
+#include "image.h"
 #include "flux2_pipe.h"
 #include "zimage_vae.h"
 
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -66,6 +68,48 @@ static void check_rms(const char* what, const std::vector<float>& got, const std
     if (!ok) ++failures;
 }
 
+/* a prepared reference (tools/flux2_edit_oracle.py: ref.png, ref_pix.f32): the engine's preprocessing of the PNG (decoded by the engine,
+ * then flux2::edit_reference_pixels) against diffusers' pixels. The sizes must match exactly */
+static void check_reference(const std::string& dir) {
+    std::vector<unsigned char> png;
+    std::vector<float> want;
+    {
+        std::ifstream f(dir + "/ref.png", std::ios::binary);
+        if (!f) return;
+        png.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    if (!read_all(dir + "/ref_pix.f32", want)) return;
+    unsigned char* rgb = nullptr;
+    int rw = 0, rh = 0;
+    if (image_decode_rgb(png.data(), png.size(), &rgb, &rw, &rh) != 0) {
+        printf("[FAIL] %s: the PNG does not decode\n", dir.c_str());
+        ++failures;
+        return;
+    }
+    std::vector<float> got;
+    int ph = 0, pw = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = flux2::edit_reference_pixels(rgb, rh, rw, got, ph, pw);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    image_free(rgb);
+    char what[256];
+    snprintf(what, sizeof what, "the reference picture %s (%dx%d -> %dx%d)", dir.c_str(), rw, rh, pw, ph);
+    if (!ok || got.size() != want.size()) {
+        printf("[FAIL] %s: the sizes differ (%zu values, the oracle's %zu)\n", what, got.size(), want.size());
+        ++failures;
+        return;
+    }
+    size_t at = 0;
+    const double worst = max_diff(got, want, &at);
+    if (worst > 0.01) {  /* where the worst value is, and how many differ */
+        const size_t c = at / ((size_t)ph * pw), y = (at / pw) % ph, x = at % pw;
+        size_t n = 0;
+        for (size_t i = 0; i < got.size(); ++i) n += std::fabs(got[i] - want[i]) > 0.01;
+        printf("  worst at c %zu y %zu x %zu: got %.4f want %.4f; %zu of %zu differ\n", c, y, x, got[at], want[at], n, got.size());
+    }
+    check(what, worst, 0.01, ms);  /* (one 8-bit step is 0.0078) */
+}
+
 int main(int argc, char** argv) {
     const std::string ref = argc > 1 ? argv[1] : "/data/flux2-edit-ref/a";
     const std::string weights = argc > 2 ? argv[2] : "/comfyui/vae/flux2-vae.safetensors";
@@ -95,6 +139,11 @@ int main(int argc, char** argv) {
         printf("[FAIL] the weights: %s\n", st.error().c_str());
         return 1;
     }
+
+    /* the reference's preprocessing: the PNG of this reference, and the prepared pictures (the area rule, the crops) */
+    check_reference(ref);
+    for (const char* extra : {"/data/flux2-edit-ref/prep-small", "/data/flux2-edit-ref/prep-big", "/data/flux2-edit-ref/prep-tall"})
+        if (ref != extra) check_reference(extra);
 
     /* the encoder in pieces, as the server's job runs it: a stage or two a turn, then the finish */
     std::vector<float> packed((size_t)128 * rh * rw);
