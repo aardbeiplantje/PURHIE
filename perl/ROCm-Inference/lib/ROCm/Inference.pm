@@ -1686,8 +1686,8 @@ sub png {
     return $png;
 }
 
-# the run's percent for a progress display: the text stage is done when the job exists (5), the steps take 5 to 95, the decode 95 to
-# 100 (a step or the decode begun by part counts its part)
+# the run's percent for a progress display: 5 when the job exists, the steps take 5 to 95 (the first one's with the encoders), the
+# decode 95 to 100 (a step or the decode begun by part counts its part)
 sub percent {
     my ($job) = @_;
     return 100 if $job->{finished};
@@ -1984,11 +1984,102 @@ sub generate {
     return $q->take;
 }
 
+# $q->job($prompt, size => ..., steps => ..., seed => ...): an image by stages on this thread (the server's image jobs, which share
+# the device with the chats), the options as start's; with image => BYTES an edit of that picture, the options as start_edit's
+# (resolution: the size's side, sqrt(width x height), when none is given). Only the host's part runs here (the prompt's tokens; an
+# edit's picture decoded and resized); the encoders run as the first pieces of the first step. A ROCm::Inference::QwenImage21::Job;
+# dies on a bad option or an image it cannot read.
+sub job {
+    my ($q, $prompt, %o) = @_;
+    my $steps = $o{steps} // 40;
+    die "steps: 1 to 100, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 100;
+    my $seed = $o{seed} // 0;
+    die "seed: a whole number, not '$seed'\n" unless $seed =~ /\A\d+\z/;
+    my ($w, $h) = ROCm::Inference::QwenImage21->size($o{size});
+    my $handle;
+    if (defined $o{image}) {
+        die "image: the bytes of a picture\n" unless length $o{image};
+        my $res = $o{resolution} // int(sqrt($w * $h) + 0.5);
+        die "resolution: 256 to 2048, not '$res'\n" unless $res =~ /\A\d+\z/ && $res >= 256 && $res <= 2048;
+        $handle = ROCm::Inference::_qi21_job_begin_edit($q->{h}, $prompt, $o{image}, $res, $steps, $seed);
+        ($w, $h) = ROCm::Inference::_qi21_job_size($handle);
+    }
+    else {
+        $handle = ROCm::Inference::_qi21_job_begin($q->{h}, $prompt, $w, $h, $steps, $seed);
+    }
+    return ROCm::Inference::QwenImage21::Job->new(handle => $handle, model => $q, width => $w, height => $h);
+}
+
 sub DESTROY {
     my ($q) = @_;
     ROCm::Inference::_qi21_close($q->{h}) if $q->{h};
     $q->{h} = 0;
 }
+
+# An image of Qwen-Image 2.1 by stages (QwenImage21->job): as the other image jobs (FLUX.2's, Z-Image's), the steps, a step, the run
+# in pieces, the PNG. It holds its pipeline.
+package ROCm::Inference::QwenImage21::Job;
+
+sub new {
+    my ($class, %o) = @_;
+    return bless { finished => 0, %o }, $class;
+}
+
+sub steps { ROCm::Inference::_qi21_job_steps($_[0]{handle}) }
+
+sub done { ROCm::Inference::_qi21_job_done($_[0]{handle}) }
+
+# the output's size: (width, height) (an edit's follows its picture)
+sub size { @{ $_[0] }{qw(width height)} }
+
+# runs the next sampler step (the encoders and the prefix of the text and the condition first); returns the steps run so far
+sub step {
+    my ($job) = @_;
+    die "qwen-image 2.1 job: every step has run\n" if $job->done >= $job->steps;
+    ROCm::Inference::_qi21_job_step($job->{handle});
+    return $job->done;
+}
+
+# the run in pieces, for a caller that shares the device: about $ms milliseconds of it (at least one layer or block of the
+# encoders, one block of the prefix or of the next step, or once every step has run one stage of the decode); true when the image
+# is decoded (png then only writes it). The pieces give the image of step and png exactly
+sub part {
+    my ($job, $ms) = @_;
+    die "qwen-image 2.1 job: the image is taken already\n" if $job->{finished};
+    return ROCm::Inference::_qi21_job_part($job->{handle}, $ms);
+}
+
+# the steps done, with the part of the one begun (the first step's includes the encoders and the prefix), then the decode's part:
+# from 0 to steps + 1
+sub progress { ROCm::Inference::_qi21_job_progress($_[0]{handle}) }
+
+# the image as RGBA PNG bytes, once every step has run (the decode runs here, or its rest when part began it)
+sub png {
+    my ($job) = @_;
+    die "qwen-image 2.1 job: the steps have not all run\n" if $job->done < $job->steps;
+    die "qwen-image 2.1 job: the image is taken already\n" if $job->{finished};
+    my $png = ROCm::Inference::_qi21_job_finish_png($job->{handle});
+    $job->{finished} = 1;
+    return $png;
+}
+
+# the run's percent for a progress display: the text stage is done when the job exists (5), the steps take 5 to 95, the decode 95 to
+# 100 (a step or the decode begun by part counts its part)
+sub percent {
+    my ($job) = @_;
+    return 100 if $job->{finished};
+    my ($at, $n) = ($job->progress, $job->steps);
+    return $at <= $n ? 5 + 90 * $at / $n : 95 + 5 * ($at - $n);
+}
+
+sub DESTROY {
+    my ($job) = @_;
+    return unless $job->{handle};
+    ROCm::Inference::_qi21_job_free($job->{handle});
+    $job->{handle} = 0;
+}
+
+package ROCm::Inference::QwenImage21;
 
 package ROCm::Inference::QwenImage1;
 

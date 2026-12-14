@@ -2748,6 +2748,111 @@ _qi21_take(h)
     RETVAL
 
 IV
+_qi21_job_begin(h, prompt, width, height, steps, seed)
+    IV h
+    SV* prompt
+    int width
+    int height
+    int steps
+    UV seed
+  CODE:
+    /* an image by stages on the caller's thread: the text stage here; an error croaks */
+    qi21_job_t* j = qi21_job_begin(INT2PTR(qi21_pipe_t*, h), SvPV_nolen(prompt), height, width, steps, (unsigned long long)seed);
+    if (!j) croak("ROCm::Inference: qi21_job_begin: %s", qi21_last_error());
+    RETVAL = PTR2IV(j);
+  OUTPUT:
+    RETVAL
+
+IV
+_qi21_job_begin_edit(h, prompt, image, resolution, steps, seed)
+    IV h
+    SV* prompt
+    SV* image
+    int resolution
+    int steps
+    UV seed
+  CODE:
+    /* an edit by stages: the condition image (its file's bytes) through the encoders here; an error croaks */
+    STRLEN n = 0;
+    const unsigned char* bytes = (const unsigned char*)SvPV(image, n);
+    qi21_job_t* j = qi21_job_begin_edit(INT2PTR(qi21_pipe_t*, h), SvPV_nolen(prompt), bytes, (size_t)n, resolution, steps,
+                                        (unsigned long long)seed);
+    if (!j) croak("ROCm::Inference: qi21_job_begin_edit: %s", qi21_last_error());
+    RETVAL = PTR2IV(j);
+  OUTPUT:
+    RETVAL
+
+int
+_qi21_job_steps(j)
+    IV j
+  CODE:
+    RETVAL = qi21_job_steps(INT2PTR(const qi21_job_t*, j));
+  OUTPUT:
+    RETVAL
+
+int
+_qi21_job_done(j)
+    IV j
+  CODE:
+    RETVAL = qi21_job_done(INT2PTR(const qi21_job_t*, j));
+  OUTPUT:
+    RETVAL
+
+void
+_qi21_job_size(j)
+    IV j
+  PPCODE:
+    /* (width, height) of the output */
+    int w = 0, h = 0;
+    qi21_job_size(INT2PTR(const qi21_job_t*, j), &w, &h);
+    XPUSHs(sv_2mortal(newSViv(w)));
+    XPUSHs(sv_2mortal(newSViv(h)));
+
+void
+_qi21_job_step(j)
+    IV j
+  CODE:
+    if (qi21_job_step(INT2PTR(qi21_job_t*, j)) != 0) croak("ROCm::Inference: qi21_job_step: %s", qi21_last_error());
+
+int
+_qi21_job_part(j, ms)
+    IV j
+    double ms
+  CODE:
+    /* the run in pieces: about ms milliseconds of it; 1 when the image is decoded, 0 while more is left */
+    RETVAL = qi21_job_part(INT2PTR(qi21_job_t*, j), ms);
+    if (RETVAL < 0) croak("ROCm::Inference: qi21_job_part: %s", qi21_last_error());
+  OUTPUT:
+    RETVAL
+
+double
+_qi21_job_progress(j)
+    IV j
+  CODE:
+    RETVAL = qi21_job_progress(INT2PTR(const qi21_job_t*, j));
+  OUTPUT:
+    RETVAL
+
+SV*
+_qi21_job_finish_png(j)
+    IV j
+  CODE:
+    /* the image as RGBA PNG bytes (the rest of the run first) */
+    unsigned char* png = NULL;
+    size_t n = 0;
+    if (qi21_job_finish(INT2PTR(qi21_job_t*, j), &png, &n) != 0) croak("ROCm::Inference: qi21_job_finish: %s", qi21_last_error());
+    RETVAL = newSVpvn((const char*)png, (STRLEN)n);
+    qi21_free(png);
+  OUTPUT:
+    RETVAL
+
+void
+_qi21_job_free(j)
+    IV j
+  CODE:
+    qi21_job_free(INT2PTR(qi21_job_t*, j));
+
+IV
 _sd_gen_begin(h, prompt, seed, width, height)
     IV h
     SV* prompt

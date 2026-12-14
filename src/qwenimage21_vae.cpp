@@ -1,8 +1,9 @@
-/* Qwen-Image 2.1's VAE decoder on the device: see qwenimage21_vae.h. Token-major activations [h][w][c]: the residual stream in FP32,
- * the convolutions' inputs in BF16 (the RMS norm and SiLU rounded once, qv_rms16), the 3 x 3 convolutions the patches (mode 1) of the
- * single frame (their temporal kernel is 1) times the weights read in place, the 1 x 1 ones linears; the products are hipBLASLt's
- * BF16 products with BF16 outputs, widened with the bias (and the residual, where one follows). The upsampler's nearest 2x is read
- * through by its convolution's patches; the residual up blocks add the duplicate-upsample shortcut of their block input. */
+/* Qwen-Image 2.1's VAE decoder and encoder on the device: see qwenimage21_vae.h. Token-major activations [h][w][c]: the residual
+ * stream in FP32, the convolutions' inputs in BF16 (the RMS norm and SiLU rounded once, qv_rms16), the 3 x 3 convolutions the patches
+ * (mode 1) of the single frame (their temporal kernel is 1) times the weights read in place, the 1 x 1 ones linears; the products
+ * are hipBLASLt's BF16 products with BF16 outputs, widened with the bias (and the residual, where one follows). The upsampler's
+ * nearest 2x is read through by its convolution's patches; the residual up blocks add the duplicate-upsample shortcut of their block
+ * input. */
 #include "qwenimage21_vae.h"
 
 #include "sd_device.h"
@@ -10,6 +11,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -189,10 +192,31 @@ bool attention_block(const zimage::SafeTensors& st, const std::string& p, const 
 
 }  // namespace
 
-bool dev_vae21_decode(const zimage::SafeTensors& st, const float* latent, int gh, int gw, float* out) {
-    if (!sddev::enabled()) { fprintf(stderr, "qwenimage21 vae: no device\n"); return false; }
-    if (gh < 1 || gw < 1) { fprintf(stderr, "qwenimage21 vae: bad latent size\n"); return false; }
+/* a decode between its pieces: the activation x and its size, the up block's input (its shortcut's source), the stages still to run */
+struct Vae21Decode::State {
+    explicit State(const zimage::SafeTensors& s) : st(s) {}
+    const zimage::SafeTensors& st;
+    DevBuf x, xin;
+    int H = 0, W = 0, H0 = 0, W0 = 0;
+    std::vector<std::function<bool()>> stages;
+    size_t at = 0;
+    bool finished = false;
+};
+
+Vae21Decode::Vae21Decode() = default;
+Vae21Decode::~Vae21Decode() = default;
+int Vae21Decode::stages() const { return (int)s_->stages.size(); }
+int Vae21Decode::done() const { return (int)s_->at; }
+
+std::unique_ptr<Vae21Decode> Vae21Decode::begin(const zimage::SafeTensors& st, const float* latent, int gh, int gw) {
+    if (!sddev::enabled()) { fprintf(stderr, "qwenimage21 vae: no device\n"); return nullptr; }
+    if (!latent || gh < 1 || gw < 1) { fprintf(stderr, "qwenimage21 vae: bad latent size\n"); return nullptr; }
     const int C0 = 64, H0 = gh, W0 = gw;
+    std::unique_ptr<Vae21Decode> d(new Vae21Decode());
+    d->s_.reset(new State(st));
+    State& s = *d->s_;
+    s.H0 = H0;
+    s.W0 = W0;
 
     /* the input: the latent normalised (z * std + mean) and written token-major (the small host step: 64 x gh x gw values) */
     DevBuf z((size_t)H0 * W0 * C0);
@@ -201,70 +225,99 @@ bool dev_vae21_decode(const zimage::SafeTensors& st, const float* latent, int gh
 
     /* post_quant_conv (the file's conv2, 1 x 1 x 1), then the decoder's conv_in (decoder.conv1, 3 x 3 of the frame, 64 -> 1152) */
     Conv pq, cin_conv;
-    if (!load_conv(st, "conv2", C0, C0, 0, pq) || !load_conv(st, "decoder.conv1", C0, 1152, 1, cin_conv)) return false;
-    int H = H0, W = W0;
-    DevBuf x((size_t)H * W * 1152);
+    if (!load_conv(st, "conv2", C0, C0, 0, pq) || !load_conv(st, "decoder.conv1", C0, 1152, 1, cin_conv)) return nullptr;
+    s.H = H0;
+    s.W = W0;
+    s.x = DevBuf((size_t)s.H * s.W * 1152);
     {
         Buf16 z16((size_t)H0 * W0 * C0), y16((size_t)H0 * W0 * C0);
         DevBuf y((size_t)H0 * W0 * C0);
         sddev::to_bf16(z.get(), z16.get(), (size_t)H0 * W0 * C0);
         conv(z16.get(), H0, W0, 0, pq, nullptr, y.get());
         sddev::to_bf16(y.get(), y16.get(), (size_t)H0 * W0 * C0);
-        conv(y16.get(), H, W, 0, cin_conv, nullptr, x.get());
+        conv(y16.get(), s.H, s.W, 0, cin_conv, nullptr, s.x.get());
     }
 
     /* the middle: resnet, attention, resnet (gh x gw, 1152 channels) */
-    DevBuf r1, a1, r2;
-    if (!resnet(st, "decoder.middle.0", x.get(), H, W, 1152, 1152, r1)) return false;
-    if (!attention_block(st, "decoder.middle.1", r1.get(), H, W, 1152, a1)) return false;
-    if (!resnet(st, "decoder.middle.2", a1.get(), H, W, 1152, 1152, r2)) return false;
-    x = std::move(r2);
+    State* p = &s;
+    s.stages.push_back([p]() {
+        DevBuf r;
+        if (!resnet(p->st, "decoder.middle.0", p->x.get(), p->H, p->W, 1152, 1152, r)) return false;
+        p->x = std::move(r);
+        return true;
+    });
+    s.stages.push_back([p]() {
+        DevBuf a;
+        if (!attention_block(p->st, "decoder.middle.1", p->x.get(), p->H, p->W, 1152, a)) return false;
+        p->x = std::move(a);
+        return true;
+    });
+    s.stages.push_back([p]() {
+        DevBuf r;
+        if (!resnet(p->st, "decoder.middle.2", p->x.get(), p->H, p->W, 1152, 1152, r)) return false;
+        p->x = std::move(r);
+        return true;
+    });
 
     /* the up blocks: (in, out, factor_t of the upsample: 2 temporal, 1 spatial, 0 none); each: three resnets, then (nearest 2x, 3 x 3
      * conv) plus the duplicate-upsample shortcut of the block's input */
-    const int blk_in[5] = {1152, 1152, 1152, 576, 288}, blk_out[5] = {1152, 1152, 576, 288, 144}, factor_t[5] = {2, 2, 2, 1, 0};
+    static const int blk_in[5] = {1152, 1152, 1152, 576, 288}, blk_out[5] = {1152, 1152, 576, 288, 144}, factor_t[5] = {2, 2, 2, 1, 0};
     for (int b = 0; b < 5; ++b) {
         const std::string base = "decoder.upsamples." + std::to_string(b) + ".upsamples.";
-        DevBuf xin = std::move(x);  /* the block input (the shortcut's source) */
-        DevBuf cur;
-        const float* src = xin.get();
-        for (int j = 0; j < 3; ++j) {
-            DevBuf r;
-            const int cin = j == 0 ? blk_in[b] : blk_out[b];
-            if (!resnet(st, base + std::to_string(j), src, H, W, cin, blk_out[b], r)) return false;
-            cur = std::move(r);
-            src = cur.get();
-        }
-        if (factor_t[b] == 0) {
-            x = std::move(cur);
-            continue;
-        }
+        for (int j = 0; j < 3; ++j)
+            s.stages.push_back([p, base, b, j]() {
+                if (j == 0) p->xin = std::move(p->x);  /* the block input (the shortcut's source) */
+                DevBuf r;
+                const int cin = j == 0 ? blk_in[b] : blk_out[b];
+                if (!resnet(p->st, base + std::to_string(j), j == 0 ? p->xin.get() : p->x.get(), p->H, p->W, cin, blk_out[b], r)) return false;
+                p->x = std::move(r);
+                if (j == 2 && factor_t[b] == 0) p->xin = DevBuf();
+                return true;
+            });
+        if (factor_t[b] == 0) continue;
         /* nearest 2x (read through by the patches), then the 3 x 3 conv of the upsampler (out -> out), plus the shortcut from the
          * block input */
-        const int oc = blk_out[b];
-        Conv uc;
-        if (!load_conv(st, base + "3.resample.1", oc, oc, 1, uc)) return false;
-        Buf16 cur16((size_t)H * W * oc);
-        sddev::to_bf16(cur.get(), cur16.get(), (size_t)H * W * oc);
-        cur = DevBuf();
-        DevBuf sc((size_t)4 * H * W * oc);
-        sddev::dupup(xin.get(), H, W, blk_in[b], oc, factor_t[b], sc.get());
-        xin = DevBuf();
-        H *= 2;
-        W *= 2;
-        x = DevBuf((size_t)H * W * oc);
-        conv(cur16.get(), H, W, 1, uc, sc.get(), x.get());
+        s.stages.push_back([p, base, b]() {
+            const int oc = blk_out[b];
+            Conv uc;
+            if (!load_conv(p->st, base + "3.resample.1", oc, oc, 1, uc)) return false;
+            Buf16 cur16((size_t)p->H * p->W * oc);
+            sddev::to_bf16(p->x.get(), cur16.get(), (size_t)p->H * p->W * oc);
+            p->x = DevBuf();
+            DevBuf sc((size_t)4 * p->H * p->W * oc);
+            sddev::dupup(p->xin.get(), p->H, p->W, blk_in[b], oc, factor_t[b], sc.get());
+            p->xin = DevBuf();
+            p->H *= 2;
+            p->W *= 2;
+            p->x = DevBuf((size_t)p->H * p->W * oc);
+            conv(cur16.get(), p->H, p->W, 1, uc, sc.get(), p->x.get());
+            return true;
+        });
     }
+    return d;
+}
 
+bool Vae21Decode::run(int n) {
+    State& s = *s_;
+    for (; n > 0 && s.at < s.stages.size(); --n, ++s.at)
+        if (!s.stages[s.at]()) return false;
+    return true;
+}
+
+bool Vae21Decode::finish(float* out) {
+    State& s = *s_;
+    if (!out || s.finished || s.at < s.stages.size()) return false;
+    s.finished = true;
+    const int H = s.H, W = s.W;
     /* the head: RMS norm (144), SiLU, the 3 x 3 conv to 4 channels */
     const uint16_t* gamma = nullptr;
     Conv head;
-    if (!bf(st, "decoder.head.0.gamma", 144, gamma) || !load_conv(st, "decoder.head.2", 144, 4, 1, head)) return false;
+    if (!bf(s.st, "decoder.head.0.gamma", 144, gamma) || !load_conv(s.st, "decoder.head.2", 144, 4, 1, head)) return false;
     DevBuf o((size_t)H * W * 4);
     {
         Buf16 hn16((size_t)H * W * 144);
-        sddev::rms_tok_bf16(x.get(), H * W, 144, gamma, true, hn16.get());
-        x = DevBuf();
+        sddev::rms_tok_bf16(s.x.get(), H * W, 144, gamma, true, hn16.get());
+        s.x = DevBuf();
         conv(hn16.get(), H, W, 0, head, nullptr, o.get());
     }
 
@@ -273,72 +326,145 @@ bool dev_vae21_decode(const zimage::SafeTensors& st, const float* latent, int gh
     std::memcpy(tok.data(), o.get(), sizeof(float) * tok.size());
     for (int c = 0; c < 4; ++c)
         for (int p = 0; p < H * W; ++p) out[(size_t)c * H * W + p] = std::min(1.0f, std::max(-1.0f, tok[(size_t)p * 4 + c]));
-    return H == 16 * H0 && W == 16 * W0;
+    return H == 16 * s.H0 && W == 16 * s.W0;
 }
 
-bool dev_vae21_encode(const zimage::SafeTensors& st, const float* image, int H, int W, float* latent) {
-    if (!sddev::enabled()) { fprintf(stderr, "qwenimage21 vae: no device\n"); return false; }
-    if (H < 16 || W < 16 || H % 16 || W % 16) { fprintf(stderr, "qwenimage21 vae: the image must be a multiple of 16\n"); return false; }
+bool dev_vae21_decode(const zimage::SafeTensors& st, const float* latent, int gh, int gw, float* out) {
+    if (!out) return false;
+    std::unique_ptr<Vae21Decode> d = Vae21Decode::begin(st, latent, gh, gw);
+    return d && d->run(d->stages()) && d->finish(out);
+}
+
+struct Vae21Encode::State {
+    explicit State(const zimage::SafeTensors& s) : st(s) {}
+    const zimage::SafeTensors& st;
+    DevBuf x, xin, cur;
+    int H = 0, W = 0;
+    std::vector<std::function<bool()>> stages;
+    size_t at = 0;
+    bool finished = false;
+};
+
+Vae21Encode::Vae21Encode() = default;
+Vae21Encode::~Vae21Encode() = default;
+int Vae21Encode::stages() { return 17; }  /* (begin checks its list against it) */
+int Vae21Encode::done() const { return (int)s_->at; }
+
+std::unique_ptr<Vae21Encode> Vae21Encode::begin(const zimage::SafeTensors& st, const float* image, int H, int W) {
+    if (!sddev::enabled()) { fprintf(stderr, "qwenimage21 vae: no device\n"); return nullptr; }
+    if (!image || H < 16 || W < 16 || H % 16 || W % 16) {
+        fprintf(stderr, "qwenimage21 vae: the image must be a multiple of 16\n");
+        return nullptr;
+    }
+    std::unique_ptr<Vae21Encode> e(new Vae21Encode());
+    e->s_.reset(new State(st));
+    State& s = *e->s_;
+    s.H = H;
+    s.W = W;
     /* conv_in (encoder.conv1, 3 x 3 of the frame, 4 -> 96): the four input channels are too few for the patch route, so the
      * channel-major convolution of the image, then token-major */
     const uint16_t *w_in = nullptr, *b_in = nullptr;
-    if (!bf(st, "encoder.conv1.weight", (size_t)96 * 4 * 9, w_in) || !bf(st, "encoder.conv1.bias", 96, b_in)) return false;
-    DevBuf x((size_t)H * W * 96);
+    if (!bf(st, "encoder.conv1.weight", (size_t)96 * 4 * 9, w_in) || !bf(st, "encoder.conv1.bias", 96, b_in)) return nullptr;
+    s.x = DevBuf((size_t)H * W * 96);
     {
         DevBuf img((size_t)4 * H * W);
         std::memcpy(img.get(), image, sizeof(float) * (size_t)4 * H * W);
-        sddev::conv_in4_tok(img.get(), H, W, w_in, b_in, x.get());
+        sddev::conv_in4_tok(img.get(), H, W, w_in, b_in, s.x.get());
     }
     /* the down blocks (in, out, factor_t of the shortcut; the last keeps the size): two resnets, then (blocks 0 to 3) the stride-2
      * convolution, plus the average-down shortcut of the block's input (the last block: its input itself). The temporal
      * downsamplers' time_conv does not run on the first (only) frame. */
-    const int blk_in[5] = {96, 96, 192, 384, 768}, blk_out[5] = {96, 192, 384, 768, 768}, factor_t[5] = {1, 2, 2, 2, 1};
+    static const int blk_in[5] = {96, 96, 192, 384, 768}, blk_out[5] = {96, 192, 384, 768, 768}, factor_t[5] = {1, 2, 2, 2, 1};
+    State* p = &s;
     for (int b = 0; b < 5; ++b) {
         const std::string base = "encoder.downsamples." + std::to_string(b) + ".downsamples.";
-        DevBuf xin = std::move(x), cur;
-        const float* src = xin.get();
-        for (int j = 0; j < 2; ++j) {
-            DevBuf r;
-            if (!resnet(st, base + std::to_string(j), src, H, W, j == 0 ? blk_in[b] : blk_out[b], blk_out[b], r)) return false;
-            cur = std::move(r);
-            src = cur.get();
-        }
-        const int oc = blk_out[b];
-        if (b == 4) {
-            x = DevBuf((size_t)H * W * oc);
-            sddev::avgdown_tok(xin.get(), H, W, blk_in[b], oc, 1, 1, x.get());
-            sddev::add(x.get(), cur.get(), (size_t)H * W * oc);
-            continue;
-        }
-        Conv dc;
-        if (!load_conv(st, base + "2.resample.1", oc, oc, 1, dc)) return false;
-        const int Ho = H / 2, Wo = W / 2;
-        DevBuf sc((size_t)Ho * Wo * oc);
-        sddev::avgdown_tok(xin.get(), Ho, Wo, blk_in[b], oc, factor_t[b], 2, sc.get());
-        xin = DevBuf();
-        Buf16 cur16((size_t)H * W * oc);
-        sddev::to_bf16(cur.get(), cur16.get(), (size_t)H * W * oc);
-        cur = DevBuf();
-        H = Ho;
-        W = Wo;
-        x = DevBuf((size_t)H * W * oc);
-        conv(cur16.get(), H, W, 2, dc, sc.get(), x.get());
+        for (int j = 0; j < 2; ++j)
+            s.stages.push_back([p, base, b, j]() {
+                if (j == 0) p->xin = std::move(p->x);  /* the block input (the shortcut's source) */
+                DevBuf r;
+                if (!resnet(p->st, base + std::to_string(j), j == 0 ? p->xin.get() : p->cur.get(), p->H, p->W,
+                            j == 0 ? blk_in[b] : blk_out[b], blk_out[b], r))
+                    return false;
+                p->cur = std::move(r);
+                if (j == 0 || b < 4) return true;
+                /* the last block: its input itself (averaged down by 1) plus the resnets */
+                const int oc = blk_out[b];
+                p->x = DevBuf((size_t)p->H * p->W * oc);
+                sddev::avgdown_tok(p->xin.get(), p->H, p->W, blk_in[b], oc, 1, 1, p->x.get());
+                sddev::add(p->x.get(), p->cur.get(), (size_t)p->H * p->W * oc);
+                p->xin = DevBuf();
+                p->cur = DevBuf();
+                return true;
+            });
+        if (b == 4) continue;
+        /* the stride-2 convolution, plus the shortcut from the block input averaged down */
+        s.stages.push_back([p, base, b]() {
+            const int oc = blk_out[b];
+            Conv dc;
+            if (!load_conv(p->st, base + "2.resample.1", oc, oc, 1, dc)) return false;
+            const int Ho = p->H / 2, Wo = p->W / 2;
+            DevBuf sc((size_t)Ho * Wo * oc);
+            sddev::avgdown_tok(p->xin.get(), Ho, Wo, blk_in[b], oc, factor_t[b], 2, sc.get());
+            p->xin = DevBuf();
+            Buf16 cur16((size_t)p->H * p->W * oc);
+            sddev::to_bf16(p->cur.get(), cur16.get(), (size_t)p->H * p->W * oc);
+            p->cur = DevBuf();
+            p->H = Ho;
+            p->W = Wo;
+            p->x = DevBuf((size_t)p->H * p->W * oc);
+            conv(cur16.get(), p->H, p->W, 2, dc, sc.get(), p->x.get());
+            return true;
+        });
     }
     /* the middle: resnet, attention, resnet (768 channels) */
-    DevBuf r1, a1, r2;
-    if (!resnet(st, "encoder.middle.0", x.get(), H, W, 768, 768, r1)) return false;
-    if (!attention_block(st, "encoder.middle.1", r1.get(), H, W, 768, a1)) return false;
-    if (!resnet(st, "encoder.middle.2", a1.get(), H, W, 768, 768, r2)) return false;
+    s.stages.push_back([p]() {
+        DevBuf r;
+        if (!resnet(p->st, "encoder.middle.0", p->x.get(), p->H, p->W, 768, 768, r)) return false;
+        p->x = std::move(r);
+        return true;
+    });
+    s.stages.push_back([p]() {
+        DevBuf a;
+        if (!attention_block(p->st, "encoder.middle.1", p->x.get(), p->H, p->W, 768, a)) return false;
+        p->x = std::move(a);
+        return true;
+    });
+    s.stages.push_back([p]() {
+        DevBuf r;
+        if (!resnet(p->st, "encoder.middle.2", p->x.get(), p->H, p->W, 768, 768, r)) return false;
+        p->x = std::move(r);
+        return true;
+    });
+    if ((int)s.stages.size() != stages()) {
+        fprintf(stderr, "qwenimage21 vae: %zu encoder stages, want %d\n", s.stages.size(), stages());
+        return nullptr;
+    }
+    return e;
+}
+
+bool Vae21Encode::run(int n) {
+    State& s = *s_;
+    for (; n > 0 && s.at < s.stages.size(); --n, ++s.at)
+        if (!s.stages[s.at]()) return false;
+    return true;
+}
+
+bool Vae21Encode::finish(float* latent) {
+    State& s = *s_;
+    if (!latent || s.finished || s.at < s.stages.size()) return false;
+    s.finished = true;
+    const int H = s.H, W = s.W;
     /* the head: RMS norm, SiLU, the 3 x 3 conv to 128 (the mean and the log-variance), then quant_conv (the file's conv1, 1 x 1) */
     const uint16_t* gamma = nullptr;
     Conv head, qc;
-    if (!bf(st, "encoder.head.0.gamma", 768, gamma) || !load_conv(st, "encoder.head.2", 768, 128, 1, head) ||
-        !load_conv(st, "conv1", 128, 128, 0, qc))
+    if (!bf(s.st, "encoder.head.0.gamma", 768, gamma) || !load_conv(s.st, "encoder.head.2", 768, 128, 1, head) ||
+        !load_conv(s.st, "conv1", 128, 128, 0, qc))
         return false;
     DevBuf h((size_t)H * W * 128), q((size_t)H * W * 128);
     {
         Buf16 n16((size_t)H * W * 768), h16((size_t)H * W * 128);
-        sddev::rms_tok_bf16(r2.get(), H * W, 768, gamma, true, n16.get());
+        sddev::rms_tok_bf16(s.x.get(), H * W, 768, gamma, true, n16.get());
+        s.x = DevBuf();
         conv(n16.get(), H, W, 0, head, nullptr, h.get());
         sddev::to_bf16(h.get(), h16.get(), (size_t)H * W * 128);
         conv(h16.get(), H, W, 0, qc, nullptr, q.get());
@@ -347,6 +473,12 @@ bool dev_vae21_encode(const zimage::SafeTensors& st, const float* image, int H, 
     for (int p = 0; p < H * W; ++p)
         for (int c = 0; c < 64; ++c) latent[(size_t)p * 64 + c] = (q.get()[(size_t)p * 128 + c] - kMean[c]) / kStd[c];
     return true;
+}
+
+bool dev_vae21_encode(const zimage::SafeTensors& st, const float* image, int H, int W, float* latent) {
+    if (!latent) return false;
+    std::unique_ptr<Vae21Encode> e = Vae21Encode::begin(st, image, H, W);
+    return e && e->run(e->stages()) && e->finish(latent);
 }
 
 }  // namespace qwenimage21

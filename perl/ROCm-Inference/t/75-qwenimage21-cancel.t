@@ -8,11 +8,11 @@ use Socket qw(SOCK_STREAM);
 use JSON::PP ();
 use Time::HiRes qw(sleep time);
 
-# bin/rocm-inference-server --qwen-image DIR: a client that leaves while its image is made cancels the image (it stops after its
-# current step, as a failed job), so the next image is not held up by the rest of the steps. Checked: the image of 40 steps is
-# started; the client closes after a few seconds; the next image is refused with 429 only until the cancel takes (within a few
-# seconds, where the 40 steps would take about 20 more). Needs the ComfyUI models directory (ROCM_INFERENCE_TEST_QWENIMAGE21=DIR, as
-# t/73: diffusion_models/, text_encoders/ with tokenizer.json, vae/).
+# bin/rocm-inference-server --qwen-image DIR: a client that leaves while its image is made cancels the image (it stops at its next
+# turn on the device, as a failed job), so the next image is not held up by the rest of the steps. Checked: the image of 40 steps
+# is started; the client closes after a few seconds; the next image is refused with 429 only until the cancel takes (within a few
+# seconds, where the 40 steps would take about 20 more). Needs the ComfyUI models directory (ROCM_INFERENCE_TEST_QWENIMAGE21=DIR,
+# as t/73: diffusion_models/, text_encoders/ with tokenizer.json, vae/).
 my $dirq = $ENV{ROCM_INFERENCE_TEST_QWENIMAGE21};
 plan skip_all => 'set ROCM_INFERENCE_TEST_QWENIMAGE21 (the --qwen-image directory) to run' unless $dirq && -d $dirq;
 plan skip_all => 'Web::Route is not installed' unless eval { require Web::Route; 1 };
@@ -28,12 +28,24 @@ sub send_req {  # the connection, the request sent
     print $c "$method $target HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " . length($body) . "\r\n\r\n$body";
     return $c;
 }
-sub read_res {  # (status, body)
+sub dechunk {  # the body of a chunked answer (its size lines and CRLFs taken out); the body as it is otherwise
+    my ($head, $body) = @_;
+    return $body // '' unless ($head // '') =~ /^Transfer-Encoding:\s*chunked/mi;
+    my ($out, $rest) = ('', $body // '');
+    while ($rest =~ /\A([0-9a-fA-F]+)\r\n/) {
+        my ($size, $line) = (hex $1, length $&);
+        last if $size == 0;
+        $out .= substr($rest, $line, $size);
+        $rest = substr($rest, $line + $size + 2);
+    }
+    return $out;
+}
+sub read_res {  # (status, body): the body de-chunked (an image's answer is a chunked pull)
     my ($c) = @_;
     local $/;
     my ($head, $rest) = split /\r\n\r\n/, <$c>, 2;
     my ($status) = ($head // '') =~ m{^HTTP/1\.1 (\d+)};
-    return ($status, $rest);
+    return ($status, dechunk($head, $rest));
 }
 sub http { read_res(send_req(@_)) }
 

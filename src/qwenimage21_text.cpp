@@ -1,8 +1,8 @@
 /* Qwen-Image 2.1's text encoder on the device: see qwenimage21_text.h. The embedding rows are dequantised and rotated on the host (a
  * lookup of the text tokens' rows; the image pads take the vision tower's tokens); everything else is on the device: the ConvRot
  * linears (in pieces of rows: short launches), the RMS norms (BF16 weights), rotate-half RoPE (M-RoPE's angles with an image), causal
- * grouped-query attention (one score per key in shared memory: T <= 8192 here), SwiGLU. The deepstack features are added at the pads
- * on the host (the residual stream is in mapped memory; a few rows once). */
+ * grouped-query attention (sddev::alp_attention: one score per key in shared memory, T <= 8192 here; the rows in launches), SwiGLU.
+ * The deepstack features are added at the pads on the host (the residual stream is in mapped memory; a few rows once). */
 #include "qwenimage21_text.h"
 
 #include "sd_device.h"
@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -90,18 +91,51 @@ void lin(const QLin& L, const float* x, int T, const float* H, float* xr, float*
 
 const int kImagePad = 151655;
 
-bool encode(const zimage::SafeTensors& st, const int* ids, int T, const int* pos, const float* img, const float* ds, int n_img,
-            float* out) {
-    if (!sddev::enabled()) { fprintf(stderr, "qwenimage21 text: no device\n"); return false; }
-    if (T < 1 || T > 8192) { fprintf(stderr, "qwenimage21 text: %d tokens (1 to 8192)\n", T); return false; }
-    /* the image pads' rows, in order */
-    std::vector<int> pads;
+/* causal attention with the grouped key/value heads (sddev::alp_attention: a block per query row and head, the scores in shared
+ * memory), the query rows in launches of about 512K query-key pairs (about 15 ms at 32 heads; AGENTS.md: short launches) */
+void causal(const float* q, const float* k, const float* v, int T, float* att) {
+    for (int r0 = 0; r0 < T;) {
+        int n = 0;
+        for (long pairs = 0; r0 + n < T && (n == 0 || pairs + r0 + n + 1 <= (512L << 10)); ++n) pairs += r0 + n + 1;
+        sddev::alp_attention(q + (size_t)r0 * HEADS * HD, n, k, v, r0 + n, r0, true, HEADS, KV, att + (size_t)r0 * HEADS * HD);
+        r0 += n;
+    }
+}
+
+}  // namespace
+
+struct Text21Encode::State {
+    explicit State(const zimage::SafeTensors& s) : st(s) {}
+    const zimage::SafeTensors& st;
+    int T = 0, n_img = 0, at = 0;
+    bool finished = false;
+    std::vector<int> pads;  /* the image pads' rows, in order */
+    const float* ds = nullptr;
+    DevBuf H, X, cs, sn, xr, h, q, k, v, att, o, g, u, d;
+};
+
+Text21Encode::Text21Encode() = default;
+Text21Encode::~Text21Encode() = default;
+int Text21Encode::layers() { return LAYERS; }
+int Text21Encode::done() const { return s_->at; }
+int Text21Encode::tokens() const { return s_->T; }
+
+std::unique_ptr<Text21Encode> Text21Encode::begin(const zimage::SafeTensors& st, const int* ids, int T, const int* pos,
+                                                  const float* img, const float* ds, int n_img) {
+    if (!sddev::enabled()) { fprintf(stderr, "qwenimage21 text: no device\n"); return nullptr; }
+    if (!ids || T < 1 || T > 8192) { fprintf(stderr, "qwenimage21 text: %d tokens (1 to 8192)\n", T); return nullptr; }
+    std::unique_ptr<Text21Encode> e(new Text21Encode());
+    e->s_.reset(new State(st));
+    State& s = *e->s_;
+    s.T = T;
+    s.ds = ds;
+    s.n_img = img ? n_img : 0;
     if (img)
         for (int t = 0; t < T; ++t)
-            if (ids[t] == kImagePad) pads.push_back(t);
-    if ((int)pads.size() != (img ? n_img : 0)) {
-        fprintf(stderr, "qwenimage21 text: %zu image pads for %d image tokens\n", pads.size(), img ? n_img : 0);
-        return false;
+            if (ids[t] == kImagePad) s.pads.push_back(t);
+    if ((int)s.pads.size() != s.n_img) {
+        fprintf(stderr, "qwenimage21 text: %zu image pads for %d image tokens\n", s.pads.size(), s.n_img);
+        return nullptr;
     }
 
     /* the Hadamard of 256 (the same as the DiT's ConvRot layers) */
@@ -117,8 +151,8 @@ bool encode(const zimage::SafeTensors& st, const int* ids, int T, const int* pos
     }
     std::vector<float> Hf(256 * 256);
     for (size_t i = 0; i < Hf.size(); ++i) Hf[i] = (float)(Hd[i] / 16.0);
-    DevBuf H((size_t)256 * 256);
-    std::memcpy(H.get(), Hf.data(), Hf.size() * 4);
+    s.H = DevBuf((size_t)256 * 256);
+    std::memcpy(s.H.get(), Hf.data(), Hf.size() * 4);
 
     /* the embedding rows: W[r] = (q[r] s[r]) H (the rotation along the hidden dimension), gathered for the T tokens on the host */
     const int8_t* Eq = nullptr;
@@ -127,93 +161,124 @@ bool encode(const zimage::SafeTensors& st, const int* ids, int T, const int* pos
     if (!st.i8_in_place("model.embed_tokens.weight", Eq, se) || se != std::vector<size_t>{(size_t)VOCAB, (size_t)HID} ||
         !st.f32_in_place("model.embed_tokens.weight_scale", Es, ses)) {
         fprintf(stderr, "qwenimage21 text: the embedding table missing\n");
-        return false;
+        return nullptr;
     }
-    DevBuf X((size_t)T * HID);
+    s.X = DevBuf((size_t)T * HID);
     {
         std::vector<float> rows((size_t)T * HID);
-        for (size_t k = 0; k < pads.size(); ++k) std::memcpy(rows.data() + (size_t)pads[k] * HID, img + k * HID, sizeof(float) * HID);
+        for (size_t k = 0; k < s.pads.size(); ++k)
+            std::memcpy(rows.data() + (size_t)s.pads[k] * HID, img + k * HID, sizeof(float) * HID);
         for (int t = 0; t < T; ++t) {
-            if (ids[t] < 0 || ids[t] >= VOCAB) { fprintf(stderr, "qwenimage21 text: token %d out of range\n", ids[t]); return false; }
+            if (ids[t] < 0 || ids[t] >= VOCAB) {
+                fprintf(stderr, "qwenimage21 text: token %d out of range\n", ids[t]);
+                return nullptr;
+            }
             if (img && ids[t] == kImagePad) continue;
             const int8_t* q = Eq + (size_t)ids[t] * HID;
-            const float s = Es[ids[t]];
+            const float sc = Es[ids[t]];
             for (int b = 0; b < HID / 256; ++b)
                 for (int c = 0; c < 256; ++c) {
                     double acc = 0;
-                    for (int j = 0; j < 256; ++j) acc += (double)q[b * 256 + j] * s * Hd[(size_t)j * 256 + c] / 16.0;  /* the normalised H */
+                    for (int j = 0; j < 256; ++j) acc += (double)q[b * 256 + j] * sc * Hd[(size_t)j * 256 + c] / 16.0;  /* the normalised H */
                     rows[(size_t)t * HID + b * 256 + c] = (float)acc;
                 }
         }
-        std::memcpy(X.get(), rows.data(), rows.size() * 4);
+        std::memcpy(s.X.get(), rows.data(), rows.size() * 4);
     }
 
     /* RoPE: rotate-half at theta 5e6, the cos and sin per position [T][64]; with M-RoPE positions, frequency i takes the height
      * (i % 3 == 1) or the width (i % 3 == 2) position below 60, else the temporal one (apply_interleaved_mrope, [24, 20, 20]) */
-    DevBuf cs((size_t)T * 64), sn((size_t)T * 64);
+    s.cs = DevBuf((size_t)T * 64);
+    s.sn = DevBuf((size_t)T * 64);
     for (int t = 0; t < T; ++t)
         for (int i = 0; i < 64; ++i) {
             const double f = std::pow(THETA, -2.0 * i / HD);
             const int axis = i < 60 && i % 3 ? i % 3 : 0;
             const double p = pos ? (double)pos[(size_t)axis * T + t] : (double)t;
-            cs.get()[t * 64 + i] = (float)std::cos(p * f);
-            sn.get()[t * 64 + i] = (float)std::sin(p * f);
+            s.cs.get()[t * 64 + i] = (float)std::cos(p * f);
+            s.sn.get()[t * 64 + i] = (float)std::sin(p * f);
         }
 
-    DevBuf xr((size_t)T * MLP), h((size_t)T * HID), q((size_t)T * HID), k((size_t)T * KV * HD), v((size_t)T * KV * HD),
-        att((size_t)T * HID), o((size_t)T * HID), g((size_t)T * MLP), u((size_t)T * MLP), d((size_t)T * HID);
-    for (int l = 0; l < LAYERS; ++l) {
+    s.xr = DevBuf((size_t)T * MLP);
+    s.h = DevBuf((size_t)T * HID);
+    s.q = DevBuf((size_t)T * HID);
+    s.k = DevBuf((size_t)T * KV * HD);
+    s.v = DevBuf((size_t)T * KV * HD);
+    s.att = DevBuf((size_t)T * HID);
+    s.o = DevBuf((size_t)T * HID);
+    s.g = DevBuf((size_t)T * MLP);
+    s.u = DevBuf((size_t)T * MLP);
+    s.d = DevBuf((size_t)T * HID);
+    return e;
+}
+
+bool Text21Encode::run(int n) {
+    State& s = *s_;
+    const int T = s.T;
+    for (; n > 0 && s.at < LAYERS; --n, ++s.at) {
+        const int l = s.at;
         const std::string p = "model.layers." + std::to_string(l) + ".";
         QLin wq, wk, wv, wo, wg, wu, wd;
         const uint16_t *ln1 = nullptr, *ln2 = nullptr, *qn = nullptr, *kn = nullptr;
-        if (!bf(st, p + "input_layernorm.weight", HID, ln1) || !bf(st, p + "post_attention_layernorm.weight", HID, ln2) ||
-            !bf(st, p + "self_attn.q_norm.weight", HD, qn) || !bf(st, p + "self_attn.k_norm.weight", HD, kn) ||
-            !load_q(st, p + "self_attn.q_proj", HID, HEADS * HD, wq) || !load_q(st, p + "self_attn.k_proj", HID, KV * HD, wk) ||
-            !load_q(st, p + "self_attn.v_proj", HID, KV * HD, wv) || !load_q(st, p + "self_attn.o_proj", HEADS * HD, HID, wo) ||
-            !load_q(st, p + "mlp.gate_proj", HID, MLP, wg) || !load_q(st, p + "mlp.up_proj", HID, MLP, wu) ||
-            !load_q(st, p + "mlp.down_proj", MLP, HID, wd))
+        if (!bf(s.st, p + "input_layernorm.weight", HID, ln1) || !bf(s.st, p + "post_attention_layernorm.weight", HID, ln2) ||
+            !bf(s.st, p + "self_attn.q_norm.weight", HD, qn) || !bf(s.st, p + "self_attn.k_norm.weight", HD, kn) ||
+            !load_q(s.st, p + "self_attn.q_proj", HID, HEADS * HD, wq) || !load_q(s.st, p + "self_attn.k_proj", HID, KV * HD, wk) ||
+            !load_q(s.st, p + "self_attn.v_proj", HID, KV * HD, wv) || !load_q(s.st, p + "self_attn.o_proj", HEADS * HD, HID, wo) ||
+            !load_q(s.st, p + "mlp.gate_proj", HID, MLP, wg) || !load_q(s.st, p + "mlp.up_proj", HID, MLP, wu) ||
+            !load_q(s.st, p + "mlp.down_proj", MLP, HID, wd))
             return false;
         /* attention */
-        sddev::rms_norm(X.get(), T, HID, ln1, EPS, h.get());
-        lin(wq, h.get(), T, H.get(), xr.get(), q.get());
-        lin(wk, h.get(), T, H.get(), xr.get(), k.get());
-        lin(wv, h.get(), T, H.get(), xr.get(), v.get());
-        sddev::rms_norm(q.get(), T * HEADS, HD, qn, EPS, q.get());
-        sddev::rms_norm(k.get(), T * KV, HD, kn, EPS, k.get());
-        sddev::rope_half(q.get(), T, HEADS, cs.get(), sn.get());
-        sddev::rope_half(k.get(), T, KV, cs.get(), sn.get());
-        sddev::causal_attn(q.get(), k.get(), v.get(), T, HEADS, KV, att.get());
-        lin(wo, att.get(), T, H.get(), xr.get(), o.get());
-        sddev::add(X.get(), o.get(), (size_t)T * HID);
+        sddev::rms_norm(s.X.get(), T, HID, ln1, EPS, s.h.get());
+        lin(wq, s.h.get(), T, s.H.get(), s.xr.get(), s.q.get());
+        lin(wk, s.h.get(), T, s.H.get(), s.xr.get(), s.k.get());
+        lin(wv, s.h.get(), T, s.H.get(), s.xr.get(), s.v.get());
+        sddev::rms_norm(s.q.get(), T * HEADS, HD, qn, EPS, s.q.get());
+        sddev::rms_norm(s.k.get(), T * KV, HD, kn, EPS, s.k.get());
+        sddev::rope_half(s.q.get(), T, HEADS, s.cs.get(), s.sn.get());
+        sddev::rope_half(s.k.get(), T, KV, s.cs.get(), s.sn.get());
+        causal(s.q.get(), s.k.get(), s.v.get(), T, s.att.get());
+        lin(wo, s.att.get(), T, s.H.get(), s.xr.get(), s.o.get());
+        sddev::add(s.X.get(), s.o.get(), (size_t)T * HID);
         /* SwiGLU */
-        sddev::rms_norm(X.get(), T, HID, ln2, EPS, h.get());
-        lin(wg, h.get(), T, H.get(), xr.get(), g.get());
-        lin(wu, h.get(), T, H.get(), xr.get(), u.get());
-        sddev::swiglu(g.get(), u.get(), g.get(), (size_t)T * MLP);
-        lin(wd, g.get(), T, H.get(), xr.get(), d.get());
-        sddev::add(X.get(), d.get(), (size_t)T * HID);
+        sddev::rms_norm(s.X.get(), T, HID, ln2, EPS, s.h.get());
+        lin(wg, s.h.get(), T, s.H.get(), s.xr.get(), s.g.get());
+        lin(wu, s.h.get(), T, s.H.get(), s.xr.get(), s.u.get());
+        sddev::swiglu(s.g.get(), s.u.get(), s.g.get(), (size_t)T * MLP);
+        lin(wd, s.g.get(), T, s.H.get(), s.xr.get(), s.d.get());
+        sddev::add(s.X.get(), s.d.get(), (size_t)T * HID);
         /* the deepstack features at the pads after the first layers (_deepstack_process) */
-        if (ds && l < 3)
-            for (size_t i = 0; i < pads.size(); ++i) {
-                float* x = X.get() + (size_t)pads[i] * HID;
-                const float* a = ds + ((size_t)l * n_img + i) * HID;
+        if (s.ds && l < 3)
+            for (size_t i = 0; i < s.pads.size(); ++i) {
+                float* x = s.X.get() + (size_t)s.pads[i] * HID;
+                const float* a = s.ds + ((size_t)l * s.n_img + i) * HID;
                 for (int c = 0; c < HID; ++c) x[c] += a[c];
             }
     }
-    std::memcpy(out, X.get(), sizeof(float) * (size_t)T * HID);
     return true;
 }
 
-}  // namespace
+bool Text21Encode::finish(float* out) {
+    State& s = *s_;
+    if (!out || s.finished || s.at < LAYERS) return false;
+    s.finished = true;
+    std::memcpy(out, s.X.get(), sizeof(float) * (size_t)s.T * HID);
+    s.X = DevBuf();
+    s.xr = DevBuf();
+    s.g = DevBuf();
+    s.u = DevBuf();
+    return true;
+}
 
 bool dev_text21_encode(const zimage::SafeTensors& st, const int* ids, int T, float* out) {
-    return encode(st, ids, T, nullptr, nullptr, nullptr, 0, out);
+    std::unique_ptr<Text21Encode> e = Text21Encode::begin(st, ids, T);
+    return e && e->run(Text21Encode::layers()) && e->finish(out);
 }
 
 bool dev_text21_encode_vl(const zimage::SafeTensors& st, const int* ids, int T, const int* pos, const float* img, const float* ds,
                           int n_img, float* out) {
     if (!pos || !img || n_img < 1) { fprintf(stderr, "qwenimage21 text: the image input is incomplete\n"); return false; }
-    return encode(st, ids, T, pos, img, ds, n_img, out);
+    std::unique_ptr<Text21Encode> e = Text21Encode::begin(st, ids, T, pos, img, ds, n_img);
+    return e && e->run(Text21Encode::layers()) && e->finish(out);
 }
 
 }  // namespace qwenimage21

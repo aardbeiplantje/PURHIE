@@ -8,6 +8,7 @@
 
 #include "zimage_dit.h"
 
+#include <memory>
 #include <string>
 
 namespace qwenimage21 {
@@ -24,6 +25,29 @@ bool dev_vision21_encode(const zimage::SafeTensors& st, const float* pixels, int
  * (dev_vision21_encode); Alpamayo 2 Super's Qwen3-VL vision tower is prefix "vlm.model.visual." with out 5120 (tools/alpamayo2/vision_ref.py). */
 bool dev_vision_encode_as(const zimage::SafeTensors& st, const std::string& prefix, int out, const float* pixels, int gh, int gw, float* merged,
                           float* ds);
+
+/* The same tower in pieces, for a caller that shares the device: begin the patch embedding with the positions (it reads pixels; the
+ * outputs merged and ds must stay valid until finish), run(n) the next n blocks (each ends with the device idle; blocks 8, 16 and 24
+ * write their deepstack feature into ds), finish the merger into merged once every block has run. dev_vision_encode_as is begin,
+ * run(blocks()), finish: the same kernels in the same order. st must outlive it; begin returns null on an error, run and finish
+ * false. */
+class VisionEncode {
+public:
+    static std::unique_ptr<VisionEncode> begin(const zimage::SafeTensors& st, const std::string& prefix, int out, const float* pixels,
+                                               int gh, int gw, float* merged, float* ds);
+    ~VisionEncode();
+    VisionEncode(const VisionEncode&) = delete;
+    VisionEncode& operator=(const VisionEncode&) = delete;
+    static int blocks();
+    int done() const;
+    bool run(int n);
+    bool finish();
+    struct State;  /* (qwenimage21_vision.cpp's) */
+
+private:
+    VisionEncode();
+    std::unique_ptr<State> s_;
+};
 
 }  // namespace qwenimage21
 

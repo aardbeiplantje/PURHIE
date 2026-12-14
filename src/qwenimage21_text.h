@@ -8,6 +8,8 @@
 
 #include "zimage_dit.h"
 
+#include <memory>
+
 namespace qwenimage21 {
 
 /* ids [T] (1 to 8192 tokens) -> out [T][4096] (host memory). Returns false on an error. */
@@ -19,6 +21,30 @@ bool dev_text21_encode(const zimage::SafeTensors& st, const int* ids, int T, flo
  * the pads after layers 0, 1 and 2. */
 bool dev_text21_encode_vl(const zimage::SafeTensors& st, const int* ids, int T, const int* pos, const float* img, const float* ds,
                           int n_img, float* out);
+
+/* The same encoder in pieces, for a caller that shares the device: begin the embedding rows and the RoPE tables (it reads ids, pos
+ * and img; ds is read by run up to layer 2, so it must stay valid until then; with img null, the text alone), run(n) the next n
+ * layers (each ends with the device idle), finish the rows [T][4096] into out once every layer has run. dev_text21_encode and
+ * dev_text21_encode_vl are begin, run(layers()), finish: the same kernels in the same order. st must outlive it; begin returns null
+ * on an error, run and finish false. */
+class Text21Encode {
+public:
+    static std::unique_ptr<Text21Encode> begin(const zimage::SafeTensors& st, const int* ids, int T, const int* pos = nullptr,
+                                               const float* img = nullptr, const float* ds = nullptr, int n_img = 0);
+    ~Text21Encode();
+    Text21Encode(const Text21Encode&) = delete;
+    Text21Encode& operator=(const Text21Encode&) = delete;
+    static int layers();
+    int done() const;
+    int tokens() const;
+    bool run(int n);
+    bool finish(float* out);
+    struct State;  /* (qwenimage21_text.cpp's) */
+
+private:
+    Text21Encode();
+    std::unique_ptr<State> s_;
+};
 
 }  // namespace qwenimage21
 

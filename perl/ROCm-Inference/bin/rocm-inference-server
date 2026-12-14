@@ -1262,9 +1262,10 @@ my %IMAGE_INFO = (
     'qwen-image-2.1' => {
         description => 'Text to image with Qwen-Image 2.1 (--qwen-image DIR, or the --zimage directory: the ComfyUI files), an RGBA PNG (the '
                      . 'model draws an alpha channel). 40 steps by default, no guidance; up to 2048 x 2048. Slow: about a minute or more an image; '
-                     . 'the answer waits for it while the server serves the other requests; one image at a time (429 while one is made). '
+                     . 'the answer waits for it while the server serves the other requests (the chats go on beside it, in turns); one '
+                     . 'image at a time (429 while one is made). '
                      . 'It also edits a picture: POST /v1/images/edits with the picture in base64 (image) and the prompt. A client that '
-                     . 'leaves before the image is done cancels it (it stops after its current step).',
+                     . 'leaves before the image is done cancels it (it stops at its next turn on the device).',
         usage => 'POST /v1/images/generations {"model":"qwen-image-2.1","prompt":"a red cube on a wooden table","size":"1024x1024","steps":40,"seed":0}',
         parameters => { %IMAGE_COMMON,
             size => { type => 'string', default => '1024x1024', note => 'WIDTHxHEIGHT, multiples of 32 from 256 to 2048' },
@@ -2560,7 +2561,7 @@ route::post '/v1/images/edits' => sub {
     error(400, "edits: the model is qwen-image-2.1, not '$model'") unless $model eq 'qwen-image-2.1';
     error(503, 'no image model that edits: start the server with --qwen-image DIR', 'server_error') unless $AUX{qwenimage21};
     my $image = qi21_picture($p);
-    return qi21_request($req, $p, $image);
+    return qi21_staged($req, $p, $image);
 };
 
 # OpenAI's image generation: a JSON body with the prompt, the size (WIDTHxHEIGHT, multiples of 8 from 64 to 1024; 512x512 by
@@ -2578,7 +2579,7 @@ route::post '/v1/images/generations' => sub {
     # the model: minimax-h3-image (--minimax) or the sd-turbo file's name (--sd, or in --models-dir); with no model given, the first one started
     my $model = $p->{model} // ($MINIMAX ? 'minimax-h3-image' : $sd_name // ($ZIMAGE ? 'z-image-turbo' : $AUX{qwenimage21} ? 'qwen-image-2.1' : $AUX{qwenimage1} ? 'qwen-image-1' : undef));
     # (the Qwen-Image models have their own busy answers: 429 while one makes an image, 503 while a 3D job runs)
-    return qi21_request($req, $p) if $AUX{qwenimage21} && defined $model && $model eq 'qwen-image-2.1';
+    return qi21_staged($req, $p) if $AUX{qwenimage21} && defined $model && $model eq 'qwen-image-2.1';
     return qi21_request($req, $p, undef, 'qwenimage1') if $AUX{qwenimage1} && defined $model && $model eq 'qwen-image-1';
     job3d_busy($req);
     my $staged;
@@ -2984,6 +2985,20 @@ sub qi21_picture {
         unless $image =~ /\A(?:\x89PNG\r\n\x1a\n|\xff\xd8\xff|GIF8[79]a|RIFF[\s\S]{4}WEBP)/;
     return $image;
 }
+# qwen-image-2.1's image for a synchronous request (a generation, or with $image the picture's bytes an edit of it): a staged run, as
+# the other image models' (stage_request: on this thread in pieces of about --share-step-ms, so the chats go on beside it). The
+# options are checked as qi21_options checks them; 429 while an image is made, 503 while a 3D job or a transcription runs.
+sub qi21_staged {
+    my ($req, $p, $image) = @_;
+    my ($prompt, $size, $steps, $seed, $fmt) = qi21_options($p, 'qwenimage21');
+    job3d_reap();
+    error(503, 'the device is busy with a 3D generation' . job3d_running_note($req) . ': try again when it completes', 'server_error')
+        if defined $JOB3D_RUN;
+    return stage_request($req, { id => 'qwen-image-2.1', aux => 'qwenimage21' }, $prompt, $size, $seed, $steps, undef, $fmt,
+                         defined $image ? { image => $image } : undef);
+}
+# qwen-image-1's image for a synchronous request, made on the pipeline's background thread (qwen-image-2.1's path before it was staged:
+# the $kind qwenimage21 still works here)
 sub qi21_request {  # an image from the prompt, or with $image (the picture's bytes) an edit of it; $kind: qwenimage21 (default) or qwenimage1
     my ($req, $p, $image, $kind) = @_;
     $kind //= 'qwenimage21';
@@ -3267,6 +3282,7 @@ sub stage_start {
     my $F = eval { stage_model($j->{kind}) } or return img_fail($j, "$j->{model}: " . (($@ // 'not loaded') =~ s/ at \S+ line \d+\.?\n?\z//r));
     my $o = $j->{options};
     my %g = map { $_ => $o->{$_} } grep { defined $o->{$_} } qw(size seed steps guidance fast seconds negative);  # (the model's defaults for the rest)
+    $g{image} = $j->{image} if defined $j->{image};  # (qwen-image-2.1's edit: the picture's bytes)
     my $run = eval { $F->job($j->{prompt}, %g) } or return img_fail($j, "$j->{model}: " . (($@ // 'no run') =~ s/ at \S+ line \d+\.?\n?\z//r));
     @$j{qw(status t0 run step steps_total stage percent)} = ('in_progress', Time::HiRes::time(), $run, 0, $run->steps, 'sampling', $run->percent);
     delete $j->{image};
@@ -3288,9 +3304,10 @@ sub stage_drive {
     if ($run->can('logs')) {  # (MiniMax-H3-Image: the lines its thread wrote since the last round: its phases and steps, as they come)
         $LOG->info('model', model => $j->{model}, event => $_->[0], msg => $_->[1]) for $run->logs;
     }
-    if ($run->can('part')) {  # (FLUX.2, Z-Image-Turbo: the run in pieces of about --share-step-ms, the steps' blocks and the decode's
-                              # stages, so the chats between them wait no longer than that; a step at 1024 x 1024 is 5.5 s whole on
-                              # klein 4B, 2.35 s on Z-Image-Turbo)
+    if ($run->can('part')) {  # (FLUX.2, Z-Image-Turbo, qwen-image-2.1: the run in pieces of about --share-step-ms, the steps' blocks
+                              # and the decode's stages (qwen-image-2.1: its encoders' layers and blocks first), so the chats between
+                              # them wait no longer than that; a step at 1024 x 1024 is 5.5 s whole on klein 4B, 2.35 s on
+                              # Z-Image-Turbo, 2.9 s on qwen-image-2.1, whose edit's encoders took 11.7 s in one call)
         my $ready = eval { $run->part($SHARE->target_ms) };
         return stage_end($j, undef, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) unless defined $ready;
         @$j{qw(step percent stage)} = ($run->done, $run->percent, $run->done < $run->steps ? 'sampling' : 'decode');
@@ -3321,7 +3338,8 @@ sub stage_end {
     return 0;
 }
 # a staged model's image for a synchronous request (see above): its answer is the job's, as the queued job's would be. $x: MiniMax-H3-Image's
-# options, { fast, revised } (its linears and the expanded prompt's caption); undef for the others
+# options, { fast, revised } (its linears and the expanded prompt's caption), or qwen-image-2.1's edit, { image } (the picture's bytes);
+# undef for the others
 sub stage_request {
     my ($req, $f, $prompt, $size, $seed, $steps, $guidance, $fmt, $x) = @_;
     qi21_reap();
@@ -3331,9 +3349,11 @@ sub stage_request {
     my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
     my %options = (size => $size, seed => 0 + $seed, response_format => $fmt, (defined $steps ? (steps => 0 + $steps) : ()),
                    (defined $guidance ? (guidance => 0 + $guidance) : ()), (defined $x && defined $x->{fast} ? (fast => $x->{fast}) : ()));
+    $options{edit} = JSON::PP::true if defined $x && defined $x->{image};
     my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $f->{id}, kind => $f->{aux},
                               staged => 1, sync => 1, prompt => $prompt, options => \%options };
     $j->{revised} = $x->{revised} if defined $x && defined $x->{revised};
+    $j->{image} = $x->{image} if defined $x && defined $x->{image};
     if (!stage_start($j)) {
         my $why = $j->{error};
         delete $IMG_JOB{$id};
@@ -3423,7 +3443,8 @@ route::post '/v1/images/jobs' => sub {
     }
     my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
     my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $model, kind => $kind,
-                              prompt => $prompt, image => $image, options => \%options };
+                              prompt => $prompt, image => $image, options => \%options,
+                              ($kind eq 'qwenimage21' ? (staged => 1) : ()) };  # (qwen-image-2.1: a staged run, stage_start)
     push @IMG_ORDER, $id;
     img_drive();
     img_prune();
@@ -4661,8 +4682,8 @@ run(listen => $o{listen}, log => $LOG->enabled('info') ? \&access_line : 0, defi
 # the server stops: a load in steps not finished is dropped (its mapping and its file closed)
 delete $_->{ahead} for values %M;
 # the server stops: an image being made is cancelled (its model closes after its current step, not after the whole image; its
-# image job ends as cancelled, and a queued one stays queued, lost with the process). A staged run (FLUX.2, Z-Image-Turbo, sd-turbo)
-# has no thread to cancel: it runs only in the tick, so it ends here with the process
+# image job ends as cancelled, and a queued one stays queued, lost with the process). A staged run (FLUX.2, Z-Image-Turbo,
+# qwen-image-2.1, sd-turbo) has no thread to cancel: it runs only in the tick, so it ends here with the process
 if ($QI21{running} && $QI21{aux} && $AUX{$QI21{aux}} && $AUX{$QI21{aux}}{m} && $AUX{$QI21{aux}}{m}->can('cancel')) {
     $AUX{$QI21{aux}}{m}->cancel;
 }
@@ -4845,9 +4866,10 @@ larger: the big prompt is in sooner. Measured 2026-12-14 with Qwen3-0.6B streami
 Qwen3.8-27B it went from 2 to 95 tok/s during the prefill, its longest pause 0.84 to 0.22 s (the 27B's prefill 12.2 s
 alone, 28.1 s shared; 45 s at 100); beside qwen4-35b-a3b from 6 to 99 tok/s (its prefill 3.7 s alone, 7.4 s shared).
 A new request to the small model had its first token in 0.1 s during the 27B's prefill.
-A FLUX.2 or Z-Image-Turbo image job takes the device in pieces of about MS too (a few blocks of a sampler step, or a stage of
-the decode): the 0.6B beside a klein 4B image at 1024 x 1024 pauses 0.33 s at most (a whole step is 5.5 s), beside a
-Z-Image-Turbo image 0.52 s (2.36 s with whole steps), and the pieces give the same image.
+A FLUX.2, Z-Image-Turbo or qwen-image-2.1 image job takes the device in pieces of about MS too (a few blocks of a sampler
+step, or a stage of the decode; qwen-image-2.1's text encoder layers, and an edit's vision and VAE encoders, before them):
+the 0.6B beside a klein 4B image at 1024 x 1024 pauses 0.33 s at most (a whole step is 5.5 s), beside a Z-Image-Turbo
+image 0.52 s (2.36 s with whole steps), beside a qwen-image-2.1 image 0.41 s, and the pieces give the same image.
 
 =item --swa-ring N
 
@@ -4985,10 +5007,12 @@ F<text_encoders/tokenizer.json> (the Qwen tokenizer Z-Image reads) and F<vae/qwe
 the option, the C<--zimage> directory is used when it has these files. The model is loaded by its first request (about 24 GB,
 registered for the device) and is a unit of the memory policy (never unloaded while it makes an image). A request takes
 C<size> (C<WIDTHxHEIGHT>, multiples of 32 from 256 to 2048; 1024x1024 by default), C<steps> (40, the pipeline's; 1 to 100)
-and C<seed> (torch's randn for it, as diffusers draws it). The image is made on a background thread and the answer waits
-for it (a minute or more at 1024: about 156 s for 40 steps on this machine) while the server serves the other requests; a
-second image meanwhile is refused (429), and the device layer's other generators answer 503. A failure after the start
-comes as a JSON error body (the status line was sent).
+and C<seed> (torch's randn for it, as diffusers draws it). The image is a staged run, as the other image models' (the text
+encoder's layers, and an edit's vision and VAE encoders, then the prefix and the sampler's steps a few transformer blocks at a
+time, then the decode's stages: pieces of about C<--share-step-ms>, so the chats go on beside it); the answer waits for it (a
+minute or more at 1024) while the server serves
+the other requests; a second image meanwhile is refused (429), and the device layer's other generators answer 503. A failure
+after the start comes as a JSON error body (the status line was sent).
 
 Asynchronous image jobs (qwen-image-2.1 and qwen-image-1, Z-Image-Turbo, the FLUX.2 models, sd-turbo and MiniMax-H3-Image), for the answers that are big
 or wait long: C<POST /v1/images/jobs> takes the body of C</v1/images/generations> (or of C</v1/images/edits> with an C<image>,

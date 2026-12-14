@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -31,17 +32,27 @@ public:
     explicit Buf(size_t count) : n_(count) {
         p_ = static_cast<T*>(dev() ? sddev::dalloc(sizeof(T) * count) : sddev::alloc(sizeof(T) * count, false));
     }
+    Buf(Buf&& o) noexcept : p_(o.p_), n_(o.n_) { o.p_ = nullptr; o.n_ = 0; }
+    Buf& operator=(Buf&& o) noexcept {
+        if (this != &o) {
+            free();
+            p_ = o.p_; n_ = o.n_; o.p_ = nullptr; o.n_ = 0;
+        }
+        return *this;
+    }
     Buf(const Buf&) = delete;
     Buf& operator=(const Buf&) = delete;
-    ~Buf() {
-        if (!p_) return;
-        if (dev()) sddev::drelease(p_, sizeof(T) * n_);
-        else sddev::release(p_, sizeof(T) * n_);
-    }
+    ~Buf() { free(); }
     T* get() const { return p_; }
 
 private:
     static constexpr bool dev() { return sizeof(T) == 2; }
+    void free() {
+        if (!p_) return;
+        if (dev()) sddev::drelease(p_, sizeof(T) * n_);
+        else sddev::release(p_, sizeof(T) * n_);
+        p_ = nullptr;
+    }
     T* p_ = nullptr;
     size_t n_ = 0;
 };
@@ -110,28 +121,66 @@ std::vector<float> linspace(int n) {
 
 }  // namespace
 
-bool dev_vision_encode_as(const zimage::SafeTensors& st, const std::string& p, int OUT, const float* pixels, int gh, int gw, float* merged,
-                          float* ds) {
-    if (!sddev::enabled()) { fprintf(stderr, "qwenimage21 vision: no device\n"); return false; }
+struct VisionEncode::State {
+    explicit State(const zimage::SafeTensors& s) : st(s) {}
+    const zimage::SafeTensors& st;
+    std::string p;
+    int OUT = 0, T = 0, M = 0, at = 0;
+    bool finished = false;
+    float* merged = nullptr;
+    float* ds = nullptr;
+    Lin mfc1, mfc2, dfc1[VISION_DEEPSTACK], dfc2[VISION_DEEPSTACK];
+    const uint16_t *mnw = nullptr, *mnb = nullptr, *dnw[VISION_DEEPSTACK] = {}, *dnb[VISION_DEEPSTACK] = {};
+    DevBuf cs, sn, X, qkv, att, h, mx, mh, mo;
+
+    /* a merger: (postshuffle) the LayerNorm over the 4 patches' 4608, else over each patch's 1152; fc1, the exact GELU, fc2 */
+    void merger(bool post, const uint16_t* nw, const uint16_t* nb, const Lin& f1, const Lin& f2, float* host) {
+        if (post) sddev::layer_norm_bf16(X.get(), M, MC, nw, nb, EPS, mx.get());
+        else sddev::layer_norm_bf16(X.get(), T, C, nw, nb, EPS, mx.get());
+        lin(f1, mx.get(), M, nullptr, mh.get());
+        sddev::audio_gelu_erf(mh.get(), (size_t)M * MC);
+        lin(f2, mh.get(), M, nullptr, mo.get());
+        std::memcpy(host, mo.get(), sizeof(float) * (size_t)M * OUT);
+    }
+};
+
+VisionEncode::VisionEncode() = default;
+VisionEncode::~VisionEncode() = default;
+int VisionEncode::blocks() { return DEPTH; }
+int VisionEncode::done() const { return s_->at; }
+
+std::unique_ptr<VisionEncode> VisionEncode::begin(const zimage::SafeTensors& st, const std::string& p, int OUT, const float* pixels,
+                                                  int gh, int gw, float* merged, float* ds) {
+    if (!sddev::enabled()) { fprintf(stderr, "qwenimage21 vision: no device\n"); return nullptr; }
     if (gh < 2 || gw < 2 || gh % 2 || gw % 2 || gh > 256 || gw > 256) {
         fprintf(stderr, "qwenimage21 vision: a grid of %d x %d patches (even, 2 to 256)\n", gh, gw);
-        return false;
+        return nullptr;
     }
+    if (!pixels || !merged || !ds) { fprintf(stderr, "qwenimage21 vision: the pixels and the outputs are needed\n"); return nullptr; }
+    std::unique_ptr<VisionEncode> e(new VisionEncode());
+    e->s_.reset(new State(st));
+    State& s = *e->s_;
     const int T = gh * gw, M = T / 4;
-    Lin patch, mfc1, mfc2, dfc1[VISION_DEEPSTACK], dfc2[VISION_DEEPSTACK];
-    const uint16_t *pos = nullptr, *mnw = nullptr, *mnb = nullptr, *dnw[VISION_DEEPSTACK], *dnb[VISION_DEEPSTACK];
+    s.p = p;
+    s.OUT = OUT;
+    s.T = T;
+    s.M = M;
+    s.merged = merged;
+    s.ds = ds;
+    Lin patch;
+    const uint16_t* pos = nullptr;
     if (!bf(st, p + "patch_embed.proj.weight", (size_t)C * IN, patch.W) || !bf(st, p + "patch_embed.proj.bias", C, patch.b) ||
-        !bf(st, p + "pos_embed.weight", (size_t)SIDE * SIDE * C, pos) || !bf(st, p + "merger.norm.weight", C, mnw) ||
-        !bf(st, p + "merger.norm.bias", C, mnb) || !load_lin(st, p + "merger.linear_fc1", MC, MC, mfc1) ||
-        !load_lin(st, p + "merger.linear_fc2", MC, OUT, mfc2))
-        return false;
+        !bf(st, p + "pos_embed.weight", (size_t)SIDE * SIDE * C, pos) || !bf(st, p + "merger.norm.weight", C, s.mnw) ||
+        !bf(st, p + "merger.norm.bias", C, s.mnb) || !load_lin(st, p + "merger.linear_fc1", MC, MC, s.mfc1) ||
+        !load_lin(st, p + "merger.linear_fc2", MC, OUT, s.mfc2))
+        return nullptr;
     patch.in = IN;
     patch.out = C;
     for (int i = 0; i < VISION_DEEPSTACK; ++i) {
         const std::string d = p + "deepstack_merger_list." + std::to_string(i) + ".";
-        if (!bf(st, d + "norm.weight", MC, dnw[i]) || !bf(st, d + "norm.bias", MC, dnb[i]) ||
-            !load_lin(st, d + "linear_fc1", MC, MC, dfc1[i]) || !load_lin(st, d + "linear_fc2", MC, OUT, dfc2[i]))
-            return false;
+        if (!bf(st, d + "norm.weight", MC, s.dnw[i]) || !bf(st, d + "norm.bias", MC, s.dnb[i]) ||
+            !load_lin(st, d + "linear_fc1", MC, MC, s.dfc1[i]) || !load_lin(st, d + "linear_fc2", MC, OUT, s.dfc2[i]))
+            return nullptr;
     }
 
     /* the position embedding, as fast_pos_embed_interpolate: the four corners' rows weighted and summed (in that order), raster over
@@ -139,7 +188,6 @@ bool dev_vision_encode_as(const zimage::SafeTensors& st, const std::string& p, i
     DevBuf posd((size_t)T * C);
     {
         const std::vector<float> hi = linspace(gh), wi = linspace(gw);
-        std::vector<float> row(C);
         for (int r = 0; r < gh; ++r)
             for (int c = 0; c < gw; ++c) {
                 const int hf = (int)hi[r], wf = (int)wi[c];
@@ -162,7 +210,8 @@ bool dev_vision_encode_as(const zimage::SafeTensors& st, const std::string& p, i
     }
     /* the rotary angles, as rot_pos_emb: the head's 36 rotated pairs (d, d + 36) take the patch row's 18 frequencies, then the
      * column's (theta 10000 over 36 dims); cos and sin [T][72] (each pair's angle twice, as cat(emb, emb)) */
-    DevBuf cs((size_t)T * HD), sn((size_t)T * HD);
+    s.cs = DevBuf((size_t)T * HD);
+    s.sn = DevBuf((size_t)T * HD);
     for (int r = 0; r < gh; ++r)
         for (int c = 0; c < gw; ++c) {
             const size_t t = ((size_t)(r / 2) * (gw / 2) + c / 2) * 4 + (r % 2) * 2 + c % 2;
@@ -171,54 +220,71 @@ bool dev_vision_encode_as(const zimage::SafeTensors& st, const std::string& p, i
                 const float inv = (float)(1.0 / std::pow(10000.0, (2.0 * k) / (HD / 2)));
                 const float ang = (float)(i < HD / 4 ? r : c) * inv;
                 const float co = (float)std::cos((double)ang), si = (float)std::sin((double)ang);
-                cs.get()[t * HD + i] = cs.get()[t * HD + i + HD / 2] = co;
-                sn.get()[t * HD + i] = sn.get()[t * HD + i + HD / 2] = si;
+                s.cs.get()[t * HD + i] = s.cs.get()[t * HD + i + HD / 2] = co;
+                s.sn.get()[t * HD + i] = s.sn.get()[t * HD + i + HD / 2] = si;
             }
         }
 
     /* the patch embedding (the Conv3d of stride = kernel: a linear of the pixel rows), plus the positions */
-    DevBuf X((size_t)T * C), px((size_t)T * IN);
-    DevBuf qkv((size_t)T * 3 * C), att((size_t)T * C), h((size_t)T * FF);
-    std::memcpy(px.get(), pixels, sizeof(float) * (size_t)T * IN);
-    lin(patch, px.get(), T, posd.get(), X.get());
+    s.X = DevBuf((size_t)T * C);
+    {
+        DevBuf px((size_t)T * IN);
+        std::memcpy(px.get(), pixels, sizeof(float) * (size_t)T * IN);
+        lin(patch, px.get(), T, posd.get(), s.X.get());
+    }
+    s.qkv = DevBuf((size_t)T * 3 * C);
+    s.att = DevBuf((size_t)T * C);
+    s.h = DevBuf((size_t)T * FF);
+    s.mx = DevBuf((size_t)M * MC);
+    s.mh = DevBuf((size_t)M * MC);
+    s.mo = DevBuf((size_t)M * OUT);
+    return e;
+}
 
-    /* a merger: (postshuffle) the LayerNorm over the 4 patches' 4608, else over each patch's 1152; fc1, the exact GELU, fc2 */
-    DevBuf mx((size_t)M * MC), mh((size_t)M * MC), mo((size_t)M * OUT);
-    auto merger = [&](bool post, const uint16_t* nw, const uint16_t* nb, const Lin& f1, const Lin& f2, float* host) {
-        if (post) sddev::layer_norm_bf16(X.get(), M, MC, nw, nb, EPS, mx.get());
-        else sddev::layer_norm_bf16(X.get(), T, C, nw, nb, EPS, mx.get());
-        lin(f1, mx.get(), M, nullptr, mh.get());
-        sddev::audio_gelu_erf(mh.get(), (size_t)M * MC);
-        lin(f2, mh.get(), M, nullptr, mo.get());
-        std::memcpy(host, mo.get(), sizeof(float) * (size_t)M * OUT);
-    };
-
-    for (int l = 0; l < DEPTH; ++l) {
-        const std::string b = p + "blocks." + std::to_string(l) + ".";
+bool VisionEncode::run(int n) {
+    State& s = *s_;
+    const int T = s.T;
+    for (; n > 0 && s.at < DEPTH; --n, ++s.at) {
+        const int l = s.at;
+        const std::string b = s.p + "blocks." + std::to_string(l) + ".";
         Lin wqkv, wproj, wfc1, wfc2;
         const uint16_t *n1w = nullptr, *n1b = nullptr, *n2w = nullptr, *n2b = nullptr;
-        if (!bf(st, b + "norm1.weight", C, n1w) || !bf(st, b + "norm1.bias", C, n1b) || !bf(st, b + "norm2.weight", C, n2w) ||
-            !bf(st, b + "norm2.bias", C, n2b) || !load_lin(st, b + "attn.qkv", C, 3 * C, wqkv) ||
-            !load_lin(st, b + "attn.proj", C, C, wproj) || !load_lin(st, b + "mlp.linear_fc1", C, FF, wfc1) ||
-            !load_lin(st, b + "mlp.linear_fc2", FF, C, wfc2))
+        if (!bf(s.st, b + "norm1.weight", C, n1w) || !bf(s.st, b + "norm1.bias", C, n1b) || !bf(s.st, b + "norm2.weight", C, n2w) ||
+            !bf(s.st, b + "norm2.bias", C, n2b) || !load_lin(s.st, b + "attn.qkv", C, 3 * C, wqkv) ||
+            !load_lin(s.st, b + "attn.proj", C, C, wproj) || !load_lin(s.st, b + "mlp.linear_fc1", C, FF, wfc1) ||
+            !load_lin(s.st, b + "mlp.linear_fc2", FF, C, wfc2))
             return false;
         /* attention: LayerNorm, q k v, the rotary positions on q and k, all patches, the projection into the residual */
-        sddev::layer_norm_bf16(X.get(), T, C, n1w, n1b, EPS, att.get());
-        lin(wqkv, att.get(), T, nullptr, qkv.get());
-        sddev::dino_rope(qkv.get(), T, 0, 3 * C, HEADS, HD, cs.get(), sn.get());
-        sddev::dino_rope(qkv.get() + C, T, 0, 3 * C, HEADS, HD, cs.get(), sn.get());
-        sddev::attention_f32_strided(qkv.get(), 3 * C, T, qkv.get() + C, 3 * C, qkv.get() + 2 * C, 3 * C, T, C, HEADS, att.get());
-        lin(wproj, att.get(), T, X.get(), X.get());
+        sddev::layer_norm_bf16(s.X.get(), T, C, n1w, n1b, EPS, s.att.get());
+        lin(wqkv, s.att.get(), T, nullptr, s.qkv.get());
+        sddev::dino_rope(s.qkv.get(), T, 0, 3 * C, HEADS, HD, s.cs.get(), s.sn.get());
+        sddev::dino_rope(s.qkv.get() + C, T, 0, 3 * C, HEADS, HD, s.cs.get(), s.sn.get());
+        sddev::attention_f32_strided(s.qkv.get(), 3 * C, T, s.qkv.get() + C, 3 * C, s.qkv.get() + 2 * C, 3 * C, T, C, HEADS,
+                                     s.att.get());
+        lin(wproj, s.att.get(), T, s.X.get(), s.X.get());
         /* the MLP: LayerNorm, fc1, the tanh GELU, fc2 into the residual */
-        sddev::layer_norm_bf16(X.get(), T, C, n2w, n2b, EPS, att.get());
-        lin(wfc1, att.get(), T, nullptr, h.get());
-        sddev::gelu_tanh(h.get(), (size_t)T * FF);
-        lin(wfc2, h.get(), T, X.get(), X.get());
+        sddev::layer_norm_bf16(s.X.get(), T, C, n2w, n2b, EPS, s.att.get());
+        lin(wfc1, s.att.get(), T, nullptr, s.h.get());
+        sddev::gelu_tanh(s.h.get(), (size_t)T * FF);
+        lin(wfc2, s.h.get(), T, s.X.get(), s.X.get());
         for (int i = 0; i < VISION_DEEPSTACK; ++i)
-            if (l == DS_LAYER[i]) merger(true, dnw[i], dnb[i], dfc1[i], dfc2[i], ds + (size_t)i * M * OUT);
+            if (l == DS_LAYER[i]) s.merger(true, s.dnw[i], s.dnb[i], s.dfc1[i], s.dfc2[i], s.ds + (size_t)i * s.M * s.OUT);
     }
-    merger(false, mnw, mnb, mfc1, mfc2, merged);
     return true;
+}
+
+bool VisionEncode::finish() {
+    State& s = *s_;
+    if (s.finished || s.at < DEPTH) return false;
+    s.finished = true;
+    s.merger(false, s.mnw, s.mnb, s.mfc1, s.mfc2, s.merged);
+    return true;
+}
+
+bool dev_vision_encode_as(const zimage::SafeTensors& st, const std::string& p, int OUT, const float* pixels, int gh, int gw, float* merged,
+                          float* ds) {
+    std::unique_ptr<VisionEncode> e = VisionEncode::begin(st, p, OUT, pixels, gh, gw, merged, ds);
+    return e && e->run(VisionEncode::blocks()) && e->finish();
 }
 
 bool dev_vision21_encode(const zimage::SafeTensors& st, const float* pixels, int gh, int gw, float* merged, float* ds) {

@@ -37,6 +37,18 @@ public:
     bool prefix(const Condition& c, int gh, int gw);
     /* one step after prefix(): packed [gh gw][64] the target's latent, t the timestep in [0, 1] -> out [gh gw][64] (host) */
     bool step(const float* packed, float t, float* out);
+    /* The same in pieces, for a caller that shares the device (each piece ends with the device idle): prefix_begin (the segments, the
+     * RoPE, the prefix's tokens and modulation; it reads c), then prefix_run(n) the next n of its blocks; step_begin (the modulation,
+     * the target's tokens; it reads packed), step_run(n) the next n blocks, step_finish(out) once every block has run. prefix() and
+     * step() are these: the same kernels in the same order. A begun prefix or step must end before the next begins. */
+    static int blocks();
+    bool prefix_begin(const Condition& c, int gh, int gw);
+    bool prefix_run(int n);
+    int prefix_done() const;  /* the prefix's blocks run (blocks() once it is ready) */
+    bool step_begin(const float* packed, float t);
+    bool step_run(int n);
+    int step_done() const;    /* the step's blocks run (0 when none is begun) */
+    bool step_finish(float* out);
 
 private:
     struct Impl;

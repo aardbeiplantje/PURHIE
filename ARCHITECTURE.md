@@ -446,7 +446,7 @@ piece in 64 MB pieces), while a populate lets go of it as it waits for the disk.
 `INFERENCE_LOAD_SLOW_MS` paces the pieces so the read can be watched).
 
 **Several models at once: the device shared by time.** With `--parallel` 2 or more, every loaded chat model's jobs run in
-the tick, and so does a staged image run's sampler steps (FLUX.2, Z-Image-Turbo, sd-turbo). Each round one of them takes a
+the tick, and so does a staged image run's sampler steps (FLUX.2, Z-Image-Turbo, Qwen-Image 2.1, sd-turbo). Each round one of them takes a
 step on the device: the one that has had the least device time (`ROCm::Inference::Share`: fair queuing by measured step
 time; one that just got work starts at the others' time, so an idle while earns it nothing). Before, every model with
 work stepped each round, so a small model's token waited for a large model's whole step (a 256-token prefill chunk of
@@ -476,10 +476,21 @@ same order; `t/78-flux2.t`). Z-Image-Turbo the same way (`ZImage::Job->part`, `z
 step's 34 blocks (two noise refiners, two context refiners, 30 layers; at most 96 ms each at 1024 x 1024, warm) and
 `zimage::VaeDecode` the Flux VAE's 18 stages (at most 326 ms). A step is 2.35 s whole; the 0.6B beside it: longest pause
 2.36 → 0.52 s (94 of 220 tok/s; the image 23.6 → 45.0 s), a new request's first token 0.77 → 0.21 s; the same bytes
-(`t/68-zimage.t`). A fresh process's first image runs two blocks of about 2.5 s (the first use of the step's shapes). A shorter target costs the large
-prefill more (the 27B's took 45 s at 100 ms: smaller chunks prefill less efficiently, 650 tok/s at 64 against 1150 at
-256 on the 35B). Not in the share: the serial path (`--parallel 1` runs a chat inside its request), and the work on a
-model's own thread (qwen-image, OCR, transcription, a MiniMax-H3-Image run), which the GPU interleaves as before.
+(`t/68-zimage.t`). A fresh process's first image runs two blocks of about 2.5 s (the first use of the step's shapes:
+hipBLASLt's plans, `blt::plan_for`, time the heuristic's candidates on a shape's first call). Qwen-Image 2.1, generations
+and edits (`QwenImage21::Job->part`, `qi21_job_part`): first the conditioning's pieces, the text encoder's 36 layers
+(`qwenimage21::Text21Encode`) and, for an edit, before them the vision tower's 27 blocks (`VisionEncode`, Alpamayo 2's
+tower too) and after them the VAE encoder's 17 stages (`Vae21Encode`); then the DiT's prefix (the text and condition rows'
+keys and values, once: 32 blocks) and each step's 32 blocks (`Dit21`), and the decode's 22 stages (`Vae21Decode`). An
+edit's conditioning at 1024 x 1024 was one 11.7 s call (the text encoder over 1064 tokens, 8.9 s of it); its pieces now
+take at most 173 ms warm, 8.5 s in all (the text encoder's causal attention moved to `alp_attention`: 98.6 → 28.5 ms a
+layer). The 0.6B beside a generation at 1024 (8 steps): longest pause 5.9 → 0.41 s (5 → 94 of 220 tok/s; the image 26.9
+→ 50.3 s), a new request's first token 1.07 → 0.12 s; beside an edit, 10.9 s on its thread before, now 0.32 s in its
+conditioning, but once 3 s (a fresh process's first edit at a size: its first prefix and step blocks tune their new shapes,
+3.1 and 2.9 s). The same bytes as the thread's (`t/73-qwenimage21-job.t`). A shorter target costs the large prefill more
+(the 27B's took 45 s at 100 ms: smaller chunks prefill less efficiently, 650 tok/s at 64 against 1150 at 256 on the 35B).
+Not in the share: the serial path (`--parallel 1` runs a chat inside its request), and the work on a model's own thread
+(qwen-image-1, OCR, transcription, a MiniMax-H3-Image run), which the GPU interleaves as before.
 `t/03-share.t` (the share, simulated), `t/65-share.t` (two models served: the small one's rate and pauses during the
 large one's prefill; with `ROCM_INFERENCE_TEST_FLUX2`, beside a klein 4B image job).
 
@@ -531,23 +542,23 @@ a job and answer 202. At most 8 are queued or running (`$IMG_OPEN_MAX`; 429 beyo
 answers (`$IMG_KEEP`). Each round `img_drive` polls the running job and starts the next queued one when the device is free.
 There are two kinds of run:
 
-- **Staged runs** (`stage_start`, `stage_drive`, `stage_end`): FLUX.2 (klein 4B, klein 9B, dev), Z-Image-Turbo, sd-turbo,
-  MiniMax-H3-Image and AudioLDM 2. The model's job object gives the run. `stage_start` does the text stage; then each round
-  `stage_drive` runs one sampler step, and after the last one the decode (FLUX.2: a piece of about `--share-step-ms` of
-  them, section 11). `stage_end` stores the answer (the PNG, or the WAV of
+- **Staged runs** (`stage_start`, `stage_drive`, `stage_end`): FLUX.2 (klein 4B, klein 9B, dev), Z-Image-Turbo,
+  qwen-image-2.1 (generations and edits), sd-turbo, MiniMax-H3-Image and AudioLDM 2. The model's job object gives the run.
+  `stage_start` does the text stage (qwen-image-2.1: only the host's part; its encoders run as pieces); then each round
+  `stage_drive` runs one sampler step, and after the last one the decode (FLUX.2, Z-Image-Turbo, qwen-image-2.1: a piece of
+  about `--share-step-ms` of them, section 11). `stage_end` stores the answer (the PNG, or the WAV of
   an audio job) with `img_store`. A cancel ends the run at its next round. MiniMax's run is on its own thread (`mm_gen_*`):
   its step polls that thread, and the lines the thread logged reach the server's log each round.
-- **Model jobs** of qwen-image-2.1 and qwen-image-1 (`%QI21`): the model's background thread makes the image, and `img_drive`
-  polls it.
+- **Model jobs** of qwen-image-1 (`%QI21`): the model's background thread makes the image, and `img_drive` polls it.
 
 The device is marked busy by `%QI21` (running, the job, its aux record). A staged run sets it, and sets the aux record's `busy`
 flag when the record exists (Z-Image has none, so its run creates no aux entry). `make_room` evicts only idle records (no queue,
 nothing running, not busy), so a model with a job is never unloaded under it. A synchronous image request answers 429 while
 another image holds the device, and 503 while a 3D generation, a transcription or an OCR run holds it.
 
-Chat generations are not held by another model's image: they share the GPU and are slower while it runs (during a 40-step
-qwen-image, a chat completion took 54 s, against 0.1 s without it). A staged run's steps take turns with the chat models'
-by device time (section 11, "Several models at once"). Only a MiniMax-H3-Image run holds them (`mm_defer`).
+Chat generations are not held by another model's image. A staged run's pieces take turns with the chat models' steps by
+device time (section 11, "Several models at once"); a model job's thread (qwen-image-1) shares the GPU with them, and they
+are slower while it runs. Only a MiniMax-H3-Image run holds them (`mm_defer`).
 
 **OCR jobs** (`%OCRJOB`, `ocr_job_queue`, `ocr_job_drive` in `tick`, before the image jobs). `POST /v1/ocr/jobs` queues a job
 and answers 202. At most 8 are open and 32 finished are kept (429 beyond the open limit). The model's own thread does the

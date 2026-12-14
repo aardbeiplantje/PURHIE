@@ -57,6 +57,30 @@ int qi21_poll(qi21_pipe_t* pipe, int* step, int* steps, double* seconds);
 int qi21_take(qi21_pipe_t* pipe, unsigned char** png, size_t* n);
 void qi21_free(void* ptr);
 
+/* One image by stages on the caller's thread (the server's image jobs, which share the device with the chats): qi21_job_begin (or
+ * qi21_job_begin_edit, the options as qi21_edit's) does the host's part (the prompt's tokens; an edit's image decoded and resized, its
+ * pixel rows, ids and positions) and queues the conditioning's pieces: the text encoder's layers, and an edit's vision tower blocks
+ * before them and VAE encoder stages after; qi21_job_step runs the next sampler step whole (the conditioning and the prefix of the
+ * text and condition first); qi21_job_part about ms milliseconds of the run (at least one piece of the conditioning, one block of the
+ * prefix or of the next step, or once every step has run one stage of the decode; each ends with the device idle): 1 when the image
+ * is decoded, 0 while more is left, -1 on an error; qi21_job_finish the PNG (the rest of the run first: *png malloc'ed, qi21_free).
+ * The pieces give the image of qi21_start exactly. qi21_job_progress: the steps done with the part of the one begun (the first
+ * step's includes the conditioning and the prefix), then the decode's part: from 0 to steps + 1. qi21_job_size: the output's size
+ * (an edit's follows its image). The pipe must outlive the job; the job does not take the device's run mutex (the caller runs one
+ * device job at a time). begin returns NULL on an error (qi21_last_error). */
+typedef struct qi21_job qi21_job_t;
+qi21_job_t* qi21_job_begin(qi21_pipe_t* pipe, const char* prompt, int height, int width, int steps, unsigned long long seed);
+qi21_job_t* qi21_job_begin_edit(qi21_pipe_t* pipe, const char* prompt, const unsigned char* image, size_t n, int resolution, int steps,
+                                unsigned long long seed);
+int qi21_job_steps(const qi21_job_t* job);
+int qi21_job_done(const qi21_job_t* job);
+void qi21_job_size(const qi21_job_t* job, int* width, int* height);
+int qi21_job_step(qi21_job_t* job);
+int qi21_job_part(qi21_job_t* job, double ms);
+double qi21_job_progress(const qi21_job_t* job);
+int qi21_job_finish(qi21_job_t* job, unsigned char** png, size_t* n);
+void qi21_job_free(qi21_job_t* job);
+
 #ifdef __cplusplus
 }
 
@@ -104,6 +128,18 @@ std::vector<unsigned char> resize_condition(const unsigned char* rgba, int w, in
 bool edit_ids(tokenizer_t* tok, const std::string& prompt, int n_pad, std::vector<int>& ids, int& drop);
 /* the M-RoPE positions [3][T] of the ids with one image of gh x gw patches (merge 2) */
 bool edit_positions(const std::vector<int>& ids, int gh, int gw, std::vector<int>& pos);
+/* the condition's host inputs from rgba (cw x ch, the resized condition image): the vision tower's pixel rows (pgh x pgw patches),
+ * the template's ids with the image's pads (pads(): pgh pgw / 4, the merged tokens) and their M-RoPE positions [3][T], the system
+ * turn's token count (drop), and the VAE encoder's input img [4][ch][cw] in [-1, 1] */
+struct EditInputs {
+    int cw = 0, ch = 0, pgh = 0, pgw = 0, drop = 0;
+    std::vector<float> rows, img;
+    std::vector<int> ids, pos;
+    int pads() const { return pgh * pgw / 4; }
+};
+bool edit_inputs(tokenizer_t* tok, const std::string& prompt, const unsigned char* rgba, int cw, int ch, EditInputs& in);
+/* the text encoder's rows all [T][4096] to emb [L][4096] (the system tokens dropped) and pad [L] (the image pads) */
+void edit_rows(const EditInputs& in, const std::vector<float>& all, std::vector<float>& emb, std::vector<unsigned char>& pad);
 /* the condition: rgba (cw x ch, the resized condition image) through the vision tower and, with the prompt, the text encoder: emb
  * [L][4096] (the system tokens dropped) and pad [L] (the image pads); and through the VAE encoder: cond [(ch / 16) (cw / 16)][64] */
 bool encode_condition(const zimage::SafeTensors& te, const zimage::SafeTensors& vae, tokenizer_t* tok, const std::string& prompt,

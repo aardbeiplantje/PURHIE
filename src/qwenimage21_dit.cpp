@@ -186,6 +186,13 @@ struct Dit21::Impl {
     std::vector<Buf16> K16, V16;
     std::vector<DevBuf> K32, V32;
     DevBuf frt;
+    /* the prefix between its pieces (prefix_begin): its segments and RoPE, the text rows' FP32 widening, its next block (LAYERS when
+     * none is running) */
+    std::vector<Seg> segs;
+    DevBuf frp, q32, k32, v32;
+    int pre_l = LAYERS;
+    /* the step between its pieces (step_begin): its next block (-1 when none is begun) */
+    int stp_l = -1;
     /* a step's buffers (grown as needed) */
     DevBuf X, xn, q, att, o, xr, g1, g2, mo, sel, sc1, gt1, sc2, gt2, scout, kst, vst, pk;
     Buf16 xb, qb, ab, ob, gb, pb, kb, vb;
@@ -346,16 +353,25 @@ Dit21::~Dit21() { delete p_; }
 
 bool Dit21::ok() const { return p_->ok; }
 
-bool Dit21::prefix(const Condition& c, int gh, int gw) {
+int Dit21::blocks() { return LAYERS; }
+int Dit21::prefix_done() const { return p_->have_prefix ? LAYERS : p_->pre_l == LAYERS ? 0 : p_->pre_l; }
+int Dit21::step_done() const { return p_->stp_l < 0 ? 0 : p_->stp_l; }
+
+bool Dit21::prefix(const Condition& c, int gh, int gw) { return prefix_begin(c, gh, gw) && prefix_run(LAYERS); }
+
+bool Dit21::prefix_begin(const Condition& c, int gh, int gw) {
     Impl& p = *p_;
     p.have_prefix = false;
+    p.pre_l = LAYERS;
+    p.stp_l = -1;
     if (!p.ok) return false;
     if (!c.enc || c.L < 1 || gh < 1 || gw < 1 || (gh * gw) % 4 != 0) {
         fprintf(stderr, "qwenimage21 dit: bad text or grid (the target must hold whole 2 x 2 slots)\n");
         return false;
     }
     /* the segments: text runs, and each run of pads one condition image of 4 x its pads tokens (the grids in order) */
-    std::vector<Seg> segs;
+    std::vector<Seg>& segs = p.segs;
+    segs.clear();
     std::vector<int> src;  /* per segment: the first encoder row (text) or the condition image's index (image) */
     size_t img = 0;
     int P = 0;
@@ -385,7 +401,6 @@ bool Dit21::prefix(const Condition& c, int gh, int gw) {
         fprintf(stderr, "qwenimage21 dit: %zu condition images for %zu runs of pads\n", c.grids.size(), img);
         return false;
     }
-    const int Pp = (P + 63) / 64 * 64;
     /* the RoPE of the prefix and the target (QwenImage21Rope) */
     std::vector<float> frp((size_t)P * 128), ft((size_t)gh * gw * 128);
     int pos = 0;
@@ -400,8 +415,8 @@ bool Dit21::prefix(const Condition& c, int gh, int gw) {
         }
     }
     put_block(ft.data(), 0, pos, gh, gw);
-    DevBuf frpd((size_t)P * 128);
-    std::memcpy(frpd.get(), frp.data(), sizeof(float) * frp.size());
+    p.frp = DevBuf((size_t)P * 128);
+    std::memcpy(p.frp.get(), frp.data(), sizeof(float) * frp.size());
     p.frt = DevBuf(ft.size());
     std::memcpy(p.frt.get(), ft.data(), sizeof(float) * ft.size());
 
@@ -431,11 +446,23 @@ bool Dit21::prefix(const Condition& c, int gh, int gw) {
     DevBuf m0;
     p.modulation(0.0f, m0);
     p.gather(m0, P, false);
-
-    /* the blocks: every block's keys and values kept; the last block's attention output and MLP are never read */
     p.K16.clear(), p.V16.clear(), p.K32.clear(), p.V32.clear();
-    DevBuf q32, k32, v32;
-    for (int l = 0; l < LAYERS; ++l) {
+    p.P = P;
+    p.gh = gh;
+    p.gw = gw;
+    p.N = gh * gw;
+    p.pre_l = 0;
+    return true;
+}
+
+bool Dit21::prefix_run(int n) {
+    Impl& p = *p_;
+    if (!p.ok || p.have_prefix || p.pre_l >= LAYERS) return false;
+    const int P = p.P, Pp = (P + 63) / 64 * 64;
+    const std::vector<Seg>& segs = p.segs;
+    /* the blocks: every block's keys and values kept; the last block's attention output and MLP are never read */
+    for (; n > 0 && p.pre_l < LAYERS; --n, ++p.pre_l) {
+        const int l = p.pre_l;
         const Impl::Layer& Ly = p.layers[l];
         uint16_t *kd = nullptr, *vd = nullptr;
         float *kf = nullptr, *vf = nullptr;
@@ -457,11 +484,11 @@ bool Dit21::prefix(const Condition& c, int gh, int gw) {
                 if (!s.image) {
                     /* text rows: causal, on the FP32 kernel (their keys and values widened up to the segment's end) */
                     if (p.bf16) {
-                        need(q32, (size_t)end * D), need(k32, (size_t)end * D), need(v32, (size_t)end * D);
-                        sddev::from_bf16(p.qb.get(), q32.get(), (size_t)end * D);
-                        sddev::from_bf16(kd, k32.get(), (size_t)end * D);
-                        sddev::from_bf16(vd, v32.get(), (size_t)end * D);
-                        sddev::attn21_causal(q32.get(), k32.get(), v32.get(), s.a, s.n, HEADS, p.att.get());
+                        need(p.q32, (size_t)end * D), need(p.k32, (size_t)end * D), need(p.v32, (size_t)end * D);
+                        sddev::from_bf16(p.qb.get(), p.q32.get(), (size_t)end * D);
+                        sddev::from_bf16(kd, p.k32.get(), (size_t)end * D);
+                        sddev::from_bf16(vd, p.v32.get(), (size_t)end * D);
+                        sddev::attn21_causal(p.q32.get(), p.k32.get(), p.v32.get(), s.a, s.n, HEADS, p.att.get());
                     } else {
                         sddev::attn21_causal(p.q.get(), kf, vf, s.a, s.n, HEADS, p.att.get());
                     }
@@ -477,19 +504,19 @@ bool Dit21::prefix(const Condition& c, int gh, int gw) {
                 }
             }
         };
-        p.block(Ly, P, frpd.get(), kd, vd, kf, vf, !last, last ? std::function<void()>() : std::function<void()>(attn));
+        p.block(Ly, P, p.frp.get(), kd, vd, kf, vf, !last, last ? std::function<void()>() : std::function<void()>(attn));
     }
-    p.P = P;
-    p.gh = gh;
-    p.gw = gw;
-    p.N = gh * gw;
+    if (p.pre_l < LAYERS) return true;
+    p.frp = DevBuf(), p.q32 = DevBuf(), p.k32 = DevBuf(), p.v32 = DevBuf();  /* (the prefix's own buffers go) */
     p.have_prefix = true;
     return true;
 }
 
-bool Dit21::step(const float* packed, float t, float* out) {
+bool Dit21::step(const float* packed, float t, float* out) { return step_begin(packed, t) && step_run(LAYERS) && step_finish(out); }
+
+bool Dit21::step_begin(const float* packed, float t) {
     Impl& p = *p_;
-    if (!p.ok || !p.have_prefix) return false;
+    if (!p.ok || !p.have_prefix || !packed) return false;
     const int N = p.N, Np = (N + 63) / 64 * 64, P = p.P, Tk = P + N;
     const size_t nd = (size_t)N * D;
     DevBuf m;
@@ -503,19 +530,27 @@ bool Dit21::step(const float* packed, float t, float* out) {
     /* the keys and values of a step: the cached prefix's rows, then the target's (written by its products) */
     if (p.bf16) need(p.kb, (size_t)(P + Np) * D), need(p.vb, (size_t)(P + Np) * D);
     else need(p.kst, (size_t)Tk * D), need(p.vst, (size_t)Tk * D);
-    for (int l = 0; l < LAYERS; ++l) {
-        const Impl::Layer& Ly = p.layers[l];
+    p.stp_l = 0;
+    return true;
+}
+
+bool Dit21::step_run(int n) {
+    Impl& p = *p_;
+    if (p.stp_l < 0) return false;
+    const int N = p.N, P = p.P, Tk = P + N;
+    for (; n > 0 && p.stp_l < LAYERS; --n, ++p.stp_l) {
+        const Impl::Layer& Ly = p.layers[p.stp_l];
         uint16_t *kd = nullptr, *vd = nullptr;
         float *kf = nullptr, *vf = nullptr;
         if (p.bf16) {
             /* the prefix's rows copied in (as 32-bit words: P D BF16 values, P D even) */
-            sddev::audio_copy(reinterpret_cast<float*>(p.kb.get()), reinterpret_cast<const float*>(p.K16[l].get()), (size_t)P * D / 2);
-            sddev::audio_copy(reinterpret_cast<float*>(p.vb.get()), reinterpret_cast<const float*>(p.V16[l].get()), (size_t)P * D / 2);
+            sddev::audio_copy(reinterpret_cast<float*>(p.kb.get()), reinterpret_cast<const float*>(p.K16[p.stp_l].get()), (size_t)P * D / 2);
+            sddev::audio_copy(reinterpret_cast<float*>(p.vb.get()), reinterpret_cast<const float*>(p.V16[p.stp_l].get()), (size_t)P * D / 2);
             kd = p.kb.get() + (size_t)P * D;
             vd = p.vb.get() + (size_t)P * D;
         } else {
-            sddev::audio_copy(p.kst.get(), p.K32[l].get(), (size_t)P * D);
-            sddev::audio_copy(p.vst.get(), p.V32[l].get(), (size_t)P * D);
+            sddev::audio_copy(p.kst.get(), p.K32[p.stp_l].get(), (size_t)P * D);
+            sddev::audio_copy(p.vst.get(), p.V32[p.stp_l].get(), (size_t)P * D);
             kf = p.kst.get() + (size_t)P * D;
             vf = p.vst.get() + (size_t)P * D;
         }
@@ -531,6 +566,15 @@ bool Dit21::step(const float* packed, float t, float* out) {
         };
         p.block(Ly, N, p.frt.get(), kd, vd, kf, vf, true, attn);
     }
+    return true;
+}
+
+bool Dit21::step_finish(float* out) {
+    Impl& p = *p_;
+    if (p.stp_l != LAYERS || !out) return false;
+    p.stp_l = -1;
+    const int N = p.N;
+    const size_t nd = (size_t)N * D;
     /* the output: LayerNorm, (1 + scale) from the output norm's row, the projection */
     need(p.xn, nd);
     sddev::layer_norm_plain(p.X.get(), N, D, EPS, p.xn.get());
