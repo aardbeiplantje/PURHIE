@@ -23,6 +23,7 @@ t/00-load.t
 t/05-log.t
 t/10-generate.t
 t/12-scratch-private.t
+t/13-load-steps.t
 t/15-events.t
 t/15-qwen4-chat.t
 t/15-template.t

@@ -6,34 +6,28 @@ use File::Temp qw(tempdir);
 use IO::Socket::UNIX;
 use Socket qw(SOCK_STREAM);
 use JSON::PP ();
-use POSIX ();
 use Time::HiRes qw(sleep time);
 
-# bin/rocm-inference-server --models-dir: a request for a model that is not loaded has a child read its file into the
-# page cache first (dd into /dev/null), and waits; the server answers other requests meanwhile, lists the model as
-# loading, and loads it once the read ends. Here dd is a wrapper on PATH that waits 1.5 s before the real dd, so the
-# read is long enough to watch. Also: a client that leaves while it waits (the read goes on, and the next request loads
-# at once), --no-readahead (no dd), and a SIGTERM during a read (the child's process group ends with the server).
+# bin/rocm-inference-server --models-dir: a request for a model that is not loaded starts the engine's load in steps
+# (load_begin) and waits; each round of the server's loop reads the next pieces of the file in, the server answers
+# other requests meanwhile and lists the model as loading (with its progress), and the request's load finishes once
+# the file is read. Here INFERENCE_LOAD_SLOW_MS pads each 16 MB piece to 40 ms, so the read (a 0.6 GB model: about
+# 40 pieces) is long enough to watch. Also: a client that leaves while it waits (the read goes on, and the next request
+# loads at once), --no-readahead (no reading in steps), and a SIGTERM during a read (the server exits at once).
 my $path = $ENV{ROCM_INFERENCE_TEST_MODEL};
 plan skip_all => 'set ROCM_INFERENCE_TEST_MODEL to a GGUF model to run' unless $path && -f $path;
 plan skip_all => 'Web::Route is not installed' unless eval { require Web::Route; 1 };
 require ROCm::Inference;
 plan skip_all => "Minijinja " . do { no warnings 'once'; $ROCm::Inference::MINIJINJA_VERSION } . " is not installed"
     unless ROCm::Inference::_require_minijinja();
-my ($real_dd) = grep { -x } map { "$_/dd" } split /:/, $ENV{PATH};
-plan skip_all => 'no dd on PATH' unless $real_dd;
+my $pieces = int((-s $path) / (16 << 20)) + 1;
+plan skip_all => "the model is too small to watch its read ($pieces pieces of 16 MB)" if $pieces < 30;
+my $slow = 1.5 / $pieces * 1000;  # (ms a piece: about 1.5 s for the file)
 
 my $dir = tempdir(CLEANUP => 1);
 my $models = "$dir/models";
 mkdir $models or die;
 symlink $path, "$models/$_.gguf" or die for qw(alpha beta gamma);
-mkdir "$dir/bin" or die;
-{
-    open my $fh, '>', "$dir/bin/dd" or die;
-    print $fh "#!/bin/sh\necho \"\$\$ \$*\" >> $dir/dd.log\nsleep 1.5\nexec $real_dd \"\$@\"\n";
-    close $fh;
-    chmod 0755, "$dir/bin/dd" or die;
-}
 my $sock = "$dir/llm.sock";
 my $J = JSON::PP->new->utf8->canonical;
 
@@ -68,23 +62,28 @@ sub chat_req {
         messages => [ { role => 'user', content => 'Name a primary color.' } ] });
 }
 
-sub dd_calls {  # the wrapper's lines (a count in scalar context)
-    my @l;
-    if (open my $fh, '<', "$dir/dd.log") { @l = <$fh>; chomp @l }
-    return wantarray ? @l : scalar @l;
-}
-
 sub server_log { open my $fh, '<', "$dir/server.log" or return ''; local $/; <$fh> // '' }
 
-# the server, with the wrapper first on PATH and its log in server.log
+# the log's lines for a model (its JSON lines), of an event and a message that matches
+sub lines {
+    my ($id, $event, $re) = @_;
+    open my $fh, '<', "$dir/server.log" or return ();
+    return grep { ($_->{model} // '') eq $id && ($_->{event} // '') eq $event && ($_->{msg} // '') =~ $re }
+           map { my $l = eval { $J->decode($_) }; $l ? $l : () } <$fh>;
+}
+
+sub reads { scalar lines($_[0], 'read-ahead', qr/^reading [\d.]+ GB in steps/) }  # the reads in steps begun for a model
+sub read_ends { scalar lines($_[0], 'read-ahead', qr/^read in [\d.]+ s/) }
+
+# the server, its log in server.log, each piece of a read padded to $slow ms
 sub start {
     my @extra = @_;
     unlink $sock, "$dir/server.log";
-    local $ENV{PATH} = "$dir/bin:$ENV{PATH}";
+    local $ENV{INFERENCE_LOAD_SLOW_MS} = $slow;
     open my $save, '>&', \*STDERR or die;
     open STDERR, '>', "$dir/server.log" or die;
     my $pid = open my $srv, '-|', $^X, (map { "-I$_" } @INC), 'bin/rocm-inference-server', '--models-dir', $models,
-        '--listen', $sock, '--ctx', 2048, '--log-level', 'info', '--parallel', 1, @extra;
+        '--listen', $sock, '--ctx', 2048, '--log-level', 'info', '--log-format', 'json', '--parallel', 1, @extra;
     open STDERR, '>&', $save or die;
     die "cannot start the server: $!" unless $pid;
     for (1 .. 600) { last if -S $sock; sleep 0.1 }
@@ -99,69 +98,65 @@ sub stop {
     return $?;
 }
 
-# 1. A chat for alpha: read ahead (1.5 s and more), answered after; meanwhile the server answers and lists alpha loading
+# 1. A chat for alpha: read in steps (about 1.5 s), answered after; meanwhile the server answers and lists alpha loading
 {
     my ($pid, $srv) = start();
     my $t0 = time;
     my $c = chat_req('alpha');
-    sleep 0.3;
+    sleep 0.5;
     my $t1 = time;
     my $m = models();
     my $list_s = time - $t1;
-    cmp_ok($list_s, '<', 1, sprintf('/v1/models answers during the read (%.2f s)', $list_s));
+    cmp_ok($list_s, '<', 0.5, sprintf('/v1/models answers during the read (%.2f s)', $list_s));
     is($m->{alpha}{status}{value}, 'loading', 'alpha is listed loading while its file is read');
+    my $p = $m->{alpha}{status}{progress} // -1;
+    ok($p > 0 && $p < 1, "with the part read in ($p)");
     is($m->{beta}{status}{value}, 'unloaded', 'beta unloaded');
+    ok(!exists $m->{beta}{status}{progress}, 'without a progress');
     my ($st, $body) = answer($c);
     my $took = time - $t0;
     is($st, 200, 'the chat is answered once alpha is loaded') or diag($body);
-    cmp_ok($took, '>=', 1.5, sprintf('after the read (%.2f s)', $took));
-    my @dd = dd_calls();
-    is(scalar(grep { m{if=\Q$models\E/alpha\.gguf of=/dev/null bs=16M} } @dd), 1, 'dd read alpha\'s file into /dev/null')
-        or diag(join "\n", @dd);
-    my $log = server_log();
-    like($log, qr/read-ahead.*reading [\d.]+ GB ahead of the load \(alpha\.gguf\)/, 'the log says the read started');
-    like($log, qr/read-ahead.*read in [\d.]+ s/, 'and that it ended');
+    cmp_ok($took, '>=', 1.2, sprintf('after the read (%.2f s)', $took));
+    is(reads('alpha'), 1, 'the log says the read in steps started') or diag(server_log());
+    is(read_ends('alpha'), 1, 'and that it ended');
+    is(scalar lines('alpha', 'wait', qr/files to be read/), 1, 'and that the request waited for it, once');
     is(models()->{alpha}{status}{value}, 'loaded', 'alpha loaded');
 
     # 2. alpha again: loaded, no new read
     ($st) = answer(chat_req('alpha'));
     is($st, 200, 'a second chat for alpha');
-    is(scalar(dd_calls()), scalar(@dd), 'no read for a loaded model');
+    is(reads('alpha'), 1, 'no read for a loaded model');
 
     # 3. A client that leaves while it waits: the read goes on, the request ends; the next one loads at once
     my $gone = chat_req('beta');
     sleep 0.3;
     close $gone;
-    sleep 2.5;  # (the read ends: 1.5 s and the file)
-    like(server_log(), qr/beta.*read-ahead.*read in/s, 'the read for beta ended after its client left');
+    for (1 .. 50) { last if read_ends('beta'); sleep 0.1 }
+    is(read_ends('beta'), 1, 'the read for beta ended after its client left');
     is(models()->{beta}{status}{value}, 'unloaded', 'beta is not loaded for a client that left');
-    my $n = dd_calls();
     $t0 = time;
     ($st) = answer(chat_req('beta'));
     is($st, 200, 'the next chat for beta is answered');
-    is(scalar(dd_calls()), $n, 'without a second read (the files were read)');
-    cmp_ok(time - $t0, '<', 1.5, sprintf('so at once (%.2f s)', time - $t0));
+    is(reads('beta'), 1, 'without a second read (the file was read)');
+    cmp_ok(time - $t0, '<', 1.0, sprintf('so at once (%.2f s)', time - $t0));
 
-    # 4. SIGTERM during a read: the server exits at once, and the child's process group (sh, the wrapper, sleep) ends
+    # 4. SIGTERM during a read: the server exits at once (the load in steps is dropped)
     my $c3 = chat_req('gamma');
-    sleep 0.3;
-    my ($wrapper) = map { /^(\d+) .*gamma/ ? $1 : () } dd_calls();
-    ok($wrapper && kill(0, $wrapper), 'the read for gamma is running');
+    for (1 .. 20) { last if reads('gamma'); sleep 0.05 }
+    is(models()->{gamma}{status}{value}, 'loading', 'the read for gamma is going on');
     $t0 = time;
     is(stop($pid, $srv), 0, 'SIGTERM during a read: the server exits 0');
-    cmp_ok(time - $t0, '<', 1.5, sprintf('at once, without waiting for the read (%.2f s)', time - $t0));
-    sleep 0.1;
-    ok(!kill(0, $wrapper), 'the read\'s processes ended with it');
+    cmp_ok(time - $t0, '<', 1.0, sprintf('at once, without waiting for the read (%.2f s)', time - $t0));
+    is(read_ends('gamma'), 0, 'the read did not go on to its end');
     close $c3;
 }
 
-# 5. --no-readahead: the load reads the file itself, no dd
+# 5. --no-readahead: the load reads the file itself, at once, not in steps
 {
-    unlink "$dir/dd.log";
     my ($pid, $srv) = start('--no-readahead');
     my ($st) = answer(chat_req('alpha'));
     is($st, 200, '--no-readahead: the chat is answered');
-    is(scalar(dd_calls()), 0, 'without a read ahead');
+    is(reads('alpha'), 0, 'without a read in steps');
     stop($pid, $srv);
 }
 

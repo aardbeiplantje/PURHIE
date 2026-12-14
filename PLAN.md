@@ -140,37 +140,45 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      with them unblocked (`unheld`). After: 0 of 16 under `timeout` and 0 of 12 under gdb, each ending with the three requests
      cancelled; `t/61-server-signals.t` checks that each thread but the server's holds both, and that two TERMs stop it with 0.
      A TERM during a `--model` load now waits for the load.
-   - Done (2026-12-14), as a hack: a model's files are read ahead of its load. A request for a model that is not loaded has a child
-     `dd` the files into `/dev/null` (the pages stay in the page cache), waits deferred, and loads from the cache: the server holds
-     only for the warm load (Qwen3.8-27B 0.36 s; Gemma 4 0.49 s), not the disk read (3.3 s; 5.0 s). Live: another chat stream's
-     longest pause 0.46 s, against 3.3 to 3.7 s before (ARCHITECTURE.md section 11, "Model loads"). Measured on the way: a loader
-     thread alone would not help, as `hipHostRegister` holds the process's `mmap_lock` while it faults the file in (any `mmap` on the
-     server's thread waits 3.2 s for the 27B; 60 ms a 64 MB piece), though it never stalls the GPU's work.
-   - Next: replace the `dd` child with the kernel's own populate (the user asked for kernel ways, 2026-12-14). Measured on
-     Qwen3.8-27B (14.56 GB, cold from the 990 Pro, then `load_model`'s page sizes):
+   - Done (2026-12-14): a model's load in steps (ARCHITECTURE.md section 11, "Model loads"). A request for a model that is not
+     loaded starts the engine's load in steps (`inference_load_begin`: the GGUF opened and mapped; `inference_prefetch_begin` for
+     the vision tower) and waits deferred; the tick reads 16 MB pieces in (`MADV_POPULATE_READ` after `MADV_HUGEPAGE`) for
+     `--load-step-ms` (10; 50 when the round has nothing else), and the request's next run finishes the load on the same mapping.
+     It is the image jobs' pattern (begin, step, finish, driven by the tick). It replaced a first version the same day (bacef18),
+     a child `dd` reading the files into `/dev/null`. Live, a Qwen3-0.6B chat stream (223 tok/s alone) while a cold Qwen3.8-27B
+     (14.56 GB) is asked for:
+
+     | Way | 27B answered | The stream meanwhile | Its longest pause |
+     |---|---|---|---|
+     | in steps, `--load-step-ms 10` | 4.0 s (read 2.9 s, load 0.3 s) | 51 tok/s | 0.29 s |
+     | in steps, `--load-step-ms 25` | 3.4 s (read 2.4 s) | 28 tok/s | 0.31 s |
+     | `dd` child (bacef18) | 3.3 to 4.1 s | about 170 tok/s | 0.46 s |
+     | `--no-readahead` | 4.0 s | 5 tok/s | 3.4 s |
+
+     The pause is the load's finish (registration and KV cache, 0.3 s). The other streams slow while the read goes on: the read
+     waits for the disk on the server's thread, so each round's budget is time they do not get (the `dd` read on another core).
+     The finished model's mapping is all resident now (13,885 of 13,885 MB on 2 MB pages, against 13,243 MB that the load alone
+     faults in): the server counts the larger figure against its memory.
+   - The kernel ways to read a file in, measured on the cold 27B (then `load_model`'s page sizes):
 
      | Way | Read | Folios | Load after |
      |---|---|---|---|
      | `mmap`, `MADV_HUGEPAGE`, then `MADV_POPULATE_READ` (or `mlock`, or a byte a page) | 2.04 s | 2 MB | 0.35 s |
-     | `dd` into `/dev/null` (now) | 2.1 to 2.7 s | 2 MB | 0.36 s |
+     | `dd` into `/dev/null` | 2.1 to 2.7 s | 2 MB | 0.36 s |
      | `MAP_POPULATE` or `MAP_LOCKED \| MAP_NORESERVE` | 6.2 s | 4 KB | 0.57 s |
      | `readahead(2)` looped in 2 MB steps | 2.05 s | 4 KB | 1.12 s |
      | `posix_fadvise(WILLNEED)` or `readahead(2)` or `MADV_WILLNEED`, one call | 0.0144% read | - | 3.4 s |
 
-     - The flags that populate inside `mmap()` do it before `MADV_HUGEPAGE` can be set: 3x slower, and the page cache keeps the
-       file on 4 KB folios for every later load (the GPU slower until `--recache`). `MAP_LOCKED` also leaves the range locked.
-       `MAP_NORESERVE` changes nothing for a read-only file mapping (nothing is committed). A forced readahead reads at most the
-       device's window a call (`force_page_cache_ra`: about 2 MB), and looped it leaves 4 KB folios.
-     - Populating does not hold `mmap_lock` the way the registration does (the fault path lets go of it while it waits for the
-       disk): with a thread populating, the server's thread mapping and unmapping 1 MB a launch stalled 61 ms at worst, against
-       3,248 ms under a cold `hipHostRegister`; the registration after it, on the same mapping, took 0.05 s.
-     - In pieces on the server's own thread: `MADV_POPULATE_READ` of 16 MB pieces takes 7.0 ms at most cold (64 MB: 21.7 ms), the
-       whole file still in 2.04 s; warm, 0.1 ms a piece and 0.01 s the file (`dd` copies a cached file in 0.53 s). So the plan: a
-       load in steps in the engine (open and map the GGUF; populate a few pieces a round, against a time budget; then bind,
-       register and the KV cache), driven by the server's tick like the image jobs. No thread, no child, no copy, and no
-       `cachestat` needed (a cached file goes by at once). `mlock` would do the same reading but leaves a lock to undo.
-     - Left after it: the warm registration (0.05 s on the populated mapping) and the rest of the load (0.3 s for the 27B; the
-       123 GB Flash not measured), on the server's thread; and why the amdgpu registration holds `mmap_lock`, if it matters then.
+     The flags that populate inside `mmap()` do it before `MADV_HUGEPAGE` can be set, and the page cache keeps 4 KB folios
+     (the GPU slower until `--recache`); `MAP_LOCKED` also leaves the range locked; `MAP_NORESERVE` changes nothing for a
+     read-only file mapping. A forced readahead reads about 2 MB a call (`force_page_cache_ra`), and looped it leaves 4 KB
+     folios. Populating lets go of `mmap_lock` while it waits for the disk (a thread populating stalled the server's thread's
+     `mmap` 61 ms at worst, against 3,248 ms under a cold `hipHostRegister`).
+   - Next, if the other streams' speed during a load matters: the same populate off the server's thread without a thread of
+     ours, as `IORING_OP_MADVISE` (io_uring runs it on its own kernel worker; io_uring works here and in `run.sh`'s container,
+     which is `seccomp=unconfined`): the tick would submit pieces and reap them, and the disk would read while the streams
+     decode. Not measured yet. Also left: the rest of the load (0.3 s for the 27B; the 123 GB Flash not measured) on the
+     server's thread.
    - Not done: a disk tier for the store; the store on by default in `run.sh`; several models generating at once; fairness and queue
      limits per user; llama-server on the same GPU.
 

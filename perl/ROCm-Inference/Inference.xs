@@ -70,6 +70,15 @@ static inference_model_t* handle_ptr(pTHX_ SV* sv, int allow_freed) {
     return m;
 }
 
+#define LOAD_CLASS "ROCm::Inference::Load"
+
+static inference_load_t* load_ptr(pTHX_ SV* sv, int allow_freed) {
+    if (!SvROK(sv) || !sv_derived_from(sv, LOAD_CLASS)) croak("ROCm::Inference: not a load (load_begin, prefetch_begin)");
+    inference_load_t* l = INT2PTR(inference_load_t*, SvIV(SvRV(sv)));
+    if (!l && !allow_freed) croak("ROCm::Inference: load already freed");
+    return l;
+}
+
 static void croak_last(pTHX_ const char* what, int rc) {
     const char* e = inference_get_last_error();
     croak("ROCm::Inference::%s: %s (%d)", what, e && e[0] ? e : inference_strerror((inference_error_t)rc), rc);
@@ -434,6 +443,35 @@ load_model(path, opts = NULL)
     inference_model_t* m = inference_load_model_ex(path, &lo);
     if (!m) croak_last(aTHX_ "load_model", INFERENCE_ERR_MODEL_LOAD);
     RETVAL = sv_setref_pv(newSV(0), HANDLE_CLASS, (void*)m);
+  OUTPUT:
+    RETVAL
+
+SV*
+load_begin(path, opts = NULL)
+    const char* path
+    SV* opts
+  CODE:
+    /* a load in steps (inference_load_begin): a ROCm::Inference::Load; opts as load_model's */
+    inference_load_opts lo = {0};
+    if (opts && SvOK(opts)) {
+        if (!SvROK(opts) || SvTYPE(SvRV(opts)) != SVt_PVHV) croak("load_begin: options must be a hash reference");
+        SV** sv = hv_fetchs((HV*)SvRV(opts), "stage", 0);
+        if (sv && SvOK(*sv)) lo.stage_dir = SvPV_nolen(*sv);
+    }
+    inference_load_t* l = inference_load_begin(path, &lo);
+    if (!l) croak_last(aTHX_ "load_begin", INFERENCE_ERR_MODEL_LOAD);
+    RETVAL = sv_setref_pv(newSV(0), LOAD_CLASS, (void*)l);
+  OUTPUT:
+    RETVAL
+
+SV*
+prefetch_begin(path)
+    const char* path
+  CODE:
+    /* another file read in, in steps (inference_prefetch_begin): a ROCm::Inference::Load without a model */
+    inference_load_t* l = inference_prefetch_begin(path);
+    if (!l) croak_last(aTHX_ "prefetch_begin", INFERENCE_ERR_MODEL_LOAD);
+    RETVAL = sv_setref_pv(newSV(0), LOAD_CLASS, (void*)l);
   OUTPUT:
     RETVAL
 
@@ -1562,6 +1600,48 @@ DESTROY(h)
     inference_model_t* m = handle_ptr(aTHX_ h, 1);
     if (m) {
         inference_free_model(m);  /* also frees the KV cache */
+        sv_setiv(SvRV(h), 0);
+    }
+
+MODULE = ROCm::Inference    PACKAGE = ROCm::Inference::Load
+
+int
+step(h, budget_ms = 10)
+    SV* h
+    double budget_ms
+  CODE:
+    /* reads the next pieces in for about budget_ms: 1 once all is read, 0 while there is more; croaks on a failed read */
+    RETVAL = inference_load_step(load_ptr(aTHX_ h, 0), budget_ms);
+    if (RETVAL < 0) croak_last(aTHX_ "Load::step", INFERENCE_ERR_MODEL_LOAD);
+  OUTPUT:
+    RETVAL
+
+double
+progress(h)
+    SV* h
+  CODE:
+    RETVAL = inference_load_progress(load_ptr(aTHX_ h, 0));
+  OUTPUT:
+    RETVAL
+
+SV*
+finish(h)
+    SV* h
+  CODE:
+    /* the model (a ROCm::Inference::Model, as load_model's); the load is done with after it */
+    inference_model_t* m = inference_load_finish(load_ptr(aTHX_ h, 0));
+    if (!m) croak_last(aTHX_ "Load::finish", INFERENCE_ERR_MODEL_LOAD);
+    RETVAL = sv_setref_pv(newSV(0), HANDLE_CLASS, (void*)m);
+  OUTPUT:
+    RETVAL
+
+void
+DESTROY(h)
+    SV* h
+  CODE:
+    inference_load_t* l = load_ptr(aTHX_ h, 1);
+    if (l) {
+        inference_load_free(l);  /* an unfinished model's mapping closed; a prefetch's pages stay cached */
         sv_setiv(SvRV(h), 0);
     }
 

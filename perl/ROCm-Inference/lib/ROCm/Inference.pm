@@ -17,7 +17,7 @@ BEGIN {  # at compile time: the constants below call into the XS
 
 # The C library (libinference.so) mapped one function per C call; plus the plain-Perl chat helpers below
 our @EXPORT_OK = qw(
-    model_info quantize quant_row_size quant_can_encode load_model free_model kv_cache_init set_lm_head_q8 set_draft_model set_draft_tokens set_prefill_batch set_event_handler
+    model_info quantize quant_row_size quant_can_encode load_model load_begin prefetch_begin free_model kv_cache_init set_lm_head_q8 set_draft_model set_draft_tokens set_prefill_batch set_event_handler
     set_swa_ring swa_ring stage_info set_kv_type
     seq_new seq_select seq_current seq_free stream_begin chat_start step_streams step_chats
     embedding_dim embed hidden_size
@@ -2271,6 +2271,24 @@ C<"reused PATH (N MB)"> or C<"not staged: WHY">. When not asked for: how much of
 C<"not staged; X of Y MB on 2 MB pages"> (the GGUF is mapped for them; a file the page cache holds in 4 KB pages
 stays so until it is read again: C<$ENV{GGUF_RECACHE} = 1> before C<load_model> does that, or the server's
 C<--recache>).
+
+=item load_begin($path [, { stage => $dir }]) / prefetch_begin($path)
+
+A load in steps, for a program that goes on with other work while the model's file comes in from the disk (most of
+a cold load: Qwen3.8-27B, 14.5 GB, 3.3 s cold against 0.36 s from the page cache). C<load_begin> opens and maps
+the GGUF and returns a C<ROCm::Inference::Load>; C<< $l->step($ms) >> reads the next pieces in (16 MB each, 7 ms at
+most from an NVMe disk) for about C<$ms> milliseconds (10 by default) and returns 1 once all is read, 0 while there
+is more (it dies when a read fails); C<< $l->progress >> is the part read, 0 to 1; C<< $l->finish >> loads the model
+from the same mapping (what C<load_model> does after its read: 0.05 s of registration for that file read in) and
+returns it, as C<load_model> would; called before the last step, it reads the rest itself. C<prefetch_begin> reads
+another file in the same way (a vision tower), loads nothing, and its pages stay cached when the object goes, for
+the load that maps the file next. A file larger than 3/4 of the memory is not read ahead (its first step says all
+is read). C<$ENV{GGUF_RECACHE}> applies at C<load_begin> and C<prefetch_begin>. The server reads a model so
+(C<--no-readahead>: as before).
+
+    my $l = load_begin($path);
+    until ($l->step(10)) { ... other work ... }
+    my $m = $l->finish;
 
 =item model_info($path)
 

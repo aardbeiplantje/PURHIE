@@ -1328,14 +1328,22 @@ static void stage_model_tensors(inference_model* m, const char* dir) {
     INFER_LOG("[stage] %s\n", b);
 }
 
+// The load from an opened GGUF (inference_load_model_ex, inference_load_finish): the model owns gguf from here
+static inference_model_t* load_opened(gguf_model_t* gguf, const inference_load_opts* opts);
+
 inference_model_t* inference_load_model_ex(const char* gguf_path, const inference_load_opts* opts) {
     clear_error();
     if (!gguf_path) { set_error("NULL path"); return nullptr; }
 
     INFER_LOG("[LOAD] Starting load_model for %s\n", gguf_path);
+    gguf_model_t* g = gguf_mmap_open(gguf_path);
+    if (!g) { set_error("gguf_mmap_open failed"); return nullptr; }
+    return load_opened(g, opts);
+}
+
+static inference_model_t* load_opened(gguf_model_t* gguf, const inference_load_opts* opts) {
     inference_model_t* m = new inference_model();
-    m->gguf = gguf_mmap_open(gguf_path);
-    if (!m->gguf) { set_error("gguf_mmap_open failed"); delete m; return nullptr; }
+    m->gguf = gguf;
 
     // Read model metadata from GGUF (Phase 15.1)
     int64_t n_layer = gguf_block_count(m->gguf);
@@ -1446,6 +1454,168 @@ inference_model_t* inference_load_model_ex(const char* gguf_path, const inferenc
     }
 
     return m;
+}
+
+// ---- A load in steps (inference.h: inference_load_begin) ----
+//
+// The file is read in through its mapping, a piece at a time, before the load registers it. Measured on Qwen3.8-27B
+// (14.56 GB, cold from an NVMe disk): MADV_POPULATE_READ after MADV_HUGEPAGE reads it in 2.04 s onto 2 MB folios (as
+// mlock, or a byte a page, do); 16 MB pieces take 7.0 ms at most and lose nothing; MAP_POPULATE or MAP_LOCKED read it
+// inside mmap, before MADV_HUGEPAGE can be set: 6.2 s, and the page cache keeps 4 KB folios; posix_fadvise(WILLNEED),
+// readahead(2) and MADV_WILLNEED read about 2 MB a call (the device's readahead window), and looped they leave 4 KB
+// folios. While pages are read in this way the process's memory map is free (the fault lets go of it as it waits for
+// the disk), unlike under hipHostRegister.
+
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+
+struct inference_load {
+    gguf_model_t* gguf = nullptr;  // a model's load: its GGUF, opened (inference_load_finish hands it to the model)
+    void* map = nullptr;           // a prefetch: the file's own mapping (unmapped at inference_load_free)
+    size_t map_len = 0;
+    std::string path, stage_dir;
+    std::vector<std::pair<char*, size_t>> ranges;  // what is to be read in
+    size_t ri = 0, off = 0;                        // where the reading is
+    size_t total = 0, read = 0;
+    bool touch = false;  // no MADV_POPULATE_READ (a kernel before 5.14): a byte a page instead
+};
+
+// The ranges to read: all of them, unless the file is larger than 3/4 of the memory (make_expert_pager's line), which
+// is not read in whole
+static void plan_reading(inference_load* l) {
+    size_t total_kb = 0;
+    if (FILE* f = fopen("/proc/meminfo", "r")) {
+        char line[128];
+        while (fgets(line, sizeof line, f) && sscanf(line, "MemTotal: %zu kB", &total_kb) != 1) {}
+        fclose(f);
+    }
+    for (const auto& r : l->ranges) l->total += r.second;
+    if (total_kb && l->total > (total_kb << 10) / 4 * 3) {
+        INFER_LOG("[LOAD] %s: %zu MB, more than 3/4 of the memory: not read ahead\n", l->path.c_str(), l->total >> 20);
+        l->ranges.clear();
+        l->total = 0;
+    }
+}
+
+static inference_load* load_new(const char* path) {
+    inference_load* l = new inference_load();
+    l->path = path;
+    return l;
+}
+
+inference_load_t* inference_load_begin(const char* gguf_path, const inference_load_opts* opts) {
+    clear_error();
+    if (!gguf_path) { set_error("NULL path"); return nullptr; }
+    INFER_LOG("[LOAD] Starting load_model for %s (in steps)\n", gguf_path);
+    gguf_model_t* g = gguf_mmap_open(gguf_path);
+    if (!g) { set_error("gguf_mmap_open failed"); return nullptr; }
+    inference_load* l = load_new(gguf_path);
+    l->gguf = g;
+    if (opts && opts->stage_dir) l->stage_dir = opts->stage_dir;
+    for (int i = 0; i < gguf_n_maps(g); ++i) {
+        size_t sz = 0;
+        const void* p = gguf_map_at(g, i, &sz);
+        if (p && sz) l->ranges.push_back({(char*)p, sz});
+    }
+    plan_reading(l);
+    return l;
+}
+
+inference_load_t* inference_prefetch_begin(const char* path) {
+    clear_error();
+    if (!path) { set_error("NULL path"); return nullptr; }
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { set_error("%s: %s", path, strerror(errno)); return nullptr; }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || sb.st_size <= 0) {
+        set_error("%s: %s", path, sb.st_size <= 0 ? "empty" : strerror(errno));
+        close(fd);
+        return nullptr;
+    }
+    if (getenv("GGUF_RECACHE")) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);  // (as gguf_mmap's map_file)
+    const size_t size = (size_t)sb.st_size, A = (size_t)2 << 20;
+    // at a 2 MB-aligned address with MADV_HUGEPAGE, as gguf_mmap maps a GGUF, so that the reads are 2 MB folios
+    void* r = mmap(nullptr, size + A, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (r == MAP_FAILED) { set_error("mmap: %s", strerror(errno)); close(fd); return nullptr; }
+    const uintptr_t a = ((uintptr_t)r + A - 1) & ~(uintptr_t)(A - 1);
+    void* m = mmap((void*)a, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) { set_error("mmap %s: %s", path, strerror(errno)); munmap(r, size + A); return nullptr; }
+    (void)madvise(m, size, MADV_HUGEPAGE);
+    inference_load* l = load_new(path);
+    l->map = r;
+    l->map_len = size + A;
+    l->ranges.push_back({(char*)m, size});
+    plan_reading(l);
+    return l;
+}
+
+// One piece read in: MADV_POPULATE_READ, or a byte a page where the kernel has none
+static bool read_piece(inference_load* l, char* p, size_t n) {
+    while (!l->touch) {
+        if (madvise(p, n, MADV_POPULATE_READ) == 0) return true;
+        if (errno == EINTR) continue;
+        if (errno != EINVAL) {
+            set_error("%s: reading it in: %s", l->path.c_str(), strerror(errno));
+            return false;
+        }
+        l->touch = true;
+    }
+    volatile char sink = 0;
+    for (size_t o = 0; o < n; o += 4096) sink = (char)(sink + p[o]);
+    (void)sink;
+    return true;
+}
+
+int inference_load_step(inference_load_t* l, double budget_ms) {
+    clear_error();
+    if (!l) { set_error("NULL load"); return -1; }
+    const size_t piece = (size_t)16 << 20;
+    const char* slow = getenv("INFERENCE_LOAD_SLOW_MS");
+    const long slow_us = slow ? (long)(atof(slow) * 1000) : 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (l->ri < l->ranges.size()) {
+        const auto& r = l->ranges[l->ri];
+        if (l->off >= r.second) {
+            ++l->ri;
+            l->off = 0;
+            continue;
+        }
+        const size_t n = std::min(piece, r.second - l->off);
+        const auto tp = std::chrono::steady_clock::now();
+        if (!read_piece(l, r.first + l->off, n)) return -1;
+        if (slow_us > 0) {
+            const long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tp).count();
+            if (us < slow_us) usleep((useconds_t)(slow_us - us));
+        }
+        l->off += n;
+        l->read += n;
+        if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() >= budget_ms) break;
+    }
+    return l->ri >= l->ranges.size() ? 1 : 0;
+}
+
+double inference_load_progress(const inference_load_t* l) {
+    return !l || l->total == 0 ? 1.0 : (double)l->read / (double)l->total;
+}
+
+inference_model_t* inference_load_finish(inference_load_t* l) {
+    clear_error();
+    if (!l) { set_error("NULL load"); return nullptr; }
+    if (!l->gguf) { set_error("%s: %s", l->path.c_str(), l->map ? "a prefetch loads no model" : "finished already"); return nullptr; }
+    gguf_model_t* g = l->gguf;
+    l->gguf = nullptr;
+    inference_load_opts o{};
+    o.stage_dir = l->stage_dir.empty() ? nullptr : l->stage_dir.c_str();
+    return load_opened(g, &o);
+}
+
+void inference_load_free(inference_load_t* l) {
+    if (!l) return;
+    if (l->gguf) close_gguf(l->gguf);
+    if (l->map) munmap(l->map, l->map_len);
+    delete l;
 }
 
 static kv_cache_config_t mtp_kv_config(const inference_model* m, int n_ctx) {
