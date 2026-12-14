@@ -210,7 +210,7 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
        step would need to give way while it waits (its own thread, or the reads in steps as the load does).
      - A request to an idle small model that comes more than 2 s after its last waits up to one large step (0.69 s for the 27B
        at 256 tokens).
-     - Fairness and queue limits per user; llama-server on the same GPU.
+     - Fairness and queue limits per user.
 
 10. **Server identity and logging.** With `--parallel`, the done line's store counters (the `kv` line) are the model's over the request,
     so another job's blocks can show in them. Identity: the user (nginx `X-Remote-User`; the harness's login token later, item 15 i),
