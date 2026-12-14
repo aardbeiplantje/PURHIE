@@ -538,6 +538,20 @@ is the model). The stages, each checked against its python oracle (`tests/*_veri
 - **Files:** the finished models are files in a scratch tmpfs (`--files`), sent by nginx (`X-Accel-Redirect`); a job
   belongs to its user (`X-Remote-User`) and has a random 128-bit id.
 
+## 12b. FLUX.2 klein 4B: text to image and edit
+
+The sampler runs the noise tokens (the latent grid h/16 x w/16) and the text tokens (Qwen3, layers 9, 18 and 27). An edit
+adds the reference picture's tokens after the noise's (`flux2::Options::refs`): their RoPE time is 10 (k + 1), and the
+velocity is the noise rows' alone. The reference latent is `zimage::VaeEncode` (FLUX.2's encoder in 15 stages, then the
+2 x 2 patchify and the batch-norm). The picture is prepared as diffusers' `Flux2KleinPipeline` does
+(`flux2::edit_reference_pixels`: over 1024 x 1024 pixels it is resized to that area, its sides are floored to 16 and it is
+centre-cropped). An edit job (`f2_job_begin_edit`, `Flux2->edit_job`) encodes the reference in pieces before the sampler's
+steps, so the server shares the device with other models as it does for text to image. The output keeps the picture's
+shape at the `size`'s pixel count (`f2_edit_size_within`), or is the picture's own edit size without one. The klein 9B and
+dev edits are not checked and are refused. Checks: `tests/flux2_edit_verify.cpp` (the encoder's stages, the pass with the
+reference, the sampler and the image, against `tools/flux2_edit_oracle.py`), `tests/flux2_edit_api_verify.cpp` (the C API
+and its pieces), `t/78-flux2.t` (`edit_job`) and `t/79-flux2-edit-server.t` (the routes).
+
 ## 13. Jobs and the device
 
 One GPU serves every model in one process, so one model's device work runs at a time, and the server's loop moves it along,
