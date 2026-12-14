@@ -184,8 +184,10 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
      folios. Populating lets go of `mmap_lock` while it waits for the disk (a thread populating stalled the server's thread's
      `mmap` 61 ms at worst, against 3,248 ms under a cold `hipHostRegister`).
    - Left: the rest of the load (0.3 s for the 27B; the 123 GB Flash not measured) on the server's thread.
-   - Not done: a disk tier for the store; the store on by default in `run.sh`; several models generating at once; fairness and queue
-     limits per user; llama-server on the same GPU.
+   - The KV block store is on in the deployment and on disk: `serve.sh` sets `ROCM_STORE_DIR` (`/mnt/data3/rocm-kvstore`, an ext4
+     990 Pro), `run.sh` mounts it at `/kvstore`, and `app.sh` passes `--store /kvstore` with `--store-max 32` (checked 2026-12-14:
+     1,409 blocks and 364 state snapshots, 33 GB, the last written 2026-12-13). The page cache is its memory tier.
+   - Not done: several models generating at once; fairness and queue limits per user; llama-server on the same GPU.
 
 10. **Server identity and logging.** With `--parallel`, the done line's store counters (the `kv` line) are the model's over the request,
     so another job's blocks can show in them. Identity: the user (nginx `X-Remote-User`; the harness's login token later, item 15 i),
@@ -593,7 +595,6 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 - Older architectures: gpt-oss, deepseek2, glm4, phi3, gemma2 / gemma3, Mistral.
 - The ROCmFP4_FAST WMMA kernel work ("move on, table this for now", 2026-11-04).
 - A CPAN release of ROCm::Inference, Minijinja and Web::Route (the Docker image builds them from source).
-- A disk tier for the KV store.
 - The FLUX.2 klein float path for bit-level parity with diffusers (2026-11-30, "table the float patch for now"): the transformer's linear
   layers in FP32 instead of the bf16 input rounding. The noise floor measured is the current state (RMS 5.7e-3 at 8 x 8, 9.1e-3 at 16 x 16,
   the 1024 image 5.6e-3); the cost (speed, memory) is not measured.

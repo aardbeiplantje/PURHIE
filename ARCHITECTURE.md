@@ -316,9 +316,11 @@ less well and 2 is best; the adaptive default is within ~1% of the best fixed co
   the longest stored prefix in place (copy on write before writing into shared blocks) and resumes from its
   deepest snapshot; any process sharing the directory benefits. Eviction is deleting files (policy in
   `ROCm::Inference::Store`; a lookup touches the blocks a prompt uses, so LRU keeps a conversation's prefix).
-  Status (2026-11-08): opt-in in the server (`--store DIR`, trimmed to `--store-max` GB after each request, LRU;
-  the Docker repo's `ROCM_STORE`); verified across processes with `tests/store_verify.sh` and `t/45-store-lru.t`. A
-  27B conversation switch: 0.79 s through the store against 36.8 s re-prefilled (12.6k tokens). No disk tier yet.
+  In the server: `--store DIR`, trimmed to `--store-max` GB after each request, LRU. The deployment runs it on disk
+  (`serve.sh`'s `ROCM_STORE_DIR`, an NVMe directory mounted at `/kvstore`, `--store-max 32`); the blocks are mapped
+  from their files, so the page cache holds the ones in use. Verified across processes with `tests/store_verify.sh`
+  and `t/45-store-lru.t`. A 27B conversation switch: 0.79 s through the store against 36.8 s re-prefilled (12.6k
+  tokens).
 - **Events** (`inference_set_event_cb`, per model): prefill begin / progress / end, checkpoint, KV-store attach
   and publish, draft verify passes, context full. A struct per event (type, sequence, two counts, milliseconds),
   delivered synchronously on the caller's thread; the callback does no I/O. Without a callback, one null check per
