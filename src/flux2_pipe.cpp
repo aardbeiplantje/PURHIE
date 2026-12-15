@@ -31,13 +31,18 @@ double empirical_mu(int N, int steps) {
 void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<float>& timesteps) {
     sigmas.assign((size_t)steps + 1, 0.0f);
     timesteps.assign((size_t)steps, 0.0f);
-    const double mu = empirical_mu(N, steps), em = std::exp(mu);
+    /* diffusers runs this in float32: the linspace is cast to float32, exp(mu) is a float32 scalar, and the shift
+     * and the timesteps (sigma * 1000) are float32 ops. A double shift rounds differently by one ulp at some steps,
+     * and the bf16 time embedding turns that into a visible velocity change, so the order matches diffusers. */
+    const float em = (float)std::exp(empirical_mu(N, steps));
+    const double lo = 1.0 / steps, delta = lo - 1.0;
     for (int i = 0; i < steps; ++i) {
-        /* numpy's linspace(1.0, 1 / steps, steps) */
-        const double s = steps == 1 ? 1.0 : 1.0 + (1.0 / steps - 1.0) * i / (steps - 1);
-        const double shifted = em / (em + (1.0 / s - 1.0));  /* the exponential time shift (sigma exponent 1) */
-        sigmas[(size_t)i] = (float)shifted;
-        timesteps[(size_t)i] = (float)(shifted * 1000.0);
+        /* numpy's linspace(1.0, 1 / steps, steps): start + i * (delta / (steps - 1)), the last point exactly the stop */
+        const double sd = steps == 1 ? 1.0 : (i == steps - 1 ? lo : 1.0 + i * (delta / (steps - 1)));
+        const float s = (float)sd;
+        const float shifted = em / (em + (1.0f / s - 1.0f));  /* the exponential time shift (sigma exponent 1) */
+        sigmas[(size_t)i] = shifted;
+        timesteps[(size_t)i] = shifted * 1000.0f;
     }
     sigmas[(size_t)steps] = 0.0f;  /* the terminal sigma */
 }
