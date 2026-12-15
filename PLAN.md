@@ -617,6 +617,11 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 
 ## Decisions by the user
 
+- 2026-12-15: float64 stays on the oracles only (`--float64` in `tools/flux2_bfl_transformer_oracle.py`, the conditioning floor: the
+  float32 oracle is 2.4% from float64 at the BF16 9B's output). The engine has no float64 path. One can be built if it is ever needed
+  (a host reference like `src/zimage_dit.cpp`, or double kernels for a check), but it is to be steered away from: it cannot be served in a
+  usable fashion here, a host path must hold the 9B model in double (about 72 GB), and FP64 on the GPU is far slower than FP32 (its rate
+  is not measured here). The user's call.
 - 2026-12-13: qwen4-35b-a3b with thinking off and tools offered rarely calls a tool (1 of 8 seeds for a weather question, against 8 of 8
   at `low`; its template matches the checkpoint's encoder byte for byte): the model's behaviour, accepted ("acceptable"); `low` is the
   setting for tool use. The date is no longer in aicli's system prompt (the `datetime` tool gives it; aicli `76357ec` drops the old line
