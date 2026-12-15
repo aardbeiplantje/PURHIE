@@ -40,8 +40,10 @@ TXT_T = 26  # the text tokens of the check (seeded)
 VARIANTS = {
     "dev": {"weights": "/comfyui/diffusion_models/flux2_dev_fp8mixed.safetensors", "heads": 48, "ctx": 15360,
             "guidance": True, "double": 1, "single": 1},
-    "klein9b": {"weights": "/models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors", "heads": 32, "ctx": 12288,
-                "guidance": False, "double": 8, "single": 24},
+    "klein9b": {"weights": "/models/FLUX.2-klein-9b/flux-2-klein-9b.safetensors", "heads": 32, "ctx": 12288,
+                "guidance": False, "double": 8, "single": 24},  # BF16 (the default: the native checkpoint)
+    "klein9b-nvfp4": {"weights": "/models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors", "heads": 32, "ctx": 12288,
+                      "guidance": False, "double": 8, "single": 24},
 }
 
 
@@ -111,6 +113,9 @@ def main():
     ap.add_argument("--text", default=None, help="the text conditioning: a float32 [T][ctx] raw file (default: seeded random text)")
     ap.add_argument("--float64", action="store_true",
                     help="the whole check in float64: the conditioning floor (the same weights and inputs, twice the precision)")
+    ap.add_argument("--native-bf16", action="store_true",
+                    help="the whole model in BF16 as diffusers' pipeline runs it (the weights, every activation, the timestep cast to "
+                         "BF16 by the model): the native precision, to measure against the float64 reference")
     ap.add_argument("--attn", choices=["none", "qkv", "qkvp", "qkvpt"], default="none",
                     help="the attention with the engine's flash kernel's BF16 roundings (flux2_edit_oracle.py's ATTN): none is the "
                          "float32 attention, qkv rounds the query, key and value, qkvp also the probabilities, qkvpt the probabilities "
@@ -118,7 +123,7 @@ def main():
     a = ap.parse_args()
     ATTN["mode"] = a.attn
     v = VARIANTS[a.variant]
-    dtype = torch.float64 if a.float64 else torch.float32
+    dtype = torch.float64 if a.float64 else (torch.bfloat16 if a.native_bf16 else torch.float32)
     double = a.double if a.double is not None else v["double"]
     single = a.single if a.single is not None else v["single"]
     weights = a.weights or v["weights"]
@@ -192,7 +197,7 @@ def main():
     model.norm_out.register_forward_hook(keep("norm_out"))
     model.transformer_blocks[0].attn.register_forward_hook(keep("dbl0_attn"))
     model.transformer_blocks[0].ff.register_forward_hook(keep("dbl0_ff"))
-    if a.variant == "klein9b":
+    if a.variant.startswith("klein9b"):
         model.transformer_blocks[-1].register_forward_hook(keep("dblN"))
         model.single_transformer_blocks[-1].register_forward_hook(keep("sglN"))
 
@@ -206,28 +211,28 @@ def main():
             guidance=torch.tensor([a.guidance], dtype=dtype) if v["guidance"] else None,
             return_dict=False,
         )[0]
-    write(a.out, "packed.f32", packed[0].numpy())
-    write(a.out, "text.f32", text[0].numpy())
-    write(a.out, "img_embed", taps["img_embed"][0].numpy())
-    write(a.out, "txt_embed", taps["txt_embed"][0].numpy())
-    write(a.out, "temb", taps["temb"][0].numpy())
-    write(a.out, "dbl0_img", taps["dbl0_img"][0].numpy())
-    write(a.out, "dbl0_txt", taps["dbl0_txt"][0].numpy())
-    write(a.out, "dbl0_attn", taps["dbl0_attn_txt"][0].numpy())
-    write(a.out, "dbl0_ff", taps["dbl0_ff"][0].numpy())
-    write(a.out, "sgl0", taps["sgl0"][0].numpy())
-    write(a.out, "norm_out", taps["norm_out"][0].numpy())
-    if a.variant == "klein9b":
-        write(a.out, "dblN_img", taps["dblN_img"][0].numpy())
-        write(a.out, "dblN_txt", taps["dblN_txt"][0].numpy())
-        write(a.out, "sglN", taps["sglN"][0].numpy())
-    write(a.out, "out", out[0].reshape(h, w, 128).permute(2, 0, 1).numpy())
+    write(a.out, "packed.f32", packed[0].float().numpy())
+    write(a.out, "text.f32", text[0].float().numpy())
+    write(a.out, "img_embed", taps["img_embed"][0].float().numpy())
+    write(a.out, "txt_embed", taps["txt_embed"][0].float().numpy())
+    write(a.out, "temb", taps["temb"][0].float().numpy())
+    write(a.out, "dbl0_img", taps["dbl0_img"][0].float().numpy())
+    write(a.out, "dbl0_txt", taps["dbl0_txt"][0].float().numpy())
+    write(a.out, "dbl0_attn", taps["dbl0_attn_txt"][0].float().numpy())
+    write(a.out, "dbl0_ff", taps["dbl0_ff"][0].float().numpy())
+    write(a.out, "sgl0", taps["sgl0"][0].float().numpy())
+    write(a.out, "norm_out", taps["norm_out"][0].float().numpy())
+    if a.variant.startswith("klein9b"):
+        write(a.out, "dblN_img", taps["dblN_img"][0].float().numpy())
+        write(a.out, "dblN_txt", taps["dblN_txt"][0].float().numpy())
+        write(a.out, "sglN", taps["sglN"][0].float().numpy())
+    write(a.out, "out", out[0].reshape(h, w, 128).permute(2, 0, 1).float().numpy())
     with open(os.path.join(a.out, "meta.txt"), "w") as f:
         f.write(f"h {h}\nw {w}\nN {N}\nT {T}\nt {a.t}\n")
         if v["guidance"]:
             f.write(f"guidance {a.guidance}\n")
         f.write(f"seed {a.seed}\ndouble {double}\nsingle {single}\nbf16_linear_inputs {int(a.bf16_linear_inputs)}\n")
-        f.write(f"variant {a.variant}\nweights {weights}\ndim {dim}\nprecision {'float64' if a.float64 else 'float32'}\n")
+        f.write(f"variant {a.variant}\nweights {weights}\ndim {dim}\nprecision {'float64' if a.float64 else ('bfloat16' if a.native_bf16 else 'float32')}\n")
     print(f"{a.variant}: tokens {N} image + {T} text, {double} double and {single} single blocks, out {tuple(out.shape)}, "
           f"written to {a.out}")
 
