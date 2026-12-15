@@ -2,9 +2,12 @@
 // float32 on the CPU). Stages: the VAE encoder (zimage::dev_vae2_encode, its stages run in pieces as the server runs them) against
 // the reference latent; and further stages as they are added (the reference's preprocessing, the transformer pass with the reference
 // tokens, the sampler's image).
-// Usage: flux2_edit_verify [REF] [WEIGHTS]
+// Usage: flux2_edit_verify [REF] [WEIGHTS] [DIT] [TEXT]
 //   REF      the oracle's directory (ref_pix.f32, ref_packed.f32, meta.txt; default /data/flux2-edit-ref/a)
 //   WEIGHTS  flux2-vae.safetensors (default /comfyui/vae/flux2-vae.safetensors)
+//   DIT      the transformer the oracle used (default /data/flux2-klein-4b/transformer.safetensors; the 9B's: the BFL file or
+//            the NVFP4 one, with the 9B oracle's REF, e.g. /data/flux2-edit-ref/klein9b-nvfp4)
+//   TEXT     the text stack's directory (stack.f32, meta.txt; default /data/flux2-klein-ref/text-b; the 9B's: /data/flux2-klein9b-ref/text-a)
 // Run from build/co (the kernels), as the other device checks.
 #include "flux2_dit.h"
 #include "image.h"
@@ -113,6 +116,8 @@ static void check_reference(const std::string& dir) {
 int main(int argc, char** argv) {
     const std::string ref = argc > 1 ? argv[1] : "/data/flux2-edit-ref/a";
     const std::string weights = argc > 2 ? argv[2] : "/comfyui/vae/flux2-vae.safetensors";
+    const std::string dit_path = argc > 3 ? argv[3] : "/data/flux2-klein-4b/transformer.safetensors";
+    const std::string text_dir = argc > 4 ? argv[4] : "/data/flux2-klein-ref/text-b";  /* stack.f32 and meta.txt (tokens) */
     int ph = 0, pw = 0, rh = 0, rw = 0;
     {
         std::ifstream meta(ref + "/meta.txt");
@@ -202,13 +207,24 @@ int main(int argc, char** argv) {
     std::vector<float> noise, velocity0, timesteps, latents_want, image_want, text;
     if (!read_all(ref + "/noise.f32", noise) || !read_all(ref + "/velocity0.f32", velocity0) || !read_all(ref + "/timesteps.f32", timesteps) ||
         !read_all(ref + "/latents.f32", latents_want) || !read_all(ref + "/image.f32", image_want) ||
-        !read_all("/data/flux2-klein-ref/text-b/stack.f32", text) || noise.size() != (size_t)128 * rh * rw) {
-        printf("[FAIL] the oracle's sampler files in %s\n", ref.c_str());
+        !read_all(text_dir + "/stack.f32", text) || noise.size() != (size_t)128 * rh * rw) {
+        printf("[FAIL] the oracle's sampler files in %s, or the text stack in %s\n", ref.c_str(), text_dir.c_str());
         return 1;
     }
-    /* (the sizes: the noise is the output's grid, which is the reference's here; text has 26 rows of 7680) */
-    const int h = rh, w = rw, T = (int)(text.size() / 7680);
-    const std::string dit_path = "/data/flux2-klein-4b/transformer.safetensors";
+    /* the text stack's rows: its meta.txt's tokens (26 for the check's prompt; the width is the text encoder's 3 x its hidden size) */
+    int tokens = 0;
+    {
+        std::ifstream meta(text_dir + "/meta.txt");
+        std::string line;
+        while (std::getline(meta, line))
+            if (sscanf(line.c_str(), "tokens %d", &tokens) == 1) break;
+    }
+    if (tokens < 1 || text.size() % (size_t)tokens != 0) {
+        printf("[FAIL] the text stack %s/stack.f32: %zu values for %d tokens\n", text_dir.c_str(), text.size(), tokens);
+        return 1;
+    }
+    /* (the sizes: the noise is the output's grid, which is the reference's here) */
+    const int h = rh, w = rw, T = tokens;
     zimage::SafeTensors dit(dit_path), vae_st(weights);
     if (!dit.ok() || !dit.register_device() || !vae_st.ok() || !vae_st.register_device()) {
         printf("[FAIL] the transformer or the VAE: %s%s\n", dit.error().c_str(), vae_st.error().c_str());
@@ -244,7 +260,14 @@ int main(int argc, char** argv) {
         const auto t0 = std::chrono::steady_clock::now();
         std::unique_ptr<flux2::DevGen> g = flux2::DevGen::begin(dit, vae_st, text.data(), T, noise.data(), h, w, 4, false, 0.0f, &refs);
         bool ok = g != nullptr;
-        for (int i = 0; ok && i < 4; ++i) ok = g->step();
+        for (int i = 0; ok && i < 4; ++i) {
+            ok = g->step();
+            /* the oracle's latents after each step (its latents{i+1}.f32, when the reference has them): printed, not checked, so a
+             * divergence is seen at the step that starts it */
+            std::vector<float> step_want;
+            if (ok && read_all(ref + "/latents" + std::to_string(i + 1) + ".f32", step_want) && step_want.size() == g->latents().size())
+                printf("[info] the sampler's latents after step %d: RMS relative %.4g\n", i + 1, rms_rel(g->latents(), step_want));
+        }
         std::vector<float> image((size_t)3 * 16 * h * 16 * w);
         ok = ok && g->decode(image.data());
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

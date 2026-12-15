@@ -1,6 +1,6 @@
 # FLUX.2 klein 4B's edit on the server (bin/rocm-inference-server --flux2 DIR): POST /v1/images/edits (its answer waits in a pull
 # response) and POST /v1/images/jobs with an image (its answer is the job's content). Checked: the listing's description names the edit;
-# the refusals (no picture, the 9B model's edit, a size that is not a multiple of 16, bytes that are not a picture); the synchronous edit
+# the refusals (no picture, the BF16 9B model's edit, a size that is not a multiple of 16, bytes that are not a picture); the synchronous edit
 # is the picture's edit size (288 x 192 for the 300 x 200 reference); the job's bytes equal the synchronous edit's (the same seed and
 # steps); a size is the pixel budget of the output (256 x 256 gives 304 x 208). Needs ROCM_INFERENCE_TEST_FLUX2 (the klein 4B directory,
 # as t/78) and ROCM_INFERENCE_TEST_FLUX2_EDIT (a PNG picture, e.g. /data/flux2-edit-ref/a/ref.png); about a minute (the model's load, three
@@ -96,7 +96,7 @@ like(($m && $m->{description}) // '', qr/edits a picture/, 'its description name
 is($st, 400, 'an edit without a picture: refused') or diag $body;
 like($body // '', qr/'image' is required/, 'with the reason');
 ($st, $body) = http(POST => '/v1/images/edits', { model => 'flux2-klein-9b', prompt => $prompt, image => $b64 });
-is($st, 400, 'the 9B edit is not served (the klein 4B edits)') or diag $body;
+is($st, 400, 'the BF16 9B edit is not served (its sampler is not checked)') or diag $body;
 ($st, $body) = http(POST => '/v1/images/edits', { model => 'flux2-klein-4b', prompt => $prompt, image => $b64, size => '100x100' });
 is($st, 400, 'an edit with a size that is not a multiple of 16: refused') or diag $body;
 like($body // '', qr/multiples of 16/, 'with the reason');

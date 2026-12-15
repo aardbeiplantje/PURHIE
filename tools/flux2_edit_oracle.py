@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FLUX.2 klein 4B's image edit for the engine's checks (tests/flux2_edit_verify.cpp), as diffusers' Flux2KleinPipeline runs it with
+"""FLUX.2 klein's image edit for the engine's checks (tests/flux2_edit_verify.cpp), as diffusers' Flux2KleinPipeline runs it with
 an image: the reference picture (a synthetic one, or --image) through Flux2ImageProcessor (the area resize to 1024 x 1024 when it is
 larger, the sides floored to multiples of 16, the centred cover-crop), the VAE encoder's mode (vae.encode(...).latent_dist.mode()),
 the pipeline's patchify (_patchify_latents) and the batch-norm normalisation; the reference tokens go after the noise tokens with
@@ -7,32 +7,53 @@ the image ids (t = 10, h, w, 0) and the transformer's output keeps the noise row
 flux2_sampler_oracle.py). The text is text-b's stack (the same conditioning as the sampler check). The transformer and the decoder
 run in float32 with the BF16 rounding of the linear layers' inputs, as the sampler oracle does; the encoder runs in float32.
 
+--variant klein4b (the default) is the 4B check above. klein9b and klein9b-nvfp4 are the klein 9B's transformer from BFL's file (BF16,
+or NVFP4 with its block linears dequantised by flux2_nvfp4_decode, as the engine reads them: their inputs keep float32, the BF16
+layers' are rounded), with the 9B config and its Qwen3-8B text stack of the same prompt (text-a). The scheduler is the klein repo's
+(the 9B folder has none here).
+
 Writes OUT/: ref.png (the picture as given), ref_pix.f32 ([3][ph][pw], the preprocessed picture in [-1, 1]), ref_packed.f32
 ([128][rh][rw], the reference latents as the transformer takes them), noise.f32, sigmas.f32, timesteps.f32, velocity0.f32
-([128][h][w]: the first step's velocity over the noise rows), latents.f32 ([128][h][w] after the last step), image.f32
+([128][h][w]: the first step's velocity over the noise rows), latents.f32 ([128][h][w] after the last step), image.f32, and per step
+velocity{i}.f32 (the noise rows' velocity) and latents{i+1}.f32 (the latents after step i)
 ([3][16h][16w], the decoder's raw output), meta.txt.
-Usage: flux2_edit_oracle.py OUT [--image PNG] [--ref-h 200] [--ref-w 300] [--h 0] [--w 0] [--steps 4] [--seed 0]
+Usage: flux2_edit_oracle.py OUT [--variant klein4b|klein9b|klein9b-nvfp4] [--image PNG] [--ref-h 200] [--ref-w 300] [--h 0] [--w 0]
+                             [--steps 4] [--seed 0]
   (--h / --w: the output's packed grid; 0: the reference's, as the pipeline's default size)
 """
 import argparse
 import json
 import os
+import sys
 
 import numpy as np
 import torch
 from PIL import Image
 from safetensors.torch import load_file
 from diffusers import FlowMatchEulerDiscreteScheduler
+from diffusers.loaders.single_file_utils import convert_flux2_transformer_checkpoint_to_diffusers
 from diffusers.models.autoencoders.autoencoder_kl_flux2 import AutoencoderKLFlux2
 from diffusers.models.transformers.transformer_flux2 import Flux2Transformer2DModel
 from diffusers.pipelines.flux2.image_processor import Flux2ImageProcessor
 from diffusers.pipelines.flux2.pipeline_flux2_klein import Flux2KleinPipeline, compute_empirical_mu
 
-TXT_REF = "/data/flux2-klein-ref/text-b/stack.f32"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from flux2_bfl_transformer_oracle import bf16_modules, load_bfl, needed_keys  # noqa: E402
+
 TXT_T = 26
-TRANSFORMER = "/data/flux2-klein-4b/transformer.safetensors"
 SCHEDULER = "/data/flux2-klein-4b/scheduler/scheduler_config.json"
 VAE = "/comfyui/vae/flux2-vae.safetensors"
+NINE_B_CONFIG = "/models/FLUX.2-klein-9b/config.json"
+VARIANTS = {
+    # klein 4B: diffusers' transformer file, the text stack of text-b (Qwen3-4B)
+    "klein4b": {"transformer": "/data/flux2-klein-4b/transformer.safetensors",
+                "text": "/data/flux2-klein-ref/text-b/stack.f32", "config": None},
+    # klein 9B: BFL's file in BF16, and the NVFP4 one; the text stack of text-a (the same prompt through Qwen3-8B)
+    "klein9b": {"transformer": "/models/FLUX.2-klein-9b/flux-2-klein-9b.safetensors",
+                "text": "/data/flux2-klein9b-ref/text-a/stack.f32", "config": NINE_B_CONFIG},
+    "klein9b-nvfp4": {"transformer": "/models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors",
+                      "text": "/data/flux2-klein9b-ref/text-a/stack.f32", "config": NINE_B_CONFIG},
+}
 
 
 def picture(h, w):
@@ -51,9 +72,33 @@ def write(out, name, arr):
     np.ascontiguousarray(arr, dtype=np.float32).tofile(os.path.join(out, name))
 
 
+def load_klein9b(var):
+    """The klein 9B's transformer in diffusers' layout, float32: BFL's file as it stores it (BF16, or NVFP4 dequantised), converted
+    and assigned to a model built on the meta device (one copy in memory). Returns it with the names of the linear layers stored
+    BF16 (their inputs are rounded to BF16; the quantised ones keep float32, as the engine's NVFP4 products do)."""
+    cfg = {k: v for k, v in json.load(open(var["config"])).items() if not k.startswith("_")}
+    cfg["axes_dims_rope"] = tuple(cfg["axes_dims_rope"])
+    with torch.device("meta"):
+        transformer = Flux2Transformer2DModel(**cfg)
+    transformer.eval()
+    keys = needed_keys(cfg["num_layers"], cfg["num_single_layers"], cfg["guidance_embeds"])
+    bfl, quantised = load_bfl(var["transformer"], keys, torch.float32)
+    shapes = {k: tuple(bfl[k].shape) for k in keys}
+    stored_bf16 = bf16_modules(shapes, quantised)
+    sd = convert_flux2_transformer_checkpoint_to_diffusers(bfl)
+    del bfl
+    missing, unexpected = transformer.load_state_dict(sd, strict=False, assign=True)
+    if missing or unexpected:
+        raise SystemExit(f"transformer weights mismatch: missing {missing[:5]} unexpected {unexpected[:5]}")
+    if any(p.is_meta for p in transformer.parameters()):
+        raise SystemExit("some transformer parameters were not loaded")
+    return transformer, stored_bf16
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
+    ap.add_argument("--variant", choices=sorted(VARIANTS), default="klein4b")
     ap.add_argument("--image", default=None, help="a picture file (default: the synthetic one of --ref-h x --ref-w)")
     ap.add_argument("--ref-h", type=int, default=200)
     ap.add_argument("--ref-w", type=int, default=300)
@@ -91,16 +136,21 @@ def main():
     missing, unexpected = vae.load_state_dict(load_file(VAE), strict=False)
     if missing or unexpected:
         raise SystemExit(f"VAE weights mismatch: missing {missing[:5]} unexpected {unexpected[:5]}")
-    transformer = Flux2Transformer2DModel(
-        patch_size=1, in_channels=128, out_channels=None, num_layers=5, num_single_layers=20, attention_head_dim=128,
-        num_attention_heads=24, joint_attention_dim=7680, timestep_guidance_channels=256, mlp_ratio=3.0,
-        axes_dims_rope=(32, 32, 32, 32), rope_theta=2000, eps=1e-6, guidance_embeds=False,
-    ).float().eval()
-    missing, unexpected = transformer.load_state_dict(load_file(TRANSFORMER), strict=False)
-    if missing or unexpected:
-        raise SystemExit(f"transformer weights mismatch: missing {missing[:5]} unexpected {unexpected[:5]}")
-    for mod in transformer.modules():
-        if isinstance(mod, torch.nn.Linear):
+    var = VARIANTS[a.variant]
+    if var["config"] is None:  # klein 4B: its diffusers file, every linear layer BF16
+        transformer = Flux2Transformer2DModel(
+            patch_size=1, in_channels=128, out_channels=None, num_layers=5, num_single_layers=20, attention_head_dim=128,
+            num_attention_heads=24, joint_attention_dim=7680, timestep_guidance_channels=256, mlp_ratio=3.0,
+            axes_dims_rope=(32, 32, 32, 32), rope_theta=2000, eps=1e-6, guidance_embeds=False,
+        ).float().eval()
+        missing, unexpected = transformer.load_state_dict(load_file(var["transformer"]), strict=False)
+        if missing or unexpected:
+            raise SystemExit(f"transformer weights mismatch: missing {missing[:5]} unexpected {unexpected[:5]}")
+        stored_bf16 = None  # (None: every linear layer)
+    else:
+        transformer, stored_bf16 = load_klein9b(var)
+    for name, mod in transformer.named_modules():
+        if isinstance(mod, torch.nn.Linear) and (stored_bf16 is None or f"{name}.weight" in stored_bf16):
             mod.register_forward_pre_hook(lambda m, inp: (inp[0].to(torch.bfloat16).to(torch.float32),) + tuple(inp[1:]))
 
     with torch.no_grad():
@@ -125,7 +175,7 @@ def main():
         timesteps = scheduler.timesteps.clone()
         sigmas = scheduler.sigmas.clone()
 
-        text = torch.from_numpy(np.fromfile(TXT_REF, dtype=np.float32).reshape(1, TXT_T, 7680).copy())
+        text = torch.from_numpy(np.fromfile(var["text"], dtype=np.float32).reshape(1, TXT_T, transformer.config.joint_attention_dim).copy())
         img_ids = torch.zeros(1, N, 4)
         ii, jj = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
         img_ids[0, :, 1] = ii.reshape(-1).float()
@@ -149,7 +199,10 @@ def main():
             noise_pred = out[:, :N].reshape(1, h, w, 128).permute(0, 3, 1, 2)  # the noise rows only
             if i == 0:
                 velocity0 = noise_pred[0].clone()
+            # each step's velocity and the latents after it: the engine's sampler is checked step by step (velocity{i}, latents{i+1})
+            write(a.out, f"velocity{i}.f32", noise_pred[0].numpy())
             latents = scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+            write(a.out, f"latents{i + 1}.f32", latents[0].numpy())
             print(f"step {i}: t {float(t):.2f}, sigma {float(sigmas[i]):.4f} -> {float(sigmas[i + 1]):.4f}", flush=True)
 
         # the decode (the pipeline's): the batch-norm denormalises the packed channels, then unpatchify, then vae.decode
@@ -166,7 +219,7 @@ def main():
     write(a.out, "latents.f32", latents[0].numpy())
     write(a.out, "image.f32", image[0].numpy())
     with open(os.path.join(a.out, "meta.txt"), "w") as f:
-        f.write(f"ref_orig {orig_w} {orig_h}\n")
+        f.write(f"variant {a.variant}\nref_orig {orig_w} {orig_h}\n")
         f.write(f"ph {ph}\npw {pw}\nrh {rh}\nrw {rw}\nh {h}\nw {w}\nN {N}\nT {TXT_T}\nsteps {a.steps}\nseed {a.seed}\nmu {mu:.9f}\n")
     print(f"reference {ph}x{pw} -> {rh}x{rw} tokens, output {16 * h}x{16 * w}, image {tuple(image.shape)}, written to {a.out}")
 

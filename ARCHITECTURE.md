@@ -547,10 +547,12 @@ velocity is the noise rows' alone. The reference latent is `zimage::VaeEncode` (
 (`flux2::edit_reference_pixels`: over 1024 x 1024 pixels it is resized to that area, its sides are floored to 16 and it is
 centre-cropped). An edit job (`f2_job_begin_edit`, `Flux2->edit_job`) encodes the reference in pieces before the sampler's
 steps, so the server shares the device with other models as it does for text to image. The output keeps the picture's
-shape at the `size`'s pixel count (`f2_edit_size_within`), or is the picture's own edit size without one. The klein 9B and
-dev edits are not checked and are refused. Checks: `tests/flux2_edit_verify.cpp` (the encoder's stages, the pass with the
-reference, the sampler and the image, against `tools/flux2_edit_oracle.py`), `tests/flux2_edit_api_verify.cpp` (the C API
-and its pieces), `t/78-flux2.t` (`edit_job`) and `t/79-flux2-edit-server.t` (the routes).
+shape at the `size`'s pixel count (`f2_edit_size_within`), or is the picture's own edit size without one. The klein 9B NVFP4
+model edits the same way (its DiT is the NVFP4 file, its text stack Qwen3-8B's). The klein 9B BF16 and dev edits are not
+checked and are refused. Checks: `tests/flux2_edit_verify.cpp` (the encoder's stages, the pass with the reference, the
+sampler and the image, against `tools/flux2_edit_oracle.py`; `--variant` picks the klein 4B, the 9B BF16 or the 9B NVFP4),
+`tests/flux2_edit_api_verify.cpp` (the C API and its pieces), `t/78-flux2.t` (`edit_job`), `t/79-flux2-edit-server.t` (the
+routes, the 4B) and `t/80-flux2-9b-edit-server.t` (the routes, the 9B NVFP4).
 
 ## 13. Jobs and the device
 

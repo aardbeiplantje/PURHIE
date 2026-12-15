@@ -1770,8 +1770,8 @@ sub job {
 }
 
 # $img->edit_job($prompt, picture => BYTES, size => 'WIDTHxHEIGHT', seed => N, steps => N): a ROCm::Inference::Flux2::Job that edits a
-# picture (PNG, JPEG, GIF or WebP bytes), as diffusers' Flux2KleinPipeline does with an image (klein 4B; the 9B pipelines are not checked
-# for it). Without size the output is the picture's own edit size (its shape at most 1024 x 1024 pixels); with size it keeps the picture's
+# picture (PNG, JPEG, GIF or WebP bytes), as diffusers' Flux2KleinPipeline does with an image (klein 4B and the 9B NVFP4 pipeline,
+# both checked; the BF16 9B pipeline is not, its sampler is outside the bar). Without size the output is the picture's own edit size (its shape at most 1024 x 1024 pixels); with size it keeps the picture's
 # shape at that many pixels (each side a multiple of 16 from 64 to 1024). The job's width and height are the output's.
 sub edit_job {
     my ($img, $prompt, %o) = @_;
