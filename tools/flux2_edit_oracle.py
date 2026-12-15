@@ -115,6 +115,9 @@ def main():
                          "probe outputs per variant, probe_VARIANT_velocitySTEP_J.f32")
     ap.add_argument("--float-linears", action="store_true",
                     help="no BF16 rounding of the linear layers' inputs (the whole model in float32): a diagnosis of the BF16 products")
+    ap.add_argument("--native-bf16", action="store_true",
+                    help="the transformer in BF16 as diffusers' pipeline runs it: its weights and activations, the inputs cast to BF16, "
+                         "the timestep cast by the model; the VAE and the scheduler stay float32 (the sampler's native precision)")
     ap.add_argument("--probe", action="append", default=[], metavar="STEP:FILE",
                     help="the velocity of step STEP at the latents in FILE (float32 [128][h][w]), written as probe_velocity{STEP}.f32; "
                          "the run ends there (a diagnosis: the engine's states against the oracle's velocity)")
@@ -160,8 +163,10 @@ def main():
         stored_bf16 = None  # (None: every linear layer)
     else:
         transformer, stored_bf16 = load_klein9b(var)
+    if a.native_bf16:  # the native pipeline: every weight and activation in BF16 (the model casts the timestep itself)
+        transformer = transformer.to(torch.bfloat16)
     for name, mod in transformer.named_modules():
-        if not a.float_linears and isinstance(mod, torch.nn.Linear) and (stored_bf16 is None or f"{name}.weight" in stored_bf16):
+        if not a.float_linears and not a.native_bf16 and isinstance(mod, torch.nn.Linear) and (stored_bf16 is None or f"{name}.weight" in stored_bf16):
             mod.register_forward_pre_hook(lambda m, inp: (inp[0].to(torch.bfloat16).to(torch.float32),) + tuple(inp[1:]))
 
     with torch.no_grad():
@@ -187,6 +192,9 @@ def main():
         sigmas = scheduler.sigmas.clone()
 
         text = torch.from_numpy(np.fromfile(var["text"], dtype=np.float32).reshape(1, TXT_T, transformer.config.joint_attention_dim).copy())
+        dt = torch.bfloat16 if a.native_bf16 else torch.float32  # the transformer's input dtype (native: the pipeline's BF16 inputs)
+        text = text.to(dt)
+        ref_tokens = ref_tokens.to(dt)
         img_ids = torch.zeros(1, N, 4)
         ii, jj = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
         img_ids[0, :, 1] = ii.reshape(-1).float()
@@ -217,14 +225,14 @@ def main():
         velocity0 = None
         for i, t in enumerate(timesteps):
             tokens = latents.permute(0, 2, 3, 1).reshape(1, N, 128)
-            hidden = torch.cat([tokens, ref_tokens], dim=1)  # the reference tokens after the noise's
+            hidden = torch.cat([tokens, ref_tokens], dim=1).to(dt)  # the reference tokens after the noise's
             ids = torch.cat([img_ids, ref_ids], dim=1)
             timestep = t.expand(1).to(torch.float32)
             out = transformer(
                 hidden_states=hidden, timestep=timestep / 1000, guidance=None, encoder_hidden_states=text,
                 txt_ids=txt_ids, img_ids=ids, return_dict=False,
             )[0]
-            noise_pred = out[:, :N].reshape(1, h, w, 128).permute(0, 3, 1, 2)  # the noise rows only
+            noise_pred = out[:, :N].float().reshape(1, h, w, 128).permute(0, 3, 1, 2)  # the noise rows only (float32 for the sampler)
             if i == 0:
                 velocity0 = noise_pred[0].clone()
             # each step's velocity and the latents after it: the engine's sampler is checked step by step (velocity{i}, latents{i+1})
@@ -249,6 +257,7 @@ def main():
     with open(os.path.join(a.out, "meta.txt"), "w") as f:
         f.write(f"variant {a.variant}\nref_orig {orig_w} {orig_h}\n")
         f.write(f"ph {ph}\npw {pw}\nrh {rh}\nrw {rw}\nh {h}\nw {w}\nN {N}\nT {TXT_T}\nsteps {a.steps}\nseed {a.seed}\nmu {mu:.9f}\n")
+        f.write(f"native_bf16 {int(a.native_bf16)}\nfloat_linears {int(a.float_linears)}\n")
     print(f"reference {ph}x{pw} -> {rh}x{rw} tokens, output {16 * h}x{16 * w}, image {tuple(image.shape)}, written to {a.out}")
 
 

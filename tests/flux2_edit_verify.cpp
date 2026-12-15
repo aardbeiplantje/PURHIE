@@ -327,6 +327,13 @@ int main(int argc, char** argv) {
         }
         std::vector<float> image((size_t)3 * 16 * h * 16 * w);
         ok = ok && g->decode(image.data());
+        if (const char* dump = std::getenv("FLUX2_EDIT_DUMP")) {  /* the final latents and the decoder's image, for the oracle's decode */
+            const std::string base = std::string(dump) + "/engine_";
+            std::ofstream(base + "latents4.f32", std::ios::binary)
+                .write(reinterpret_cast<const char*>(g->latents().data()), (std::streamsize)(g->latents().size() * sizeof(float)));
+            std::ofstream(base + "image.f32", std::ios::binary)
+                .write(reinterpret_cast<const char*>(image.data()), (std::streamsize)(image.size() * sizeof(float)));
+        }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (!ok) {
             printf("[FAIL] the sampler with the reference failed\n");
