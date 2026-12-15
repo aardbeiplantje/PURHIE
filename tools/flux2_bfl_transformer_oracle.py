@@ -34,6 +34,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from flux2_nvfp4_decode import dequantize as dequantize_nvfp4  # noqa: E402
+from flux2_attn_roundings import ATTN  # noqa: E402  (the engine's flash kernel's attention roundings, --attn)
 
 TXT_T = 26  # the text tokens of the check (seeded)
 VARIANTS = {
@@ -110,7 +111,12 @@ def main():
     ap.add_argument("--text", default=None, help="the text conditioning: a float32 [T][ctx] raw file (default: seeded random text)")
     ap.add_argument("--float64", action="store_true",
                     help="the whole check in float64: the conditioning floor (the same weights and inputs, twice the precision)")
+    ap.add_argument("--attn", choices=["none", "qkv", "qkvp", "qkvpt"], default="none",
+                    help="the attention with the engine's flash kernel's BF16 roundings (flux2_edit_oracle.py's ATTN): none is the "
+                         "float32 attention, qkv rounds the query, key and value, qkvp also the probabilities, qkvpt the probabilities "
+                         "in the kernel's 64-key tiles")
     a = ap.parse_args()
+    ATTN["mode"] = a.attn
     v = VARIANTS[a.variant]
     dtype = torch.float64 if a.float64 else torch.float32
     double = a.double if a.double is not None else v["double"]

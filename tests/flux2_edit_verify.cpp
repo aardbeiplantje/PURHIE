@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -257,15 +258,71 @@ int main(int argc, char** argv) {
         }
     }
     {
+        /* each step's velocity from the oracle's own latents at that step (latents{k}.f32; step 0 is the noise) against the oracle's
+         * velocity of that step (velocity{k}.f32): one step's error alone, without the drift of the steps before it */
+        flux2::Options opt;
+        opt.refs = refs;
+        for (int k = 0; k < 4; ++k) {
+            std::vector<float> xk, vk;
+            const std::string xk_path = k == 0 ? ref + "/noise.f32" : ref + "/latents" + std::to_string(k) + ".f32";
+            if (!read_all(xk_path, xk) || !read_all(ref + "/velocity" + std::to_string(k) + ".f32", vk)) break;
+            std::vector<float> vel((size_t)128 * h * w);
+            if (xk.size() != (size_t)128 * h * w || !flux2::dev_dit(dit, text.data(), T, xk.data(), h, w, timesteps[(size_t)k] / 1000.0f, vel.data(), nullptr, opt)) {
+                printf("[FAIL] the transformer pass at step %d failed\n", k);
+                ++failures;
+                break;
+            }
+            printf("[info] the velocity of step %d from the oracle's latents: RMS relative %.4g\n", k, rms_rel(vel, vk));
+        }
+    }
+    {
         const auto t0 = std::chrono::steady_clock::now();
         std::unique_ptr<flux2::DevGen> g = flux2::DevGen::begin(dit, vae_st, text.data(), T, noise.data(), h, w, 4, false, 0.0f, &refs);
         bool ok = g != nullptr;
+        /* the sampler's own steps against a fresh pass on the same state: before each step, the transformer's velocity on the latents
+         * the sampler holds (a fresh pass, dev_dit); after it, the velocity the step applied ((latents after - before) / dt). They agree
+         * when the sampler's pass gives what a fresh pass does on the same state. */
+        flux2::Options opt_ref;
+        opt_ref.refs = refs;
+        std::vector<float> sigmas_want, x_before(noise.begin(), noise.end());
+        read_all(ref + "/sigmas.f32", sigmas_want);
         for (int i = 0; ok && i < 4; ++i) {
-            ok = g->step();
+            std::vector<float> v_fresh((size_t)128 * h * w);
+            ok = flux2::dev_dit(dit, text.data(), T, x_before.data(), h, w, timesteps[(size_t)i] / 1000.0f, v_fresh.data(), nullptr, opt_ref);
+            if (const char* dump = std::getenv("FLUX2_EDIT_DUMP")) {  /* the sampler's state before step i and its velocity, for the oracle's probe */
+                const std::string base = std::string(dump) + "/engine_";
+                std::ofstream(base + "state" + std::to_string(i) + ".f32", std::ios::binary)
+                    .write(reinterpret_cast<const char*>(x_before.data()), (std::streamsize)(x_before.size() * sizeof(float)));
+                std::ofstream(base + "velocity" + std::to_string(i) + ".f32", std::ios::binary)
+                    .write(reinterpret_cast<const char*>(v_fresh.data()), (std::streamsize)(v_fresh.size() * sizeof(float)));
+            }
+            ok = ok && g->step();
+            if (!ok) break;
+            if (sigmas_want.size() == 5) {
+                const float dt = sigmas_want[(size_t)i + 1] - sigmas_want[(size_t)i];
+                std::vector<float> v_step(x_before.size());
+                for (size_t k = 0; k < v_step.size(); ++k) v_step[k] = (g->latents()[k] - x_before[k]) / dt;
+                printf("[info] step %d: the sampler's step against a fresh pass on its state: RMS relative %.4g\n", i, rms_rel(v_step, v_fresh));
+            }
+            /* the state's error and what it does to the velocity: the oracle's latents at step i (latents{i}.f32, the noise at 0) against
+             * the sampler's state; the velocity of each on the engine (the same pass), and the oracle's velocity of that step */
+            std::vector<float> xo;
+            const std::string xo_path = i == 0 ? ref + "/noise.f32" : ref + "/latents" + std::to_string(i) + ".f32";
+            if (read_all(xo_path, xo) && xo.size() == x_before.size()) {
+                std::vector<float> v_o((size_t)128 * h * w);
+                if (flux2::dev_dit(dit, text.data(), T, xo.data(), h, w, timesteps[(size_t)i] / 1000.0f, v_o.data(), nullptr, opt_ref)) {
+                    std::vector<float> vo_oracle;
+                    read_all(ref + "/velocity" + std::to_string(i) + ".f32", vo_oracle);
+                    printf("[info] step %d: the state's RMS relative error %.4g; the velocity at the sampler's state vs the oracle's state %.4g;"
+                           " the oracle's state's velocity vs its own %.4g\n", i, rms_rel(x_before, xo), rms_rel(v_fresh, v_o),
+                           rms_rel(v_o, vo_oracle));
+                }
+            }
+            x_before = g->latents();
             /* the oracle's latents after each step (its latents{i+1}.f32, when the reference has them): printed, not checked, so a
              * divergence is seen at the step that starts it */
             std::vector<float> step_want;
-            if (ok && read_all(ref + "/latents" + std::to_string(i + 1) + ".f32", step_want) && step_want.size() == g->latents().size())
+            if (read_all(ref + "/latents" + std::to_string(i + 1) + ".f32", step_want) && step_want.size() == g->latents().size())
                 printf("[info] the sampler's latents after step %d: RMS relative %.4g\n", i + 1, rms_rel(g->latents(), step_want));
         }
         std::vector<float> image((size_t)3 * 16 * h * 16 * w);

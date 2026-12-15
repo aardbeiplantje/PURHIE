@@ -40,6 +40,9 @@ from diffusers.pipelines.flux2.pipeline_flux2_klein import Flux2KleinPipeline, c
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from flux2_bfl_transformer_oracle import bf16_modules, load_bfl, needed_keys  # noqa: E402
 
+# the engine's attention roundings (tools/flux2_attn_roundings.py: ATTN["mode"], --attn-variants in the probe: none, qkv, qkvp, qkvpt)
+from flux2_attn_roundings import ATTN  # noqa: E402
+
 TXT_T = 26
 SCHEDULER = "/data/flux2-klein-4b/scheduler/scheduler_config.json"
 VAE = "/comfyui/vae/flux2-vae.safetensors"
@@ -107,6 +110,14 @@ def main():
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--prep-only", action="store_true", help="only the reference's preprocessing (ref.png, ref_pix.f32, meta)")
+    ap.add_argument("--attn-variants", default="none",
+                    help="comma list of none, qkv, qkvp, qkvpt: the probes' attention with the engine's BF16 roundings (see ATTN); one set of "
+                         "probe outputs per variant, probe_VARIANT_velocitySTEP_J.f32")
+    ap.add_argument("--float-linears", action="store_true",
+                    help="no BF16 rounding of the linear layers' inputs (the whole model in float32): a diagnosis of the BF16 products")
+    ap.add_argument("--probe", action="append", default=[], metavar="STEP:FILE",
+                    help="the velocity of step STEP at the latents in FILE (float32 [128][h][w]), written as probe_velocity{STEP}.f32; "
+                         "the run ends there (a diagnosis: the engine's states against the oracle's velocity)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
@@ -150,7 +161,7 @@ def main():
     else:
         transformer, stored_bf16 = load_klein9b(var)
     for name, mod in transformer.named_modules():
-        if isinstance(mod, torch.nn.Linear) and (stored_bf16 is None or f"{name}.weight" in stored_bf16):
+        if not a.float_linears and isinstance(mod, torch.nn.Linear) and (stored_bf16 is None or f"{name}.weight" in stored_bf16):
             mod.register_forward_pre_hook(lambda m, inp: (inp[0].to(torch.bfloat16).to(torch.float32),) + tuple(inp[1:]))
 
     with torch.no_grad():
@@ -182,6 +193,23 @@ def main():
         img_ids[0, :, 2] = jj.reshape(-1).float()
         txt_ids = torch.zeros(1, TXT_T, 4)
         txt_ids[0, :, 3] = torch.arange(TXT_T).float()
+
+        for variant, j, spec in ((v, j, s) for v in a.attn_variants.split(",") for j, s in enumerate(a.probe)):
+            # the transformer's velocity at the given latents of each step (no sampler, no decode), with each attention variant
+            ATTN["mode"] = variant
+            k, path = spec.split(":", 1)
+            k = int(k)
+            x = torch.from_numpy(np.fromfile(path, dtype=np.float32).reshape(1, 128, h, w).copy())
+            hidden = torch.cat([x.permute(0, 2, 3, 1).reshape(1, N, 128), ref_tokens], dim=1)
+            out = transformer(
+                hidden_states=hidden, timestep=timesteps[k].expand(1).to(torch.float32) / 1000, guidance=None,
+                encoder_hidden_states=text, txt_ids=txt_ids, img_ids=torch.cat([img_ids, ref_ids], dim=1), return_dict=False,
+            )[0]
+            write(a.out, f"probe_{variant}_velocity{k}_{j}.f32", out[0, :N].reshape(h, w, 128).permute(2, 0, 1).numpy())
+            print(f"probe ({variant}): the velocity of step {k} at {path} written", flush=True)
+        ATTN["mode"] = "none"
+        if a.probe:
+            return
 
         g = torch.Generator().manual_seed(a.seed)
         latents = torch.randn(1, 128, h, w, generator=g)
