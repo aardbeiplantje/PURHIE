@@ -123,6 +123,9 @@ def main():
     ap.add_argument("--probe", action="append", default=[], metavar="STEP:FILE",
                     help="the velocity of step STEP at the latents in FILE (float32 [128][h][w]), written as probe_velocity{STEP}.f32; "
                          "the run ends there (a diagnosis: the engine's states against the oracle's velocity)")
+    ap.add_argument("--taps", action="store_true",
+                    help="with --probe: the same pass's stages as probe_tap_NAME_J.f32 (the engine's FLUX2_EDIT_TAPS names: img_embed, "
+                         "txt_embed, temb, dbl0_txt, dbl0_img, dblN_txt, dblN_img, sgl0, sglN, norm_out), for the stage-by-stage sensitivity")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
@@ -211,10 +214,32 @@ def main():
             k = int(k)
             x = torch.from_numpy(np.fromfile(path, dtype=np.float32).reshape(1, 128, h, w).copy())
             hidden = torch.cat([x.permute(0, 2, 3, 1).reshape(1, N, 128), ref_tokens], dim=1)
+            taps, handles = {}, []
+            if a.taps:  # the stages of this pass, by module: the outputs, flattened (the engine's taps' layout)
+                def keep(name, pick=lambda o: o):
+                    def hook(mod, inp, out):
+                        taps[name] = pick(out).detach().float().reshape(-1).numpy().copy()
+                    return hook
+                handles = [
+                    transformer.x_embedder.register_forward_hook(keep("img_embed")),
+                    transformer.context_embedder.register_forward_hook(keep("txt_embed")),
+                    transformer.time_guidance_embed.register_forward_hook(keep("temb")),
+                    transformer.transformer_blocks[0].register_forward_hook(keep("dbl0_txt", lambda o: o[0])),
+                    transformer.transformer_blocks[0].register_forward_hook(keep("dbl0_img", lambda o: o[1])),
+                    transformer.transformer_blocks[-1].register_forward_hook(keep("dblN_txt", lambda o: o[0])),
+                    transformer.transformer_blocks[-1].register_forward_hook(keep("dblN_img", lambda o: o[1])),
+                    transformer.single_transformer_blocks[0].register_forward_hook(keep("sgl0")),
+                    transformer.single_transformer_blocks[-1].register_forward_hook(keep("sglN")),
+                    transformer.norm_out.register_forward_hook(keep("norm_out")),
+                ]
             out = transformer(
                 hidden_states=hidden, timestep=timesteps[k].expand(1).to(torch.float32) / 1000, guidance=None,
                 encoder_hidden_states=text, txt_ids=txt_ids, img_ids=torch.cat([img_ids, ref_ids], dim=1), return_dict=False,
             )[0]
+            for hd in handles:
+                hd.remove()
+            for name, arr in taps.items():
+                write(a.out, f"probe_tap_{name}_{j}.f32", arr)
             write(a.out, f"probe_{variant}_velocity{k}_{j}.f32", out[0, :N].reshape(h, w, 128).permute(2, 0, 1).numpy())
             print(f"probe ({variant}): the velocity of step {k} at {path} written", flush=True)
         ATTN["mode"] = "none"

@@ -241,8 +241,23 @@ int main(int argc, char** argv) {
         opt.refs = refs;
         std::vector<float> vel((size_t)128 * h * w);
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = flux2::dev_dit(dit, text.data(), T, noise.data(), h, w, timesteps[0] / 1000.0f, vel.data(), nullptr, opt);
+        /* FLUX2_EDIT_TAPS=DIR: the first step's stages, as tap_NAME.f32 (the same pass; the stage-by-stage sensitivity to the noise) */
+        const char* tap_dir = std::getenv("FLUX2_EDIT_TAPS");
+        flux2::Taps taps;
+        const bool ok = flux2::dev_dit(dit, text.data(), T, noise.data(), h, w, timesteps[0] / 1000.0f, vel.data(),
+                                       tap_dir ? &taps : nullptr, opt);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ok && tap_dir) {
+            const std::pair<const char*, const std::vector<float>*> named[] = {
+                {"img_embed", &taps.img_embed}, {"txt_embed", &taps.txt_embed}, {"temb", &taps.temb},
+                {"dbl0_attn", &taps.dbl0_attn}, {"dbl0_ff", &taps.dbl0_ff}, {"dbl0_img", &taps.dbl0_img}, {"dbl0_txt", &taps.dbl0_txt},
+                {"dblN_img", &taps.dblN_img}, {"dblN_txt", &taps.dblN_txt}, {"sgl0", &taps.sgl0}, {"sglN", &taps.sglN},
+                {"norm_out", &taps.norm_out}, {"velocity", &vel}};
+            for (const auto& [name, v] : named) {
+                std::ofstream(std::string(tap_dir) + "/tap_" + name + ".f32", std::ios::binary)
+                    .write(reinterpret_cast<const char*>(v->data()), (std::streamsize)(v->size() * sizeof(float)));
+            }
+        }
         std::vector<float> velocity_noref;
         if (read_all(ref + "/velocity_noref.f32", velocity_noref)) {  /* (the same noise without the reference: the base pass) */
             flux2::Options none;
