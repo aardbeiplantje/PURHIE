@@ -109,6 +109,8 @@ def main():
     ap.add_argument("--w", type=int, default=0, help="the output's packed width (0: the reference's)")
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--perturb", type=float, default=0.0,
+                    help="scale the start noise by 1 + perturb (the sensitivity measure: how far the latents move for a tiny change)")
     ap.add_argument("--prep-only", action="store_true", help="only the reference's preprocessing (ref.png, ref_pix.f32, meta)")
     ap.add_argument("--attn-variants", default="none",
                     help="comma list of none, qkv, qkvp, qkvpt: the probes' attention with the engine's BF16 roundings (see ATTN); one set of "
@@ -220,7 +222,7 @@ def main():
             return
 
         g = torch.Generator().manual_seed(a.seed)
-        latents = torch.randn(1, 128, h, w, generator=g)
+        latents = torch.randn(1, 128, h, w, generator=g) * (1.0 + a.perturb)
         noise = latents.clone()
         velocity0 = None
         for i, t in enumerate(timesteps):
