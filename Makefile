@@ -686,6 +686,11 @@ FLUX2_DEV_RUN = $(BINDIR)/flux2_dev_run
 $(FLUX2_DEV_RUN): $(TESTSDIR)/flux2_dev_run.cpp $(SRCDIR)/flux2_dev_api.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. $(TESTSDIR)/flux2_dev_run.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -fopenmp -o $@
 
+# FLUX.2 dev's image edit through the C API (flux2_dev_api.h): the whole edit, the same in pieces, and the reference's effect (tests/flux2_dev_edit_api_verify.cpp; run from build/co)
+FLUX2_DEV_EDIT_API_VERIFY = $(BINDIR)/flux2_dev_edit_api_verify
+$(FLUX2_DEV_EDIT_API_VERIFY): $(TESTSDIR)/flux2_dev_edit_api_verify.cpp $(SRCDIR)/flux2_dev_api.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. $(TESTSDIR)/flux2_dev_edit_api_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -fopenmp -o $@
+
 # FLUX.2 klein 9B's NVFP4 linears against diffusers' BFL dequantisation (tools/flux2_nvfp4_linear_oracle.py; run from build/co)
 FLUX2_NVFP4_VERIFY = $(BINDIR)/flux2_nvfp4_verify
 $(FLUX2_NVFP4_VERIFY): $(TESTSDIR)/flux2_nvfp4_verify.cpp $(SRCDIR)/sd_device.h $(SRCDIR)/zimage_dit.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)

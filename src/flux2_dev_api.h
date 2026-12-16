@@ -28,6 +28,12 @@ int f2dev_generate(f2dev_t* dev, const char* prompt, int height, int width, int 
 int f2dev_generate_noise(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance, const float* noise,
                          unsigned char* rgb);
 
+/* an edit (as flux2_api.h's f2_generate_edit_steps): the reference picture (ref_rgb: ref_h x ref_w x 3 bytes, 8 bits; 16 pixels a side at
+ * least) is encoded by the VAE, and its latent is the sampler's reference tokens. height and width: the output's (multiples of 16 from 64
+ * to 2048). The seed draws the noise as f2dev_generate does. Returns 0, or -1. */
+int f2dev_generate_edit(f2dev_t* dev, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height, int width,
+                        int steps, float guidance, unsigned long long seed, unsigned char* rgb);
+
 /* the same run by stages, for the server's progress (its job driver runs one stage per tick, so the server answers between them):
  * f2dev_job_begin runs the text stage and takes the noise (the given one, [128][height / 16][width / 16] floats, or, when noise is NULL,
  * the one drawn from seed as f2dev_generate draws it); f2dev_job_step runs the next sampler step (one transformer pass) and
@@ -37,6 +43,12 @@ int f2dev_generate_noise(f2dev_t* dev, const char* prompt, int height, int width
 typedef struct f2dev_job f2dev_job_t;
 f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance,
                              unsigned long long seed, const float* noise);
+/* the edit by stages (f2dev_generate_edit's job): f2dev_job_begin_edit runs the text stage, takes the noise as f2dev_job_begin does, and sets
+ * up the reference's encoder; no sampler step runs until the reference is encoded. f2dev_job_part runs the encoder's stages in its budget,
+ * then the steps and the decode; f2dev_job_step encodes whatever of the reference is left before its first step. Free the job before the
+ * pipeline is closed. Returns NULL on error, with f2dev_last_error. */
+f2dev_job_t* f2dev_job_begin_edit(f2dev_t* dev, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height,
+                                  int width, int steps, float guidance, unsigned long long seed, const float* noise);
 int f2dev_job_steps(const f2dev_job_t* job);
 int f2dev_job_done(const f2dev_job_t* job);
 int f2dev_job_step(f2dev_job_t* job);

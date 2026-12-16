@@ -7,10 +7,12 @@
 #include "tokenizer.h"
 #include "torch_randn.h"
 #include "zimage_dit.h"
+#include "zimage_vae.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -54,8 +56,15 @@ struct f2dev {
 struct f2dev_job {
     f2dev* dev = nullptr;
     int height = 0, width = 0, steps = 0;
+    float guidance = 0.0f;
     std::vector<float> text;
-    std::unique_ptr<flux2::DevGen> gen;
+    std::unique_ptr<flux2::DevGen> gen;  /* (an edit's: null until its reference's latent is packed) */
+    /* an edit (f2dev_job_begin_edit): the reference picture's encoder runs in pieces before the sampler, which starts from the noise
+     * (copied here) and the packed reference latent [128][ref_rows][ref_cols] */
+    std::unique_ptr<zimage::VaeEncode> enc;
+    std::vector<float> noise, ref_packed;
+    int gh = 0, gw = 0, ref_rows = 0, ref_cols = 0;
+    std::vector<flux2::RefLatent> refs;
     std::chrono::steady_clock::time_point t_sample;  /* the sampler's start */
     double sampled = 0.0;  /* the seconds of the sampler, once its last step has run */
     bool finished = false;
@@ -162,6 +171,55 @@ int run(f2dev_t* dev, const char* prompt, int height, int width, int steps, floa
     return 0;
 }
 
+/* a job's text stage: the prompt's 512 tokens (padded) through the text encoder, the rows into job->text */
+void stage_text(f2dev_job* job, const char* prompt) {
+    f2dev* dev = job->dev;
+    const int T = flux2::kDevMaxTokens;
+    std::vector<int> ids(T);
+    const int n_real = flux2::dev_prompt_ids(dev->tok, prompt, T, ids.data());
+    if (n_real < 0) throw std::runtime_error("the prompt does not tokenize");
+    job->text.resize((size_t)T * dev->text_dim);
+    const auto t_text = std::chrono::steady_clock::now();
+    if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, job->text.data(), false))
+        throw std::runtime_error("the text encoder failed");
+    fprintf(stderr, "flux2: text stage, %d tokens, %.1f s\n", n_real,
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count());
+}
+
+/* an edit's reference: the encoder's stages run (about ms milliseconds of them, or all of them when whole), and once the reference's
+ * latent is packed the sampler begins. False on an error (g_error) */
+bool encode_reference(f2dev_job* job, double ms, bool whole) {
+    if (!job->enc) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (job->enc->done() < job->enc->stages()) {
+        if (!job->enc->run(1)) {
+            g_error = "flux2 dev: the reference's encoder failed";
+            return false;
+        }
+        const double spent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!whole && spent >= ms) break;
+    }
+    if (job->enc->done() < job->enc->stages()) return true;
+    if (!job->enc->finish(job->ref_packed.data())) {
+        g_error = "flux2 dev: the reference's encoder failed";
+        return false;
+    }
+    job->enc.reset();
+    flux2::RefLatent ref;
+    ref.h = job->ref_rows;
+    ref.w = job->ref_cols;
+    ref.packed = job->ref_packed.data();
+    job->refs.assign(1, ref);
+    job->gen = flux2::DevGen::begin(job->dev->dit, job->dev->vae, job->text.data(), flux2::kDevMaxTokens, job->noise.data(), job->gh,
+                                    job->gw, job->steps, false, job->guidance, &job->refs);
+    if (!job->gen) {
+        g_error = "flux2 dev: the sampler refuses the transformer";
+        return false;
+    }
+    job->t_sample = std::chrono::steady_clock::now();
+    return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -187,6 +245,17 @@ int f2dev_generate_noise(f2dev_t* dev, const char* prompt, int height, int width
     return run(dev, prompt, height, width, steps, guidance, noise, rgb);
 }
 
+int f2dev_generate_edit(f2dev_t* dev, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height, int width,
+                        int steps, float guidance, unsigned long long seed, unsigned char* rgb) {
+    f2dev_job_t* job = f2dev_job_begin_edit(dev, prompt, ref_rgb, ref_h, ref_w, height, width, steps, guidance, seed, nullptr);
+    if (!job) return -1;
+    int rc = 0;
+    for (int i = 0; i < steps && rc == 0; ++i) rc = f2dev_job_step(job);  /* (the first step encodes the reference whole) */
+    if (rc == 0) rc = f2dev_job_finish(job, rgb);
+    f2dev_job_free(job);
+    return rc;
+}
+
 f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance,
                              unsigned long long seed, const float* noise) {
     try {
@@ -200,15 +269,7 @@ f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int w
         job->height = height;
         job->width = width;
         job->steps = steps;
-        std::vector<int> ids(T);
-        const int n_real = flux2::dev_prompt_ids(dev->tok, prompt, T, ids.data());
-        if (n_real < 0) throw std::runtime_error("the prompt does not tokenize");
-        job->text.resize((size_t)T * dev->text_dim);
-        const auto t_text = std::chrono::steady_clock::now();
-        if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, job->text.data(), false))
-            throw std::runtime_error("the text encoder failed");
-        fprintf(stderr, "flux2: text stage, %d tokens, %.1f s\n", n_real,
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count());
+        stage_text(job.get(), prompt);
         const int gh = height / 16, gw = width / 16;
         std::vector<float> drawn;
         if (!noise) {
@@ -226,12 +287,53 @@ f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int w
     }
 }
 
+f2dev_job_t* f2dev_job_begin_edit(f2dev_t* dev, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height,
+                                  int width, int steps, float guidance, unsigned long long seed, const float* noise) {
+    try {
+        if (!dev || !prompt || !ref_rgb) throw std::runtime_error("a pipeline, a prompt and a reference picture are needed");
+        if (!size_ok(height, width) || steps < 1)
+            throw std::runtime_error("the size must be multiples of 16 from 64 to 2048, and the steps at least 1");
+        if (!std::isfinite(guidance)) throw std::runtime_error("the guidance must be a finite number");
+        std::vector<float> pix;
+        int ph = 0, pw = 0;
+        if (!flux2::edit_reference_pixels(ref_rgb, ref_h, ref_w, pix, ph, pw))
+            throw std::runtime_error("the reference picture must be 16 pixels a side at least");
+        std::unique_ptr<f2dev_job> job(new f2dev_job());
+        job->dev = dev;
+        job->height = height;
+        job->width = width;
+        job->steps = steps;
+        job->guidance = guidance;
+        stage_text(job.get(), prompt);
+        job->gh = height / 16;
+        job->gw = width / 16;
+        job->noise.resize((size_t)128 * job->gh * job->gw);
+        if (noise) std::memcpy(job->noise.data(), noise, sizeof(float) * job->noise.size());
+        else torch_randn(seed, job->noise.data(), job->noise.size());  /* torch.randn after manual_seed(seed): the CPU generator */
+        job->ref_rows = ph / 16;
+        job->ref_cols = pw / 16;
+        job->ref_packed.assign((size_t)128 * job->ref_rows * job->ref_cols, 0.0f);
+        job->enc = zimage::VaeEncode::begin(dev->vae, pix.data(), ph, pw);
+        if (!job->enc) throw std::runtime_error("the reference's encoder refuses the picture");
+        fprintf(stderr, "flux2: edit of a %dx%d picture (reference %dx%d), output %dx%d\n", ref_w, ref_h, pw, ph, width, height);
+        return job.release();
+    } catch (const std::exception& e) {
+        g_error = std::string("flux2 dev: ") + e.what();
+        return nullptr;
+    }
+}
+
 int f2dev_job_steps(const f2dev_job_t* job) { return job ? job->steps : 0; }
 
 int f2dev_job_done(const f2dev_job_t* job) { return job && job->gen ? job->gen->done() : 0; }
 
 int f2dev_job_step(f2dev_job_t* job) {
-    if (!job || !job->gen) {
+    if (!job) {
+        g_error = "flux2 dev: a job is needed";
+        return -1;
+    }
+    if (!encode_reference(job, 0.0, true)) return -1;  /* (an edit: its reference is encoded whole first, then the sampler starts) */
+    if (!job->gen) {
         g_error = "flux2 dev: a job is needed";
         return -1;
     }
@@ -252,6 +354,7 @@ int f2dev_job_step(f2dev_job_t* job) {
 }
 
 int f2dev_job_finish(f2dev_job_t* job, unsigned char* rgb) {
+    if (job && !encode_reference(job, 0.0, true)) return -1;  /* (an edit: the reference, if not yet encoded, now) */
     try {
         if (!job || !job->gen || !rgb) throw std::runtime_error("a job and an output are needed");
         if (job->finished) throw std::runtime_error("the job is finished");
@@ -273,12 +376,17 @@ int f2dev_job_finish(f2dev_job_t* job, unsigned char* rgb) {
 }
 
 int f2dev_job_part(f2dev_job_t* job, double ms) {
-    if (!job || !job->gen) {
+    if (!job) {
         g_error = "flux2 dev: a job is needed";
         return -1;
     }
     if (job->finished) {
         g_error = "flux2 dev: the job is finished";
+        return -1;
+    }
+    if (job->enc) return encode_reference(job, ms, false) ? 0 : -1;  /* an edit: the reference's encoder, in pieces, then the sampler */
+    if (!job->gen) {
+        g_error = "flux2 dev: a job is needed";
         return -1;
     }
     if (job->decoded) return 1;
