@@ -686,6 +686,7 @@ checked, and a reference (an oracle) before a device path is served.
 
 ## Tabled
 
+- FLUX.2 dev speed (2026-12-16, "let's table this"). The served FP8 path is unchanged at 21.65 s a step at 1024 px. NVFP4 is at 28 s a step after the decode fix (`09fcf58`), and it is not dev's default: dev keeps the original's results. If picked up again: the edit's accuracy check against f32 for both dev files, and whether the NVFP4 path's second product (activation precision) changes, which is the user's decision.
 - The CLI's live input (2026-12-09, "later"): `/voice` records the whole file before it sends. The web mic streams (item 22).
 - NVIDIA-Nemotron-3.5-Transcribe-30B-A4B (`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`, 2026-12-09, "later"): an offline speech LLM
   (34B total, 4.3B active, 40 languages, up to one hour; the card says it is not a streaming service), for the file route (`/voice`,
@@ -764,3 +765,4 @@ checked, and a reference (an oracle) before a device path is served.
 - Qwen4 `qsa_attn_part` (2026-12-06, 8K): removing the query loads saved 44 ms, the value multiply-adds 206 ms and the score multiply-adds 261 ms, of 663 ms, so the kernel is arithmetic-bound, not memory-bound. Sharing one selection across each group of 8 rows saved 12%. A chunk past its row's count now returns early (bit-identical, within the ~8% run-to-run noise, no measured gain). Chunk-major launch order cut DRAM fetch by 14% with no change in time.
 - Qwen4 decode (2026-12-06): 16-byte loads for the quads (no change); the input staged in LDS for the plain matvecs (ROCmFP4 171 to 165 GB/s); the decode arithmetic removed (+3%, so not ALU-bound).
 - FLUX.2 klein 9B NVFP4 with a 256-token tile for the narrow inputs (2026-12-07): faster per linear (the first layer at 4608 tokens 131 to 140 ms against 170), but slower in the full step, 15.1 to 15.5 s a step against 13.3 to 13.6 on the 128-token tile. Reverted; the cause is not measured.
+- FLUX.2 dev on the int8 path (2026-12-16; ROCmFP4's iu8 matmul at dev's shapes, the Q8_0 activations quantized inside the timing): 0.96 to 1.83x the FP8 linear's time and about the NVFP4 kernel's. This chip's int8 WMMA peak (53.5 TOPS) is the same as its BF16 one (54 TFLOPS), so int8 has no matrix advantage here, and the int8 path would change dev's results. Not a speed route for dev.
