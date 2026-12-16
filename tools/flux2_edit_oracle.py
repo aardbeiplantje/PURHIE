@@ -126,6 +126,9 @@ def main():
     ap.add_argument("--taps", action="store_true",
                     help="with --probe: the same pass's stages as probe_tap_NAME_J.f32 (the engine's FLUX2_EDIT_TAPS names: img_embed, "
                          "txt_embed, temb, dbl0_txt, dbl0_img, dblN_txt, dblN_img, sgl0, sglN, norm_out), for the stage-by-stage sensitivity")
+    ap.add_argument("--sampler-attn", choices=["none", "qkv", "qkvp", "qkvpt"], default="none",
+                    help="the attention roundings for the sampler's four steps (the engine's BF16 flash attention; qkvpt is its tile-wise "
+                         "form), the reference that shares the engine's arithmetic. none: the float32 attention (the default)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
@@ -245,6 +248,7 @@ def main():
         ATTN["mode"] = "none"
         if a.probe:
             return
+        ATTN["mode"] = a.sampler_attn  # the sampler's steps (the decode is the VAE's, no attention)
 
         g = torch.Generator().manual_seed(a.seed)
         latents = torch.randn(1, 128, h, w, generator=g) * (1.0 + a.perturb)
@@ -284,7 +288,7 @@ def main():
     with open(os.path.join(a.out, "meta.txt"), "w") as f:
         f.write(f"variant {a.variant}\nref_orig {orig_w} {orig_h}\n")
         f.write(f"ph {ph}\npw {pw}\nrh {rh}\nrw {rw}\nh {h}\nw {w}\nN {N}\nT {TXT_T}\nsteps {a.steps}\nseed {a.seed}\nmu {mu:.9f}\n")
-        f.write(f"native_bf16 {int(a.native_bf16)}\nfloat_linears {int(a.float_linears)}\n")
+        f.write(f"native_bf16 {int(a.native_bf16)}\nfloat_linears {int(a.float_linears)}\nsampler_attn {a.sampler_attn}\n")
     print(f"reference {ph}x{pw} -> {rh}x{rw} tokens, output {16 * h}x{16 * w}, image {tuple(image.shape)}, written to {a.out}")
 
 
