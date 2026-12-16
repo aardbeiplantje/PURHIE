@@ -1849,11 +1849,15 @@ qi_linear_fp4_wmma(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
     for (int k0 = 0; k0 < in; k0 += 64) {
         {  // the registers to LDS: the weights decoded to BF16 (an even input is the high nibble), the activations as they are
             uint16_t q[32];
+            // the thread's two block scales, each decoded once, as half values; the E2M1 magnitude twice over comes from a nibble table
+            // (codes 0 to 7: 0, 1, 2, 3, 4, 6, 8, 12), so the product is the same float as fp4_e2m1(code) * e4m3 (exact, as below)
+            float hs[2];
+            for (int h = 0; h < 2; ++h) hs[h] = 0.5f * qi_e4m3((uint8_t)((sv >> (8 * (2 * (t & 1) + h))) & 0xFFu));
             for (int e = 0; e < 32; ++e) {
                 const uint32_t byte = (wv[e >> 3] >> (8 * ((e >> 1) & 3))) & 0xFFu;
                 const uint32_t code = (e & 1) ? (byte & 15u) : (byte >> 4);
-                const uint32_t g = 2 * (t & 1) + (e >> 4);  // the block scale of this input within the tile
-                const float v = fp4_e2m1(code) * qi_e4m3((uint8_t)((sv >> (8 * g)) & 0xFFu));
+                float v = (float)((0xC8643210u >> (4 * (code & 7u))) & 15u) * hs[e >> 4];
+                if (code & 8u) v = -v;
                 q[e] = (uint16_t)(__float_as_uint(v) >> 16);  // exact: the product has at most six significant bits
             }
             for (int j = 0; j < 4; ++j) {
