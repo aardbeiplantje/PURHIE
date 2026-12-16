@@ -354,8 +354,9 @@ int main(int argc, char** argv) {
             printf("[FAIL] the sampler with the reference failed\n");
             ++failures;
         } else {
-            /* four steps amplify the BF16 attention's rounding: a 1e-6 change to the start noise moves the attention-matched
-             * reference itself by 7 to 10% (PLAN.md item 18), so the four-step bars are 10%; the first step's velocity is the 1% check */
+            /* four steps amplify the BF16 attention's rounding: a 1e-6 change to the start noise moves the engine's four-step gap
+             * to the f32 reference by 1 to 2.3 points (klein 4B: latents 2.6% and 4.3%; 9B NVFP4: 5.0% and 7.1%, PLAN.md item 18),
+             * so the four-step bars are 10%, above the worst pair measured; the first step's velocity is the 1% check */
             check_rms("the sampler's latents (four steps with the reference)", g->latents(), latents_want, 0.10, ms);
             check_rms("the edited image (the decoder's raw output)", image, image_want, 0.10, ms);
         }
