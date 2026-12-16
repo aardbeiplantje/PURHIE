@@ -58,7 +58,7 @@ static bool compare(const char* what, const std::vector<float>& got, const std::
 int main(int argc, char** argv) {
     const std::string ref = argc > 1 ? argv[1] : "/data/flux2-klein-ref/dit-a";
     const std::string weights = argc > 2 ? argv[2] : "/data/flux2-klein-4b/transformer.safetensors";
-    int h = 0, w = 0, T = 0, depth_d = 0, depth_s = 0;
+    int h = 0, w = 0, T = 0, depth_d = 0, depth_s = 0, rh = 0, rw = 0;  /* rh, rw: an edit's reference latent (refs_h, refs_w; 0: none) */
     float t = 0;
     bool dev = false;
     double guidance = 0;
@@ -74,6 +74,8 @@ int main(int argc, char** argv) {
             if (key == "guidance") { dev = true; guidance = v; }
             if (key == "double") depth_d = (int)v;
             if (key == "single") depth_s = (int)v;
+            if (key == "refs_h") rh = (int)v;
+            if (key == "refs_w") rw = (int)v;
         }
     }
     if (h < 1 || w < 1 || T < 1) {
@@ -84,6 +86,11 @@ int main(int argc, char** argv) {
     /* the taps: the first block's always; the last block's only in the klein references (the dev ones run a single block of each) */
     std::vector<float> packed, text, out_want, img_embed, txt_embed, temb, dbl0_img, dbl0_txt, dblN_img, dblN_txt, sgl0, sglN, norm_out;
     std::vector<float> dbl0_attn, dbl0_ff;
+    std::vector<float> refpacked;  /* the edit's reference latent ([128][rh][rw]) when the oracle has one */
+    if (rh > 0 && (!read_all(ref + "/refpacked.f32", refpacked) || refpacked.size() != (size_t)IN * rh * rw)) {
+        printf("[FAIL] the oracle's reference latent in %s\n", ref.c_str());
+        return 1;
+    }
     if (!read_all(ref + "/packed.f32", packed) || !read_all(ref + "/text.f32", text) || !read_all(ref + "/out", out_want) ||
         !read_all(ref + "/img_embed", img_embed) || !read_all(ref + "/txt_embed", txt_embed) || !read_all(ref + "/temb", temb) ||
         !read_all(ref + "/dbl0_img", dbl0_img) || !read_all(ref + "/dbl0_txt", dbl0_txt) || !read_all(ref + "/sgl0", sgl0) ||
@@ -108,6 +115,13 @@ int main(int argc, char** argv) {
     opt.guidance = (float)guidance;
     opt.double_blocks = depth_d;
     opt.single_blocks = depth_s;
+    if (rh > 0) {  /* an edit: the reference's tokens follow the noise's; the output is the noise's velocity */
+        flux2::RefLatent r;
+        r.h = rh;
+        r.w = rw;
+        r.packed = refpacked.data();
+        opt.refs.push_back(r);
+    }
     /* the third argument: "window" (dev's default: each block's tensors registered as it runs, the whole file never registered; klein
      * 9B's BF16 file, too large to register with its text encoder, runs this way in the server) or "full" (the tensors of the blocks
      * run registered at once: the same numbers, for a comparison) */

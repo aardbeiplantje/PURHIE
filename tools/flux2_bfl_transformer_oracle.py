@@ -108,6 +108,9 @@ def main():
     ap.add_argument("--t", type=float, default=0.7, help="the pipeline's timestep / 1000 (the transformer multiplies by 1000)")
     ap.add_argument("--guidance", type=float, default=4.0, help="the guidance (dev only)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--refs-h", type=int, default=0, help="an edit: the reference latent's packed height (0: none); its tokens follow "
+                                                       "the noise's at the time coordinate 10, and out is the noise rows only")
+    ap.add_argument("--refs-w", type=int, default=0, help="an edit: the reference latent's packed width")
     ap.add_argument("--weights", default=None)
     ap.add_argument("--bf16-linear-inputs", action="store_true")
     ap.add_argument("--text", default=None, help="the text conditioning: a float32 [T][ctx] raw file (default: seeded random text)")
@@ -178,6 +181,19 @@ def main():
     img_ids[0, :, 2] = jj.reshape(-1).to(dtype)
     txt_ids = torch.zeros(1, T, 4, dtype=dtype)
     txt_ids[0, :, 3] = torch.arange(T).to(dtype)
+    # an edit: the reference latent's tokens after the noise's, at the time coordinate 10 (the pipeline's first reference image)
+    R = a.refs_h * a.refs_w
+    if R:
+        refpacked = torch.randn(1, 128, a.refs_h, a.refs_w, generator=g).to(dtype)
+        ref_tokens = refpacked.permute(0, 2, 3, 1).reshape(1, R, 128)
+        ref_ids = torch.zeros(1, R, 4, dtype=dtype)
+        ri, rj = torch.meshgrid(torch.arange(a.refs_h), torch.arange(a.refs_w), indexing="ij")
+        ref_ids[0, :, 0] = 10.0
+        ref_ids[0, :, 1] = ri.reshape(-1).to(dtype)
+        ref_ids[0, :, 2] = rj.reshape(-1).to(dtype)
+        hidden, ids = torch.cat([tokens, ref_tokens], dim=1), torch.cat([img_ids, ref_ids], dim=1)
+    else:
+        hidden, ids = tokens, img_ids
 
     taps = {}
 
@@ -203,10 +219,10 @@ def main():
 
     with torch.no_grad():
         out = model(
-            hidden_states=tokens,
+            hidden_states=hidden,
             encoder_hidden_states=text,
             timestep=torch.tensor([a.t], dtype=dtype),
-            img_ids=img_ids,
+            img_ids=ids,
             txt_ids=txt_ids,
             guidance=torch.tensor([a.guidance], dtype=dtype) if v["guidance"] else None,
             return_dict=False,
@@ -221,14 +237,16 @@ def main():
     write(a.out, "dbl0_attn", taps["dbl0_attn_txt"][0].float().numpy())
     write(a.out, "dbl0_ff", taps["dbl0_ff"][0].float().numpy())
     write(a.out, "sgl0", taps["sgl0"][0].float().numpy())
-    write(a.out, "norm_out", taps["norm_out"][0].float().numpy())
+    write(a.out, "norm_out", taps["norm_out"][0, :N].float().numpy())  # the noise rows (the projection's input, as the engine's tap)
     if a.variant.startswith("klein9b"):
         write(a.out, "dblN_img", taps["dblN_img"][0].float().numpy())
         write(a.out, "dblN_txt", taps["dblN_txt"][0].float().numpy())
         write(a.out, "sglN", taps["sglN"][0].float().numpy())
-    write(a.out, "out", out[0].reshape(h, w, 128).permute(2, 0, 1).float().numpy())
+    if R:
+        write(a.out, "refpacked.f32", refpacked[0].float().numpy())
+    write(a.out, "out", out[0, :N].reshape(h, w, 128).permute(2, 0, 1).float().numpy())  # the noise rows (the velocity)
     with open(os.path.join(a.out, "meta.txt"), "w") as f:
-        f.write(f"h {h}\nw {w}\nN {N}\nT {T}\nt {a.t}\n")
+        f.write(f"h {h}\nw {w}\nN {N}\nT {T}\nt {a.t}\n" + (f"refs_h {a.refs_h}\nrefs_w {a.refs_w}\n" if R else ""))
         if v["guidance"]:
             f.write(f"guidance {a.guidance}\n")
         f.write(f"seed {a.seed}\ndouble {double}\nsingle {single}\nbf16_linear_inputs {int(a.bf16_linear_inputs)}\n")
