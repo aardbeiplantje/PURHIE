@@ -354,8 +354,10 @@ int main(int argc, char** argv) {
             printf("[FAIL] the sampler with the reference failed\n");
             ++failures;
         } else {
-            check_rms("the sampler's latents (four steps with the reference)", g->latents(), latents_want, 0.05, ms);
-            check_rms("the edited image (the decoder's raw output)", image, image_want, 0.05, ms);
+            /* four steps amplify the BF16 attention's rounding: a 1e-6 change to the start noise moves the attention-matched
+             * reference itself by 7 to 10% (PLAN.md item 18), so the four-step bars are 10%; the first step's velocity is the 1% check */
+            check_rms("the sampler's latents (four steps with the reference)", g->latents(), latents_want, 0.10, ms);
+            check_rms("the edited image (the decoder's raw output)", image, image_want, 0.10, ms);
         }
     }
 
