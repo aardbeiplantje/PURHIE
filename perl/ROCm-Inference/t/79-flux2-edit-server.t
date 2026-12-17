@@ -96,7 +96,8 @@ like(($m && $m->{description}) // '', qr/edits a picture/, 'its description name
 is($st, 400, 'an edit without a picture: refused') or diag $body;
 like($body // '', qr/'image' is required/, 'with the reason');
 ($st, $body) = http(POST => '/v1/images/edits', { model => 'flux2-klein-9b', prompt => $prompt, image => $b64 });
-is($st, 400, 'the BF16 9B edit is not served (its sampler is not checked)') or diag $body;
+is($st, 503, 'the BF16 9B edit: that model is not served by this server') or diag $body;
+like($body // '', qr/is not served/, 'with the reason');
 ($st, $body) = http(POST => '/v1/images/edits', { model => 'flux2-klein-4b', prompt => $prompt, image => $b64, size => '100x100' });
 is($st, 400, 'an edit with a size that is not a multiple of 16: refused') or diag $body;
 like($body // '', qr/multiples of 16/, 'with the reason');
