@@ -134,4 +134,6 @@ restart the container after a change. `serve.sh` runs no docker commands itself:
 is `image-watch.sh`'s.
 
 Do not run the watchers or `serve.sh` yourself, and do not check whether they are running: you cannot see the user's
-shell. Touch the trigger and report. The image runs nothing by itself.
+shell, and their state does not matter here. Touch the trigger, then watch `build-watch.log` for `done, exit N` and report
+that; nothing else. Once the build is done, the running server takes the new image almost immediately, so there is no
+serve step to check or report on. The image runs nothing by itself.
