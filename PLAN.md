@@ -422,18 +422,25 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
       identical: the JPEG pixel rows differ from the oracle's in 0.24% of values (up to 2 levels, the resize's arithmetic). Every JPEG
       consumer uses libjpeg now; not re-checked there.
 
-21. **A download script to recreate `/models` (TODO, not started).** `tools/mmproj/fetch_vision.py` (committed) fetches a checkpoint's
-    vision tensors into a checkpoint directory; the rest is open. Goal: a script that rebuilds what the server serves under `MODELS_DIR`,
-    from the Hugging Face repositories and the ComfyUI tree, with `rocm-convert` and each file's quantization (the file name gives it).
-    Requirements: in Perl (decision 2026-12-02; the Python script with no PyTorch in it is to be ported when next touched); resumable
-    downloads with a size or SHA-256 check (the links ran at 1 to 11 MB/s); each rebuilt file compared with the current one (size, and
-    `tests/mmproj_verify.py` for the towers); gated repositories left out.
+21. **A download script to recreate `/models`: `tools/models/rebuild-models.pl` (2026-12-17).** It rebuilds what the server serves under
+    `MODELS_DIR` from its manifest's sources, with `rocm-convert`, and writes only under `--stage` (default `/data/models-rebuild`), never
+    `/models`. Commands: `list` (the manifest against `MODELS_DIR`), `fetch` (resumable curl; the size checked, and the hub's SHA-256 where
+    the tree gives one; a gated repository (401 or 403) is reported as gated and left out), `build` (`rocm-convert --mmproj` for a tower,
+    `rocm-convert [opts] DIR OUT [TYPE]` for a `convert` entry, a copy for a `local` one), `compare` (size; `--sha`; `tests/mmproj_verify.py`
+    for towers). The tower source reads the visual tensors by byte range, as `tools/mmproj/fetch_vision.py` did, which it replaces (the
+    Python file is removed). Tested (2026-12-17): the Qwen3.5-4B-Base tower is byte-identical to `/models/Qwen3.5-4B-ROCMFP4.mmproj.gguf`
+    (SHA-256 equal; `mmproj_verify` passes); an interrupted fetch of `unsloth/Qwen3-0.6B-GGUF` resumes and matches by SHA-256; a wrong
+    SHA-256 is refused and its part removed; the 0.8B tower is a local copy (equal); the 35B-A3B, 27B and Flash-Next towers rebuild byte-identical too (SHA-256 equal to `/models`, `mmproj_verify` passes). Open: the chat GGUFs have `none` sources (the bases are
+    in their GGUF metadata; the conversion recipe is not recorded, and the ROCmFP4 chat files are not the default recipe, so they cannot be
+    rebuilt byte for byte); the embeddinggemma file is not ggml-org's; the directories are listed, not built; `GLM-5.3-Flash-FAST` (deleted
+    2026-12-05) is left out; the `convert` path has no entry yet, so it is untested. The first `fetch` of a big tower takes about a minute
+    (the visual ranges are 0.67 to 0.92 GB of the shards, read from 2 to 3 of each repository's shards in a minute or two).
     - Inventory of `/mnt/data3/models` (= `/models`) on 2026-12-02, which the script must cover:
       - Chat GGUFs: `GLM-5.3-Flash-FAST`, `Qwen3.8-Flash-Next-Q4_0_ROCMFP4_FAST-PLE_Q8_0`, `Qwen3.8-27B-Q4_0_ROCMFP4_FAST`,
         `Qwen3.6-35B-A3B-ROCMFP4`, `Qwen3.5-4B-ROCMFP4`, `Qwen3.5-0.8B-UD-Q8_K_XL`, `Qwen3-0.6B-Q8_0`, `gemma-4-26B-A4B-it-Q4_0_ROCMFP4`,
         `embeddinggemma-300M-Q8_0`. Their source checkpoints and conversion options are not recorded in the repository: writing them down
         is the first step.
-      - Vision towers (`NAME.mmproj.gguf` beside the chat GGUF; five of them): four come from `fetch_vision.py` on Qwen/Qwen3.5-4B-Base,
+      - Vision towers (`NAME.mmproj.gguf` beside the chat GGUF; five of them): four come from the tower source on Qwen/Qwen3.5-4B-Base,
         Qwen/Qwen3.6-35B-A3B, Qwen/Qwen3.8-27B and Qwen/Qwen3.8-Flash-Next, then `rocm-convert --mmproj`; the 0.8B's is a copy of
         `/data/vision-ref/q35-0.8b-mmproj.gguf`. Gemma has none (the engine has no gemma vision).
       - Speech: `qwen3tts-talker.gguf` (BF16), `qwen3tts-codec.gguf` (`rocm-convert` of the 0.6B Base checkpoint and of its speech
