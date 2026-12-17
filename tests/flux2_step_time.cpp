@@ -1,6 +1,7 @@
 // The time of one pass of FLUX.2 klein 9B's transformer (flux2::dev_dit) at a latent size, with no reference: the first pass warms the
 // kernels and is not timed; the others are, and the best and the median are printed. The BF16 linears and attention are the engine's
-// (FLUX2_BF16_SPLIT and FLUX2_ATTN_SPLIT or FLUX2_ATTN_F32 in the environment: read once per process, so one run per setting).
+// (the two-part BF16 products for an all-BF16 model by default; FLUX2_BF16_SPLIT=0 in the environment gives the one-part products).
+// The klein 9B BF16 file is an all-BF16 model, so this times the split by default.
 // Usage: flux2_step_time [H W REPS]   (the latent's rows and columns: 1024 px is 64 64; default 64 64, 3 timed passes)
 // Run from build/co (the kernels), as the other device checks.
 #include "flux2_dit.h"

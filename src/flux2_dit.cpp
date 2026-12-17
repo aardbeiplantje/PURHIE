@@ -67,6 +67,7 @@ struct Lin {
     const void* w = nullptr;      /* BF16 bits [out][in], E4M3 bytes [out][in], or the packed E2M1 codes [out][in / 2] */
     const uint8_t* bs = nullptr;  /* NVFP4: the E4M3 block scales [out][in / 16], in the checkpoint's blocked order (see sd_gpu.hip) */
     float scale = 1.f;            /* E4M3: the per-tensor scale (value = fp8 * scale); NVFP4: the F32 per-tensor scale (weight_scale_2) */
+    bool split = false;           /* BF16: the input in two BF16 parts (sddev::linear_bf16_split), set by load for an all-BF16 model */
 };
 
 /* the layer's rows from row0 on, each with `in` columns (a slice of a fused tensor: q, k, v; the SwiGLU's gate and value). An NVFP4
@@ -87,38 +88,20 @@ Lin rows(const Lin& L, size_t row0, size_t in) {
     return r;
 }
 
-/* FLUX2_BF16_SPLIT (prototype, read once): the BF16 linears take the input in two BF16 parts (sddev::linear_bf16_split) instead of
- * one rounded to BF16. Off by default: the served output is the one-part product until the speed cost is decided */
-bool bf16_split() {
-    static const bool on = std::getenv("FLUX2_BF16_SPLIT") != nullptr;
-    return on;
-}
-
-/* FLUX2_ATTN_F32 (prototype, read once): the joint and single attention in FP32 (sddev::attention_f32), not the BF16 flash kernel: the
- * measurement of what the flash kernel's BF16 operands cost. FLUX2_ATTN_SPLIT (prototype): the flash kernel with each operand in two
- * BF16 parts (sddev::attention_split) */
-bool attn_f32() {
-    static const bool on = std::getenv("FLUX2_ATTN_F32") != nullptr;
-    return on;
-}
-
-bool attn_split() {
-    static const bool on = std::getenv("FLUX2_ATTN_SPLIT") != nullptr;
-    return on;
-}
-
-void attend(const float* q, int S, const float* k, const float* v, int D, int H, float* out) {
-    if (attn_f32()) sddev::attention_f32(q, S, k, v, S, D, H, out);
-    else if (attn_split()) sddev::attention_split(q, S, k, v, S, D, H, out);
+/* the joint and single attention: the flash kernel with K, V and P in two BF16 parts (sddev::attention_split) for a model whose linears
+ * are all BF16 (Weights::split), else the flash kernel with one part each (sddev::attention) */
+void attend(bool split, const float* q, int S, const float* k, const float* v, int D, int H, float* out) {
+    if (split && D / H == 128) sddev::attention_split(q, S, k, v, S, D, H, out);
     else sddev::attention(q, S, k, v, S, D, H, out);
 }
 
-/* y[T][out] = x[T][in] W^T: the BF16 product (the input rounded to BF16: the tensor cores), or the E4M3 or NVFP4 product with the
- * scale (the activations in FP32); zeros: at least out zeros (the bias of the BF16 product) */
+/* y[T][out] = x[T][in] W^T: the BF16 product (the input rounded to BF16: the tensor cores; in two parts when the layer's model is
+ * all BF16, see Lin::split), or the E4M3 or NVFP4 product with the scale (the activations in FP32); zeros: at least out zeros (the
+ * bias of the BF16 product) */
 void apply(const float* x, int T, const Lin& L, int in, int out, const float* zeros, float* y) {
     switch (L.q) {
         case Q::BF16:
-            if (bf16_split())
+            if (L.split)
                 sddev::linear_bf16_split(x, T, static_cast<const uint16_t*>(L.w), in, out, zeros, y);
             else
                 sddev::linear_bf16(x, T, static_cast<const uint16_t*>(L.w), in, out, zeros, y);
@@ -220,6 +203,7 @@ struct Weights {
     Lin x_emb, ctx_emb, t1, t2, g1, g2, mod_img, mod_txt, mod_single, norm_out, proj_out;
     std::vector<DoubleW> dbl;
     std::vector<SingleW> sgl;
+    bool split = false;  /* every linear is BF16: the BF16 products in two parts, and the attention's (load) */
 };
 
 /* the checkpoint's dimensions: klein (diffusers' names) or the BFL layout (dev, klein 9B); false if the file is neither */
@@ -351,7 +335,30 @@ bool load_bfl(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
     return true;
 }
 
-bool load(const zimage::SafeTensors& st, const Cfg& c, Weights& W) { return c.bfl ? load_bfl(st, c, W) : load_klein(st, c, W); }
+/* every linear of a model (the views into W; the fields a checkpoint does not load stay BF16 and unused) */
+std::vector<Lin*> all_lins(Weights& W) {
+    std::vector<Lin*> v = {&W.x_emb, &W.ctx_emb, &W.t1, &W.t2, &W.g1, &W.g2, &W.mod_img, &W.mod_txt, &W.mod_single, &W.norm_out, &W.proj_out};
+    for (DoubleW& b : W.dbl)
+        for (Lin* l : {&b.wq, &b.wk, &b.wv, &b.waq, &b.wak, &b.wav, &b.wo, &b.woadd, &b.ffin, &b.ffo, &b.cffin, &b.cffo}) v.push_back(l);
+    for (SingleW& b : W.sgl)
+        for (Lin* l : {&b.wq, &b.wk, &b.wv, &b.wga, &b.wgu, &b.wo}) v.push_back(l);
+    return v;
+}
+
+/* the BF16 products in two parts (sddev::linear_bf16_split) and the attention in two parts (sddev::attention_split) for a model whose
+ * linears are all BF16 (klein 4B; klein 9B's BF16 file). Those are the checkpoints whose f32 gates the one-part products fail (PLAN.md
+ * item 18). A model with an FP8 or NVFP4 linear keeps its one-part products (dev, klein 9B's NVFP4 file): its results do not change.
+ * FLUX2_BF16_SPLIT=0 turns the split off, for the comparison with the one-part products. */
+bool load(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
+    if (!(c.bfl ? load_bfl(st, c, W) : load_klein(st, c, W))) return false;
+    const char* off = std::getenv("FLUX2_BF16_SPLIT");
+    bool all_bf16 = true;
+    const std::vector<Lin*> lins = all_lins(W);
+    for (const Lin* l : lins) all_bf16 = all_bf16 && l->q == Q::BF16;
+    W.split = all_bf16 && !(off && std::strcmp(off, "0") == 0);
+    for (Lin* l : lins) l->split = W.split;
+    return true;
+}
 
 void copy_out(const float* src, size_t n, std::vector<float>* dst) {
     if (dst) dst->assign(src, src + n);
@@ -678,7 +685,7 @@ bool double_block(DitPass::State& s, int l) {
     sddev::rope(Q.get(), S, H, fr);
     sddev::rope(K.get(), S, H, fr);
     DevBuf A((size_t)S * D);
-    attend(Q.get(), S, K.get(), V.get(), D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
+    attend(s.W.split, Q.get(), S, K.get(), V.get(), D, H, A.get());  // head 128: the flash kernel (sd_flash_attn, two-part for BF16 models)
     DevBuf ao((size_t)N * D), at((size_t)T * D);
     apply(A.get() + (size_t)T * D, N, b.wo, D, D, zeros, ao.get());
     if (taps && l == 0) copy_out(ao.get(), (size_t)N * D, &taps->dbl0_attn);
@@ -722,7 +729,7 @@ bool single_block(DitPass::State& s, int l) {
     sddev::rope(Q.get(), S, H, fr);
     sddev::rope(K.get(), S, H, fr);
     DevBuf A((size_t)S * D);
-    attend(Q.get(), S, K.get(), V.get(), D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
+    attend(s.W.split, Q.get(), S, K.get(), V.get(), D, H, A.get());  // head 128: the flash kernel (sd_flash_attn, two-part for BF16 models)
     DevBuf cat((size_t)S * (D + MLP)), o((size_t)S * D);
     sddev::concat2_rows(cat.get(), A.get(), D, g2.get(), MLP, S);
     apply(cat.get(), S, b.wo, D + MLP, D, zeros, o.get());
