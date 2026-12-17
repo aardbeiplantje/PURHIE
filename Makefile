@@ -658,6 +658,11 @@ FLUX2_EDIT_VERIFY = $(BINDIR)/flux2_edit_verify
 $(FLUX2_EDIT_VERIFY): $(TESTSDIR)/flux2_edit_verify.cpp $(SRCDIR)/zimage_vae.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/flux2_edit_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
+# The time of one klein 9B transformer pass at a latent size (the BF16 switches are read from the environment)
+FLUX2_STEP_TIME = $(BINDIR)/flux2_step_time
+$(FLUX2_STEP_TIME): $(TESTSDIR)/flux2_step_time.cpp $(SRCDIR)/flux2_dit.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/flux2_step_time.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
+
 FLUX2_EDIT_API_VERIFY = $(BINDIR)/flux2_edit_api_verify
 $(FLUX2_EDIT_API_VERIFY): $(TESTSDIR)/flux2_edit_api_verify.cpp $(SRCDIR)/flux2_api.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/flux2_edit_api_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@

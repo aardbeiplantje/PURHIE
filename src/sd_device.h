@@ -197,6 +197,9 @@ void attn21_row(const float* q, const float* k, const float* v, int kmax, int he
 void linear_bf16(const float* x, int T, const uint16_t* W, int in, int out, const float* b, float* y);
 // the same with the input already BF16 (xb: T x in, row-major; device-only memory from dalloc or alloc): no conversion
 void linear_bf16_xb(const uint16_t* xb, int T, const uint16_t* W, int in, int out, const float* b, float* y);
+// the BF16 product with the input in two BF16 parts (hi = bf16(x), lo = bf16(x - hi)): y = W hi + W lo + zeros; zeros: at least out
+// zeros. About 16 mantissa bits of the input instead of 8 (linear_bf16 rounds it once); about twice its tensor-core work
+void linear_bf16_split(const float* x, int T, const uint16_t* W, int in, int out, const float* zeros, float* y);
 // the same with the output in BF16 (hipBLASLt's BF16 output, the bias as its epilogue): false when the device path does not take
 // the shape (out >= 256, T >= 1024, in % 64 == 0, hipBLASLt on): the caller takes the FP32 path
 bool linear_bf16_out16(const uint16_t* xb, int T, const uint16_t* W, int in, int out, const float* b, uint16_t* y);
@@ -293,6 +296,9 @@ void geglu(const float* pj, long rows, int ff, float* g);
 // The attention over token rows: q [Tq][C], k and v [Tk][C] (heads of width C / heads), out [Tq][C]; scores scaled by 1/sqrt(D).
 // Head width 128 takes the BF16 flash kernel (attention_flash: Q, K and V rounded to BF16, the launches split by rows); other widths take attention_f32.
 void attention(const float* q, int Tq, const float* k, const float* v, int Tk, int C, int heads, float* out);
+// The same with K, V and P each in two BF16 parts (sd_flash_attn_split: S = Qh Kh + Qh Kl, O = Ph Vh + Ph Vl + Pl Vh; Q is one BF16
+// part): five matrix products per key block against the flash kernel's two. Head width 128; the flash kernel without the split kernel.
+void attention_split(const float* q, int Tq, const float* k, const float* v, int Tk, int C, int heads, float* out);
 // The same in FP32 throughout (no BF16 rounding of Q, K, V; the device path of attention for head widths other than 128, and the
 // Qwen-Image DiT, whose 1 % error in the BF16 flash path was measured against the FP32 reference)
 void attention_f32(const float* q, int Tq, const float* k, const float* v, int Tk, int C, int heads, float* out);

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -86,11 +87,42 @@ Lin rows(const Lin& L, size_t row0, size_t in) {
     return r;
 }
 
+/* FLUX2_BF16_SPLIT (prototype, read once): the BF16 linears take the input in two BF16 parts (sddev::linear_bf16_split) instead of
+ * one rounded to BF16. Off by default: the served output is the one-part product until the speed cost is decided */
+bool bf16_split() {
+    static const bool on = std::getenv("FLUX2_BF16_SPLIT") != nullptr;
+    return on;
+}
+
+/* FLUX2_ATTN_F32 (prototype, read once): the joint and single attention in FP32 (sddev::attention_f32), not the BF16 flash kernel: the
+ * measurement of what the flash kernel's BF16 operands cost. FLUX2_ATTN_SPLIT (prototype): the flash kernel with each operand in two
+ * BF16 parts (sddev::attention_split) */
+bool attn_f32() {
+    static const bool on = std::getenv("FLUX2_ATTN_F32") != nullptr;
+    return on;
+}
+
+bool attn_split() {
+    static const bool on = std::getenv("FLUX2_ATTN_SPLIT") != nullptr;
+    return on;
+}
+
+void attend(const float* q, int S, const float* k, const float* v, int D, int H, float* out) {
+    if (attn_f32()) sddev::attention_f32(q, S, k, v, S, D, H, out);
+    else if (attn_split()) sddev::attention_split(q, S, k, v, S, D, H, out);
+    else sddev::attention(q, S, k, v, S, D, H, out);
+}
+
 /* y[T][out] = x[T][in] W^T: the BF16 product (the input rounded to BF16: the tensor cores), or the E4M3 or NVFP4 product with the
  * scale (the activations in FP32); zeros: at least out zeros (the bias of the BF16 product) */
 void apply(const float* x, int T, const Lin& L, int in, int out, const float* zeros, float* y) {
     switch (L.q) {
-        case Q::BF16: sddev::linear_bf16(x, T, static_cast<const uint16_t*>(L.w), in, out, zeros, y); break;
+        case Q::BF16:
+            if (bf16_split())
+                sddev::linear_bf16_split(x, T, static_cast<const uint16_t*>(L.w), in, out, zeros, y);
+            else
+                sddev::linear_bf16(x, T, static_cast<const uint16_t*>(L.w), in, out, zeros, y);
+            break;
         case Q::F8: sddev::linear_f8_mx(x, T, static_cast<const uint8_t*>(L.w), L.scale, in, out, nullptr, 0, y); break;
         case Q::FP4: sddev::linear_fp4_mx(x, T, static_cast<const uint8_t*>(L.w), L.bs, L.scale, in, out, nullptr, 0, y); break;
     }
@@ -646,7 +678,7 @@ bool double_block(DitPass::State& s, int l) {
     sddev::rope(Q.get(), S, H, fr);
     sddev::rope(K.get(), S, H, fr);
     DevBuf A((size_t)S * D);
-    sddev::attention(Q.get(), S, K.get(), V.get(), S, D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
+    attend(Q.get(), S, K.get(), V.get(), D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
     DevBuf ao((size_t)N * D), at((size_t)T * D);
     apply(A.get() + (size_t)T * D, N, b.wo, D, D, zeros, ao.get());
     if (taps && l == 0) copy_out(ao.get(), (size_t)N * D, &taps->dbl0_attn);
@@ -690,7 +722,7 @@ bool single_block(DitPass::State& s, int l) {
     sddev::rope(Q.get(), S, H, fr);
     sddev::rope(K.get(), S, H, fr);
     DevBuf A((size_t)S * D);
-    sddev::attention(Q.get(), S, K.get(), V.get(), S, D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
+    attend(Q.get(), S, K.get(), V.get(), D, H, A.get());  // head 128: the BF16 flash kernel (sd_flash_attn)
     DevBuf cat((size_t)S * (D + MLP)), o((size_t)S * D);
     sddev::concat2_rows(cat.get(), A.get(), D, g2.get(), MLP, S);
     apply(cat.get(), S, b.wo, D + MLP, D, zeros, o.get());

@@ -1343,6 +1343,143 @@ sd_flash_attn(const uint16_t* __restrict__ qb, const uint16_t* __restrict__ kb, 
     }
 }
 
+// The flash attention with K, V and P each in two BF16 parts (hi, lo): S = Qh Kh + Qh Kl and O = Ph Vh + Ph Vl + Pl Vh. Q stays one BF16
+// part: keeping its low part in registers as well takes 223 spilled VGPRs (measured), and reloading it per key block is latency-bound.
+// K and V are split on the host (fp4_split_bf16, the values then transposed per part); P is split here as it goes to LDS. The key tile
+// is 32 keys: K and V in two parts each and P in two parts take 58 KB of shared memory. Qh: [Tq][C]; Kh, Kl: [Tk][C]; Vth, Vtl: the
+// values transposed and padded to a multiple of 64 keys (as sd_flash_attn's vt). The launch shape and the output are sd_flash_attn's.
+extern "C" __global__ void __launch_bounds__(256)
+sd_flash_attn_split(const uint16_t* __restrict__ qh, const uint16_t* __restrict__ kh,
+                    const uint16_t* __restrict__ kl, const uint16_t* __restrict__ vth, const uint16_t* __restrict__ vtl,
+                    float* __restrict__ out, int Tq, int Tk, int Tkp, int C, float scale) {
+    __shared__ __attribute__((aligned(16))) uint16_t Ks[2][32][136];
+    __shared__ __attribute__((aligned(16))) uint16_t Vs[2][128][40];
+    __shared__ __attribute__((aligned(16))) uint16_t Ps[2][8][16][40];
+    const int t = threadIdx.x, w = t >> 5, l = t & 31, g = l >> 4, c16 = l & 15;
+    const int q0 = blockIdx.x * 128, h = blockIdx.y;
+    const uint16_t* Kh = kh + h * 128;
+    const uint16_t* Kl = kl + h * 128;
+    const uint16_t* Vh = vth + (long)h * 128 * Tkp;
+    const uint16_t* Vl = vtl + (long)h * 128 * Tkp;
+    const int kend = (Tk + 31) / 32 * 32;  // the key blocks that hold a key (a block past Tk would be all masked)
+    bf16x16_t qah[8];
+    {
+        const int gm = q0 + w * 16 + c16;
+        for (int ks = 0; ks < 8; ++ks) {
+            if (gm < Tq) __builtin_memcpy(&qah[ks], qh + (long)gm * C + h * 128 + ks * 16, sizeof(bf16x16_t));
+            else
+                for (int e = 0; e < 16; ++e) qah[ks][e] = (__bf16)0.0f;
+        }
+    }
+    f32x8_t O[8];
+    for (int dt = 0; dt < 8; ++dt)
+        for (int i = 0; i < 8; ++i) O[dt][i] = 0.0f;
+    float mrow[8], lrow[8];
+    for (int i = 0; i < 8; ++i) {
+        mrow[i] = -INFINITY;
+        lrow[i] = 0.0f;
+    }
+    /* a key block's tiles go through registers: thread t loads 16 values of K (key t >> 3, dims (t & 7) * 16 on) in both parts, and 16
+     * values of V (dim t >> 1, keys (t & 1) * 16 on) in both parts; the next block's loads are issued before this block's products */
+    uint4 kh0, kh1, kl0, kl1, vh0, vh1, vl0, vl1;
+    auto load_tile = [&](int k0) {
+        const int gk = k0 + (t >> 3), qq = (t & 7) * 16;
+        const uint4 z = {0u, 0u, 0u, 0u};
+        if (gk < Tk) {
+            const uint16_t* pk = Kh + (long)gk * C + qq;
+            const uint16_t* pl = Kl + (long)gk * C + qq;
+            kh0 = *reinterpret_cast<const uint4*>(pk);
+            kh1 = *reinterpret_cast<const uint4*>(pk + 8);
+            kl0 = *reinterpret_cast<const uint4*>(pl);
+            kl1 = *reinterpret_cast<const uint4*>(pl + 8);
+        } else {
+            kh0 = z;
+            kh1 = z;
+            kl0 = z;
+            kl1 = z;
+        }
+        const int r = t >> 1, hf = (t & 1) * 16;
+        const uint16_t* sh = Vh + (long)r * Tkp + k0 + hf;
+        const uint16_t* sl = Vl + (long)r * Tkp + k0 + hf;
+        vh0 = *reinterpret_cast<const uint4*>(sh);
+        vh1 = *reinterpret_cast<const uint4*>(sh + 8);
+        vl0 = *reinterpret_cast<const uint4*>(sl);
+        vl1 = *reinterpret_cast<const uint4*>(sl + 8);
+    };
+    auto store_tile = [&]() {
+        const int rk = t >> 3, qq = (t & 7) * 16, rv = t >> 1, hf = (t & 1) * 16;
+        *reinterpret_cast<uint4*>(&Ks[0][rk][qq]) = kh0;
+        *reinterpret_cast<uint4*>(&Ks[0][rk][qq + 8]) = kh1;
+        *reinterpret_cast<uint4*>(&Ks[1][rk][qq]) = kl0;
+        *reinterpret_cast<uint4*>(&Ks[1][rk][qq + 8]) = kl1;
+        *reinterpret_cast<uint4*>(&Vs[0][rv][hf]) = vh0;
+        *reinterpret_cast<uint4*>(&Vs[0][rv][hf + 8]) = vh1;
+        *reinterpret_cast<uint4*>(&Vs[1][rv][hf]) = vl0;
+        *reinterpret_cast<uint4*>(&Vs[1][rv][hf + 8]) = vl1;
+    };
+    load_tile(0);
+    store_tile();
+    __syncthreads();
+    for (int k0 = 0; k0 < kend; k0 += 32) {
+        if (k0 + 32 < kend) load_tile(k0 + 32);
+        f32x8_t S[2];
+        for (int nt = 0; nt < 2; ++nt)
+            for (int i = 0; i < 8; ++i) S[nt][i] = 0.0f;
+        for (int ks = 0; ks < 8; ++ks)
+            for (int nt = 0; nt < 2; ++nt) {
+                bf16x16_t bh, bl;
+                __builtin_memcpy(&bh, &Ks[0][nt * 16 + c16][ks * 16], sizeof(bf16x16_t));
+                __builtin_memcpy(&bl, &Ks[1][nt * 16 + c16][ks * 16], sizeof(bf16x16_t));
+                S[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qah[ks], bh, S[nt]);
+                S[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qah[ks], bl, S[nt]);
+            }
+        for (int i = 0; i < 8; ++i) {
+            float v[2];
+            for (int nt = 0; nt < 2; ++nt) {
+                v[nt] = S[nt][i] * (scale * 1.4426950408889634f);  // log2 domain
+                if (k0 + nt * 16 + c16 >= Tk) v[nt] = -INFINITY;
+            }
+            const float mx = fa_row16_max(fmaxf(v[0], v[1]));
+            const float mnew = fmaxf(mrow[i], mx);
+            const float alpha = exp2f(mrow[i] - mnew);
+            const float p[2] = {exp2f(v[0] - mnew), exp2f(v[1] - mnew)};
+            const float sum = fa_row16_sum(p[0] + p[1]);
+            lrow[i] = lrow[i] * alpha + sum;
+            mrow[i] = mnew;
+            for (int dt = 0; dt < 8; ++dt) O[dt][i] *= alpha;
+            const int row = 2 * i + g;
+            for (int nt = 0; nt < 2; ++nt) {
+                const uint16_t ph = f2bf(p[nt]);
+                Ps[0][w][row][nt * 16 + c16] = ph;
+                Ps[1][w][row][nt * 16 + c16] = f2bf(p[nt] - bf2f(ph));
+            }
+        }
+        __syncthreads();
+        for (int ks = 0; ks < 2; ++ks) {
+            bf16x16_t ah, al;
+            __builtin_memcpy(&ah, &Ps[0][w][c16][ks * 16], sizeof(bf16x16_t));
+            __builtin_memcpy(&al, &Ps[1][w][c16][ks * 16], sizeof(bf16x16_t));
+            for (int dt = 0; dt < 8; ++dt) {
+                bf16x16_t bh, bl;
+                __builtin_memcpy(&bh, &Vs[0][dt * 16 + c16][ks * 16], sizeof(bf16x16_t));
+                __builtin_memcpy(&bl, &Vs[1][dt * 16 + c16][ks * 16], sizeof(bf16x16_t));
+                O[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bh, O[dt]);
+                O[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ah, bl, O[dt]);
+                O[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(al, bh, O[dt]);
+            }
+        }
+        __syncthreads();
+        if (k0 + 32 < kend) store_tile();
+        __syncthreads();
+    }
+    for (int i = 0; i < 8; ++i) {
+        const int gm = q0 + w * 16 + 2 * i + g;
+        if (gm >= Tq) continue;
+        const float inv = 1.0f / lrow[i];
+        for (int dt = 0; dt < 8; ++dt) out[(long)gm * C + h * 128 + dt * 16 + c16] = O[dt][i] * inv;
+    }
+}
+
 // The 256 x 128 tile with BF16 activations (linear_bf16 converts the F32 input once per call, sd_to_bf16): the activations are
 // read at half the bytes of sd_gemm_wmma256's, which was the bottleneck (the output tiles re-read them 16 times). A 32-wide
 // k-tile, LDS double-buffered, the next tile loaded into registers while the WMMAs run on the current one (one barrier per

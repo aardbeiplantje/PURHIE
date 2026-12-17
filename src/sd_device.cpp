@@ -45,7 +45,7 @@ hipModule_t g_mod = nullptr;
 hipFunction_t f_audio_gemm = nullptr, f_audio_ln = nullptr, f_audio_attn = nullptr, f_audio_attn_g = nullptr, f_audio_gelu_erf = nullptr, f_audio_rms = nullptr, f_audio_gelu_mul = nullptr, f_audio_add_channel = nullptr, f_audio_copy = nullptr, f_audio_conv1d = nullptr, f_audio_convt1d = nullptr, f_audio_leaky = nullptr, f_audio_scale = nullptr, f_audio_tanh = nullptr, f_audio_upnear = nullptr;
 hipFunction_t f_gemm_ah = nullptr, f_gemm_af = nullptr, f_im2col = nullptr, f_gn_sum = nullptr, f_gn_sq = nullptr,
               f_gn_apply = nullptr, f_silu = nullptr, f_add = nullptr, f_upsample2 = nullptr, f_pad_br = nullptr, f_softmax = nullptr,
-              f_layer_norm = nullptr, f_rms_norm = nullptr, f_zm_modulate = nullptr, f_zm_gate_add = nullptr, f_zm_swiglu = nullptr, f_zm_rope = nullptr, f_flux2_concat2 = nullptr, f_zm_ln_plain = nullptr, f_gn_f32 = nullptr, f_to_tok = nullptr, f_to_chw = nullptr, f_zq_rope = nullptr, f_zq_attn = nullptr, f_geglu = nullptr, f_gemm_bf = nullptr, f_gemm_wmma = nullptr, f_gemm_wmma128 = nullptr, f_softmax_bf16w = nullptr, f_flash = nullptr, f_gemm_wmma256 = nullptr, f_gemm_wmma256b = nullptr, f_gemm_wmma128bb = nullptr, f_transpose_pad_bf16 = nullptr,
+              f_layer_norm = nullptr, f_rms_norm = nullptr, f_zm_modulate = nullptr, f_zm_gate_add = nullptr, f_zm_swiglu = nullptr, f_zm_rope = nullptr, f_flux2_concat2 = nullptr, f_zm_ln_plain = nullptr, f_gn_f32 = nullptr, f_to_tok = nullptr, f_to_chw = nullptr, f_zq_rope = nullptr, f_zq_attn = nullptr, f_geglu = nullptr, f_gemm_bf = nullptr, f_gemm_wmma = nullptr, f_gemm_wmma128 = nullptr, f_softmax_bf16w = nullptr, f_flash = nullptr, f_flash_split = nullptr, f_gemm_wmma256 = nullptr, f_gemm_wmma256b = nullptr, f_gemm_wmma128bb = nullptr, f_transpose_pad_bf16 = nullptr,
               f_to_bf16 = nullptr, f_transpose_pad = nullptr, f_softmax_bf16 = nullptr, f_qi_linear_f8 = nullptr, f_qi_linear_f8_wmma = nullptr, f_qi_linear_f8_wmma256 = nullptr, f_qi_linear_fp4 = nullptr, f_qi_linear_fp4_wmma = nullptr, f_fp4_split = nullptr, f_qi_rms_f8 = nullptr, f_qi_affine = nullptr, f_qi_gelu = nullptr, f_qv_rms = nullptr, f_qv_patch = nullptr, f_qv_bias = nullptr, f_qv_upsample = nullptr, f_qi_rotate = nullptr, f_qi_linear_i8 = nullptr, f_qi_linear_i8_wmma = nullptr, f_qi21_zc = nullptr, f_qi21_gather = nullptr, f_qi21_mul = nullptr, f_qi21_gated = nullptr, f_qi21_attn = nullptr, f_qi21_lbf = nullptr, f_qi21_gemv = nullptr, f_qi21_attnrow = nullptr, f_qi21_gemvv = nullptr, f_qi21_gemvs = nullptr, f_qi21_sumsl = nullptr, f_qi21_dupup = nullptr, f_gemm_af128 = nullptr, f_conv_af128 = nullptr, f_conv_taps = nullptr, f_transpose_bf16 = nullptr, f_bias_cm = nullptr, f_zm_rms_mod_bf16 = nullptr, f_zm_swiglu_bf16 = nullptr, f_bf16_to_f32 = nullptr, f_round_bf16 = nullptr, f_gn_sum_part = nullptr, f_gn_var_part = nullptr, f_gn_apply_part = nullptr, f_im2col_bf16_tile = nullptr, f_hnr16 = nullptr, f_count_diff = nullptr, f_tp16 = nullptr, f_rga16 = nullptr, f_sw16 = nullptr, f_qv_patch16 = nullptr, f_qv_avgdown = nullptr, f_qv_lnb = nullptr, f_qv_convin4 = nullptr, f_qv_from16b = nullptr, f_qv_rms16 = nullptr;
 
 hipFunction_t f_ss_affine = nullptr, f_ss_gate_add = nullptr, f_ss_head_norm_rope = nullptr; hipFunction_t f_sp_hash_insert = nullptr, f_sp_neighbor_map = nullptr, f_sp_subm_conv_f16w = nullptr; hipFunction_t f_sp_c2s_mask = nullptr, f_sp_exclusive_scan_serial = nullptr, f_sp_c2s_fill = nullptr, f_sp_c2s_gather = nullptr; hipFunction_t f_simp_qem = nullptr, f_simp_cost = nullptr, f_simp_propagate = nullptr, f_simp_collapse = nullptr, f_simp_compress_v = nullptr, f_simp_compress_f = nullptr; hipFunction_t f_chart_face_geom = nullptr, f_chart_cones = nullptr, f_chart_perims = nullptr, f_chart_costs = nullptr, f_chart_propagate = nullptr, f_chart_collapse = nullptr, f_chart_refine = nullptr;
@@ -134,7 +134,7 @@ bool init() {
         const char* name;
     };
     const Entry entries[] = {
-        {&f_alp_attn, "alp_attn"}, {&f_gemm_ah, "sd_gemm_ah"},     {&f_gemm_af, "sd_gemm_af"}, {&f_gemm_af128, "sd_gemm_af128"}, {&f_conv_af128, "sd_conv_af128"}, {&f_conv_taps, "sd_conv_taps"}, {&f_transpose_bf16, "sd_transpose_bf16"}, {&f_bias_cm, "sd_bias_cm"}, {&f_zm_rms_mod_bf16, "zimage_rms_mod_bf16"}, {&f_zm_swiglu_bf16, "zimage_swiglu_bf16"}, {&f_bf16_to_f32, "sd_bf16_to_f32"}, {&f_round_bf16, "sd_round_bf16"}, {&f_gn_sum_part, "zimage_gn_sum"}, {&f_gn_var_part, "zimage_gn_var"}, {&f_gn_apply_part, "zimage_gn_apply"}, {&f_im2col_bf16_tile, "sd_im2col_bf16_tile"}, {&f_hnr16, "zimage_head_norm_rope_bf16"}, {&f_count_diff, "sd_count_diff"}, {&f_tp16, "zimage_transpose_pad_bf16_in"}, {&f_rga16, "zimage_rms_gate_add_bf16"}, {&f_sw16, "zimage_swiglu_bf16_in"},     {&f_im2col, "sd_im2col"}, {&f_gemm_bf, "sd_gemm_bf"}, {&f_gemm_wmma, "sd_gemm_wmma"}, {&f_gemm_wmma128, "sd_gemm_wmma128"}, {&f_gemm_wmma128bb, "sd_gemm_wmma128bb"}, {&f_gemm_wmma256, "sd_gemm_wmma256"}, {&f_gemm_wmma256b, "sd_gemm_wmma256b"}, {&f_flash, "sd_flash_attn"}, {&f_transpose_pad_bf16, "sd_transpose_pad_bf16"}, {&f_to_bf16, "sd_to_bf16"}, {&f_qi_linear_f8, "qi_linear_f8"}, {&f_qi_linear_f8_wmma, "qi_linear_f8_wmma"}, {&f_qi_linear_f8_wmma256, "qi_linear_f8_wmma256"},{&f_qi_linear_fp4, "qi_linear_fp4"}, {&f_qi_linear_fp4_wmma, "qi_linear_fp4_wmma"}, {&f_fp4_split, "fp4_split_bf16"}, {&f_qi_rms_f8, "qi_rms_norm_f8"}, {&f_qi_affine, "qi_affine"}, {&f_qi_gelu, "qi_gelu_tanh"}, {&f_qv_rms, "qv_rms_tok"}, {&f_qv_patch, "qv_patch"}, {&f_qv_patch16, "qv_patch16"}, {&f_qv_avgdown, "qv_avgdown"}, {&f_qv_lnb, "qv_layer_norm_bf16"}, {&f_qv_convin4, "qv_conv_in4"}, {&f_qv_rms16, "qv_rms16"}, {&f_qv_from16b, "qv_from16_bias"}, {&f_qv_bias, "qv_bias_tok"}, {&f_qv_upsample, "qv_upsample2_tok"}, {&f_qi_rotate, "qi_rotate256"}, {&f_qi_linear_i8, "qi_linear_i8"}, {&f_qi_linear_i8_wmma, "qi_linear_i8_wmma"}, {&f_qi21_zc, "qi21_zc_rms"}, {&f_qi21_gather, "qi21_gather_mod"}, {&f_qi21_mul, "qi21_mul_1p"}, {&f_qi21_gated, "qi21_gated_add"}, {&f_qi21_attn, "qi21_attn"}, {&f_qi21_lbf, "qi21_linear_bf16"}, {&f_qi21_gemv, "qi21_gemv_bf16"}, {&f_qi21_attnrow, "qi21_attn_row"}, {&f_qi21_gemvv, "qi21_gemv1_bf16v"}, {&f_qi21_gemvs, "qi21_gemv1_bf16s"}, {&f_qi21_sumsl, "qi21_sum_slices"}, {&f_qi21_dupup, "qi21_dupup"},
+        {&f_alp_attn, "alp_attn"}, {&f_gemm_ah, "sd_gemm_ah"},     {&f_gemm_af, "sd_gemm_af"}, {&f_gemm_af128, "sd_gemm_af128"}, {&f_conv_af128, "sd_conv_af128"}, {&f_conv_taps, "sd_conv_taps"}, {&f_transpose_bf16, "sd_transpose_bf16"}, {&f_bias_cm, "sd_bias_cm"}, {&f_zm_rms_mod_bf16, "zimage_rms_mod_bf16"}, {&f_zm_swiglu_bf16, "zimage_swiglu_bf16"}, {&f_bf16_to_f32, "sd_bf16_to_f32"}, {&f_round_bf16, "sd_round_bf16"}, {&f_gn_sum_part, "zimage_gn_sum"}, {&f_gn_var_part, "zimage_gn_var"}, {&f_gn_apply_part, "zimage_gn_apply"}, {&f_im2col_bf16_tile, "sd_im2col_bf16_tile"}, {&f_hnr16, "zimage_head_norm_rope_bf16"}, {&f_count_diff, "sd_count_diff"}, {&f_tp16, "zimage_transpose_pad_bf16_in"}, {&f_rga16, "zimage_rms_gate_add_bf16"}, {&f_sw16, "zimage_swiglu_bf16_in"},     {&f_im2col, "sd_im2col"}, {&f_gemm_bf, "sd_gemm_bf"}, {&f_gemm_wmma, "sd_gemm_wmma"}, {&f_gemm_wmma128, "sd_gemm_wmma128"}, {&f_gemm_wmma128bb, "sd_gemm_wmma128bb"}, {&f_gemm_wmma256, "sd_gemm_wmma256"}, {&f_gemm_wmma256b, "sd_gemm_wmma256b"}, {&f_flash, "sd_flash_attn"}, {&f_flash_split, "sd_flash_attn_split"}, {&f_transpose_pad_bf16, "sd_transpose_pad_bf16"}, {&f_to_bf16, "sd_to_bf16"}, {&f_qi_linear_f8, "qi_linear_f8"}, {&f_qi_linear_f8_wmma, "qi_linear_f8_wmma"}, {&f_qi_linear_f8_wmma256, "qi_linear_f8_wmma256"},{&f_qi_linear_fp4, "qi_linear_fp4"}, {&f_qi_linear_fp4_wmma, "qi_linear_fp4_wmma"}, {&f_fp4_split, "fp4_split_bf16"}, {&f_qi_rms_f8, "qi_rms_norm_f8"}, {&f_qi_affine, "qi_affine"}, {&f_qi_gelu, "qi_gelu_tanh"}, {&f_qv_rms, "qv_rms_tok"}, {&f_qv_patch, "qv_patch"}, {&f_qv_patch16, "qv_patch16"}, {&f_qv_avgdown, "qv_avgdown"}, {&f_qv_lnb, "qv_layer_norm_bf16"}, {&f_qv_convin4, "qv_conv_in4"}, {&f_qv_rms16, "qv_rms16"}, {&f_qv_from16b, "qv_from16_bias"}, {&f_qv_bias, "qv_bias_tok"}, {&f_qv_upsample, "qv_upsample2_tok"}, {&f_qi_rotate, "qi_rotate256"}, {&f_qi_linear_i8, "qi_linear_i8"}, {&f_qi_linear_i8_wmma, "qi_linear_i8_wmma"}, {&f_qi21_zc, "qi21_zc_rms"}, {&f_qi21_gather, "qi21_gather_mod"}, {&f_qi21_mul, "qi21_mul_1p"}, {&f_qi21_gated, "qi21_gated_add"}, {&f_qi21_attn, "qi21_attn"}, {&f_qi21_lbf, "qi21_linear_bf16"}, {&f_qi21_gemv, "qi21_gemv_bf16"}, {&f_qi21_attnrow, "qi21_attn_row"}, {&f_qi21_gemvv, "qi21_gemv1_bf16v"}, {&f_qi21_gemvs, "qi21_gemv1_bf16s"}, {&f_qi21_sumsl, "qi21_sum_slices"}, {&f_qi21_dupup, "qi21_dupup"},
         {&f_audio_gemm, "audio_gemm_f32"}, {&f_audio_ln, "audio_ln_affine_f32"}, {&f_audio_attn, "audio_causal_attn_f32"},
         {&f_audio_attn_g, "audio_attn_f32"}, {&f_audio_gelu_erf, "audio_gelu_erf_f32"}, {&f_audio_rms, "audio_rms_f32"}, {&f_audio_gelu_mul, "audio_gelu_tanh_mul_f32"}, {&f_audio_add_channel, "audio_add_channel_f32"}, {&f_audio_copy, "audio_copy_f32"},
         {&f_audio_conv1d, "audio_conv1d_f32"}, {&f_audio_convt1d, "audio_conv_transpose1d_f32"}, {&f_audio_leaky, "audio_leaky_relu_f32"},
@@ -657,6 +657,31 @@ void linear_bf16_xb(const uint16_t* xb, int T, const uint16_t* W, int in, int ou
     launch(f_bf16_to_f32, dim3(blocks(nb)), a);
     linear_bf16(xf, T, W, in, out, b, y);
     drelease(xf, sizeof(float) * nb);
+}
+
+// The BF16 product with the input split into two BF16 parts (fp4_split_bf16, as linear_fp4_mx): hi = bf16(x), lo = bf16(x - hi), so
+// hi + lo holds the input's bits beyond the 8 mantissa bits linear_bf16 keeps. The two products are linear_bf16_xb's; the low one is
+// added to the high one (add). Both take zeros as the bias.
+void linear_bf16_split(const float* x, int T, const uint16_t* W, int in, int out, const float* zeros, float* y) {
+    if (out <= 0 || T <= 0) return;
+    if (!f_fp4_split) {
+        linear_bf16(x, T, W, in, out, zeros, y);
+        return;
+    }
+    const long nb = (long)T * in;
+    const size_t no = (size_t)T * out;
+    uint16_t* split = static_cast<uint16_t*>(dalloc(sizeof(uint16_t) * 2 * (size_t)nb));
+    uint16_t* xh = split;
+    uint16_t* xl = split + nb;
+    const float* xs = x;
+    void* ac[] = {(void*)&xs, (void*)&nb, (void*)&xh, (void*)&xl};
+    launch(f_fp4_split, dim3((unsigned)((nb + kThreads - 1) / kThreads)), ac);
+    linear_bf16_xb(xh, T, W, in, out, zeros, y);
+    float* yl = static_cast<float*>(dalloc(sizeof(float) * no));
+    linear_bf16_xb(xl, T, W, in, out, zeros, yl);
+    add(y, yl, no);
+    drelease(yl, sizeof(float) * no);
+    drelease(split, sizeof(uint16_t) * 2 * (size_t)nb);
 }
 
 void linear_f32(const float* x, int T, const float* W, int in, int out, const float* b, float* y) {
@@ -2263,6 +2288,70 @@ void attention(const float* q, int Tq, const float* k, const float* v, int Tk, i
     if (Tq <= 0 || Tk <= 0) return;
     if (C / heads == 128) attention_flash(q, Tq, k, v, Tk, C, heads, out);
     else attention_f32(q, Tq, k, v, Tk, C, heads, out);
+}
+
+// The flash attention with K, V and P in two BF16 parts (sd_flash_attn_split): Q rounded to BF16 (f_to_bf16), K and V split on the device
+// (fp4_split_bf16: hi, lo), the values transposed and padded per part (f_tp16). The launches and the output are attention_flash's, with
+// two fifths of its pairs per launch (five products per key block against two). Head width 128 only; without the kernels, attention_flash.
+void attention_split(const float* q, int Tq, const float* k, const float* v, int Tk, int C, int heads, float* out) {
+    if (Tq <= 0 || Tk <= 0) return;
+    if (C / heads != 128) throw std::runtime_error("sd device: attention_split takes the head width 128");
+    if (!f_flash_split || !f_fp4_split || !f_tp16) {
+        attention_flash(q, Tq, k, v, Tk, C, heads, out);
+        return;
+    }
+    const int Tkp = (Tk + 63) / 64 * 64;
+    const long nq = (long)Tq * C, nk = (long)Tk * C;
+    // the parts: Q as [rows][C] in BF16, K as [keys][C] split (hi, then lo), V split per part and transposed into vt
+    uint16_t* qs = static_cast<uint16_t*>(alloc(sizeof(uint16_t) * (size_t)nq, false));
+    uint16_t* ks = static_cast<uint16_t*>(alloc(sizeof(uint16_t) * 2 * (size_t)nk, false));
+    uint16_t* vs = static_cast<uint16_t*>(alloc(sizeof(uint16_t) * 2 * (size_t)nk, false));
+    uint16_t* vt = static_cast<uint16_t*>(alloc(sizeof(uint16_t) * 2 * (size_t)C * Tkp, false));
+    const size_t vt_part = (size_t)C * Tkp;
+    auto split = [](const float* x, long n, uint16_t* hi, uint16_t* lo) {
+        const float* xs = x;
+        void* a[] = {(void*)&xs, (void*)&n, (void*)&hi, (void*)&lo};
+        launch(f_fp4_split, dim3((unsigned)((n + kThreads - 1) / kThreads)), a);
+    };
+    {
+        long n = nq;
+        void* a1[] = {(void*)&q, (void*)&qs, (void*)&n};
+        launch(f_to_bf16, dim3((unsigned)((n + kThreads - 1) / kThreads)), a1);
+    }
+    split(k, nk, ks, ks + nk);
+    split(v, nk, vs, vs + nk);
+    for (int p = 0; p < 2; ++p) {
+        int tk = Tk, tkp = Tkp, c = C;
+        const uint16_t* vp = vs + (size_t)p * nk;
+        uint16_t* vtp = vt + (size_t)p * vt_part;
+        void* a3[] = {(void*)&vp, (void*)&tk, (void*)&tkp, (void*)&c, (void*)&vtp};
+        launch(f_tp16, dim3((unsigned)(((C + 31) / 32) * ((Tkp + 31) / 32))), a3);  // one block per 32 x 32 tile
+    }
+    {
+        const float scale = 1.0f / std::sqrt((float)(C / heads));
+        const long long pairs_per_row = (long long)Tk * heads;
+        const int rows_per_launch =
+            (int)std::min<long long>(Tq, std::max<long long>(128, kFlashLaunchPairs * 2 / 5 / pairs_per_row / 128 * 128));
+        const uint16_t* kh = ks;
+        const uint16_t* kl = ks + nk;
+        const uint16_t* vth = vt;
+        const uint16_t* vtl = vt + vt_part;
+        for (int r0 = 0; r0 < Tq; r0 += rows_per_launch) {
+            const int rows = std::min(rows_per_launch, Tq - r0);
+            const uint16_t* qp = qs + (size_t)r0 * C;
+            float* op = out + (size_t)r0 * C;
+            int tq = rows, tk = Tk, tkp = Tkp, c = C;
+            void* a4[] = {(void*)&qp, (void*)&kh, (void*)&kl, (void*)&vth, (void*)&vtl, (void*)&op,
+                          (void*)&tq, (void*)&tk, (void*)&tkp, (void*)&c, (void*)&scale};
+            check(hip_launch(f_flash_split, (unsigned)((rows + 127) / 128), (unsigned)heads, 1, 256, 1, 1, 0, nullptr, a4, nullptr),
+                  "flash attention split");
+        }
+    }
+    check(hipStreamSynchronize(nullptr), "stream");
+    release(qs, sizeof(uint16_t) * (size_t)nq);
+    release(ks, sizeof(uint16_t) * 2 * (size_t)nk);
+    release(vs, sizeof(uint16_t) * 2 * (size_t)nk);
+    release(vt, sizeof(uint16_t) * 2 * vt_part);
 }
 
 // The vision tower's position embedding (sd_gpu.hip vis_pos_add): see sd_device.h
