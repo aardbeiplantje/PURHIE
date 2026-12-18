@@ -345,7 +345,9 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     `tests/qwenimage21_pipe_verify`, `tests/qwenimage21_edit_verify`, `t/73-qwenimage21.t`, `t/75-qwenimage21-cancel.t`.
     - Open: the decoder's convolutions (1.36 s at 1024: the BF16 patches 0.38 s, the products 0.6 s; an implicit-GEMM convolution would
       save most of the patches); the flash attention's registers (see the leads below); the ComfyUI workflow's 25 steps with `simple` and
-      CFG 1 (its own sigmas: not checked).
+      CFG 1 (its own sigmas: not checked, the 2.1 workflow JSON is not on disk; `simple` is ComfyUI's own schedule). The engine's sigmas
+      match diffusers 0.43's FlowMatch scheduler with the pipeline's call (linspace(1, 1/n, n), the dynamic shift, the 0.02 terminal) to
+      1.2e-7 for 8, 20 and 40 steps at 256 to 9216 image tokens (2026-12-18; a scratch check, not committed).
     - Server (2026-12-18, `t/84-qwenimage21-http-jobs.t`, 31 checks): the 2.1 jobs over HTTP are tested: an edit as a job (its bytes
       equal the synchronous edit's), a DELETE of a running job ends cancelled (its content 409), a DELETE of a queued one cancels it at once
       (it never runs), a DELETE of a completed one is 409. `t/77` and `t/73` cover a generation, its content (JSON and PNG), the list,
