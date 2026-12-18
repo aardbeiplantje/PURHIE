@@ -1,6 +1,6 @@
 // Check of the engine's image conditioning (src/trellis_image.cpp: the PNG decoded, resized with PIL's Lanczos, normalised, through the
 // image encoder) against the python preprocessing and the transformers reference of the same image (tools/dinov3_oracle.py, IMAGE =
-// comfy/example.png). Usage: image_verify [oracle_dino] [image.png] [weights]
+// /data/trellis2/vase/vase_input.png: the 2000 px vase, RGB). Usage: image_verify [oracle_dino_vase] [image.png] [weights]
 #include "dinov3.h"
 #include "image.h"
 #include "trellis_image.h"
@@ -24,8 +24,8 @@ static bool read_bytes(const std::string& path, std::vector<char>& v) {
 }
 
 int main(int argc, char** argv) {
-    const std::string dir = argc > 1 ? argv[1] : "/data/trellis2/oracle_dino";
-    const std::string image = argc > 2 ? argv[2] : "/work/rocm-hip/comfy/example.png";
+    const std::string dir = argc > 1 ? argv[1] : "/data/trellis2/oracle_dino_vase";
+    const std::string image = argc > 2 ? argv[2] : "/data/trellis2/vase/vase_input.png";
     const std::string weights = argc > 3 ? argv[3] : "/comfyui/clip_vision/dino_v3_L_naf_fp32.safetensors";
     std::vector<char> png, tb;
     if (!read_bytes(image, png) || !read_bytes(dir + "/tokens.f32", tb)) {

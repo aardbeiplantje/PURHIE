@@ -3,10 +3,10 @@ ImageNet normalisation; embeddings, rotary position embeddings, the 24 blocks, t
 
 The weights are the local copy ComfyUI uses (/comfyui/clip_vision/dino_v3_L_naf_fp32.safetensors, the same tensor names as transformers'
 DINOv3ViT with the rotary periods under naf.image_encoder.rope.periods = rope_theta ** (k / 16)), so the gated Hugging Face download is
-not needed. The image is comfy/example.png (or IMAGE): the oracle writes its normalised input and the 1029 output tokens (CLS, 4 registers,
+not needed. The image is /data/trellis2/vase/vase_input.png (or IMAGE): the oracle writes its normalised input and the 1029 output tokens (CLS, 4 registers,
 1024 patches).
 
-Writes ORACLE_DIR (oracle_dino): input.f32 [3][512][512] and tokens.f32 [1029][1024].
+Writes ORACLE_DIR (oracle_dino_vase): input.f32 [3][512][512] and tokens.f32 [1029][1024].
 """
 import os
 import sys
@@ -19,8 +19,8 @@ from safetensors.torch import load_file
 from transformers import DINOv3ViTConfig, DINOv3ViTModel
 
 WEIGHTS = "/comfyui/clip_vision/dino_v3_L_naf_fp32.safetensors"
-IMAGE = os.environ.get("IMAGE", "/work/rocm-hip/comfy/example.png")
-ORACLE_DIR = "/data/trellis2/oracle_dino"
+IMAGE = os.environ.get("IMAGE", "/data/trellis2/vase/vase_input.png")
+ORACLE_DIR = "/data/trellis2/oracle_dino_vase"
 SIZE = 512
 os.makedirs(ORACLE_DIR, exist_ok=True)
 

@@ -332,9 +332,12 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
       location (the identity is only as good as the proxy that sets the header).
     - The solid rebuild's grid stays at 512 for both resolutions: at 1024 the fill's `close` (in cells) let the vase leak, and the
       26M-face simplification was slow.
-    - Lost in the 2026-11-26 `git clean`: `comfy/example.png` (the TRELLIS example input of `tests/image_cond_verify.cpp` and
-      `tools/dinov3_oracle.py`) and `comfy/zimage_mve_0000*_.png` (the ComfyUI reference images). The user may have them in ComfyUI's
-      input and output folders. The oracle dumps in `/data` are intact.
+    - Lost in the 2026-11-26 `git clean`: `comfy/example.png` (the TRELLIS example input; it was never committed and no copy is on
+      disk) and `comfy/zimage_mve_0000*_.png` (the ComfyUI reference images). The TRELLIS input is now
+      `/data/trellis2/vase/vase_input.png` (the 2000 px vase, RGB, from `vase_input.webp`), with its oracle in
+      `/data/trellis2/oracle_dino_vase`: `tests/image_cond_verify` passes (rel L2 1.5e-4). The old `/data/trellis2/oracle_dino` dump is
+      intact for `dinov3_verify` but matches no image on disk. The oracle's GPU run failed in torch's SDPA kernel here ("device kernel
+      image is invalid"), so that dump was made on the CPU (`.cuda()` removed in a scratch copy; about 30 s).
 
 16. **Qwen-Image 2.1 (served) and its image edit; Qwen-Image 1 (served).** 2.1 is served: `qwen-image-2.1` on
     `/v1/images/generations` and `/v1/images/edits` (`--qwen-image DIR`), about 127 s for 40 steps at 1024 x 1024 on the BF16 file (the
