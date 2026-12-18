@@ -376,7 +376,9 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     - The chain's remaining cost: flash attention 0.43 s a step; the attention's FP32 output converted to BF16; the modulation. The linear
       plans are not calibrated (the rule's first candidate is already the fastest class there); the table covers 1024 x 1024 only (other
       sizes take the same-bits rule).
-    - The warm end-to-end time in the server is not measured against the 30 s target (the model's load dominates the 41 s).
+    - Warm end to end over HTTP (2026-12-18, `bin/rocm-inference-server --zimage /comfyui`, 1024 x 1024, nine steps, seed 42):
+      23.6 s for the second request, under the 30 s target. The first request, with the model load, took 33.4 s. The two outputs are
+      byte-identical (deterministic).
     - Not checked: the 1024 output against diffusers at nine steps (the reference's VAE decode stalled the desktop's graphics ring at
       1024: run it only when the desktop is idle).
     - Unexplained: the BF16 chain and the `SD_ROUND_OUT=1` experiment should match and differ by 1.1 dB (likely the algorithm the tuner
