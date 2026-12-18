@@ -353,8 +353,8 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
       (it never runs), a DELETE of a completed one is 409. `t/77` and `t/73` cover a generation, its content (JSON and PNG), the list,
       the refusals for both models, and a cancel for qwen-image-1. Done (2026-12-18): a job still queued after 30 minutes ends failed
       (`--image-queue-wait N`, default 1800 s; `t/85-image-queue-wait.t`, 10 checks; a running job is not limited; `t/84`, 31 checks, still
-      pass). Open: the jobs are in memory, so a restart drops the queue. Planned, not started (the user, 2026-12-18: per account and per
-      JWT, analysed first): the server writes each job under `--jobs DIR/images/<account>/`, reloads the queued jobs in order with their
+      pass). Open: the jobs are in memory, so a restart drops the queue. Planned, not started, all in Perl (the user, 2026-12-18: the XS
+      and engine stay C++/HIP; the queue, the account and JWT checks, federation and the broker's store are Perl): the server writes each job under `--jobs DIR/images/<account>/`, reloads the queued jobs in order with their
       original submission time, and marks a running job `interrupted`; the owner is the verified JWT `acct`, not a client-set name; the
       broker stores each server job id with its account (aicli changes need approval; federation between the two is not done). Decisions
       open: the `--jobs` setting in the deployment, audio jobs, the account key, retention. A chat request during a 40-step image is slowed, not held: the image takes the GPU (54 s for a chat completion, against 0.1 s without the image). Accepted as normal (the user, 2026-12-07). Only MiniMax's image holds the text generations (`mm_defer`).
