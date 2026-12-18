@@ -512,6 +512,12 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     2816 for the 2000 x 2000 test picture, which resizes to 768 x 768 px, a 48 x 48 patch grid). Still open: the engine's host
     reference (the tower's code in C++), then the GPU path, the image preprocessing matched to the processor, the stage checks, and
     the wiring into `image_prompt`. The earlier lines below are the plan.
+    Preprocessing done (2026-12-18): `src/gemma4_preprocess.cpp` (the processor's size rule, Pillow's bicubic antialias resize,
+    rescale, patchify, padding) against the processor's output (`build/gemma4_preprocess_verify /data/gemma4-ref/vase-pre`): the
+    largest difference is 1 level of 255, 0.06% of the values are above half a level, the positions match exactly. Chat wiring
+    facts (not done): the processor expands each `<|image|>` to `<|image>` + 256 x image token (258880) + `<image|>`; Gemma 4
+    attends causally except inside one image's block (`token_type_ids_mask_function`: image tokens see each other both ways),
+    so the engine's prefill needs a per-image unmasked block (a kernel change, not just `image_prompt`); no M-RoPE.
     Host reference done (2026-12-18): `src/gemma4_vision.cpp` reads the tower from the checkpoint in place (`st_open`), and
     `build/gemma4_vision_verify /workspace1/gemma-4-26B-A4B-it /data/gemma4-ref/vase` passes all 30 stages against transformers
     (relative L2 from 4e-7 at the patch embedding to 1e-5 at the soft tokens, the rest between). Open, in order: the image

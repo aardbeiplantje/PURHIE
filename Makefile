@@ -181,6 +181,7 @@ QWEN3TTS_SPEECH_VERIFY = $(BINDIR)/qwen3tts_speech_verify  # the TTS speech (sam
 MROPE_VERIFY    = $(BINDIR)/mrope_verify  # Qwen3.5's M-RoPE positions vs transformers (tests/mrope_verify.cpp)
 VISION_VERIFY   = $(BINDIR)/vision_verify  # the vision tower vs transformers (tests/vision_verify.cpp; reference: /data/vision-ref)
 G4V_VERIFY     = $(BINDIR)/gemma4_vision_verify  # Gemma 4's vision tower, host reference vs transformers (tests/gemma4_vision_verify.cpp; reference: /data/gemma4-ref/vase)
+G4P_VERIFY     = $(BINDIR)/gemma4_preprocess_verify  # Gemma 4's image processor on the host vs the processor (tests/gemma4_preprocess_verify.cpp; reference: /data/gemma4-ref/vase-pre)
 MATVEC_VERIFY    = $(BINDIR)/matvec_verify
 # Phase 20 Step 3c: engine pieces vs the llama.cpp reference activations (ref_dump acts). Run from build/co.
 FORWARD_VERIFY   = $(BINDIR)/forward_verify
@@ -362,6 +363,9 @@ $(MM_VERIFY): $(TESTSDIR)/mm_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 
 $(MROPE_VERIFY): $(TESTSDIR)/mrope_verify.cpp $(SRCDIR)/mrope.cpp $(SRCDIR)/mrope.h
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/mrope_verify.cpp $(SRCDIR)/mrope.cpp -o $@
+
+$(G4P_VERIFY): $(TESTSDIR)/gemma4_preprocess_verify.cpp $(SRCDIR)/gemma4_preprocess.cpp $(SRCDIR)/gemma4_preprocess.h
+	$(CLANG) $(CXXFLAGS) -fopenmp -I. $(TESTSDIR)/gemma4_preprocess_verify.cpp $(SRCDIR)/gemma4_preprocess.cpp -o $@
 
 $(G4V_VERIFY): $(TESTSDIR)/gemma4_vision_verify.cpp $(SRCDIR)/gemma4_vision.cpp $(SRCDIR)/gemma4_vision.h $(SRCDIR)/safetensors_mmap.cpp $(SRCDIR)/safetensors_mmap.h
 	$(CLANG) $(CXXFLAGS) -fopenmp -I. $(TESTSDIR)/gemma4_vision_verify.cpp $(SRCDIR)/gemma4_vision.cpp $(SRCDIR)/safetensors_mmap.cpp -o $@
