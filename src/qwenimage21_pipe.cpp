@@ -3,19 +3,18 @@
 #include "qwenimage21_pipe.h"
 
 #include "image.h"
+#include "image_job.h"
 #include "mrope.h"
 #include "qwenimage21_dit.h"
 #include "qwenimage21_text.h"
 #include "qwenimage21_vae.h"
 #include "qwenimage21_vision.h"
 #include "qwenimage_pipe.h"
-#include "sd_device.h"
 #include "torch_randn.h"
 #include "trellis_bake.h"
 #include "trellis_image.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -25,7 +24,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -243,16 +241,8 @@ bool encode_condition(const zimage::SafeTensors& te, const zimage::SafeTensors& 
 struct qi21_pipe {
     zimage::SafeTensors dit, vae, te;
     tokenizer_t* tok = nullptr;
-    /* the background job (qi21_start) */
-    std::mutex mu;
-    std::thread th;
-    int status = 2;  /* 0 running, 1 done, -1 failed, 2 none */
-    int step = 0, steps = 0;
-    std::string error;
-    std::vector<uint8_t> png;
-    std::chrono::steady_clock::time_point t0, t1;
-    /* a cancel request (qi21_cancel): the sampler stops after its current step, with the error "cancelled" */
-    std::atomic<bool> cancel{false};
+    /* the background job (qi21_start, qi21_start_edit): its state, and its cancel request (qi21_cancel) */
+    imagejob::State job;
     qi21_pipe(const std::string& d, const std::string& v, const std::string& t) : dit(d), vae(v), te(t) {}
 };
 
@@ -342,7 +332,7 @@ void run_edit(qi21_pipe_t* pipe, const std::string& prompt, const unsigned char*
     const std::vector<float> noise = packed_noise(seed, gh, gw);
     std::vector<float> latent(noise.size());
     auto on_step = [&](int i, const float*, const float*) {
-        if (pipe->cancel) throw std::runtime_error("cancelled");
+        if (pipe->job.cancel) throw std::runtime_error("cancelled");
         if (progress) progress(i + 1, steps, user);
     };
     if (!qwenimage21::sample(pipe->dit, noise.data(), gh, gw, c, steps, latent.data(), on_step))
@@ -360,57 +350,6 @@ void text_rows(qi21_pipe_t* pipe, const char* prompt, std::vector<float>& emb) {
     std::vector<float> all((size_t)T * kText);
     if (!qwenimage21::dev_text21_encode(pipe->te, ids.data(), T, all.data())) throw std::runtime_error("the text encoder failed");
     emb.assign(all.begin() + (size_t)drop * kText, all.end());
-}
-
-/* the background job: make() fills the RGBA image and its size, or returns an error; the PNG kept for qi21_take */
-int start_job(qi21_pipe_t* pipe, int steps,
-              std::function<std::string(std::vector<unsigned char>&, int&, int&, void (*)(int, int, void*), void*)> make) {
-    {
-        std::lock_guard<std::mutex> lk(pipe->mu);
-        if (pipe->status == 0) return 1;
-    }
-    if (pipe->th.joinable()) pipe->th.join();
-    {
-        std::lock_guard<std::mutex> lk(pipe->mu);
-        pipe->status = 0;
-        pipe->cancel = false;
-        pipe->step = 0;
-        pipe->steps = steps;
-        pipe->error.clear();
-        pipe->png.clear();
-        pipe->t0 = pipe->t1 = std::chrono::steady_clock::now();
-    }
-    pipe->th = std::thread([pipe, make]() {
-        std::vector<unsigned char> rgba;
-        std::vector<uint8_t> png;
-        std::string err;
-        int w = 0, h = 0;
-        {
-            /* the device's other users (the image and audio generators, the 3D jobs) wait while the image is made */
-            std::lock_guard<std::recursive_mutex> dev(sddev::run_mutex());
-            auto progress = [](int step, int, void* user) {
-                qi21_pipe_t* p = static_cast<qi21_pipe_t*>(user);
-                std::lock_guard<std::mutex> lk(p->mu);
-                p->step = step;
-            };
-            err = make(rgba, w, h, progress, pipe);
-        }
-        if (err.empty()) {
-            png = trellis::encode_png(std::vector<uint8_t>(rgba.begin(), rgba.end()), w, h, 4);
-            if (png.empty()) err = "qwen-image 2.1: the PNG encoder failed";
-        }
-        std::lock_guard<std::mutex> lk(pipe->mu);
-        pipe->t1 = std::chrono::steady_clock::now();
-        pipe->cancel = false;
-        if (err.empty()) {
-            pipe->png = std::move(png);
-            pipe->status = 1;
-        } else {
-            pipe->error = err;
-            pipe->status = -1;
-        }
-    });
-    return 0;
 }
 
 /* the edit's options */
@@ -459,7 +398,7 @@ qi21_pipe_t* qi21_open(const char* dit_path, const char* vae_path, const char* t
 
 void qi21_close(qi21_pipe_t* pipe) {
     if (!pipe) return;
-    if (pipe->th.joinable()) pipe->th.join();
+    if (pipe->job.th.joinable()) pipe->job.th.join();
     if (pipe->tok) tokenizer_free(pipe->tok);
     delete pipe;
 }
@@ -483,7 +422,7 @@ int qi21_generate(qi21_pipe_t* pipe, const char* prompt, int height, int width, 
         const std::vector<float> noise = packed_noise(seed, gh, gw);
         std::vector<float> latent((size_t)N * 64);
         auto on_step = [&](int i, const float*, const float*) {
-            if (pipe->cancel) throw std::runtime_error("cancelled");
+            if (pipe->job.cancel) throw std::runtime_error("cancelled");
             if (progress) progress(i + 1, steps, user);
         };
         if (!qwenimage21::sample(pipe->dit, noise.data(), gh, gw, emb.data(), L, steps, latent.data(), on_step))
@@ -500,8 +439,9 @@ int qi21_start(qi21_pipe_t* pipe, const char* prompt, int height, int width, int
     g_error.clear();
     if (!check_options(pipe, prompt, height, width, steps)) return -1;
     const std::string text(prompt);
-    return start_job(pipe, steps, [pipe, text, height, width, steps, seed](std::vector<unsigned char>& rgba, int& w, int& h,
-                                                                           void (*progress)(int, int, void*), void* user) {
+    return imagejob::start(pipe->job, steps, 4, "qwen-image 2.1: ",
+                           [pipe, text, height, width, steps, seed](std::vector<unsigned char>& rgba, int& w, int& h,
+                                                                    void (*progress)(int, int, void*), void* user) {
         rgba.resize((size_t)height * width * 4);
         w = width;
         h = height;
@@ -545,8 +485,9 @@ int qi21_start_edit(qi21_pipe_t* pipe, const char* prompt, const unsigned char* 
     if (!check_edit(pipe, prompt, image, n, resolution, steps)) return -1;
     const std::string text(prompt);
     const std::vector<unsigned char> bytes(image, image + n);
-    return start_job(pipe, steps, [pipe, text, bytes, resolution, steps, seed](std::vector<unsigned char>& rgba, int& w, int& h,
-                                                                               void (*progress)(int, int, void*), void* user) {
+    return imagejob::start(pipe->job, steps, 4, "qwen-image 2.1: ",
+                           [pipe, text, bytes, resolution, steps, seed](std::vector<unsigned char>& rgba, int& w, int& h,
+                                                                        void (*progress)(int, int, void*), void* user) {
         try {
             run_edit(pipe, text, bytes.data(), bytes.size(), resolution, steps, seed, rgba, w, h, progress, user);
         } catch (const std::exception& e) {
@@ -564,22 +505,22 @@ int qi21_edit_size(int w, int h, int resolution, int* width, int* height) {
 
 int qi21_cancel(qi21_pipe_t* pipe) {
     if (!pipe) return 0;
-    std::lock_guard<std::mutex> lk(pipe->mu);
-    if (pipe->status != 0) return 0;
-    pipe->cancel = true;
+    std::lock_guard<std::mutex> lk(pipe->job.mu);
+    if (pipe->job.status != 0) return 0;
+    pipe->job.cancel = true;
     return 1;
 }
 
 int qi21_poll(qi21_pipe_t* pipe, int* step, int* steps, double* seconds) {
     if (!pipe) return 2;
-    std::lock_guard<std::mutex> lk(pipe->mu);
-    if (step) *step = pipe->step;
-    if (steps) *steps = pipe->steps;
-    if (seconds)
-        *seconds = pipe->status == 2 ? 0.0
-                                     : std::chrono::duration<double>((pipe->status == 0 ? std::chrono::steady_clock::now() : pipe->t1) -
-                                                                     pipe->t0).count();
-    return pipe->status;
+    std::lock_guard<std::mutex> lk(pipe->job.mu);
+    if (step) *step = pipe->job.step;
+    if (steps) *steps = pipe->job.steps;
+    if (seconds) {
+        const std::chrono::steady_clock::time_point end = pipe->job.status == 0 ? std::chrono::steady_clock::now() : pipe->job.t1;
+        *seconds = pipe->job.status == 2 ? 0.0 : std::chrono::duration<double>(end - pipe->job.t0).count();
+    }
+    return pipe->job.status;
 }
 
 int qi21_take(qi21_pipe_t* pipe, unsigned char** png, size_t* n) {
@@ -587,27 +528,27 @@ int qi21_take(qi21_pipe_t* pipe, unsigned char** png, size_t* n) {
         g_error = "qi21_take: no pipeline or output";
         return -1;
     }
-    std::lock_guard<std::mutex> lk(pipe->mu);
-    if (pipe->status == -1) {
-        g_error = pipe->error;
-        pipe->status = 2;
+    std::lock_guard<std::mutex> lk(pipe->job.mu);
+    if (pipe->job.status == -1) {
+        g_error = pipe->job.error;
+        pipe->job.status = 2;
         return -1;
     }
-    if (pipe->status != 1) {
-        g_error = pipe->status == 0 ? "qwen-image 2.1: the image is not done" : "qwen-image 2.1: no image";
+    if (pipe->job.status != 1) {
+        g_error = pipe->job.status == 0 ? "qwen-image 2.1: the image is not done" : "qwen-image 2.1: no image";
         return -1;
     }
-    unsigned char* out = static_cast<unsigned char*>(std::malloc(pipe->png.size() ? pipe->png.size() : 1));
+    unsigned char* out = static_cast<unsigned char*>(std::malloc(pipe->job.png.size() ? pipe->job.png.size() : 1));
     if (!out) {
         g_error = "out of memory";
         return -1;
     }
-    std::memcpy(out, pipe->png.data(), pipe->png.size());
+    std::memcpy(out, pipe->job.png.data(), pipe->job.png.size());
     *png = out;
-    *n = pipe->png.size();
-    pipe->png.clear();
-    pipe->png.shrink_to_fit();
-    pipe->status = 2;
+    *n = pipe->job.png.size();
+    pipe->job.png.clear();
+    pipe->job.png.shrink_to_fit();
+    pipe->job.status = 2;
     return 0;
 }
 

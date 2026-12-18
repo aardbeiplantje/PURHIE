@@ -357,8 +357,9 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
       1024 x 1024 (417 s end to end at 8 steps; a clean rounded red square on blue, with a dark halo along its edge, not checked against a
       reference at 1024). The text encoder takes 1024 tokens now (`kTextMaxTokens`); a longer prompt fails with the length named (it
       failed in 2 s with "the image failed" before, for prompts of about 25 words or more). The synchronous route still answers 200 and
-      sends a failure as the body, since its status goes out first. Open: the C API's job code repeats `qwenimage21_pipe.cpp`'s (a shared
-      helper would remove the copy); the VAE's middle attention (head width 384) takes the GEMM path, chunked by rows, at 1024 (its time
+      sends a failure as the body, since its status goes out first. Done 2026-12-18: the job starter is one helper, `src/image_job.h`, for both
+      pipes (the output is bit-identical: hashes before and after; `t/84` and `t/77` pass). Open: the job's poll, take and cancel are
+      still written out in each pipe; the VAE's middle attention (head width 384) takes the GEMM path, chunked by rows, at 1024 (its time
       per launch is not measured).
     - Through aicli: `generate_image` with `qwen-image-1` is a job of this service. A picture took about 17 minutes or more; the user found
       it weak and slow and left it as it is.

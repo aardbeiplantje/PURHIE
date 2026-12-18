@@ -2,23 +2,19 @@
  * models on the device, one background job at a time for the server. */
 #include "qwenimage1_pipe.h"
 
+#include "image_job.h"
 #include "qwenimage_pipe.h"
-#include "sd_device.h"
 #include "tokenizer.h"
-#include "trellis_bake.h"
 #include "zimage_dit.h"
 
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -51,16 +47,8 @@ bool check_options(qi1_pipe_t* pipe, const char* prompt, int height, int width, 
 struct qi1_pipe {
     zimage::SafeTensors dit, vae, te;
     tokenizer_t* tok = nullptr;
-    /* the background job (qi1_start) */
-    std::mutex mu;
-    std::thread th;
-    int status = 2;  /* 0 running, 1 done, -1 failed, 2 none */
-    int step = 0, steps = 0;
-    std::string error;
-    std::vector<uint8_t> png;
-    std::chrono::steady_clock::time_point t0, t1;
-    /* a cancel request (qi1_cancel): the sampler stops after its current step, with the error "cancelled" */
-    std::atomic<bool> cancel{false};
+    /* the background job (qi1_start): its state, and its cancel request (qi1_cancel) */
+    imagejob::State job;
     qi1_pipe(const std::string& d, const std::string& v, const std::string& t) : dit(d), vae(v), te(t) {}
 };
 
@@ -68,7 +56,7 @@ namespace {
 
 /* the job's sampler callback: a cancel request stops the sampling (a throw), else the progress is reported */
 void sampler_hook(qi1_pipe_t* pipe, int steps, void (*progress)(int, int, void*), void* user, int i) {
-    if (pipe->cancel) throw std::runtime_error("cancelled");
+    if (pipe->job.cancel) throw std::runtime_error("cancelled");
     if (progress) progress(i + 1, steps, user);
 }
 
@@ -84,58 +72,6 @@ void generate_rgb(qi1_pipe_t* pipe, const char* prompt, const char* negative, in
     if (!qwenimage::generate(pipe->te, pipe->dit, pipe->vae, pipe->tok, prompt, neg, noise.data(), height, width, steps, cfg, rgb,
                              on_step, &why))
         throw std::runtime_error(why.empty() ? "the image failed" : why);
-}
-
-/* the background job: make(rgb, progress, user) fills the RGB image (or throws); the PNG is kept for qi1_take */
-using MakeFn = std::function<void(std::vector<unsigned char>&, void (*)(int, int, void*), void*)>;
-
-int start_job(qi1_pipe_t* pipe, int width, int height, int steps, MakeFn make) {
-    {
-        std::lock_guard<std::mutex> lk(pipe->mu);
-        if (pipe->status == 0) return 1;
-    }
-    if (pipe->th.joinable()) pipe->th.join();
-    {
-        std::lock_guard<std::mutex> lk(pipe->mu);
-        pipe->status = 0;
-        pipe->cancel = false;
-        pipe->step = 0;
-        pipe->steps = steps;
-        pipe->error.clear();
-        pipe->png.clear();
-        pipe->t0 = pipe->t1 = std::chrono::steady_clock::now();
-    }
-    pipe->th = std::thread([pipe, width, height, make]() {
-        std::vector<unsigned char> rgb;
-        std::vector<uint8_t> png;
-        std::string err;
-        try {
-            /* the device's other users (the image and audio generators, the 3D jobs) wait while the image is made */
-            std::lock_guard<std::recursive_mutex> dev(sddev::run_mutex());
-            rgb.resize((size_t)height * width * 3);
-            auto progress = [](int step, int, void* user) {
-                qi1_pipe_t* p = static_cast<qi1_pipe_t*>(user);
-                std::lock_guard<std::mutex> lk(p->mu);
-                p->step = step;
-            };
-            make(rgb, progress, pipe);
-            png = trellis::encode_png(rgb, width, height, 3);
-            if (png.empty()) err = "qwen-image 1: the PNG encoder failed";
-        } catch (const std::exception& e) {
-            err = std::string("qwen-image 1: ") + e.what();
-        }
-        std::lock_guard<std::mutex> lk(pipe->mu);
-        pipe->t1 = std::chrono::steady_clock::now();
-        pipe->cancel = false;
-        if (err.empty()) {
-            pipe->png = std::move(png);
-            pipe->status = 1;
-        } else {
-            pipe->error = err;
-            pipe->status = -1;
-        }
-    });
-    return 0;
 }
 
 }  // namespace
@@ -167,7 +103,7 @@ qi1_pipe_t* qi1_open(const char* dit_path, const char* vae_path, const char* te_
 
 void qi1_close(qi1_pipe_t* pipe) {
     if (!pipe) return;
-    if (pipe->th.joinable()) pipe->th.join();
+    if (pipe->job.th.joinable()) pipe->job.th.join();
     if (pipe->tok) tokenizer_free(pipe->tok);
     delete pipe;
 }
@@ -196,31 +132,35 @@ int qi1_start(qi1_pipe_t* pipe, const char* prompt, const char* negative, int he
     g_error.clear();
     if (!check_options(pipe, prompt, height, width, steps, cfg)) return -1;
     const std::string text(prompt), neg(negative ? negative : " ");
-    return start_job(pipe, width, height, steps,
-                     [pipe, text, neg, height, width, steps, cfg, seed](std::vector<unsigned char>& rgb, void (*progress)(int, int, void*),
-                                                                        void* user) {
-                         generate_rgb(pipe, text.c_str(), neg.c_str(), height, width, steps, cfg, seed, rgb.data(), progress, user);
-                     });
+    return imagejob::start(pipe->job, steps, 3, "qwen-image 1: ",
+                           [pipe, text, neg, height, width, steps, cfg, seed](std::vector<unsigned char>& rgb, int& w, int& h,
+                                                                              void (*progress)(int, int, void*), void* user) {
+        w = width;
+        h = height;
+        rgb.resize((size_t)height * width * 3);
+        generate_rgb(pipe, text.c_str(), neg.c_str(), height, width, steps, cfg, seed, rgb.data(), progress, user);
+        return std::string();
+    });
 }
 
 int qi1_cancel(qi1_pipe_t* pipe) {
     if (!pipe) return 0;
-    std::lock_guard<std::mutex> lk(pipe->mu);
-    if (pipe->status != 0) return 0;
-    pipe->cancel = true;
+    std::lock_guard<std::mutex> lk(pipe->job.mu);
+    if (pipe->job.status != 0) return 0;
+    pipe->job.cancel = true;
     return 1;
 }
 
 int qi1_poll(qi1_pipe_t* pipe, int* step, int* steps, double* seconds) {
     if (!pipe) return 2;
-    std::lock_guard<std::mutex> lk(pipe->mu);
-    if (step) *step = pipe->step;
-    if (steps) *steps = pipe->steps;
-    if (seconds)
-        *seconds = pipe->status == 2 ? 0.0
-                                     : std::chrono::duration<double>((pipe->status == 0 ? std::chrono::steady_clock::now() : pipe->t1) -
-                                                                     pipe->t0).count();
-    return pipe->status;
+    std::lock_guard<std::mutex> lk(pipe->job.mu);
+    if (step) *step = pipe->job.step;
+    if (steps) *steps = pipe->job.steps;
+    if (seconds) {
+        const std::chrono::steady_clock::time_point end = pipe->job.status == 0 ? std::chrono::steady_clock::now() : pipe->job.t1;
+        *seconds = pipe->job.status == 2 ? 0.0 : std::chrono::duration<double>(end - pipe->job.t0).count();
+    }
+    return pipe->job.status;
 }
 
 int qi1_take(qi1_pipe_t* pipe, unsigned char** png, size_t* n) {
@@ -228,27 +168,27 @@ int qi1_take(qi1_pipe_t* pipe, unsigned char** png, size_t* n) {
         g_error = "qi1_take: no pipeline or output";
         return -1;
     }
-    std::lock_guard<std::mutex> lk(pipe->mu);
-    if (pipe->status == -1) {
-        g_error = pipe->error;
-        pipe->status = 2;
+    std::lock_guard<std::mutex> lk(pipe->job.mu);
+    if (pipe->job.status == -1) {
+        g_error = pipe->job.error;
+        pipe->job.status = 2;
         return -1;
     }
-    if (pipe->status != 1) {
-        g_error = pipe->status == 0 ? "qwen-image 1: the image is not done" : "qwen-image 1: no image";
+    if (pipe->job.status != 1) {
+        g_error = pipe->job.status == 0 ? "qwen-image 1: the image is not done" : "qwen-image 1: no image";
         return -1;
     }
-    unsigned char* out = static_cast<unsigned char*>(std::malloc(pipe->png.size() ? pipe->png.size() : 1));
+    unsigned char* out = static_cast<unsigned char*>(std::malloc(pipe->job.png.size() ? pipe->job.png.size() : 1));
     if (!out) {
         g_error = "out of memory";
         return -1;
     }
-    std::memcpy(out, pipe->png.data(), pipe->png.size());
+    std::memcpy(out, pipe->job.png.data(), pipe->job.png.size());
     *png = out;
-    *n = pipe->png.size();
-    pipe->png.clear();
-    pipe->png.shrink_to_fit();
-    pipe->status = 2;
+    *n = pipe->job.png.size();
+    pipe->job.png.clear();
+    pipe->job.png.shrink_to_fit();
+    pipe->job.status = 2;
     return 0;
 }
 
