@@ -323,11 +323,7 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
       (it never runs), a DELETE of a completed one is 409. `t/77` and `t/73` cover a generation, its content (JSON and PNG), the list,
       the refusals for both models, and a cancel for qwen-image-1. Done (2026-12-18): a job still queued after 30 minutes ends failed
       (`--image-queue-wait N`, default 1800 s; `t/85-image-queue-wait.t`, 10 checks; a running job is not limited; `t/84`, 31 checks, still
-      pass). Open: the jobs are in memory, so a restart drops the queue. Planned, not started, all in Perl (the user, 2026-12-18: the XS
-      and engine stay C++/HIP; the queue, the account and JWT checks, federation and the broker's store are Perl): the server writes each job under `--jobs DIR/images/<account>/`, reloads the queued jobs in order with their
-      original submission time, and marks a running job `interrupted`; the owner is the verified JWT `acct`, not a client-set name; the
-      broker stores each server job id with its account (aicli changes need approval; federation between the two is not done). Decisions
-      open: the `--jobs` setting in the deployment, audio jobs, the account key, retention. A chat request during a 40-step image is slowed, not held: the image takes the GPU (54 s for a chat completion, against 0.1 s without the image). Accepted as normal (the user, 2026-12-07). Only MiniMax's image holds the text generations (`mm_defer`).
+      pass). Open: restart persistence of the queue for all jobs is item 23. A chat request during a 40-step image is slowed, not held: the image takes the GPU (54 s for a chat completion, against 0.1 s without the image). Accepted as normal (the user, 2026-12-07). Only MiniMax's image holds the text generations (`mm_defer`).
     - Qwen-Image 1 (served as `qwen-image-1`, `--models-dir/qwen-image-1`: the four ComfyUI files as symlinks): an RGB PNG, sizes
       multiples of 16 from 256 to 2048, 20 steps by default, `cfg` 4 (true CFG; cfg 1 takes one pass) and `negative_prompt` (" " by
       default). The layers: `src/qwenimage1_pipe.h` (`qi1_*`, the background job as 2.1's) and `ROCm::Inference::QwenImage1`. Checks:
@@ -474,6 +470,22 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
    - **The 40-locale successor:** en-US is served live (`language`). The other 39 locales are not checked on any clip. The web mic sends the account's speech language with each stream (aicli `05eb53f`, 2026-12-10), and a served successor takes it.
    - Minor: the idle sweep of streams runs only when a stream opens; resampling is linear for rates that are not whole multiples of 16 kHz.
    - **Later:** the CLI's live input (see Tabled). `/voice` in the CLI still records the whole file before it sends.
+23. **Job and queue persistence across restarts (all job kinds; planned, not started).** Image, audio, 3D, OCR, transcription and
+    MiniMax jobs, and the device queue, are in memory today: a restart of `rocm-inference` (or of the aicli broker) drops them. Planned
+    in Perl, all of it: `bin/rocm-inference-server` and the broker code (the XS and engine stay C++/HIP and hold no queue state).
+    - The server writes each job record under `--jobs DIR/<kind>/<account>/<id>.json` (model, kind, options, prompt, input path, the
+      submission time and status), as the 3D jobs already do under `--jobs DIR/3d`. On start it reloads the queued jobs in their order,
+      with their original submission time, so the 30 minute limit (`--image-queue-wait`) keeps counting from submission. A job that was
+      running becomes `interrupted`, since its sampler state is lost.
+    - Per account: the store is keyed by the account, one directory each; a record is served only to its own account (`img_of` checks it
+      today). The owner written to disk is the verified JWT `acct` claim (the account's uuid) once the harness login reaches this server
+      (item 15 i); until then it is the `X-Remote-User` header that nginx sets, and only as good as the proxy.
+    - Federation: rocm-inference and aicli keep separate account namespaces, not federated yet. The broker stores each server job id with
+      the account that submitted it, and resumes only its own jobs; a 404 from the server means the job is gone. Changes to `aicli.git`
+      need the user's approval first.
+    - Open decisions: the `--jobs` setting in the deployment (without it nothing is written), whether audio jobs persist (they do under
+      this plan), the account key (the `acct` uuid or the header string), retention of finished jobs (`IMG_KEEP` 32 today), and whether a
+      restart re-runs a `failed` job.
 
 ## Audio, vision and image: what is open per feature
 
