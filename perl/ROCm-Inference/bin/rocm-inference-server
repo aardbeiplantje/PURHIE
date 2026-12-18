@@ -1443,6 +1443,59 @@ sub image_bytes {
     return $bytes;
 }
 
+# A picture's type and pixel size from its header (PNG, JPEG, GIF, WebP): ($type, $width, $height); the size is undef when the
+# header does not say. Only for the log: what the client sent, before the processor resizes it.
+sub image_info {
+    my ($b) = @_;
+    my $n = length $b;
+    if ($b =~ /\A\x89PNG\r\n\x1a\n/ && $n >= 24) {
+        return ('png', unpack('N', substr($b, 16, 4)), unpack('N', substr($b, 20, 4)));
+    }
+    if ($b =~ /\AGIF8[79]a/ && $n >= 10) {
+        return ('gif', unpack('v', substr($b, 6, 2)), unpack('v', substr($b, 8, 2)));
+    }
+    if ($b =~ /\A\xff\xd8/) {
+        my $i = 2;
+        while ($i + 9 <= $n) {
+            last unless ord(substr($b, $i, 1)) == 0xff;
+            my $m = ord(substr($b, $i + 1, 1));
+            if ($m == 0xff) { $i += 1; next }                                    # fill byte
+            if ($m == 0xd8 || $m == 0x01 || ($m >= 0xd0 && $m <= 0xd7)) { $i += 2; next }  # no length field
+            my $len = unpack('n', substr($b, $i + 2, 2));
+            if ($m >= 0xc0 && $m <= 0xcf && $m != 0xc4 && $m != 0xc8 && $m != 0xcc) {
+                return ('jpeg', unpack('n', substr($b, $i + 7, 2)), unpack('n', substr($b, $i + 5, 2)));
+            }
+            $i += 2 + $len;
+        }
+        return ('jpeg', undef, undef);
+    }
+    if ($b =~ /\ARIFF....WEBP/s && $n >= 30) {
+        my $chunk = substr($b, 12, 4);
+        if ($chunk eq 'VP8 ') {
+            return ('webp', (unpack('v', substr($b, 26, 2)) & 0x3fff), (unpack('v', substr($b, 28, 2)) & 0x3fff));
+        }
+        if ($chunk eq 'VP8L') {
+            my $bits = unpack('V', substr($b, 21, 4));
+            return ('webp', (($bits & 0x3fff) + 1), ((($bits >> 14) & 0x3fff) + 1));
+        }
+        if ($chunk eq 'VP8X') {
+            my ($w, $h) = (unpack('V', substr($b, 24, 3) . "\0"), unpack('V', substr($b, 27, 3) . "\0"));
+            return ('webp', $w + 1, $h + 1);
+        }
+        return ('webp', undef, undef);
+    }
+    return ('unknown', undef, undef);
+}
+
+# the chat's pictures as the log line says them: "2 pictures: png 1200x900 412345 bytes; jpeg ?x? 88000 bytes"
+sub images_text {
+    my ($images) = @_;
+    return join('; ', map {
+        my ($t, $w, $h) = image_info($_);
+        sprintf('%s %s %d bytes', $t, defined $w ? "${w}x$h" : '?x?', length $_);
+    } @$images);
+}
+
 # The request's messages and tools as the client wrote them: the body read again by json_ordered (each object keeps its
 # keys' order), so a tool definition and a tool call's arguments render in that order
 sub ordered_fields {
@@ -4088,6 +4141,9 @@ route::post '/v1/chat/completions' => sub {
         # --parallel the job's prefill takes the images the same way (chat_start, from a reset of its sequence)
         error(400, "$name has no vision tower: NAME.mmproj.gguf beside its model (--models-dir), or --mmproj with --model") unless $r->{vision};
         @$opts{qw(images vision)} = (\@images, $r->{vision});
+        # what the client sent: each picture's type, pixel size and bytes, before the processor resizes it
+        $LOG->info('request', log_fields($q), event => 'images', msg => sprintf('%d picture(s) with the request: %s; the vision tower %s',
+                   scalar @images, images_text(\@images), mmproj_of($r) // '-'));
     } else {
         # (the same render as start_job's; a template error is reported there)
         my $text = eval { chat_render($m, $messages, %{ $opts->{vars} // {} }) };
