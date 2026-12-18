@@ -16,6 +16,9 @@ Refreshed 2026-12-16. Each item names its open part only.
 4. **FLUX.2 and the image jobs (item 18; MiniMax is item 7).** The open parts are listed under item 18. The klein 4B edit is in (2026-12-14/15, item 18), the klein 9B NVFP4 edit (2026-12-15, item 18), and the klein 9B BF16 edit (served 2026-12-17, item 18). Done 2026-12-17: the two-part BF16 products are the default for the all-BF16 FLUX.2 models (klein 4B and klein 9B's BF16 file; item 18). The klein 9B gates pass against f32; the step is about 2.0x (23.8 s against 12.0 s a pass at 1024 px). Dev and the NVFP4 file keep their results. Dev's edit (its C API is in, 2026-12-16; the server gate stays closed for dev until its sampler is checked, item 18), and dev's 50-step default through the server (over HTTP: not run; the engine's run at 1024 px with the server's defaults took 1082 s, 21.65 s a step, 2026-12-16). Dev's NVFP4 file (`/data/flux2-dev-nvfp4/`, not served) takes 28 s a step at 1024 px since the decode fix (`09fcf58`, 2026-12-16; 46 s before). Decided by the user (2026-12-16): dev keeps the original's results. So the server's dev default stays the FP8 file, and the NVFP4 lo product stays (dropping it would change the activations' precision). Speed work on dev must be bit-identical. Open: the edit's accuracy check against f32 for both dev files. The aicli progress bar (`e99f2c3`) is deployed (in the 2026-12-13 deploy of aicli `76357ec`).
 6. **Live speech (item 22).** Served, and the web mic streams into the message box; the user tested it on 2026-12-09 and 2026-12-10. The legacy `/voice` fallback is FLM through `AI_ASR_FILE_URL` (aicli `acd05dd`; not yet run against a live FLM). Open: (a) the web mic's socket is one WebSocket per recording (aicli `e84cbfd`, deployed 2026-12-12), with a cancel and a "transcribing, N s behind" line (aicli `f46e65c`, deployed; not run in a browser here). The speech falls behind during a chat's prefill: 12 s of audio took 30 s during a 13,892-token prefill (purhie.log 2026-12-12), because the loop takes and answers a stream's push only between rounds (about two rounds a push), and aicli pushes one 80 ms piece at a time. The engine side: a prompt's chunk is now 256 tokens a round, and 128 while a live speech stream is open, changed each round (`--prefill-chunk`, `--prefill-chunk-live`, `inference_stream_set_prefill_chunk`). On qwen4-35b-a3b (a 6144-token prompt, two runs): 512 is 1194-1334 tok/s in 385 ms rounds, 256 1139-1191 in 220 ms, 128 about 885 in 144 ms, 64 about 650 in 99 ms. The cause was the GPU queue: the speech encoder and the chat both ran on the null stream, so each encoder chunk waited behind the prefill work queued before it. The encoder now has its own non-blocking stream at the highest priority (`sddev::StreamScope`, `priority_stream_create`), and aicli pushes all the pending audio in one request (aicli `live_speech.pm` `$PUSH_MAX` 10 s). Measured 2026-12-12 (a test server, qwen4-35b-a3b and the successor, a 5.9 s clip at real-time pace during an 18.6k-token prefill): the last words came 14.3 s after the audio ended with one piece a push (on the null stream or on its own), and 1.5 s with both changes (twice), the chat still prefilling; the prefill went 898 → 1002 tok/s. Not measured: a real mic through the page. A client that leaves cancels its prefill between rounds (purhie.log 2026-12-07 shows aicli stops doing it); (b) the revision window is 8 s (aicli `ff40e60`): the server keeps up on long speech, and the 8 s and 32 s WERs on ten clips are 4.6% and 5.3% (one word apart on 152 words); (c) the browser check `tools/ui-check/live-mic.js` has not run here (no browser; it now counts the socket as a `/voice/live` entry). Look-ahead 0 would show words about 0.2 s sooner without revision; its accuracy is not measured. The defaults are R=1 (English) and R=3 (the successor). The CLI's live input is later (Tabled).
 
+7. **Vision (items 24 to 26).** Picture turns run on qwen4 with its own tower, and the open work is the cap on tool rounds (24), the
+   choice of the vision model with a comparison on our pictures (25), and Gemma 4 vision, which needs the official weights (26).
+
 ## Finished: Qwen4-35B-A3B (2026-12-07)
 
 Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finished it on 2026-12-07. Its suites pass: `t/15-qwen4-chat.t` 32, `t/20-chat.t` 17, `t/60-server.t` 124, `t/63-server-image.t` 24, `t/80-seq.t` 21, `t/81-seq-batch.t` 4, `t/82-long-prompt.t` 18. The points accepted as they stand are under Decisions by the user (2026-12-07). What remains open:
@@ -487,6 +490,30 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
       this plan), the account key (the `acct` uuid or the header string), retention of finished jobs (`IMG_KEEP` 32 today), and whether a
       restart re-runs a `failed` job.
 
+24. **Picture turns in aicli (open: a cap on tool rounds).** A turn with a picture leaves out the `image`, `ocr` and `convert` tools
+    (aicli a2d1033, 6c8424b, 3aa7539, 090a965) and the note says the picture is shown as it is. `generate_image` attaches its PNG to the
+    next message (6f9a545), so the model needs no `image` call. Measured 2026-12-18 (server log): the picture turns still end in
+    `tool_calls`, in a loop of about six requests, each about 1,000 tokens longer; the tool is not in the server log. `search` and
+    `fetch` are the likely loop tools (not confirmed in the aicli transcript). Open: a cap of about three tool rounds on a picture turn,
+    then `tool_choice: none` for the answer. A follow-up tool stays allowed inside the cap. Check: a picture request ends in `stop`, with
+    the picture at its original bytes (1324x1949 at 217147 bytes for the test picture).
+25. **Vision model choice (open: which reader serves picture turns).** qwen4 (`qwen4-35b-a3b`) reads pictures with its own tower
+    (`qwen4-35b-a3b.mmproj.gguf`, projection 2048, the model's width; it loads with no warning, 2026-12-18). All 25 picture requests since
+    2026-12-18 20:30 went to it. The user asked whether qwen4 is good enough at vision. Candidates on disk with a tower: Qwen3.8-27B
+    (`Qwen3.8-27B-Q4_0_ROCMFP4_FAST`), Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Qwen3.5-4B (the current fallback) and Qwen3.5-0.8B. The 27B's
+    tower has no picture request in the server log yet, so it is unverified. Third-party rankings put Qwen3.8 27B at the top of
+    open-weight vision (Roboflow, 69.5%); they disagree with each other, so the test is on our own pictures. Open: the same picture and
+    question on qwen4, the 27B, the 35B-A3B and the 4B (`AI_VISION_MODEL` for each run, no code change); compare the answers and the
+    prefill time in the log; then set the wrapper (`AI_MODEL` for the chat, `AI_VISION_MODEL` for pictures, no `AI_VISION=1`), and
+    redeploy with `./serve.sh` on the host.
+26. **Gemma 4 vision (not started).** The engine serves Gemma 4 text (`gemma-4-26B-A4B-it-Q4_0_ROCMFP4`), but it has no Gemma vision
+    tower; the vision code is Qwen3.5's (`src/vision.cpp`). The sources disagree on the tower: community mmproj files of about 940 MB to
+    1.1 GB in F16 (`prithivMLmods/gemma-4-E4B-it-GGUF`, `mgpwnz/gemma4-q5-vision`), a separate encoder of 569.6M parameters
+    (`rnagabh/gemma4-vision-encoder`), and one repo that says Gemma 4 has no separate tower. Open: the official Gemma 4 vision weights
+    (may be gated: the license must be accepted on Hugging Face, which needs the user); the real tensors read first, to define the tower
+    and projector; the image preprocessing matched to the reference; the host reference, then the GPU path; the stage checks against a
+    transformers reference (the math SDPA backend on this build); then the wiring into `image_prompt`, as the Qwen towers are wired.
+
 ## Audio, vision and image: what is open per feature
 
 | Feature | Open |
@@ -499,6 +526,7 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
 | **Speech model, s2-pro** (not started: [fishaudio/s2-pro](https://huggingface.co/fishaudio/s2-pro)) | No path in the engine yet. Open: its weights' format and conversion (not checked), its architecture against a reference, and its speed (not measured) |
 | **Text to audio, AudioLDM 2** | An audio job since 2026-12-07 (▶ Next 5); one clip on the device at a time (39.9 s for 5 s at 100 steps); only that setting is checked against diffusers; the T5 tokenizer is the engine's own unigram Viterbi, not SentencePiece |
 | **Vision** (`image_url` in chat) | The tower runs on the GPU (`vision_encode_device`, `src/vision_gpu.cpp`); the host reference is kept for checks (`build/vision_gpu_verify`). Attention is the tensor-core kernel `attn_wmma_d64` (relative error 1e-3 on the output; threshold 2e-3). Warm: 4096 patches 1.2 s; 47524 patches (a 12 MP photo at native size) 81 s, 70 s of it attention; the linears are FP32 (about 1.3 TFLOPS). The 4B is checked only against the host reference, not transformers; the store does not share image sequences. On the deployed service (2026-12-01) no served model lists `vision`, and the data-URL form and a vision answer are not checked there |
+| **Vision: picture turns, model choice, Gemma 4** | Items 24, 25 and 26 (the open parts); qwen4 is the reader now |
 | **sd-turbo** | One image at a time; the seeded noise is not torch's; only the one-step sampler |
 | **MiniMax-H3-Image** | Item 7 |
 | **Z-Image-Turbo, Qwen-Image, TRELLIS.2** | Items 17, 16, 15 |
