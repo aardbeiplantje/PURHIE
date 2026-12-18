@@ -506,7 +506,13 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     question on qwen4, the 27B, the 35B-A3B and the 4B (`AI_VISION_MODEL` for each run, no code change); compare the answers and the
     prefill time in the log; then set the wrapper (`AI_MODEL` for the chat, `AI_VISION_MODEL` for pictures, no `AI_VISION=1`), and
     redeploy with `./serve.sh` on the host.
-26. **Gemma 4 vision (not started).** The engine serves Gemma 4 text (`gemma-4-26B-A4B-it-Q4_0_ROCMFP4`), but it has no Gemma vision
+26. **Gemma 4 vision (started 2026-12-18).** Done: the weights are local (`/workspace1/gemma-4-26B-A4B-it`, the official shard
+    `model-00001-of-00002.safetensors` holds the tower; none of the GGUFs has vision tensors), and `tools/gemma4_vision_ref.py` dumps
+    the reference stages from transformers 5.5.1 on CPU (`/data/gemma4-ref/vase`: patch embed, 27 layers, pooled, soft tokens: 256 x
+    2816 for the 2000 x 2000 test picture, which resizes to 768 x 768 px, a 48 x 48 patch grid). Still open: the engine's host
+    reference (the tower's code in C++), then the GPU path, the image preprocessing matched to the processor, the stage checks, and
+    the wiring into `image_prompt`. The earlier lines below are the plan.
+    Earlier note: the tower has to come from the safetensors (none of the GGUFs has vision tensors). The engine serves Gemma 4 text (`gemma-4-26B-A4B-it-Q4_0_ROCMFP4`), but it has no Gemma vision
     tower; the vision code is Qwen3.5's (`src/vision.cpp`). The sources disagree on the tower: community mmproj files of about 940 MB to
     1.1 GB in F16 (`prithivMLmods/gemma-4-E4B-it-GGUF`, `mgpwnz/gemma4-q5-vision`), a separate encoder of 569.6M parameters
     (`rnagabh/gemma4-vision-encoder`), and one repo that says Gemma 4 has no separate tower. Open: the official Gemma 4 vision weights
