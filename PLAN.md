@@ -351,8 +351,13 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     - Server (2026-12-18, `t/84-qwenimage21-http-jobs.t`, 31 checks): the 2.1 jobs over HTTP are tested: an edit as a job (its bytes
       equal the synchronous edit's), a DELETE of a running job ends cancelled (its content 409), a DELETE of a queued one cancels it at once
       (it never runs), a DELETE of a completed one is 409. `t/77` and `t/73` cover a generation, its content (JSON and PNG), the list,
-      the refusals for both models, and a cancel for qwen-image-1. Open: the jobs are in memory (a restart drops them); a limit on the
-      wait of a queued job. A chat request during a 40-step image is slowed, not held: the image takes the GPU (54 s for a chat completion, against 0.1 s without the image). Accepted as normal (the user, 2026-12-07). Only MiniMax's image holds the text generations (`mm_defer`).
+      the refusals for both models, and a cancel for qwen-image-1. Done (2026-12-18): a job still queued after 30 minutes ends failed
+      (`--image-queue-wait N`, default 1800 s; `t/85-image-queue-wait.t`, 10 checks; a running job is not limited; `t/84`, 31 checks, still
+      pass). Open: the jobs are in memory, so a restart drops the queue. Planned, not started (the user, 2026-12-18: per account and per
+      JWT, analysed first): the server writes each job under `--jobs DIR/images/<account>/`, reloads the queued jobs in order with their
+      original submission time, and marks a running job `interrupted`; the owner is the verified JWT `acct`, not a client-set name; the
+      broker stores each server job id with its account (aicli changes need approval; federation between the two is not done). Decisions
+      open: the `--jobs` setting in the deployment, audio jobs, the account key, retention. A chat request during a 40-step image is slowed, not held: the image takes the GPU (54 s for a chat completion, against 0.1 s without the image). Accepted as normal (the user, 2026-12-07). Only MiniMax's image holds the text generations (`mm_defer`).
     - Qwen-Image 1 (served as `qwen-image-1`, `--models-dir/qwen-image-1`: the four ComfyUI files as symlinks): an RGB PNG, sizes
       multiples of 16 from 256 to 2048, 20 steps by default, `cfg` 4 (true CFG; cfg 1 takes one pass) and `negative_prompt` (" " by
       default). The layers: `src/qwenimage1_pipe.h` (`qi1_*`, the background job as 2.1's) and `ROCm::Inference::QwenImage1`. Checks:

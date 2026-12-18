@@ -51,7 +51,7 @@ GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'k
            'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'readahead!', 'load-step-ms=f', 'share-step-ms=f', 'kv-type=s',
            'parallel=i', 'prefill-chunk=i', 'prefill-chunk-live=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
            'thinking-low=i', 'thinking-medium=i', 'thinking-high=i',
-           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'nemotron=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'flux2-9b-nvfp4=s', 'flux2-9b=s', 'flux2-9b-text=s', 'flux2-dev=s', 'flux2-dev-text=s', 'flux2-dev-tokenizer=s', 'flux2-vae=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'minimax-fast!', 'help')
+           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'nemotron=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'flux2-9b-nvfp4=s', 'flux2-9b=s', 'flux2-9b-text=s', 'flux2-dev=s', 'flux2-dev-text=s', 'flux2-dev-tokenizer=s', 'flux2-vae=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'image-queue-wait=i', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'minimax-fast!', 'help')
     or pod2usage(2);
 # The log: --nolog is level none; --log-level, --log-format, --log-color are checked by the formatter
 our $LOG = eval { ROCm::Inference::Log->new(level => ($o{log} // 1) ? ($o{'log-level'} // 'info') : 'none',
@@ -3110,6 +3110,7 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
 # restart drops them. The job is driven by tick (one poll a round) and when one is queued.
 my (%IMG_JOB, @IMG_ORDER, $IMG_SEQ);
 my $IMG_OPEN_MAX = 8;  # queued and running at once
+my $IMG_QUEUE_WAIT = $o{'image-queue-wait'} // 1800;  # seconds a job may stay queued (it never ran); a running job is not limited
 my $IMG_KEEP = 32;     # finished jobs kept (their answers with them)
 sub img_user { my ($req) = @_; return $req->{headers}{'x-remote-user'} // '' }
 sub img_audio { return ($_[0]{kind} // '') eq 'audioldm2' ? 1 : 0 }  # an audio job (AudioLDM 2) of the queue, not an image job
@@ -3215,11 +3216,22 @@ sub img_store {
         $j->{ended} - $j->{t0}, $j->{bytes}, defined $j->{file} ? " in $j->{file}" : ' (in memory)'));
     return;
 }
+# A queued job that has waited longer than $IMG_QUEUE_WAIT ends as failed (it never ran; the device stayed busy). Its wait counts
+# from its submission (created, in whole seconds); a job that has started is not limited.
+sub img_expire {
+    my $now = time;
+    for my $id (@IMG_ORDER) {
+        my $j = $IMG_JOB{$id};
+        next unless $j && $j->{status} eq 'queued' && $now - $j->{created} > $IMG_QUEUE_WAIT;
+        img_fail($j, sprintf('queued for more than %d s: it did not start', $IMG_QUEUE_WAIT));
+    }
+}
 # The model's image jobs, once per round (tick) and when a job is queued: the running one is polled and its answer kept
 # when it is over; then the next queued job starts, if the device is free (no synchronous image, no 3D generation, no
 # transcription)
 sub img_drive {
     my ($may_step) = @_;  # (false: a staged run waits for its turn on the device, tick's $SHARE)
+    img_expire();
     qi21_reap();  # (a synchronous image whose client left: cancelled, and taken here when it has ended)
     my $run_j = defined $QI21{job} ? $IMG_JOB{ $QI21{job} } : undef;
     if ($run_j && $run_j->{staged}) {  # a staged run (FLUX.2, Z-Image-Turbo): one step on its turn (stage_drive); once it has ended, the next job may start
@@ -5091,6 +5103,11 @@ is the body: C<libmp3lame> at 64 kbit/s (C<audio/mpeg>), C<libopus> at 32 kbit/s
 in ADTS (C<audio/aac>). The program is the path given, else the C<ROCM_FFMPEG> environment variable, else C<ffmpeg> on the
 PATH, found once at the start (the log says which, or that none was found). Without one, those formats are refused (400),
 and a failing encoder is a 500 with its standard error in the log. The speech's C<stream> with them is refused (400).
+
+=item --image-queue-wait N
+
+The seconds an image or audio job may stay queued (default 1800). A job still queued after that ends as failed, with an error
+that says it did not start; a job that has started is not limited.
 
 =item --jobs F<dir>
 
