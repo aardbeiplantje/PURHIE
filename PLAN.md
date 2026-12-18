@@ -343,8 +343,10 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     - Open: the decoder's convolutions (1.36 s at 1024: the BF16 patches 0.38 s, the products 0.6 s; an implicit-GEMM convolution would
       save most of the patches); the flash attention's registers (see the leads below); the ComfyUI workflow's 25 steps with `simple` and
       CFG 1 (its own sigmas: not checked).
-    - Open, server: a 2.1 edit job and a 2.1 cancel are not tested (`t/77` and `t/73` cover a generation, its content (JSON and PNG), the
-      list, the refusals for both models, and a cancel for qwen-image-1). The jobs are in memory (a restart drops them); a limit on the
+    - Server (2026-12-18, `t/84-qwenimage21-http-jobs.t`, 31 checks): the 2.1 jobs over HTTP are tested: an edit as a job (its bytes
+      equal the synchronous edit's), a DELETE of a running job ends cancelled (its content 409), a DELETE of a queued one cancels it at once
+      (it never runs), a DELETE of a completed one is 409. `t/77` and `t/73` cover a generation, its content (JSON and PNG), the list,
+      the refusals for both models, and a cancel for qwen-image-1. Open: the jobs are in memory (a restart drops them); a limit on the
       wait of a queued job. A chat request during a 40-step image is slowed, not held: the image takes the GPU (54 s for a chat completion, against 0.1 s without the image). Accepted as normal (the user, 2026-12-07). Only MiniMax's image holds the text generations (`mm_defer`).
     - Qwen-Image 1 (served as `qwen-image-1`, `--models-dir/qwen-image-1`: the four ComfyUI files as symlinks): an RGB PNG, sizes
       multiples of 16 from 256 to 2048, 20 steps by default, `cfg` 4 (true CFG; cfg 1 takes one pass) and `negative_prompt` (" " by
