@@ -11,6 +11,9 @@
 #include <string>
 #include <vector>
 
+/* the pass mark: the PSNR of the engine's 8-bit image against the diffusers reference (dB), set by the user at 27 dB on 2026-12-18 */
+static const double kMinPsnr = 27.0;
+
 static bool read_bytes(const std::string& path, void* dst, size_t n) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
@@ -85,16 +88,19 @@ int main(int argc, char** argv) {
         return 0;
     }
     long exact = 0, within1 = 0;
-    double sumd = 0;
+    double sumd = 0, sumsq = 0;
     for (size_t i = 0; i < rgb.size(); ++i) {
         const int d = (int)rgb[i] - (int)ref[i];
         exact += d == 0;
         within1 += std::abs(d) <= 1;
         sumd += std::abs(d);
+        sumsq += (double)d * d;
     }
     const double n = (double)rgb.size();
-    printf("  vs diffusers: exact %.2f%%, within 1 level %.2f%%, mean abs %.3f levels\n", 100.0 * exact / n, 100.0 * within1 / n,
-           sumd / n);
+    const double psnr = sumsq == 0 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / (sumsq / n));
+    printf("  vs diffusers: exact %.2f%%, within 1 level %.2f%%, mean abs %.3f levels, PSNR %.2f dB (pass at %.1f)\n",
+           100.0 * exact / n, 100.0 * within1 / n, sumd / n, psnr, kMinPsnr);
     zi_close(p);
-    return 0;
+    /* the pass mark: the PSNR against the diffusers reference (dB, on 8-bit RGB); a run below it fails */
+    return psnr >= kMinPsnr ? 0 : 1;
 }

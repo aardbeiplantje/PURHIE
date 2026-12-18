@@ -661,6 +661,8 @@ The image models stay BF16 (or F32); GGUF quants only as an explicit choice; FP8
 
 ## Decisions by the user
 
+- 2026-12-18: Z-Image-Turbo's 1024 check has a pass mark of 27 dB PSNR against the diffusers reference (`tests/zimage_1024_verify`,
+  nine steps; the run is 27.45 dB today). The gap to diffusers is not traced; a higher mark is a fidelity goal for later.
 - 2026-12-18: the Qwen-Image 1 VAE is not worth optimizing for now (the user, after the measurement in item 16: the middle attention is
   2.3% of the 5.55 s decode at 1024, the convolutions 93%; the convolutions are the target if it is ever worked on).
 - 2026-12-15: float64 stays on the oracles only (`--float64` in `tools/flux2_bfl_transformer_oracle.py`, the conditioning floor: the
