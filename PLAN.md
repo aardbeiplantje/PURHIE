@@ -359,8 +359,11 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
       failed in 2 s with "the image failed" before, for prompts of about 25 words or more). The synchronous route still answers 200 and
       sends a failure as the body, since its status goes out first. Done 2026-12-18: the job starter is one helper, `src/image_job.h`, for both
       pipes (the output is bit-identical: hashes before and after; `t/84` and `t/77` pass). Open: the job's poll, take and cancel are
-      still written out in each pipe; the VAE's middle attention (head width 384) takes the GEMM path, chunked by rows, at 1024 (its time
-      per launch is not measured).
+      still written out in each pipe. Measured 2026-12-18 (a probe, rocprofv3 and wall clock agree within 2%): the VAE's middle
+      attention (head width 384, one head, 16384 tokens) takes the GEMM path in 256-row chunks, 64 chunks of three launches at 1024. Per
+      launch: the scores GEMM 1.05 ms, the softmax 0.16 ms, the PV GEMM 0.75 ms; the core attention is 125 ms of a 5.55 s decode (2.3%, the
+      block with its projections 2.4%). Not optimized: removing it would save about 0.13 s a 1024 image. The decode is 93% convolutions
+      (`qi21_linear_bf16` 3.9 s, `qv_patch` 1.2 s), the one target if the VAE is worked on.
     - Through aicli: `generate_image` with `qwen-image-1` is a job of this service. A picture took about 17 minutes or more; the user found
       it weak and slow and left it as it is.
 
