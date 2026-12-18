@@ -4,13 +4,17 @@
 # unpacked and denormalised as the pipeline does, and the VAE decoder in float32. The transformer is streamed block by block in float32
 # (the whole model does not fit in float32 next to the text encoder). Input: the packed noise out/dit_lat.f32 ([256][64], seed 0).
 # Writes out/e2e_ref.f32 (channel-major [3][256][256] in [0, 1], the pipeline's postprocess) and out/e2e_ref.png.
+# QWEN_SIZE=1024 (any size of 16 multiples) runs the same at that size: the noise out/dit_lat_1024.f32 is made when missing
+# (torch.randn(1, 1, 16, 2 gh, 2 gh) after manual_seed(0), packed as the pipeline does), and the outputs get the suffix (e2e_ref_1024.f32).
 # Run with the venv python from /work/rocm-hip (no -I needed; it reads no files from the working directory):
 #   /home/agent/venv/bin/python3 tools/qwenimage_e2e_ref.py
 import json
+import os
 
 import numpy as np
 import torch
 from diffusers import AutoencoderKLQwenImage, FlowMatchEulerDiscreteScheduler, QwenImagePipeline, QwenImageTransformer2DModel
+from diffusers.pipelines.qwenimage.pipeline_qwenimage import calculate_shift
 from diffusers.loaders.single_file_utils import convert_wan_vae_to_diffusers
 from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformerBlock, compute_text_seq_len_from_mask
 from safetensors import safe_open
@@ -21,7 +25,9 @@ D = '/data/zimage-ref/qwenimage'
 OUT = f'{D}/out'
 PROMPT = 'a red square on a blue background'
 NEGATIVE = ' '
-STEPS, CFG, SIZE = 8, 4.0, 256
+STEPS, CFG, SIZE = 8, 4.0, int(os.environ.get('QWEN_SIZE', 256))
+SUF = '' if SIZE == 256 else f'_{SIZE}'
+MU = calculate_shift((SIZE // 16) ** 2, 256, 8192, 0.5, 0.9)  # the pipeline's shift for the image's tokens (0.5 at 256 px)
 DIT = '/comfyui/diffusion_models/qwen_image_fp8_e4m3fn.safetensors'
 TE = '/comfyui/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors'
 VAE = '/comfyui/vae/qwen_image_vae.safetensors'
@@ -104,9 +110,17 @@ def velocity(x, t, enc, mask):
         return m.proj_out(m.norm_out(hid, temb))
 
 
-# the sampler: the pipeline's schedule for 256 tokens (mu 0.5), the true CFG combination, the scheduler's step
-sched.set_timesteps(sigmas=np.linspace(1.0, 1 / STEPS, STEPS), mu=0.5, device=dev)
-lat = torch.from_numpy(np.fromfile(f'{OUT}/dit_lat.f32', dtype=np.float32).reshape(1, (SIZE // 16) ** 2, 64)).to(dev)
+# the seeded noise: the packed torch.randn(1, 1, 16, 2 gh, 2 gh) after manual_seed(0) (the 256 px file is this too)
+if not os.path.exists(f'{OUT}/dit_lat{SUF}.f32'):
+    gh = SIZE // 16
+    g = torch.Generator('cpu').manual_seed(0)
+    x = torch.randn(1, 1, 16, 2 * gh, 2 * gh, generator=g)
+    QwenImagePipeline._pack_latents(x, 1, 16, 2 * gh, 2 * gh).numpy().astype(np.float32).tofile(f'{OUT}/dit_lat{SUF}.f32')
+    print('made the noise', f'{OUT}/dit_lat{SUF}.f32', flush=True)
+
+# the sampler: the pipeline's schedule for the image's tokens (mu MU), the true CFG combination, the scheduler's step
+sched.set_timesteps(sigmas=np.linspace(1.0, 1 / STEPS, STEPS), mu=MU, device=dev)
+lat = torch.from_numpy(np.fromfile(f'{OUT}/dit_lat{SUF}.f32', dtype=np.float32).reshape(1, (SIZE // 16) ** 2, 64)).to(dev)
 for i in range(STEPS):
     t = float(sched.sigmas[i])  # the model's timestep: sigma (the pipeline's timestep / 1000)
     vp = velocity(lat, t, pe, pm)
@@ -125,10 +139,10 @@ std = 1.0 / torch.tensor(vcfg['latents_std']).view(1, 16, 1, 1, 1).to(dev, torch
 with torch.no_grad():
     img = vae.decode(lat5 / std + mean, return_dict=False)[0][:, :, 0]
 img = (img / 2 + 0.5).clamp(0, 1)[0].float().cpu().numpy().astype(np.float32)
-img.tofile(f'{OUT}/e2e_ref.f32')
+img.tofile(f'{OUT}/e2e_ref{SUF}.f32')
 try:
     from PIL import Image
-    Image.fromarray((img.transpose(1, 2, 0) * 255).round().astype(np.uint8)).save(f'{OUT}/e2e_ref.png')
+    Image.fromarray((img.transpose(1, 2, 0) * 255).round().astype(np.uint8)).save(f'{OUT}/e2e_ref{SUF}.png')
 except ImportError:
     print('PIL not available: no e2e_ref.png', flush=True)
 print('image', img.shape, 'range', float(img.min()), float(img.max()), flush=True)

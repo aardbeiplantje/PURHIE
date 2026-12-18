@@ -364,8 +364,9 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
       `t/77-qwenimage1.t` (44 checks, with the jobs; `ROCM_INFERENCE_TEST_QWENIMAGE1=/models`) and `tests/qwenimage_e2e_verify` (the
       256 x 256 image with true CFG 4 and 8 steps: 32.9 dB PSNR against diffusers' FP32 pipeline, `tools/qwenimage_e2e_ref.py`; the
       pass mark 30 dB; the large differences along the red square's edge). Measured: about 11 s a step at 512 x 512 and 51 s a step at
-      1024 x 1024 (417 s end to end at 8 steps; a clean rounded red square on blue, with a dark halo along its edge, not checked against a
-      reference at 1024). The text encoder takes 1024 tokens now (`kTextMaxTokens`); a longer prompt fails with the length named (it
+      1024 x 1024 (417 s end to end at 8 steps; a clean rounded red square on blue, with a dark halo along its edge). Checked at 1024 (2026-12-18,
+      `QWEN_SIZE=1024` on `tools/qwenimage_e2e_ref.py` and `tests/qwenimage_e2e_verify`): PSNR 53.34 dB against the float32 pipeline (mean
+      0.26 levels, max 24), the noise 4.8e-7, two runs byte-identical; 406 s on the engine. The 1024 files carry the suffix `_1024`. The text encoder takes 1024 tokens now (`kTextMaxTokens`); a longer prompt fails with the length named (it
       failed in 2 s with "the image failed" before, for prompts of about 25 words or more). The synchronous route still answers 200 and
       sends a failure as the body, since its status goes out first. Done 2026-12-18: the job starter is one helper, `src/image_job.h`, for both
       pipes (the output is bit-identical: hashes before and after; `t/84` and `t/77` pass). Open: the job's poll, take and cancel are

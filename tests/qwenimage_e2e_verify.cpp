@@ -27,7 +27,11 @@ static const char* kVae = "/comfyui/vae/qwen_image_vae.safetensors";
 static const std::string kRef = "/data/zimage-ref/qwenimage/out/";
 static const char* kPrompt = "a red square on a blue background";
 static const char* kNegative = " ";
-static const int kSize = 256, kSteps = 8, kGh = kSize / 16, kGw = kSize / 16;
+/* QWEN_SIZE (default 256) picks the image's side; the reference files of another size carry its suffix (_1024). */
+static int kSize = 256;
+static const int kSteps = 8;
+static int kGh = 16, kGw = 16;
+static std::string kSuf;
 static const float kCfg = 4.0f;
 static const unsigned long long kSeed = 0;
 /* the pass mark: the PSNR of the engine's 8-bit image against the float32 reference (dB, on [0, 1]) */
@@ -56,6 +60,10 @@ static std::vector<std::string> lines(const std::string& path) {
 int main(int argc, char** argv) {
     const std::string dir = argc > 1 ? argv[1] : "";
     int fails = 0;
+    if (const char* s = std::getenv("QWEN_SIZE")) kSize = std::atoi(s);
+    if (kSize < 64 || kSize % 16) { fprintf(stderr, "QWEN_SIZE: a multiple of 16 from 64, not %d\n", kSize); return 2; }
+    kGh = kGw = kSize / 16;
+    kSuf = kSize == 256 ? "" : "_" + std::to_string(kSize);
 
     auto vocab = lines("/data/zimage-ref/te/vocab.txt");
     auto merges = lines("/data/zimage-ref/te/merges.txt");
@@ -83,7 +91,7 @@ int main(int argc, char** argv) {
     /* 2. the seeded noise against the reference's packed latent [256][64] */
     std::vector<float> noise((size_t)kGh * kGw * 64);
     qwenimage::packed_noise(kSeed, kGh, kGw, noise.data());
-    const std::vector<unsigned char> ref_noise_bytes = read_bytes(kRef + "dit_lat.f32");
+    const std::vector<unsigned char> ref_noise_bytes = read_bytes(kRef + "dit_lat" + kSuf + ".f32");
     double noise_max = -1.0;
     if (ref_noise_bytes.size() == noise.size() * 4) {
         const float* r = (const float*)ref_noise_bytes.data();
@@ -116,9 +124,9 @@ int main(int argc, char** argv) {
            same ? "yes" : "NO");
     if (!same) fails++;
 
-    const std::vector<unsigned char> ref_bytes = read_bytes(kRef + "e2e_ref.f32");
+    const std::vector<unsigned char> ref_bytes = read_bytes(kRef + "e2e_ref" + kSuf + ".f32");
     if (ref_bytes.size() != (size_t)3 * kSize * kSize * 4) {
-        fprintf(stderr, "reference: %s (3 x %d x %d floats) is missing or the wrong size\n", (kRef + "e2e_ref.f32").c_str(), kSize, kSize);
+        fprintf(stderr, "reference: %s (3 x %d x %d floats) is missing or the wrong size\n", (kRef + "e2e_ref" + kSuf + ".f32").c_str(), kSize, kSize);
         return 2;
     }
     const float* ref = (const float*)ref_bytes.data();
