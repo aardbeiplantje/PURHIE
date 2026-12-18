@@ -73,6 +73,10 @@ and `/dev/shm` are inside the container: the user cannot reach them from the hos
 `/data` is the host's `/mnt/data3/rocm-work`, mounted into the container. Put every deliverable, script, and note the user should use in the
 repository (`/work/rocm-hip`, the mounted checkout), e.g. `tools/` for host helpers. Scratch files go in `/tmp`, as below.
 
+`/workspace1` is a second workspace, for model checkpoints the engine reads (not the agent's own space): `gemma-4-26B-A4B-it/`
+(the official safetensors, with the vision tower, and its GGUFs), `Qwen3.5-122B-A10B/` and `Qwen4-35B-A3B/`. Read from it freely.
+Do not delete, overwrite or move anything there; ask before writing to it. Deliverables still go in the repository, not here.
+
 ## Workspace Cleanup
 
 `/data` (the host's `/mnt/data3/rocm-work`) and `/dev/shm` are the agent's own workspace, not the user's data. The user
