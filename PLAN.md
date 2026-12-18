@@ -387,8 +387,11 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     - Warm end to end over HTTP (2026-12-18, `bin/rocm-inference-server --zimage /comfyui`, 1024 x 1024, nine steps, seed 42):
       23.6 s for the second request, under the 30 s target. The first request, with the model load, took 33.4 s. The two outputs are
       byte-identical (deterministic).
-    - Not checked: the 1024 output against diffusers at nine steps (the reference's VAE decode stalled the desktop's graphics ring at
-      1024: run it only when the desktop is idle).
+    - Checked 2026-12-18 (the desktop idle, the user's go-ahead): the 1024 output against diffusers at nine steps, same noise
+      (`/data/zimage-ref/z1024`, `ref_1024.py`): PSNR 27.45 dB, mean |diff| 3.6 levels, 33% of bytes exact, 63% within one level, max 211.
+      The reference's diffusers run needs `torch.backends.cuda.enable_flash_sdp(False)` and `enable_mem_efficient_sdp(False)` here (the
+      SDPA kernels fail with "device kernel image is invalid"); its post-processing was wrong (`output_type='pt'` is already in [0, 1])
+      and is fixed in the script. Engine 23.6 s. The gap to diffusers is not explained; no pass mark is set for Z-Image.
     - Unexplained: the BF16 chain and the `SD_ROUND_OUT=1` experiment should match and differ by 1.1 dB (likely the algorithm the tuner
       picked; not proved).
     - `sd_gemm_wmma128` faults on the VAE's conv shape (K 1152, cs_m 1, cs_n = HW): not used, not investigated.
