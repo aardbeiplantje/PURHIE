@@ -126,6 +126,7 @@ QWENIMAGE_E2E_VERIFY = $(BINDIR)/qwenimage_e2e_verify  # Qwen-Image 1 end to end
 OCR_VISION_VERIFY = $(BINDIR)/ocr_vision_verify  # Nanonets-OCR2-3B's vision tower (Qwen2.5-VL) against transformers: the OCR path's first stage (tests/ocr_vision_verify.cpp; run from build/co)
 VISION_GPU_VERIFY = $(BINDIR)/vision_gpu_verify  # the Qwen3.5 vision tower on the device (vision_encode_device) vs the host reference, stage by stage (tests/vision_gpu_verify.cpp; run from build/co)
 OCR_LM_VERIFY = $(BINDIR)/ocr_lm_verify  # Nanonets-OCR2-3B's language model (Qwen2, M-RoPE) against transformers: the OCR path's second stage (tests/ocr_lm_verify.cpp; run from build/co)
+OCR_GEMV_SKEW_VERIFY = $(BINDIR)/ocr_gemv_skew_verify  # the one-row BF16 product on weight rows at every 2-byte skew from a 16-byte boundary, against float64 (tests/ocr_gemv_skew_verify.cpp; run from build/co)
 OCR_PICTURE_VERIFY = $(BINDIR)/ocr_picture_verify  # the OCR path from the picture (processor, vision, language model) against transformers (tests/ocr_picture_verify.cpp; run from build/co)
 OCR_API_VERIFY = $(BINDIR)/ocr_api_verify  # the OCR C API (src/qwen25vl_ocr.h) on the test picture (tests/ocr_api_verify.cpp; run from build/co)
 ZIMAGE_PIPE_VERIFY = $(BINDIR)/zimage_pipe_verify  # Z-Image-Turbo from the prompt to the image vs the reference (tests/zimage_pipe_verify.cpp; run from build/co)
@@ -633,6 +634,9 @@ $(SD_GEMM_BENCH): $(TESTSDIR)/sd_gemm_bench.cpp $(SRCDIR)/sd_device.cpp $(SRCDIR
 
 $(QWENIMAGE21_PIPE_VERIFY): $(TESTSDIR)/qwenimage21_pipe_verify.cpp $(SRCDIR)/qwenimage21_pipe.cpp $(SRCDIR)/qwenimage21_pipe.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/qwenimage21_pipe_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
+
+$(OCR_GEMV_SKEW_VERIFY): $(TESTSDIR)/ocr_gemv_skew_verify.cpp $(SRCDIR)/sd_device.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/ocr_gemv_skew_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
 $(OCR_API_VERIFY): $(TESTSDIR)/ocr_api_verify.cpp $(SRCDIR)/qwen25vl_ocr.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/ocr_api_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@

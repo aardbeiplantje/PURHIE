@@ -2656,6 +2656,56 @@ qi21_sum_slices(const float* __restrict__ part, int slices, int out, float* __re
     y[o] = s;
 }
 
+// The one-row product split over slices of the input, for weight rows that start skew elements (1 to 7) past a 16-byte boundary: the
+// checkpoint's 8-byte aligned tensors, which qi21_gemv1_bf16v and qi21_gemv1_bf16s cannot read 16 bytes a lane. Every row of a tensor
+// has the same skew (the row stride is a multiple of 16 bytes), and so does every slice (its length is a multiple of 8). A slice's first
+// (8 - skew) % 8 elements and its last skew elements are read as 2-byte values, and the body between them in 16-byte loads, aligned.
+// Block (row group, slice) stages its slice of the input in shared memory and writes its rows' partial sums to part[slice][o];
+// qi21_sum_slices adds the slices. Launch: (out / 8, slices) blocks of 256 threads, slice_len * 4 bytes of shared memory; in % (8 *
+// slices) == 0, in <= 16384, skew = (W & 15) / 2 (the host checks).
+extern "C" __global__ void __launch_bounds__(256)
+qi21_gemv1_bf16u(const float* __restrict__ x, const uint16_t* __restrict__ W, int in, int out, int slices, int skew,
+                 float* __restrict__ part) {
+    extern __shared__ float xs[];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int slice_len = in / slices, k0 = blockIdx.y * slice_len;
+    for (int i = tid * 4; i < slice_len; i += 256 * 4) *reinterpret_cast<float4*>(xs + i) = *reinterpret_cast<const float4*>(x + k0 + i);
+    __syncthreads();
+    const int o = blockIdx.x * 8 + wave;
+    if (o >= out) return;
+    const int head = (8 - skew) & 7, tail = skew;  /* the 2-byte elements at the slice's start and end; head + tail = 8 when skew > 0 */
+    const int groups = (slice_len - head - tail) / 8;  /* the body: 8 elements a group, from local element head, 16-byte aligned */
+    const uint16_t* w = W + (size_t)o * in + k0;
+    float acc = 0.0f;
+    if (lane < head) acc += xs[lane] * __uint_as_float((uint32_t)w[lane] << 16);
+    /* eight 16-byte loads a lane in flight (the lane's groups in ascending order, so its sums run in the same order as with four) */
+    for (int g0 = lane; g0 < groups; g0 += 32 * 8) {
+        uint4 pk[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int g = g0 + 32 * u;
+            pk[u] = *reinterpret_cast<const uint4*>(w + head + 8 * (g < groups ? g : 0));
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int g = g0 + 32 * u;
+            if (g >= groups) continue;
+            const int j = head + 8 * g;
+            const uint32_t words[4] = {pk[u].x, pk[u].y, pk[u].z, pk[u].w};
+            for (int e = 0; e < 4; ++e) {
+                acc += xs[j + 2 * e] * __uint_as_float(words[e] << 16);
+                acc += xs[j + 2 * e + 1] * __uint_as_float(words[e] & 0xffff0000u);
+            }
+        }
+    }
+    if (lane < tail) {
+        const int j = slice_len - tail + lane;
+        acc += xs[j] * __uint_as_float((uint32_t)w[j] << 16);
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (lane == 0) part[(size_t)blockIdx.y * out + o] = acc;
+}
+
 // The causal attention of one query row (the decode's last row: keys 0..kmax-1, the row itself last): q, out [heads][128] (the row),
 // k, v [kmax][heads][128]. One block of 256 threads per head; the scores live in dynamic shared memory (kmax floats). The scores, the
 // softmax and the weighted sum are each spread over the block's threads.
@@ -2671,7 +2721,8 @@ qi21_attn_row(const float* __restrict__ q, const float* __restrict__ k, const fl
     for (int j = tid; j < kmax; j += 256) {
         const float* kj = k + ((size_t)j * heads + h) * D;
         float s = 0.0f;
-        for (int d = 0; d < D; ++d) s += qh[d] * kj[d];
+#pragma unroll 8
+        for (int d = 0; d < D; ++d) s += qh[d] * kj[d];  /* (unrolled for the loads: the adds keep their order) */
         s *= scale;
         sp[j] = s;
         m = fmaxf(m, s);
@@ -2698,7 +2749,8 @@ qi21_attn_row(const float* __restrict__ q, const float* __restrict__ k, const fl
     const float denom = red[0];
     if (tid < D) {
         float acc = 0.0f;
-        for (int j = 0; j < kmax; ++j) acc += sp[j] * v[((size_t)j * heads + h) * D + tid];
+#pragma unroll 8
+        for (int j = 0; j < kmax; ++j) acc += sp[j] * v[((size_t)j * heads + h) * D + tid];  /* (the loads ahead; the adds in order) */
         out[(size_t)h * D + tid] = acc / denom;
     }
 }

@@ -5,7 +5,8 @@ larger, the sides floored to multiples of 16, the centred cover-crop), the VAE e
 the pipeline's patchify (_patchify_latents) and the batch-norm normalisation; the reference tokens go after the noise tokens with
 the image ids (t = 10, h, w, 0) and the transformer's output keeps the noise rows; then the sampler loop and the decode (as
 flux2_sampler_oracle.py). The text is text-b's stack (the same conditioning as the sampler check). The transformer and the decoder
-run in float32 with the BF16 rounding of the linear layers' inputs, as the sampler oracle does; the encoder runs in float32.
+run in float32, with the linear layers' inputs rounded to BF16 as the sampler oracle does by default; --float-linears turns that
+rounding off (the whole model in float32: the pure reference, klein9b-f32). The encoder runs in float32.
 
 --variant klein4b (the default) is the 4B check above. klein9b and klein9b-nvfp4 are the klein 9B's transformer from BFL's file (BF16,
 or NVFP4 with its block linears dequantised by flux2_nvfp4_decode, as the engine reads them: their inputs keep float32, the BF16

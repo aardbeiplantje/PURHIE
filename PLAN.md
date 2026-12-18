@@ -24,7 +24,7 @@ Refreshed 2026-12-16. Each item names its open part only.
 
 1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s; not profiled). The user dropped offloading an idle conversation's KV to make room (2026-12-14): a model's KV caches are allocated at its load for all its conversations (at most `--kv-budget`, 16 GB; 3.1 to 4.5 GB at full context for Qwen3.6-35B, Qwen3.8-Flash-Next and Nemotron-3, only Gemma 4 26B at the 16 GB), so an idle conversation's blocks freed nothing, and a few GB is small against the weights (13.6 to 114 GB); the conversations are in the store already, and an idle model is evicted whole (LRU, its KV with it). It may matter only for a model whose KV is large: its cache could grow with its conversations rather than be taken whole at the load (not needed so far).
 2. **GLM-5.3: dropped by the user (2026-12-06).** Its open points are under Tabled.
-3. **Open, not scheduled:** OCR decode speed at 77 ms a token (item 20: the user's decision, 2026-11-30).
+3. **OCR decode speed: 55 ms a token (2026-12-18, from 77; item 20).** Further speed needs the weight bytes halved, a quantised weight path (the user's numerics decision, 2026-11-30).
 4. **FLUX.2 and the image jobs (item 18; MiniMax is item 7).** The open parts are listed under item 18. The klein 4B edit is in (2026-12-14/15, item 18), the klein 9B NVFP4 edit (2026-12-15, item 18), and the klein 9B BF16 edit (served 2026-12-17, item 18). Done 2026-12-17: the two-part BF16 products are the default for the all-BF16 FLUX.2 models (klein 4B and klein 9B's BF16 file; item 18). The klein 9B gates pass against f32; the step is about 2.0x (23.8 s against 12.0 s a pass at 1024 px). Dev and the NVFP4 file keep their results. Dev's edit (its C API is in, 2026-12-16; the server gate stays closed for dev until its sampler is checked, item 18), and dev's 50-step default through the server (over HTTP: not run; the engine's run at 1024 px with the server's defaults took 1082 s, 21.65 s a step, 2026-12-16). Dev's NVFP4 file (`/data/flux2-dev-nvfp4/`, not served) takes 28 s a step at 1024 px since the decode fix (`09fcf58`, 2026-12-16; 46 s before). Decided by the user (2026-12-16): dev keeps the original's results. So the server's dev default stays the FP8 file, and the NVFP4 lo product stays (dropping it would change the activations' precision). Speed work on dev must be bit-identical. Open: the edit's accuracy check against f32 for both dev files. The aicli progress bar (`e99f2c3`) is deployed (in the 2026-12-13 deploy of aicli `76357ec`).
 5. **Audio and OCR jobs (2026-12-07): nothing open in the engine since 2026-12-13.** AudioLDM 2 is an audio job (`POST /v1/audio/jobs`, one DDIM step a round; `POST /v1/audio/generations` waits on it). OCR (`POST /v1/ocr/jobs`) and transcription run on their model's thread (`ocr_*`, `whisper_*`).
    - The live OCR checks pass (2026-12-13): `t/76-ocr.t` 34 of 34, its job section included (the job's text is the oracle's 294 tokens; a running job cancelled ends at its next token), and `t/76-ocr-jobs.t` 9 of 9. The checkpoint is `/data/hf/Nanonets-OCR2-3B` (`nanonets/Nanonets-OCR2-3B` at `c3886ff`, the shards' SHA-256 checked; `ROCM_INFERENCE_TEST_OCR`). The deployment serves no OCR model (`run.sh` passes no `--ocr`).
@@ -50,7 +50,7 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
   item 16); FLUX.2 klein 4B (`flux2-klein-4b`), klein 9B (`flux2-klein-9b-nvfp4`, `flux2-klein-9b`) and dev (`flux2-dev`), item 18;
   MiniMax-H3-Image (item 7); AudioLDM 2; Qwen3-TTS (speech) and Whisper tiny (transcription); vision towers for chat models; TRELLIS.2
   image to 3D (item 15) with BiRefNet for background removal.
-- **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 77 ms a token (item 20).
+- **OCR on the engine:** Nanonets-OCR2-3B (Qwen2.5-VL, 3B) at `POST /v1/ocr` (`--ocr DIR`); 55 ms a token (2026-12-18; item 20).
 - **Image jobs (`/v1/images/jobs`):** FLUX.2 (klein 4B, klein 9B, dev) by stage (item 18), and Qwen-Image 1 and 2.1. z-image-turbo,
   sd-turbo and minimax-h3-image are jobs too (2026-12-07; the MiniMax live check passed, ▶ Next 4).
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference (Minijinja templates), `rocm-inference-server`
@@ -417,9 +417,17 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     prompt, and a 382-token answer through the server (`t/76-ocr.t`). Pictures are capped at 8192 patches (about 2048 merged tokens; the
     cache holds 2560 rows, prompt and answer together). EXIF orientation is applied to every picture (decision 2026-11-29); the oracle does
     not rotate, so a rotated photo's check must hand it the rotated picture.
-    - Decode: 77 ms a token (a 294-token page takes about 23 s). The user decided to leave it (2026-11-30). 40 ms needs the weight bytes
-      halved, which needs a quantised weight path (a numerics decision for the user). The chunked one-row attention and the one-row
-      products are dead ends (see Tried).
+    - Decode: 55 ms a token (2026-12-18; 77 before, and a 294-token page takes about 17 s now, 23 s before). The checkpoint's tensors
+      are 8-byte aligned: 139 of the 252 decoder linears and the embedding start 8 bytes past a 16-byte boundary, so they missed the
+      16-byte GEMV and took the scalar one (about 41 ms a token). `qi21_gemv1_bf16u` reads such rows 16 bytes a lane, with the
+      skew's head and tail as 2-byte reads, split over four slices of the input when the rows are few
+      (`tests/ocr_gemv_skew_verify`: RMS relative 1e-7 at every skew 0 to 7 and the four shapes). Its sums run in another order from
+      the aligned kernel's, so the misaligned products changed bits: the test page's transcription is still the oracle's (LM, picture,
+      C API and server checks pass), and the last row's logits stay at 2.04e-6 relative with the largest difference against
+      transformers 4.82e-5 → 4.99e-5. The attention row kernel's loops are unrolled for their loads (9.3 → 6.5 ms a token; its adds
+      keep their order). What is left: the gate and up products at about 145 GB/s (the LM head's kernel reaches about 200 GB/s), the
+      q, k, v, o and down products (~16 ms), and attention (6.5 ms). 40 ms needs the weight bytes halved, a quantised weight path
+      (a numerics decision for the user). The chunked one-row attention and the one-row products are dead ends (see Tried).
     - JPEG decodes with libjpeg-turbo (as PIL does). The describe answers on two showcase photos are close to transformers' but not
       identical: the JPEG pixel rows differ from the oracle's in 0.24% of values (up to 2 levels, the resize's arithmetic). Every JPEG
       consumer uses libjpeg now; not re-checked there.
@@ -488,7 +496,7 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
 | **sd-turbo** | One image at a time; the seeded noise is not torch's; only the one-step sampler |
 | **MiniMax-H3-Image** | Item 7 |
 | **Z-Image-Turbo, Qwen-Image, TRELLIS.2** | Items 17, 16, 15 |
-| **OCR** (`POST /v1/ocr`, Nanonets-OCR2-3B) | Decode 77 ms a token (item 20); the pixels within one 8-bit level of torch's; a cap of 8192 patches |
+| **OCR** (`POST /v1/ocr`, Nanonets-OCR2-3B) | Decode 55 ms a token (2026-12-18, from 77; item 20); the pixels within one 8-bit level of torch's; a cap of 8192 patches |
 | **FLUX.2 klein 4B and 9B, dev** (`/v1/images/generations`, `/v1/images/jobs`) | Served and on the jobs path; the open part is item 18 and ▶ Next 4 |
 
 Not on this host, or not checked: the 4B vision tower; the Whisper GPU path (only whisper-tiny is here); ffmpeg's encoders on any host
