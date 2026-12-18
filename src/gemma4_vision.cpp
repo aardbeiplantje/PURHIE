@@ -1,0 +1,383 @@
+/* The Gemma 4 vision tower on the host, float32 (see gemma4_vision.h). The steps are transformers' (modeling_gemma4.py):
+ * Gemma4VisionPatchEmbedder, Gemma4VisionEncoder (Gemma4VisionEncoderLayer, Gemma4VisionAttention with the 2-D rotary
+ * embedding of apply_multidimensional_rope, Gemma4VisionMLP), Gemma4VisionPooler, the standardization, and
+ * Gemma4MultimodalEmbedder. Weights are read from the checkpoint's mapping (st_open) and converted to float once. */
+#include "gemma4_vision.h"
+#include "safetensors_mmap.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <omp.h>
+
+namespace {
+
+const char* kPrefix = "model.vision_tower.";
+const char* kEmbed = "model.embed_vision.embedding_projection.weight";
+const float kEps = 1e-6f;
+const double kRopeBase = 100.0;   /* the vision config's rope_theta */
+const int kPatchIn = 3 * 16 * 16; /* 3 channels x 16 x 16 pixels */
+const int kPool = 3;              /* pooling_kernel_size */
+
+thread_local std::string g_err;
+
+float bf16_to_f(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+float f16_to_f(uint16_t h) {
+    uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+    uint32_t u;
+    if (e == 0) {
+        if (m == 0) u = s << 31;
+        else {  /* subnormal */
+            int k = 0;
+            while (!(m & 0x400)) { m <<= 1; k++; }
+            m &= 0x3ff;
+            u = (s << 31) | ((uint32_t)(113 - k) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        u = (s << 31) | 0x7f800000u | (m << 13);
+    } else {
+        u = (s << 31) | ((e + 112) << 23) | (m << 13);
+    }
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+}  // namespace
+
+struct gemma4_vision {
+    st_model_t* st = nullptr;
+    int hidden = 0, layers = 0, heads = 0, head_dim = 0, inter = 0, text_hidden = 0, pos_size = 0;
+    std::vector<float> patch_w;      /* [hidden][768] */
+    std::vector<float> pos_table;    /* [2][pos_size][hidden] */
+    std::vector<float> std_bias, std_scale;
+    std::vector<float> emb_w;        /* [text_hidden][hidden] */
+    struct Layer {
+        std::vector<float> q, k, v, o;      /* [out][in] */
+        std::vector<float> q_norm, k_norm;  /* [head_dim] */
+        std::vector<float> gate, up, down;  /* [out][in] */
+        std::vector<float> ln_in, ln_post_attn, ln_pre_ff, ln_post_ff;  /* [hidden] */
+    };
+    std::vector<Layer> L;
+};
+
+static std::vector<float> load(st_model_t* st, const std::string& name) {
+    const st_tensor_t* t = st_find(st, name.c_str());
+    if (!t) {
+        g_err = "missing tensor " + name;
+        return {};
+    }
+    int64_t n = 1;
+    for (int i = 0; i < t->ndim; i++) n *= t->shape[i];
+    std::vector<float> out((size_t)n);
+    const uint8_t* p = (const uint8_t*)t->data;
+    if (!std::strcmp(t->dtype, "BF16")) {
+        for (int64_t i = 0; i < n; i++) out[i] = bf16_to_f(((const uint16_t*)p)[i]);
+    } else if (!std::strcmp(t->dtype, "F16")) {
+        for (int64_t i = 0; i < n; i++) out[i] = f16_to_f(((const uint16_t*)p)[i]);
+    } else if (!std::strcmp(t->dtype, "F32")) {
+        std::memcpy(out.data(), p, (size_t)n * 4);
+    } else {
+        g_err = std::string("tensor ") + name + ": dtype " + t->dtype + " is not BF16, F16 or F32";
+        return {};
+    }
+    return out;
+}
+
+static int64_t dim0(st_model_t* st, const std::string& name, int axis) {
+    const st_tensor_t* t = st_find(st, name.c_str());
+    if (!t || axis >= t->ndim) return -1;
+    return t->shape[axis];
+}
+
+/* y[r][o] = sum_i x[r][i] * W[o][i] */
+static void linear(const float* x, int64_t rows, int64_t in, const float* W, int64_t out, float* y) {
+#pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < rows; r++) {
+        const float* xr = x + r * in;
+        float* yr = y + r * out;
+        for (int64_t o = 0; o < out; o++) {
+            const float* w = W + o * in;
+            float acc = 0.f;
+            for (int64_t i = 0; i < in; i++) acc += xr[i] * w[i];
+            yr[o] = acc;
+        }
+    }
+}
+
+/* RMSNorm over the last dim: x * rsqrt(mean(x^2) + eps) * w (w may be NULL: no scale) */
+static void rms(const float* x, int64_t rows, int64_t d, const float* w, float* y) {
+#pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < rows; r++) {
+        const float* xr = x + r * d;
+        float* yr = y + r * d;
+        double ss = 0.0;
+        for (int64_t i = 0; i < d; i++) ss += (double)xr[i] * xr[i];
+        float inv = (float)(1.0 / std::sqrt(ss / (double)d + kEps));
+        for (int64_t i = 0; i < d; i++) yr[i] = xr[i] * inv * (w ? w[i] : 1.f);
+    }
+}
+
+static float gelu_tanh(float x) {
+    const float c = 0.7978845608028654f;  /* sqrt(2 / pi) */
+    return 0.5f * x * (1.f + std::tanh(c * (x + 0.044715f * x * x * x)));
+}
+
+gemma4_vision_t* g4v_open(const char* dir) {
+    gemma4_vision_t* m = new gemma4_vision_t();
+    m->st = st_open(dir);
+    if (!m->st) {
+        g_err = std::string("cannot open ") + dir + ": " + st_last_error();
+        delete m;
+        return nullptr;
+    }
+    std::string P = kPrefix;
+    m->hidden = (int)dim0(m->st, P + "encoder.layers.0.input_layernorm.weight", 0);
+    m->head_dim = (int)dim0(m->st, P + "encoder.layers.0.self_attn.q_norm.weight", 0);
+    m->heads = (int)(dim0(m->st, P + "encoder.layers.0.self_attn.q_proj.linear.weight", 0) / m->head_dim);
+    m->inter = (int)dim0(m->st, P + "encoder.layers.0.mlp.gate_proj.linear.weight", 0);
+    m->pos_size = (int)dim0(m->st, P + "patch_embedder.position_embedding_table", 1);
+    m->text_hidden = (int)dim0(m->st, kEmbed, 0);
+    m->layers = 0;
+    while (st_find(m->st, (P + "encoder.layers." + std::to_string(m->layers) + ".input_layernorm.weight").c_str())) m->layers++;
+    if (m->hidden <= 0 || m->head_dim <= 0 || m->heads <= 0 || m->layers <= 0 || m->text_hidden <= 0) {
+        g_err = "the checkpoint has no Gemma 4 vision tower (no " + P + "encoder.layers.*)";
+        g4v_close(m);
+        return nullptr;
+    }
+    m->patch_w = load(m->st, P + "patch_embedder.input_proj.weight");
+    m->pos_table = load(m->st, P + "patch_embedder.position_embedding_table");
+    m->std_bias = load(m->st, P + "std_bias");
+    m->std_scale = load(m->st, P + "std_scale");
+    m->emb_w = load(m->st, kEmbed);
+    m->L.resize(m->layers);
+    for (int i = 0; i < m->layers; i++) {
+        std::string b = P + "encoder.layers." + std::to_string(i) + ".";
+        auto& L = m->L[i];
+        L.q = load(m->st, b + "self_attn.q_proj.linear.weight");
+        L.k = load(m->st, b + "self_attn.k_proj.linear.weight");
+        L.v = load(m->st, b + "self_attn.v_proj.linear.weight");
+        L.o = load(m->st, b + "self_attn.o_proj.linear.weight");
+        L.q_norm = load(m->st, b + "self_attn.q_norm.weight");
+        L.k_norm = load(m->st, b + "self_attn.k_norm.weight");
+        L.gate = load(m->st, b + "mlp.gate_proj.linear.weight");
+        L.up = load(m->st, b + "mlp.up_proj.linear.weight");
+        L.down = load(m->st, b + "mlp.down_proj.linear.weight");
+        L.ln_in = load(m->st, b + "input_layernorm.weight");
+        L.ln_post_attn = load(m->st, b + "post_attention_layernorm.weight");
+        L.ln_pre_ff = load(m->st, b + "pre_feedforward_layernorm.weight");
+        L.ln_post_ff = load(m->st, b + "post_feedforward_layernorm.weight");
+        if (L.q.empty() || L.down.empty() || L.ln_post_ff.empty()) {
+            g4v_close(m);
+            return nullptr;
+        }
+    }
+    if (m->patch_w.empty() || m->pos_table.empty() || m->std_bias.empty() || m->std_scale.empty() || m->emb_w.empty()) {
+        g4v_close(m);
+        return nullptr;
+    }
+    return m;
+}
+
+void g4v_close(gemma4_vision_t* m) {
+    if (!m) return;
+    if (m->st) st_close(m->st);
+    delete m;
+}
+
+const char* g4v_last_error(void) { return g_err.c_str(); }
+int g4v_hidden(const gemma4_vision_t* m) { return m->hidden; }
+int g4v_layers(const gemma4_vision_t* m) { return m->layers; }
+int g4v_text_hidden(const gemma4_vision_t* m) { return m->text_hidden; }
+
+static void emit(g4v_stage_fn stage, void* ud, const char* name, const float* d, int64_t rows, int64_t cols) {
+    if (stage) stage(name, d, rows, cols, ud);
+}
+
+int g4v_encode(gemma4_vision_t* m, const float* pixels, const int32_t* pos, int n_patches, int n_soft, float* out,
+               g4v_stage_fn stage, void* ud) {
+    if (!m || !pixels || !pos || !out || n_patches <= 0) {
+        g_err = "g4v_encode: NULL argument or no patches";
+        return -1;
+    }
+    const int N = n_patches, H = m->hidden, D = m->head_dim, NH = m->heads, HD = NH * D;
+    const int64_t length = N / (kPool * kPool);  /* the pooler's slots (transformers' output_length) */
+    std::vector<char> pad(N);
+    for (int t = 0; t < N; t++) pad[t] = (pos[2 * t] == -1 && pos[2 * t + 1] == -1);
+
+    /* patch embedder: input_proj of 2 * (x - 0.5), plus the position table's rows for x and y (zero for padding) */
+    std::vector<float> x2((size_t)N * kPatchIn);
+    for (size_t i = 0; i < x2.size(); i++) x2[i] = 2.f * (pixels[i] - 0.5f);
+    std::vector<float> h((size_t)N * H);
+    linear(x2.data(), N, kPatchIn, m->patch_w.data(), H, h.data());
+    for (int t = 0; t < N; t++) {
+        if (pad[t]) continue;  /* the position embedding is zero for padding (torch.where) */
+        int px = std::max(0, std::min((int)pos[2 * t], m->pos_size - 1));
+        int py = std::max(0, std::min((int)pos[2 * t + 1], m->pos_size - 1));
+        const float* ex = m->pos_table.data() + (size_t)px * H;
+        const float* ey = m->pos_table.data() + ((size_t)m->pos_size + py) * H;
+        for (int c = 0; c < H; c++) h[(size_t)t * H + c] += ex[c] + ey[c];
+    }
+    emit(stage, ud, "patch_embed", h.data(), N, H);
+
+    /* the 2-D rotary embedding: cos and sin per token, [cos_x (36), cos_y (36)]; the frequencies of each axis are
+     * the 18 values 1 / base^(2k / 36), each repeated (cat(freqs, freqs)) */
+    const int half = D / 2;  /* 36: the channels of each spatial axis */
+    std::vector<float> cosv((size_t)N * D), sinv((size_t)N * D);
+    {
+        std::vector<double> inv(half / 2);
+        for (int k = 0; k < half / 2; k++) inv[k] = 1.0 / std::pow(kRopeBase, (double)(2 * k) / (double)half);
+        for (int t = 0; t < N; t++) {
+            for (int axis = 0; axis < 2; axis++) {
+                double p = (double)pos[2 * t + axis];
+                for (int j = 0; j < half; j++) {
+                    double f = p * inv[j % (half / 2)];
+                    cosv[(size_t)t * D + axis * half + j] = (float)std::cos(f);
+                    sinv[(size_t)t * D + axis * half + j] = (float)std::sin(f);
+                }
+            }
+        }
+    }
+    /* apply_multidimensional_rope on one head's D channels: each axis's 36 channels rotate with rotate_half */
+    auto rope = [&](float* v, const float* c, const float* s) {
+        for (int p = 0; p < 2; p++) {
+            float* x = v + p * half;
+            const float* cc = c + p * half;
+            const float* ss = s + p * half;
+            float tmp[64];
+            for (int j = 0; j < half / 2; j++) {
+                tmp[j] = -x[half / 2 + j];
+                tmp[half / 2 + j] = x[j];
+            }
+            for (int j = 0; j < half; j++) x[j] = x[j] * cc[j] + tmp[j] * ss[j];
+        }
+    };
+
+    std::vector<float> xn((size_t)N * H), q((size_t)N * HD), k((size_t)N * HD), vv((size_t)N * HD);
+    std::vector<float> att((size_t)N * HD), ao((size_t)N * H), mid((size_t)N * m->inter), mid2((size_t)N * m->inter);
+    std::vector<float> mo((size_t)N * H);
+    for (int li = 0; li < m->layers; li++) {
+        const auto& L = m->L[li];
+        /* attention */
+        rms(h.data(), N, H, L.ln_in.data(), xn.data());
+        linear(xn.data(), N, H, L.q.data(), HD, q.data());
+        linear(xn.data(), N, H, L.k.data(), HD, k.data());
+        linear(xn.data(), N, H, L.v.data(), HD, vv.data());
+#pragma omp parallel for schedule(static)
+        for (int t = 0; t < N; t++) {
+            for (int hd = 0; hd < NH; hd++) {
+                float* qh = q.data() + (size_t)t * HD + hd * D;
+                float* kh = k.data() + (size_t)t * HD + hd * D;
+                float* vh = vv.data() + (size_t)t * HD + hd * D;
+                rms(qh, 1, D, L.q_norm.data(), qh);
+                rms(kh, 1, D, L.k_norm.data(), kh);
+                rms(vh, 1, D, nullptr, vh);
+                rope(qh, cosv.data() + (size_t)t * D, sinv.data() + (size_t)t * D);
+                rope(kh, cosv.data() + (size_t)t * D, sinv.data() + (size_t)t * D);
+            }
+        }
+        /* softmax over the valid keys (scaling 1: the norms carry the scale), for each query and head */
+#pragma omp parallel
+        {
+            std::vector<float> sc(N);
+#pragma omp for schedule(static) collapse(2)
+            for (int t = 0; t < N; t++) {
+                for (int hd = 0; hd < NH; hd++) {
+                    const float* qh = q.data() + (size_t)t * HD + hd * D;
+                    float mx = -INFINITY;
+                    for (int j = 0; j < N; j++) {
+                        if (pad[j]) { sc[j] = -INFINITY; continue; }
+                        const float* kh = k.data() + (size_t)j * HD + hd * D;
+                        float s = 0.f;
+                        for (int d = 0; d < D; d++) s += qh[d] * kh[d];
+                        sc[j] = s;
+                        if (s > mx) mx = s;
+                    }
+                    float sum = 0.f;
+                    for (int j = 0; j < N; j++) {
+                        sc[j] = pad[j] ? 0.f : std::exp(sc[j] - mx);
+                        sum += sc[j];
+                    }
+                    float* out_h = att.data() + (size_t)t * HD + hd * D;
+                    for (int d = 0; d < D; d++) out_h[d] = 0.f;
+                    for (int j = 0; j < N; j++) {
+                        if (pad[j]) continue;
+                        float w = sc[j] / sum;
+                        const float* vh = vv.data() + (size_t)j * HD + hd * D;
+                        for (int d = 0; d < D; d++) out_h[d] += w * vh[d];
+                    }
+                }
+            }
+        }
+        linear(att.data(), N, HD, L.o.data(), H, ao.data());
+        rms(ao.data(), N, H, L.ln_post_attn.data(), ao.data());
+        for (size_t i = 0; i < h.size(); i++) h[i] += ao[i];
+        /* MLP */
+        rms(h.data(), N, H, L.ln_pre_ff.data(), xn.data());
+        linear(xn.data(), N, H, L.gate.data(), m->inter, mid.data());
+        linear(xn.data(), N, H, L.up.data(), m->inter, mid2.data());
+        for (size_t i = 0; i < mid.size(); i++) mid[i] = gelu_tanh(mid[i]) * mid2[i];
+        linear(mid.data(), N, m->inter, L.down.data(), H, mo.data());
+        rms(mo.data(), N, H, L.ln_post_ff.data(), mo.data());
+        for (size_t i = 0; i < h.size(); i++) h[i] += mo[i];
+        char name[32];
+        std::snprintf(name, sizeof name, "layer_%02d", li);
+        emit(stage, ud, name, h.data(), N, H);
+    }
+
+    /* pooler: padding zeroed; each patch goes to the kernel cell (x / k) + (max_x / k) * (y / k) with k = 3 (the
+     * weights 1 / k^2); a cell with any patch is kept, scaled by sqrt(H), then standardized */
+    const int64_t K = 3;
+    int max_x = 0;
+    for (int t = 0; t < N; t++) {
+        int px = std::max(0, (int)pos[2 * t]);
+        if (px > max_x) max_x = px;
+    }
+    max_x += 1;
+    std::vector<float> cells((size_t)length * H, 0.f);
+    std::vector<char> used(length, 0);
+    for (int t = 0; t < N; t++) {
+        int px = std::max(0, (int)pos[2 * t]), py = std::max(0, (int)pos[2 * t + 1]);
+        int64_t cell = (px / K) + (int64_t)(max_x / K) * (py / K);
+        if (cell < 0 || cell >= length) {
+            g_err = "g4v_encode: a patch falls outside the pooler's cells";
+            return -1;
+        }
+        used[cell] = 1;
+        if (pad[t]) continue;
+        const float* src = h.data() + (size_t)t * H;
+        float* dst = cells.data() + (size_t)cell * H;
+        for (int c = 0; c < H; c++) dst[c] += src[c] / (float)(K * K);
+    }
+    const float root = std::sqrt((float)H);
+    std::vector<float> pooled;
+    int64_t kept = 0;
+    for (int64_t cidx = 0; cidx < length; cidx++) {
+        if (!used[cidx]) continue;
+        const float* src = cells.data() + (size_t)cidx * H;
+        for (int c = 0; c < H; c++) pooled.push_back((src[c] * root - m->std_bias[c]) * m->std_scale[c]);
+        kept++;
+    }
+    if (kept != n_soft) {
+        g_err = "g4v_encode: the image gives " + std::to_string(kept) + " soft tokens, not " + std::to_string(n_soft);
+        return -1;
+    }
+    emit(stage, ud, "pooled", pooled.data(), kept, H);
+
+    /* embedder: RMSNorm without a scale, then the projection to the language model's width */
+    std::vector<float> pn((size_t)kept * H);
+    rms(pooled.data(), kept, H, nullptr, pn.data());
+    linear(pn.data(), kept, H, m->emb_w.data(), m->text_hidden, out);
+    emit(stage, ud, "soft_tokens", out, kept, m->text_hidden);
+    return 0;
+}

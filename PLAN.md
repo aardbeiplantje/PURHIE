@@ -512,6 +512,13 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     2816 for the 2000 x 2000 test picture, which resizes to 768 x 768 px, a 48 x 48 patch grid). Still open: the engine's host
     reference (the tower's code in C++), then the GPU path, the image preprocessing matched to the processor, the stage checks, and
     the wiring into `image_prompt`. The earlier lines below are the plan.
+    Host reference done (2026-12-18): `src/gemma4_vision.cpp` reads the tower from the checkpoint in place (`st_open`), and
+    `build/gemma4_vision_verify /workspace1/gemma-4-26B-A4B-it /data/gemma4-ref/vase` passes all 30 stages against transformers
+    (relative L2 from 4e-7 at the patch embedding to 1e-5 at the soft tokens, the rest between). Open, in order: the image
+    preprocessing in C++ against the processor (its resize is torch's antialias bicubic, so this needs its own check); the
+    mmproj GGUF for serving (`rocm-convert --mmproj` for arch `gemma4_vision`; the server finds NAME.mmproj.gguf as for Qwen);
+    the GPU path (`vision_encode_device` style) checked against this reference; the chat wiring (`image_prompt`: the soft
+    tokens go in place of `<|image|>`-style placeholders, checked against the processor's token layout).
     Earlier note: the tower has to come from the safetensors (none of the GGUFs has vision tensors). The engine serves Gemma 4 text (`gemma-4-26B-A4B-it-Q4_0_ROCMFP4`), but it has no Gemma vision
     tower; the vision code is Qwen3.5's (`src/vision.cpp`). The sources disagree on the tower: community mmproj files of about 940 MB to
     1.1 GB in F16 (`prithivMLmods/gemma-4-E4B-it-GGUF`, `mgpwnz/gemma4-q5-vision`), a separate encoder of 569.6M parameters
