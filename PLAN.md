@@ -518,6 +518,12 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     facts (not done): the processor expands each `<|image|>` to `<|image>` + 256 x image token (258880) + `<image|>`; Gemma 4
     attends causally except inside one image's block (`token_type_ids_mask_function`: image tokens see each other both ways),
     so the engine's prefill needs a per-image unmasked block (a kernel change, not just `image_prompt`); no M-RoPE.
+    Text reference with a picture (2026-12-19): `tools/gemma4_text_image_ref.py` runs the Gemma 4 language model on the test
+    picture in its chat prompt (CPU, the checkpoint's bfloat16): 278 prompt tokens, the image block at position 5 (256 tokens), the
+    last logits, the top 20 and a 16-token greedy answer, in `/data/gemma4-ref/text-vase` ("A single, ornate black vase with
+    decorative circular motifs and a flared base stands centered"). The engine's image prefill is checked against these.
+    Still open: the attention change (the image block attends both ways), the GGUF mmproj and the server's loader for arch
+    `gemma4_vision` (vision.cpp and the Perl binding are Qwen's), and the GPU path.
     Host reference done (2026-12-18): `src/gemma4_vision.cpp` reads the tower from the checkpoint in place (`st_open`), and
     `build/gemma4_vision_verify /workspace1/gemma-4-26B-A4B-it /data/gemma4-ref/vase` passes all 30 stages against transformers
     (relative L2 from 4e-7 at the patch embedding to 1e-5 at the soft tokens, the rest between). Open, in order: the image
