@@ -146,6 +146,7 @@ hipError_t attention_forward_opts(const float* qfull, const float* k, const floa
     const int D = opts->head_dim, hi = D == 128 ? 0 : D == 256 ? 1 : D == 512 ? 2 : D == 64 ? 3 : -1;
     int gated = opts->gated, window = opts->window, v_norm = opts->v_norm, qk_norm = !opts->no_qk_norm;
     int kq = opts->kv_quant, rope_norm = opts->rope_norm;
+    const int* img = opts->img_span;  // Gemma-4 image blocks: the partial kernels only (see attention.h)
     // A quantized cache holds Q / K and V Hadamard-rotated (attention.hip hadamard_rot; attn_combine rotates the
     // output back); INFERENCE_KV_ROT=0 turns it off (A/B; the KV store does not tell the two apart)
     static const bool rot_on = [] { const char* e = getenv("INFERENCE_KV_ROT"); return !e || atoi(e) != 0; }();
@@ -226,7 +227,7 @@ hipError_t attention_forward_opts(const float* qfull, const float* k, const floa
     else if (g_flash_h1t4[hi][kq]) flash = g_flash_h1t4[hi][kq], nh = 1, tt = 4;
     // waves per (head, token tile): attention.hip's ATTN_FLASH_SP (2 for D 256, which splits its dims over them)
     const int sp = D == 256 && ds == 1 ? 2 : 1;
-    if ((T >= kFlashMinT || g_prefill_chunk > 0) && !g_flash_off && !g_prefill_fp32 && flash) {
+    if ((T >= kFlashMinT || g_prefill_chunk > 0) && !g_flash_off && !g_prefill_fp32 && !img && flash) {
         // Ranges of positions per token (each a multiple of 16 positions, at most ATTN_MAX_SPLITS): only as many
         // as it takes to give the GPU ~kFlashWgs workgroups. A prefill batch has enough without splitting, and
         // every split costs partial results written and merged (one split: Gemma-4 prefill +10%, Qwen3.6 +4%);
@@ -284,7 +285,7 @@ hipError_t attention_forward_opts(const float* qfull, const float* k, const floa
             oz.s0 += blk * 8;
         }
         void* a_part[] = {(void*)&qz, &K, &V, &kv_stride, &kv_shift, &kv_bstride, (void*)&p0, &n_q, &n_kv, &scale,
-                          &part_ml, &part_acc, &window};
+                          &part_ml, &part_acc, &window, (void*)&img};
         if (gqa)
             e = hipModuleLaunchKernel(gqa, (unsigned)n_kv, (unsigned)n_chunks, (unsigned)tg, ATTN_CHUNK, 1, 1, 0,
                                       stream, a_part, nullptr);

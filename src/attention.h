@@ -100,6 +100,11 @@ typedef struct {
     const int* nsel;
     int sel_stride;
     int sel_nch;
+    // Gemma-4 image blocks (the prefill's picture, see gemma4 forward): img_span[2 p], [2 p + 1] are the first and the last
+    // position of the image block that absolute position p belongs to (-1, -1: none). A token inside a block attends to
+    // the whole block, both ways, as well as to its causal (windowed) positions. NULL: plain causal. Set only on the
+    // partial kernels (the flash kernels do not take it: attention.cpp uses them without it)
+    const int* img_span;
 } attention_opts;
 
 // Prefill mode (qwen_model's prefill sets it around its forward passes, n_ctx > 0; 0: off): the flash kernel for

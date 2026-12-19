@@ -193,6 +193,7 @@ PERPLEXITY       = $(BINDIR)/perplexity
 # Long-context retrieval: a pass key hidden in a long text at several depths (tests/regress.sh); run from build/co
 PASSKEY          = $(BINDIR)/passkey
 GEMMA4_VERIFY    = $(BINDIR)/gemma4_verify
+G4I_VERIFY     = $(BINDIR)/gemma4_image_verify  # Gemma 4 with a picture in the prompt vs transformers (tests/gemma4_image_verify.cpp)
 SEQ_VERIFY       = $(BINDIR)/seq_verify
 EMBED_VERIFY     = $(BINDIR)/embed_verify
 
@@ -785,6 +786,9 @@ $(PERPLEXITY): $(TESTSDIR)/perplexity.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(C
 
 $(PASSKEY): $(TESTSDIR)/passkey.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/matvec_q.co $(CODIR)/deltanet.co $(CODIR)/attention.co $(CODIR)/gpu_ops.co
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/passkey.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
+
+$(G4I_VERIFY): $(TESTSDIR)/gemma4_image_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/matvec_q.co $(CODIR)/deltanet.co $(CODIR)/attention.co $(CODIR)/gpu_ops.co
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/gemma4_image_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
 $(GEMMA4_VERIFY): $(TESTSDIR)/gemma4_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/matvec_q.co $(CODIR)/deltanet.co $(CODIR)/attention.co $(CODIR)/gpu_ops.co
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/gemma4_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@

@@ -315,17 +315,24 @@ __device__ __forceinline__ void attn_prep_body(const float* qfull, const float* 
 template <int D, int KQ = 0>
 __device__ __forceinline__ void attn_partial_body(const float* q, const __half* K, const __half* V, int kv_stride,
                                                   int kv_shift, long long kv_bstride, int pos0, int n_q, int n_kv_heads,
-                                                  float scale, float* part_ml, float* part_acc, int window) {
+                                                  float scale, float* part_ml, float* part_acc, int window,
+                                                  const int* img) {
     __shared__ float sq[D], sw[CH];
     const int h = blockIdx.x, c = blockIdx.y, t = threadIdx.x, n_chunks = gridDim.y, z = blockIdx.z;
     const int n_kv = pos0 + z + 1;
     const int lo = window > 0 ? n_kv - window : 0;  // first position this token sees (sliding window)
+    // Gemma-4 image blocks (attention_opts.img_span): a token inside a block also sees the whole block, both ways.
+    // The loop runs over [lo_n, n_kv_n); visible positions are p < n_kv_n with p >= lo or (in the block) p >= bs
+    const int pz_ = pos0 + z;
+    const int bs = img ? img[2 * pz_] : -1, be = img ? img[2 * pz_ + 1] : -1;
+    const bool im = bs >= 0 && pz_ >= bs && pz_ <= be;
+    const int lo_n = im ? min(lo, bs) : lo, n_kv_n = im ? max(n_kv, be + 1) : n_kv;
     q += (size_t)z * n_q * D;
     part_ml += (size_t)2 * z * n_q * n_chunks;
     part_acc += (size_t)z * n_q * n_chunks * D;
     const int g = h / (n_q / n_kv_heads);
     const size_t pc = (size_t)h * n_chunks + c;
-    if (c * CH + CH <= lo) {  // the whole chunk is before the window (uniform): it contributes nothing
+    if (c * CH + CH <= lo_n) {  // the whole chunk is before the window (uniform): it contributes nothing
         for (int d = t; d < D; d += CH) part_acc[pc * D + d] = 0.0f;
         if (t == 0) part_ml[2 * pc] = -INFINITY, part_ml[2 * pc + 1] = 0.0f;
         return;
@@ -336,7 +343,7 @@ __device__ __forceinline__ void attn_partial_body(const float* q, const __half* 
     // Score of position p = c * CH + t (thread per position); K row read as 8 halves at a time
     const int p = c * CH + t;
     float score = -INFINITY;
-    if (p < n_kv && p >= lo) {
+    if (p < n_kv_n && (p >= lo || (im && p >= bs))) {
         float s = 0.0f;
         if constexpr (KQ == 1) {  // per 32-value block: the int8 dot with q, times the block's scale
             const int8_t* kb = (const int8_t*)(K + kv_row(p, kv_stride, kv_shift, kv_bstride));
@@ -388,7 +395,7 @@ __device__ __forceinline__ void attn_partial_body(const float* q, const __half* 
     __syncthreads();
 
     // acc[d] over this chunk's positions (thread per dim; D > CH: CH apart)
-    const int p0 = c * CH, i0 = max(0, lo - p0), np = max(0, min(CH, n_kv - p0));
+    const int p0 = c * CH, i0 = max(0, lo_n - p0), np = max(0, min(CH, n_kv_n - p0));
     for (int d = t; d < D; d += CH) {
         float acc = 0.0f;
         if constexpr (KQ) {
@@ -796,7 +803,7 @@ template <int D, int RMAX, int PW, int KQ = 0>
 __device__ __forceinline__ void attn_partial_gqa_body(const float* q, const __half* K, const __half* V, int kv_stride,
                                                       int kv_shift, long long kv_bstride, int pos0, int n_q,
                                                       int n_kv_heads, float scale, float* part_ml, float* part_acc,
-                                                      int window) {
+                                                      int window, const int* img) {
     constexpr int TPP = CH / PW, DP = D / TPP;  // threads per position, dims per thread
     constexpr int NK = DP / 8, KP = NK < 8 ? NK : 8;  // K pieces per thread, of them loaded up front
     constexpr int TPR = D / 2, NPG = CH / TPR;  // V: threads per row (2 dims each), position groups
@@ -809,11 +816,17 @@ __device__ __forceinline__ void attn_partial_gqa_body(const float* q, const __ha
     const int g = blockIdx.x, c = blockIdx.y, t = threadIdx.x, n_chunks = gridDim.y, z = blockIdx.z;
     const int n_kv = pos0 + z + 1;
     const int lo = window > 0 ? n_kv - window : 0;  // first position this token sees (sliding window)
+    // Gemma-4 image blocks (attention_opts.img_span): a token inside a block also sees the whole block, both ways.
+    // The loop runs over [lo_n, n_kv_n); visible positions are p < n_kv_n with p >= lo or (in the block) p >= bs
+    const int pz_ = pos0 + z;
+    const int bs = img ? img[2 * pz_] : -1, be = img ? img[2 * pz_ + 1] : -1;
+    const bool im = bs >= 0 && pz_ >= bs && pz_ <= be;
+    const int lo_n = im ? min(lo, bs) : lo, n_kv_n = im ? max(n_kv, be + 1) : n_kv;
     const int h0 = g * R;
     q += (size_t)z * n_q * D;
     part_ml += (size_t)2 * z * n_q * n_chunks;
     part_acc += (size_t)z * n_q * n_chunks * D;
-    if (c * PW + PW <= lo) {  // the whole chunk is before the window (uniform): it contributes nothing
+    if (c * PW + PW <= lo_n) {  // the whole chunk is before the window (uniform): it contributes nothing
         for (int i = t; i < R * D; i += CH) part_acc[((size_t)(h0 + i / D) * n_chunks + c) * D + i % D] = 0.0f;
         if (t < R) {
             part_ml[2 * ((size_t)(h0 + t) * n_chunks + c)] = -INFINITY;
@@ -856,7 +869,7 @@ __device__ __forceinline__ void attn_partial_gqa_body(const float* q, const __ha
     // V: dims e0, e0 + 1 of position p0 + iu (0 past np). Loads are never conditional (a row inside the cache is read
     // and the value dropped): a load in a branch is waited for before the branch ends, which chains them all.
     const int d0 = (t % TPR) * 2, pg = t / TPR, e0 = g * D + d0;
-    const int p0 = c * PW, i0 = max(0, lo - p0), np = max(0, min(PW, n_kv - p0));
+    const int p0 = c * PW, i0 = max(0, lo_n - p0), np = max(0, min(PW, n_kv_n - p0));
     const int ib = i0 + (pg - i0 % NPG + NPG) % NPG;  // this thread's first position
     auto v_load = [&](int iu, float2& x) {
         const __half* row = V + kv_row(p0 + max(0, min(iu, np - 1)), kv_stride, kv_shift, kv_bstride);
@@ -877,8 +890,8 @@ __device__ __forceinline__ void attn_partial_gqa_body(const float* q, const __ha
 
     // Issue the loads: K pieces 0 .. KP - 1 of position p, the first V batch, q
     const int pl = t / TPP, tp = t % TPP, p = c * PW + pl;
-    const bool valid = p < n_kv && p >= lo;
-    const __half* krow = K + kv_row(min(p, n_kv - 1), kv_stride, kv_shift, kv_bstride);  // (a row inside the cache)
+    const bool valid = p < n_kv_n && (p >= lo || (im && p >= bs));
+    const __half* krow = K + kv_row(min(p, n_kv_n - 1), kv_stride, kv_shift, kv_bstride);  // (a row inside the cache)
     uint4 ku[KP];
     float ks[KP] = {};
 #pragma unroll
@@ -984,9 +997,9 @@ __device__ __forceinline__ void attn_partial_gqa_body(const float* q, const __ha
 #define ATTN_GQA_KERNEL_KQ(NAME, D, RMAX, PW, KQ)                                                             \
     extern "C" __global__ void __launch_bounds__(CH)                                                         \
         NAME(const float* q, const __half* K, const __half* V, int kv_stride, int kv_shift, long long kv_bstride, \
-             int pos0, int n_q, int n_kv_heads, float scale, float* part_ml, float* part_acc, int window) {    \
+             int pos0, int n_q, int n_kv_heads, float scale, float* part_ml, float* part_acc, int window, const int* img) {    \
         attn_partial_gqa_body<D, RMAX, PW, KQ>(q, K, V, kv_stride, kv_shift, kv_bstride, pos0, n_q,           \
-                                               n_kv_heads, scale, part_ml, part_acc, window);                \
+                                               n_kv_heads, scale, part_ml, part_acc, window, img);                \
     }
 #define ATTN_GQA_KERNEL(NAME, D, RMAX, PW)                                                                    \
     ATTN_GQA_KERNEL_KQ(NAME, D, RMAX, PW, 0)                                                                  \
@@ -1019,23 +1032,23 @@ ATTN_GQA_KERNELS(256)
     extern "C" __global__ void __launch_bounds__(CH)                                                         \
         attn_partial_##D(const float* q, const __half* K, const __half* V, int kv_stride, int kv_shift,       \
                          long long kv_bstride, int pos0, int n_q, int n_kv_heads, float scale, float* part_ml, \
-                         float* part_acc, int window) {                                                      \
+                         float* part_acc, int window, const int* img) {                                                      \
         attn_partial_body<D>(q, K, V, kv_stride, kv_shift, kv_bstride, pos0, n_q, n_kv_heads, scale, part_ml, \
-                             part_acc, window);                                                              \
+                             part_acc, window, img);                                                              \
     }                                                                                                        \
     extern "C" __global__ void __launch_bounds__(CH)                                                         \
         attn_partial_##D##_q8(const float* q, const __half* K, const __half* V, int kv_stride, int kv_shift,  \
                               long long kv_bstride, int pos0, int n_q, int n_kv_heads, float scale,           \
-                              float* part_ml, float* part_acc, int window) {                                 \
+                              float* part_ml, float* part_acc, int window, const int* img) {                                 \
         attn_partial_body<D, 1>(q, K, V, kv_stride, kv_shift, kv_bstride, pos0, n_q, n_kv_heads, scale,       \
-                                part_ml, part_acc, window);                                                  \
+                                part_ml, part_acc, window, img);                                                  \
     }                                                                                                        \
     extern "C" __global__ void __launch_bounds__(CH)                                                         \
         attn_partial_##D##_q4(const float* q, const __half* K, const __half* V, int kv_stride, int kv_shift,  \
                               long long kv_bstride, int pos0, int n_q, int n_kv_heads, float scale,           \
-                              float* part_ml, float* part_acc, int window) {                                 \
+                              float* part_ml, float* part_acc, int window, const int* img) {                                 \
         attn_partial_body<D, 2>(q, K, V, kv_stride, kv_shift, kv_bstride, pos0, n_q, n_kv_heads, scale,       \
-                                part_ml, part_acc, window);                                                  \
+                                part_ml, part_acc, window, img);                                                  \
     }                                                                                                        \
     extern "C" __global__ void __launch_bounds__(256)                                                        \
         attn_combine_##D(const float* part_ml, const float* part_acc, int n_chunks, int n_q, const float* qfull, \

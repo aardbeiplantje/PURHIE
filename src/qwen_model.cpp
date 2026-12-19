@@ -1565,6 +1565,8 @@ struct QwenModel {
     int rope_delta = 0;
     int mm_span = 0;  // the positions that hold image rows (the end of the longest image prompt; 0: none)
     int mh_end = 0, mw_end = 0;  // M-RoPE sections as frequency pairs (3 x height, 3 x width), from the GGUF
+    const int* img_span_dev = nullptr;  // Gemma-4: the prefill's image blocks, [2 p] / [2 p + 1] (attention_opts.img_span)
+    bool img_on = false;                // (set while a Gemma-4 prefill runs with image rows)
     int* mpos_dev = nullptr;     // the M-RoPE positions on the device ([T][3] of the current forward, if mpos_active)
     bool mpos_active = false;    // this forward takes mpos_dev (a prompt's image rows); else plain RoPE
     int mpos_cap = 0;            // ints it holds
@@ -1745,6 +1747,7 @@ struct QwenModel {
                 if (!K || !V) { qwen_set_error("no KV cache for KV layer %d", L.kv_slot); return false; }
                 attention_opts o = {};
                 o.part_slots = s.part_slots;
+                o.img_span = img_on ? img_span_dev : nullptr;  // an image's block attends both ways (see prefill)
                 o.head_dim = L.head_dim;
                 o.kv_stride = kv_cache_row_halves(kvc);
                 o.kv_quant = kv_cache_type(kvc);
@@ -1895,6 +1898,12 @@ struct QwenModel {
             float* xt = s.x + (size_t)t * E;
             if (dbg_res_in) {  // qwen_model_run_layers: this residual instead of the embeddings
                 memcpy(xt, dbg_res_in + (size_t)t * E, sizeof(float) * E);
+                continue;
+            }
+            // an image row (inference_set_mm): the tower's soft token, as it is (the embedder's output is not scaled)
+            const int gi = pos0 + t - mm_base;
+            if (mm_emb && gi >= 0 && gi < mm_n && mm_use[gi]) {
+                memcpy(xt, mm_emb + (size_t)gi * E, sizeof(float) * E);
                 continue;
             }
             if (qt_to_float(eng->token_embd.type, eng->token_embd.row(tokens[t]), xt, E) != 0) {
@@ -3032,8 +3041,56 @@ struct QwenModel {
                 attention_set_prefill_fp32(0);
             }
         } mode(this);
+        // Gemma-4 with image rows (inference_set_mm): each maximal run of image rows is one block whose tokens attend to
+        // each other both ways (img_span, attention.hip). A batch must hold a whole block, so the batches are cut at its
+        // start, and a block must fit in one batch
+        struct Blk { int s, e; };
+        std::vector<Blk> blocks;
+        if (eng->gemma4 && mm_emb && mm_n > 0) {
+            for (int i = 0; i < mm_n; ++i) {
+                if (!mm_use[i]) continue;
+                int j = i;
+                while (j + 1 < mm_n && mm_use[j + 1]) ++j;
+                blocks.push_back({mm_base + i, mm_base + j});
+                i = j;
+            }
+        }
+        struct Span {
+            QwenModel* m;
+            ~Span() {
+                if (m->img_span_dev) (void)hipFree((void*)m->img_span_dev);
+                m->img_span_dev = nullptr;
+                m->img_on = false;
+            }
+        } span_guard{this};
+        if (!blocks.empty()) {
+            const int maxp = pos0 + n;
+            std::vector<int> span(2 * (size_t)maxp, -1);
+            for (const Blk& b : blocks)
+                for (int p = std::max(0, b.s); p <= b.e && p < maxp; ++p) span[2 * (size_t)p] = b.s, span[2 * (size_t)p + 1] = b.e;
+            int* dev = nullptr;
+            if (hipMalloc((void**)&dev, sizeof(int) * span.size()) != hipSuccess) {
+                qwen_set_error("image blocks: no device memory for %zu ints", span.size());
+                return -1;
+            }
+            if (hipMemcpy(dev, span.data(), sizeof(int) * span.size(), hipMemcpyHostToDevice) != hipSuccess) {
+                (void)hipFree(dev);
+                qwen_set_error("image blocks: the span copy failed");
+                return -1;
+            }
+            img_span_dev = dev;
+            img_on = true;
+        }
         for (int done = 0; done < n;) {
-            const int T = std::min(s.B, n - done);
+            int T = std::min(s.B, n - done);
+            const int a = pos0 + done, e = a + T;
+            for (const Blk& b : blocks) {
+                if (!(b.s < e && e <= b.e)) continue;  // this batch would end inside the block
+                const int nt = b.s > a ? b.s - a : b.e + 1 - a;
+                if (nt > s.B) { qwen_set_error("an image block of %d tokens does not fit a prefill batch of %d", b.e + 1 - b.s, s.B); return -1; }
+                T = std::min(nt, n - done);
+                break;
+            }
             if (forward(tokens + done, T, pos0 + done, done + T == n ? logits_out : nullptr) != 0) return -1;
             done += T;
         }
