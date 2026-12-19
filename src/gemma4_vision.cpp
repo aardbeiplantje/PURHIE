@@ -6,6 +6,7 @@
 #include "gemma4_vision.h"
 #include "safetensors_mmap.h"
 #include "gguf_mmap.h"
+#include "sd_device.h"
 
 #include <algorithm>
 #include <cmath>
@@ -60,6 +61,8 @@ float f16_to_f(uint16_t h) {
 struct gemma4_vision {
     st_model_t* st = nullptr;
     gguf_model_t* g = nullptr;  /* the mmproj, when the tower was opened from one */
+    const void* map_base = nullptr;  /* the mmproj's mapping, registered with the device for the device path */
+    bool dev_map = false;
     int hidden = 0, layers = 0, heads = 0, head_dim = 0, inter = 0, text_hidden = 0, pos_size = 0;
     std::vector<float> patch_w;      /* [hidden][768] */
     std::vector<float> pos_table;    /* [2][pos_size][hidden] */
@@ -276,6 +279,7 @@ gemma4_vision_t* g4v_open(const char* dir) {
 
 void g4v_close(gemma4_vision_t* m) {
     if (!m) return;
+    if (m->dev_map) sddev::unregister_weights(m->map_base);
     if (m->st) st_close(m->st);
     if (m->g) gguf_mmap_close(m->g);
     delete m;
@@ -465,5 +469,185 @@ int g4v_encode(gemma4_vision_t* m, const float* pixels, const int32_t* pos, int 
     rms(pooled.data(), kept, H, nullptr, pn.data());
     linear(pn.data(), kept, H, m->emb_w.data(), m->text_hidden, out);
     emit(stage, ud, "soft_tokens", out, kept, m->text_hidden);
+    return 0;
+}
+
+/* ---- the device path (g4v_encode_device): the steps of g4v_encode, one device op each (sd_gpu.hip g4v_*, the linears
+ * sddev::linear_f32_tiled, the GELU sddev::audio_gelu_tanh_mul, the residual sddev::add). The activations are shared
+ * device memory (sddev::alloc); the weights are read in place from the mmproj's mapping, registered with the device once.
+ * The host writes the input rows and the position table only. Needs the tower opened from the mmproj GGUF (F32 weights). */
+namespace {
+
+template <typename T>
+class DevBuf {
+public:
+    DevBuf() = default;
+    DevBuf(size_t count, bool zero) : n_(count), p_(static_cast<T*>(sddev::alloc(sizeof(T) * count, zero))) {}
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    ~DevBuf() {
+        if (p_) sddev::release(p_, sizeof(T) * n_);
+    }
+    T* get() const { return p_; }
+
+private:
+    size_t n_ = 0;
+    T* p_ = nullptr;
+};
+
+bool dev_weight(gemma4_vision_t* m, const std::string& name, const float** p) {
+    Found f;
+    if (!find_t(m, name, f) || std::strcmp(f.dtype, "F32") != 0) {
+        g_err = "device tower: " + name + " is not an F32 tensor of the mmproj";
+        return false;
+    }
+    *p = (const float*)f.data;
+    return true;
+}
+
+}  // namespace
+
+int g4v_encode_device(gemma4_vision_t* m, const float* pixels, const int32_t* pos, int n_patches, int n_soft, float* out,
+                      g4v_stage_fn stage, void* ud) {
+    if (!m || !pixels || !pos || !out || n_patches <= 0) {
+        g_err = "g4v_encode_device: NULL argument or no patches";
+        return -1;
+    }
+    if (!m->g) {
+        g_err = "g4v_encode_device: the tower must be opened from the mmproj GGUF";
+        return -1;
+    }
+    if (!sddev::enabled()) {
+        g_err = "g4v_encode_device: no device";
+        return -1;
+    }
+    if (m->head_dim != 72) {
+        g_err = "g4v_encode_device: head dim " + std::to_string(m->head_dim) + " (the device attention is for 72)";
+        return -1;
+    }
+    std::lock_guard<std::recursive_mutex> lock(sddev::run_mutex());
+    if (!m->dev_map) {
+        size_t bytes = 0;
+        const void* base = gguf_map_base(m->g, &bytes);
+        if (!base || gguf_n_maps(m->g) != 1) {
+            g_err = "g4v_encode_device: the mmproj must be one mapping";
+            return -1;
+        }
+        if (!sddev::register_weights(base, bytes)) {
+            g_err = "g4v_encode_device: cannot register the mmproj's weights with the device";
+            return -1;
+        }
+        m->map_base = base;
+        m->dev_map = true;
+    }
+    const int N = n_patches, H = m->hidden, D = m->head_dim, NH = m->heads, HD = NH * D, FF = m->inter, TH = m->text_hidden;
+    const float eps = kEps, root = std::sqrt((float)H);
+    const int64_t length = N / (kPool * kPool);
+    const std::string P = kPrefix;
+
+    /* the weights, in place */
+    const float *patch_w, *pos_table, *std_bias, *std_scale, *emb_w;
+    if (!dev_weight(m, P + "patch_embedder.input_proj.weight", &patch_w) ||
+        !dev_weight(m, P + "patch_embedder.position_embedding_table", &pos_table) ||
+        !dev_weight(m, P + "std_bias", &std_bias) || !dev_weight(m, P + "std_scale", &std_scale) ||
+        !dev_weight(m, kEmbed, &emb_w))
+        return -1;
+    struct DevLayer {
+        const float *q, *k, *v, *o, *q_norm, *k_norm, *gate, *up, *down, *ln_in, *ln_post_attn, *ln_pre_ff, *ln_post_ff;
+    };
+    std::vector<DevLayer> dl(m->layers);
+    for (int i = 0; i < m->layers; i++) {
+        const std::string b = P + "encoder.layers." + std::to_string(i) + ".";
+        DevLayer& L = dl[i];
+        if (!dev_weight(m, b + "self_attn.q_proj.linear.weight", &L.q) ||
+            !dev_weight(m, b + "self_attn.k_proj.linear.weight", &L.k) ||
+            !dev_weight(m, b + "self_attn.v_proj.linear.weight", &L.v) ||
+            !dev_weight(m, b + "self_attn.o_proj.linear.weight", &L.o) ||
+            !dev_weight(m, b + "self_attn.q_norm.weight", &L.q_norm) ||
+            !dev_weight(m, b + "self_attn.k_norm.weight", &L.k_norm) ||
+            !dev_weight(m, b + "mlp.gate_proj.linear.weight", &L.gate) ||
+            !dev_weight(m, b + "mlp.up_proj.linear.weight", &L.up) ||
+            !dev_weight(m, b + "mlp.down_proj.linear.weight", &L.down) ||
+            !dev_weight(m, b + "input_layernorm.weight", &L.ln_in) ||
+            !dev_weight(m, b + "post_attention_layernorm.weight", &L.ln_post_attn) ||
+            !dev_weight(m, b + "pre_feedforward_layernorm.weight", &L.ln_pre_ff) ||
+            !dev_weight(m, b + "post_feedforward_layernorm.weight", &L.ln_post_ff))
+            return -1;
+    }
+
+    /* the image's rows (2 * (x - 0.5), as the host does) and its positions, written into shared memory */
+    DevBuf<float> px((size_t)N * kPatchIn, false);
+    for (size_t i = 0; i < (size_t)N * kPatchIn; i++) px.get()[i] = 2.f * (pixels[i] - 0.5f);
+    DevBuf<int> posd((size_t)2 * N, false);
+    std::memcpy(posd.get(), pos, sizeof(int32_t) * 2 * (size_t)N);
+
+    DevBuf<float> h((size_t)N * H, false), xn((size_t)N * H, false), q((size_t)N * HD, false), k((size_t)N * HD, false),
+        v((size_t)N * HD, false), att((size_t)N * HD, false), ao((size_t)N * H, false), mid((size_t)N * FF, false),
+        mid2((size_t)N * FF, false), mo((size_t)N * H, false);
+    sddev::linear_f32_tiled(px.get(), N, patch_w, kPatchIn, H, nullptr, h.get());
+    sddev::g4v_pos_add(h.get(), N, H, pos_table, m->pos_size, posd.get());
+    emit(stage, ud, "patch_embed", h.get(), N, H);
+
+    for (int li = 0; li < m->layers; li++) {
+        const DevLayer& L = dl[li];
+        sddev::g4v_rms(h.get(), H, H, 1, L.ln_in, eps, xn.get(), H, N);
+        sddev::linear_f32_tiled(xn.get(), N, L.q, H, HD, nullptr, q.get());
+        sddev::linear_f32_tiled(xn.get(), N, L.k, H, HD, nullptr, k.get());
+        sddev::linear_f32_tiled(xn.get(), N, L.v, H, HD, nullptr, v.get());
+        sddev::g4v_rms(q.get(), HD, D, NH, L.q_norm, eps, q.get(), HD, N);
+        sddev::g4v_rms(k.get(), HD, D, NH, L.k_norm, eps, k.get(), HD, N);
+        sddev::g4v_rms(v.get(), HD, D, NH, nullptr, eps, v.get(), HD, N);
+        sddev::g4v_rope(q.get(), N, NH, D, posd.get(), (float)kRopeBase);
+        sddev::g4v_rope(k.get(), N, NH, D, posd.get(), (float)kRopeBase);
+        sddev::g4v_attn72(q.get(), k.get(), v.get(), posd.get(), N, NH, att.get());
+        sddev::linear_f32_tiled(att.get(), N, L.o, HD, H, nullptr, ao.get());
+        sddev::g4v_rms(ao.get(), H, H, 1, L.ln_post_attn, eps, ao.get(), H, N);
+        sddev::add(h.get(), ao.get(), (size_t)N * H);
+        sddev::g4v_rms(h.get(), H, H, 1, L.ln_pre_ff, eps, xn.get(), H, N);
+        sddev::linear_f32_tiled(xn.get(), N, L.gate, H, FF, nullptr, mid.get());
+        sddev::linear_f32_tiled(xn.get(), N, L.up, H, FF, nullptr, mid2.get());
+        sddev::audio_gelu_tanh_mul(mid.get(), mid2.get(), (size_t)N * FF);
+        sddev::linear_f32_tiled(mid.get(), N, L.down, FF, H, nullptr, mo.get());
+        sddev::g4v_rms(mo.get(), H, H, 1, L.ln_post_ff, eps, mo.get(), H, N);
+        sddev::add(h.get(), mo.get(), (size_t)N * H);
+        char name[32];
+        std::snprintf(name, sizeof name, "layer_%02d", li);
+        emit(stage, ud, name, h.get(), N, H);
+    }
+
+    /* the pooler's cells: as in g4v_encode (every patch marks its cell, the padding adds nothing) */
+    int max_x = 0;
+    for (int t = 0; t < N; t++) max_x = std::max(max_x, std::max(0, (int)pos[2 * t]));
+    max_x += 1;
+    std::vector<char> used(length, 0);
+    for (int t = 0; t < N; t++) {
+        const int px_ = std::max(0, (int)pos[2 * t]), py_ = std::max(0, (int)pos[2 * t + 1]);
+        const int64_t cell = (px_ / kPool) + (int64_t)(max_x / kPool) * (py_ / kPool);
+        if (cell < 0 || cell >= length) {
+            g_err = "g4v_encode_device: a patch falls outside the pooler's cells";
+            return -1;
+        }
+        used[cell] = 1;
+    }
+    std::vector<int> kept;
+    for (int64_t c = 0; c < length; c++)
+        if (used[c]) kept.push_back((int)c);
+    if ((int)kept.size() != n_soft) {
+        g_err = "g4v_encode_device: the image gives " + std::to_string(kept.size()) + " soft tokens, not " + std::to_string(n_soft);
+        return -1;
+    }
+    DevBuf<float> cells((size_t)length * H, true);
+    DevBuf<int> keptd(kept.size(), false);
+    std::memcpy(keptd.get(), kept.data(), sizeof(int) * kept.size());
+    sddev::g4v_cell_add(h.get(), N, H, posd.get(), max_x, cells.get());
+    DevBuf<float> pooled((size_t)n_soft * H, false), pn((size_t)n_soft * H, false), so((size_t)n_soft * TH, false);
+    sddev::g4v_pool_out(cells.get(), keptd.get(), n_soft, H, root, std_bias, std_scale, pooled.get());
+    emit(stage, ud, "pooled", pooled.get(), n_soft, H);
+
+    /* the embedder: RMSNorm without a scale, then the projection to the language model's width */
+    sddev::g4v_rms(pooled.get(), H, H, 1, nullptr, eps, pn.get(), H, n_soft);
+    sddev::linear_f32_tiled(pn.get(), n_soft, emb_w, H, TH, nullptr, so.get());
+    std::memcpy(out, so.get(), sizeof(float) * (size_t)n_soft * TH);
+    emit(stage, ud, "soft_tokens", out, n_soft, TH);
     return 0;
 }

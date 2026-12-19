@@ -122,7 +122,11 @@ int main(int argc, char** argv) {
     std::printf("tower: hidden %d, layers %d, text hidden %d; %lld patches, %lld soft tokens\n", g4v_hidden(m), g4v_layers(m),
                 g4v_text_hidden(m), (long long)N, (long long)n_soft);
     std::vector<float> out((size_t)(n_soft * g4v_text_hidden(m)));
-    if (g4v_encode(m, pix.data(), pos.data(), (int)N, (int)n_soft, out.data(), check, &r) != 0) {
+    /* GEMMA4_VERIFY_DEVICE=1: the device path (g4v_encode_device; the mmproj GGUF as the tower's file) */
+    const bool device = std::getenv("GEMMA4_VERIFY_DEVICE") != nullptr;
+    const int rc = device ? g4v_encode_device(m, pix.data(), pos.data(), (int)N, (int)n_soft, out.data(), check, &r)
+                          : g4v_encode(m, pix.data(), pos.data(), (int)N, (int)n_soft, out.data(), check, &r);
+    if (rc != 0) {
         std::fprintf(stderr, "%s\n", g4v_last_error());
         g4v_close(m);
         return 1;

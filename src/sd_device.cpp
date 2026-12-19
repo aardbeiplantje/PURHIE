@@ -42,6 +42,8 @@ std::vector<Block> g_free;  // the released blocks, reused by alloc (best fit)
 
 int g_state = -1;  // -1: not tried, 0: host only, 1: device
 hipModule_t g_mod = nullptr;
+hipFunction_t f_g4v_pos_add = nullptr, f_g4v_rms = nullptr, f_g4v_rope = nullptr, f_g4v_attn72 = nullptr,
+              f_g4v_cell_add = nullptr, f_g4v_pool_out = nullptr;  // Gemma 4's vision tower (sd_gpu.hip)
 hipFunction_t f_audio_gemm = nullptr, f_audio_ln = nullptr, f_audio_attn = nullptr, f_audio_attn_g = nullptr, f_audio_gelu_erf = nullptr, f_audio_rms = nullptr, f_audio_gelu_mul = nullptr, f_audio_add_channel = nullptr, f_audio_copy = nullptr, f_audio_conv1d = nullptr, f_audio_convt1d = nullptr, f_audio_leaky = nullptr, f_audio_scale = nullptr, f_audio_tanh = nullptr, f_audio_upnear = nullptr;
 hipFunction_t f_gemm_ah = nullptr, f_gemm_af = nullptr, f_im2col = nullptr, f_gn_sum = nullptr, f_gn_sq = nullptr,
               f_gn_apply = nullptr, f_silu = nullptr, f_add = nullptr, f_upsample2 = nullptr, f_pad_br = nullptr, f_softmax = nullptr,
@@ -153,6 +155,10 @@ bool init() {
     for (const Entry& e : entries)
         if (hipModuleGetFunction(e.f, g_mod, e.name) != hipSuccess) return false;
     for (const Entry& e : entries) g_names.push_back({*e.f, e.name});
+    const Entry g4v[] = {{&f_g4v_pos_add, "g4v_pos_add"}, {&f_g4v_rms, "g4v_rms"}, {&f_g4v_rope, "g4v_rope"},
+                         {&f_g4v_attn72, "g4v_attn72"}, {&f_g4v_cell_add, "g4v_cell_add"}, {&f_g4v_pool_out, "g4v_pool_out"}};
+    for (const Entry& e : g4v)
+        if (hipModuleGetFunction(e.f, g_mod, e.name) != hipSuccess) return false;
     if (const char* t = std::getenv("SD_TIME"); t && std::atoi(t) != 0) {
         g_time_on = true;
         if (const char* m = std::getenv("SD_TIME_MS")) g_time_slow_ms = std::atof(m);
@@ -699,6 +705,40 @@ void linear_f32_tiled(const float* x, int T, const float* W, int in, int out, co
         const int Tc = std::min(rows_per_launch, T - r0);
         gemm_conv_f32(W, in, x + (size_t)r0 * in, 1, in, y + (size_t)r0 * out, 1, out, 1.0f, 0.0f, out, Tc, in, b);
     }
+    sync();
+}
+
+// ---- Gemma 4's vision tower (sd_gpu.hip g4v_*; gemma4_vision.cpp's device path) ----
+void g4v_pos_add(float* x, int N, int D, const float* tab, int pos_size, const int* pos) {
+    void* a[] = {&x, &N, &D, (void*)&tab, &pos_size, (void*)&pos};
+    launch(f_g4v_pos_add, dim3(blocks((size_t)N * D), 1, 1), a);
+    sync();
+}
+// rows x nseg segments of D values: y = x / rms * w (w NULL: no scale); segment at x + row * ld + seg * D
+void g4v_rms(const float* x, int ld, int D, int nseg, const float* w, float eps, float* y, int ldy, int rows) {
+    void* a[] = {(void*)&x, &ld, &D, &nseg, (void*)&w, &eps, &y, &ldy};
+    launch(f_g4v_rms, dim3((unsigned)((long)rows * nseg), 1, 1), a);
+    sync();
+}
+void g4v_rope(float* x, int N, int NH, int D, const int* pos, float base) {
+    void* a[] = {&x, &N, &NH, &D, (void*)&pos, &base};
+    launch(f_g4v_rope, dim3(blocks((size_t)N * NH * D), 1, 1), a);
+    sync();
+}
+void g4v_attn72(const float* q, const float* k, const float* v, const int* pos, int N, int NH, float* out) {
+    void* a[] = {(void*)&q, (void*)&k, (void*)&v, (void*)&pos, &N, &NH, &out};
+    launch(f_g4v_attn72, dim3(blocks((size_t)N), (unsigned)NH, 1), a);  // 256 queries of one head per block
+    sync();
+}
+void g4v_cell_add(const float* x, int N, int H, const int* pos, int max_x, float* cells) {
+    void* a[] = {(void*)&x, &N, &H, (void*)&pos, &max_x, &cells};
+    launch(f_g4v_cell_add, dim3(blocks((size_t)N * H), 1, 1), a);
+    sync();
+}
+void g4v_pool_out(const float* cells, const int* kept, int nkept, int H, float root, const float* bias, const float* scale,
+                  float* out) {
+    void* a[] = {(void*)&cells, (void*)&kept, &nkept, &H, &root, (void*)&bias, (void*)&scale, &out};
+    launch(f_g4v_pool_out, dim3(blocks((size_t)nkept * H), 1, 1), a);
     sync();
 }
 

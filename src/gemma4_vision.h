@@ -34,6 +34,10 @@ typedef void (*g4v_stage_fn)(const char* name, const float* data, int64_t n_rows
  * stage may be NULL. Returns 0, or -1 (g4v_last_error). */
 int g4v_encode(gemma4_vision_t* m, const float* pixels, const int32_t* pos, int n_patches, int n_soft, float* out,
                g4v_stage_fn stage, void* ud);
+/* The same on the device (sd_gpu.hip g4v_*): the stages and the values of g4v_encode within the device's rounding. Needs the
+ * tower opened from the mmproj GGUF (F32 weights, registered in place). Returns 0, or -1 (g4v_last_error). */
+int g4v_encode_device(gemma4_vision_t* m, const float* pixels, const int32_t* pos, int n_patches, int n_soft, float* out,
+                      g4v_stage_fn stage, void* ud);
 
 #ifdef __cplusplus
 }

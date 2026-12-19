@@ -533,9 +533,13 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     passes: last logits max |d| 1.39 of 27.4 (top-1 equal), 16 of 16 greedy tokens equal the transformers answer. The control
     with the block off gives |d| 3.17 and 8 of 16 greedy tokens, so the block is what matches. attn_decode_verify and
     attn_split_verify still pass.
-    Still open: the Perl side (`src/vision.h` and `_vision_open` are Qwen's; Gemma needs its own route and the `<|image>`
-    placeholder expansion), and the GPU path: AGENTS.md says the host tower is not a serving path, so the server cannot
-    serve Gemma pictures until the tower runs on the device.
+    Device tower done (2026-12-19): `g4v_encode_device` (gemma4_vision.cpp) runs the host's steps on the device (sd_gpu.hip
+    `g4v_*` kernels plus sddev's linears, GELU and add); the weights are read in place from the mmproj mapping. `GEMMA4_VERIFY_DEVICE=1
+    build/gemma4_vision_verify /data/gemma4-ref/mmproj/gemma4-26b-a4b.mmproj.gguf /data/gemma4-ref/vase` passes all 30 stages
+    (relative L2 at most 1.1e-5, the host's own). About 0.8 s of device time per picture; the slowest launch 10.6 ms (attention,
+    64-key tiles in LDS).
+    Still open: the Perl side (`src/vision.h` and `_vision_open` are Qwen's; Gemma needs its own route: the tower from the
+    mmproj through `g4v_encode_device`, and the `<|image>` placeholder expansion in the prompt, then `inference_set_mm`).
     Host reference done (2026-12-18): `src/gemma4_vision.cpp` reads the tower from the checkpoint in place (`st_open`), and
     `build/gemma4_vision_verify /workspace1/gemma-4-26B-A4B-it /data/gemma4-ref/vase` passes all 30 stages against transformers
     (relative L2 from 4e-7 at the patch embedding to 1e-5 at the soft tokens, the rest between). Open, in order: the image

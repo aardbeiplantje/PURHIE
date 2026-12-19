@@ -4593,3 +4593,128 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS) alp_attn(const float* _
         out[((long)t * H + h) * 128 + tid] = o * inv;
     }
 }
+
+// ---- Gemma 4 vision tower (gemma4_vision.cpp g4v_encode_device): the host reference's steps, one kernel each ----
+
+// x[t][c] += tab_x[px][c] + tab_y[py][c] for the patches that are not padding (pos -1, -1); tab is [2][pos_size][D]
+extern "C" __global__ void __launch_bounds__(SD_THREADS) g4v_pos_add(float* x, int N, int D, const float* tab, int pos_size,
+                                                                     const int* pos) {
+    const long i = (long)blockIdx.x * SD_THREADS + threadIdx.x;
+    if (i >= (long)N * D) return;
+    const int t = (int)(i / D), c = (int)(i % D);
+    const int px0 = pos[2 * t], py0 = pos[2 * t + 1];
+    if (px0 == -1 && py0 == -1) return;
+    const int px = min(max(px0, 0), pos_size - 1), py = min(max(py0, 0), pos_size - 1);
+    x[i] += tab[(long)px * D + c] + tab[((long)pos_size + py) * D + c];
+}
+
+// y[row][seg] = x[row][seg] / sqrt(mean(x^2) + eps) * w: one block per segment of D values (row = b / nseg, seg = b % nseg,
+// the segment at x + row * ld + seg * D). w NULL: no scale. y may be x.
+extern "C" __global__ void __launch_bounds__(SD_THREADS) g4v_rms(const float* x, int ld, int D, int nseg, const float* w, float eps,
+                                                                 float* y, int ldy) {
+    __shared__ float red[SD_THREADS];
+    const int b = blockIdx.x, row = b / nseg, seg = b % nseg, tid = threadIdx.x;
+    const float* xr = x + (long)row * ld + (long)seg * D;
+    float* yr = y + (long)row * ldy + (long)seg * D;
+    float ss = 0.0f;
+    for (int d = tid; d < D; d += SD_THREADS) ss += xr[d] * xr[d];
+    red[tid] = ss;
+    __syncthreads();
+    for (int s = SD_THREADS / 2; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(red[0] / (float)D + eps);
+    for (int d = tid; d < D; d += SD_THREADS) yr[d] = xr[d] * inv * (w ? w[d] : 1.0f);
+}
+
+// apply_multidimensional_rope on q or k [N][NH][D] (D = 2 * 36 here: each axis's 36 channels rotate with rotate_half over
+// pairs (j, j + 18), frequencies base^(-2j/36)), angles from the positions (the raw values: -1 for padding, as the host does)
+extern "C" __global__ void __launch_bounds__(SD_THREADS) g4v_rope(float* x, int N, int NH, int D, const int* pos, float base) {
+    const long i = (long)blockIdx.x * SD_THREADS + threadIdx.x;
+    const long items = (long)N * NH * 2 * 18;
+    if (i >= items) return;
+    const int j = (int)(i % 18), axis = (int)((i / 18) % 2), h = (int)((i / 36) % NH), t = (int)(i / (36L * NH));
+    const int half = D / 2;
+    float* xr = x + (long)t * NH * D + (long)h * D + axis * half;
+    const float p = (float)pos[2 * t + axis];
+    const float f = p * powf(base, -(2.0f * (float)j) / (float)half);
+    const float c = cosf(f), s = sinf(f);
+    const float x1 = xr[j], x2 = xr[j + 18];
+    xr[j] = x1 * c - x2 * s;
+    xr[j + 18] = x2 * c + x1 * s;
+}
+
+// attention over the valid keys (not padding), scale 1, for head dim D: out[t][h] = softmax_j(q_t . k_j) v_j. A block is 256
+// queries of one head; the keys and values come 64 at a time through LDS (each block reads them once), and each query keeps
+// an online softmax (its running max, sum and output)
+template <int D, int TK>
+__device__ __forceinline__ void g4v_attn_tiled_body(const float* q, const float* k, const float* v, const int* pos, int N, int NH,
+                                                    float* out) {
+    __shared__ float sK[TK][D], sV[TK][D];
+    __shared__ int sOk[TK];
+    const int tid = threadIdx.x, h = blockIdx.y, qi = blockIdx.x * SD_THREADS + tid;
+    const bool active = qi < N;
+    float qv[D], acc[D];
+    for (int d = 0; d < D; ++d) {
+        qv[d] = active ? q[(long)qi * NH * D + (long)h * D + d] : 0.0f;
+        acc[d] = 0.0f;
+    }
+    float m = -INFINITY, l = 0.0f;
+    for (int k0 = 0; k0 < N; k0 += TK) {
+        __syncthreads();
+        for (int idx = tid; idx < TK * D; idx += SD_THREADS) {
+            const int r = idx / D, d = idx % D, j = k0 + r;
+            const bool in = j < N;
+            sK[r][d] = in ? k[(long)j * NH * D + (long)h * D + d] : 0.0f;
+            sV[r][d] = in ? v[(long)j * NH * D + (long)h * D + d] : 0.0f;
+        }
+        if (tid < TK) {
+            const int j = k0 + tid;
+            sOk[tid] = j < N && !(pos[2 * j] == -1 && pos[2 * j + 1] == -1);
+        }
+        __syncthreads();
+        if (!active) continue;
+        for (int r = 0; r < TK; ++r) {
+            if (!sOk[r]) continue;
+            float s = 0.0f;
+            for (int d = 0; d < D; ++d) s += qv[d] * sK[r][d];
+            const float mn = fmaxf(m, s);
+            const float scale = expf(m - mn), w = expf(s - mn);
+            l = l * scale + w;
+            for (int d = 0; d < D; ++d) acc[d] = acc[d] * scale + w * sV[r][d];
+            m = mn;
+        }
+    }
+    if (!active) return;
+    float* oh = out + (long)qi * NH * D + (long)h * D;
+    const float inv = 1.0f / l;
+    for (int d = 0; d < D; ++d) oh[d] = acc[d] * inv;
+}
+extern "C" __global__ void __launch_bounds__(SD_THREADS) g4v_attn72(const float* q, const float* k, const float* v, const int* pos,
+                                                                    int N, int NH, float* out) {
+    g4v_attn_tiled_body<72, 64>(q, k, v, pos, N, NH, out);
+}
+
+// the pooler's sums: cells[cell(t)][d] += x[t][d] / 9 for the patches that are not padding; cell = px / 3 + (max_x / 3) py / 3
+extern "C" __global__ void __launch_bounds__(SD_THREADS) g4v_cell_add(const float* x, int N, int H, const int* pos, int max_x,
+                                                                      float* cells) {
+    const long i = (long)blockIdx.x * SD_THREADS + threadIdx.x;
+    if (i >= (long)N * H) return;
+    const int t = (int)(i / H), d = (int)(i % H);
+    const int px0 = pos[2 * t], py0 = pos[2 * t + 1];
+    if (px0 == -1 && py0 == -1) return;
+    const int px = max(px0, 0), py = max(py0, 0);
+    const long cell = (px / 3) + (long)(max_x / 3) * (py / 3);
+    atomicAdd(&cells[cell * H + d], x[i] / 9.0f);
+}
+
+// pooled[k][d] = (cells[kept[k]][d] * sqrt(H) - bias[d]) * scale[d]
+extern "C" __global__ void __launch_bounds__(SD_THREADS) g4v_pool_out(const float* cells, const int* kept, int nkept, int H,
+                                                                      float root, const float* bias, const float* scale,
+                                                                      float* out) {
+    const long i = (long)blockIdx.x * SD_THREADS + threadIdx.x;
+    if (i >= (long)nkept * H) return;
+    const int k = (int)(i / H), d = (int)(i % H);
+    out[i] = (cells[(long)kept[k] * H + d] * root - bias[d]) * scale[d];
+}

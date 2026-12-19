@@ -125,6 +125,16 @@ void linear_cm(const float* x, int T, const uint16_t* W, int in, int out, const 
 void linear_f32(const float* x, int T, const float* W, int in, int out, const float* b, float* y);
 // linear_f32 on 128 x 128 tiles (the same product; the vision tower's linears)
 void linear_f32_tiled(const float* x, int T, const float* W, int in, int out, const float* b, float* y);
+// Gemma 4's vision tower (sd_gpu.hip g4v_*): x[t] += tab[0][px] + tab[1][py] (pos -1,-1: padding); y = x / rms(x) * w per
+// segment of D values (nseg per row, rows at ld, w NULL: none); RoPE on q / k [N][NH][D] by the positions; attention over the
+// non-padding keys for head dim 72, scale 1; the pooler's cell sums (x / 9) and its output (cells * root - bias) * scale
+void g4v_pos_add(float* x, int N, int D, const float* tab, int pos_size, const int* pos);
+void g4v_rms(const float* x, int ld, int D, int nseg, const float* w, float eps, float* y, int ldy, int rows);
+void g4v_rope(float* x, int N, int NH, int D, const int* pos, float base);
+void g4v_attn72(const float* q, const float* k, const float* v, const int* pos, int N, int NH, float* out);
+void g4v_cell_add(const float* x, int N, int H, const int* pos, int max_x, float* cells);
+void g4v_pool_out(const float* cells, const int* kept, int nkept, int H, float root, const float* bias, const float* scale,
+                  float* out);
 // conv2d with F32 weights [cout][cin][k][k] (read in place) and F32 bias; the same im2col + GEMM as conv2d
 void conv2d_f32(const float* x, int cin, int H, int W, const float* w, int cout, const float* b, int k, int p, int st, float* y, int Ho, int Wo);
 /* the same convolution in FP32 throughout (no BF16 route): the accuracy-checked layers (AudioLDM 2's VAE) */
