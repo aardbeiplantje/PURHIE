@@ -517,6 +517,10 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     block and calls `set_mm` (no M-RoPE). The server serves it: `gemma-4-26B-A4B-it-Q4_0_ROCMFP4` takes pictures with
     `NAME.mmproj.gguf` in /models (copied 2026-12-19, the user's approval), and the 2026-12-19 log shows a three-picture request
     through its tower.
+    Resolution (2026-12-19): the 348 x 512 pictures and the 1324 x 1949 ones (217 to 282 KB each) both went through the Gemma
+    path; the high-resolution set answered and ended `stop` (the user's check: the model finds it is a step-up). Gemma's processor
+    scales every picture to its soft-token budget, so pixels above that budget add nothing; the upload path does not shrink
+    (`upload_pictures`, 20 MB cap), and no shrink of uploads is needed for these sizes.
     Open: (a) the greedy text on the BF16 vase picture diverges from transformers after "motifs"; the processor's own rows
     differ by 6e-4, and 1238 random one-level pixel flips move the soft tokens by up to 1.8, so the pixel rounding decides it,
     not the tower; (b) the answer quality of the served model on the user's pictures (not yet judged on the page).
