@@ -1790,6 +1790,73 @@ sub tensors {
 # EmbeddingGemma (convert_hf_to_gguf.py's EmbeddingGemma, a Gemma 3 text encoder as gemma-embedding): norms as 1 + w,
 # bidirectional attention, sentence-transformers pooling. The Dense modules (2_Dense, 3_Dense) are left out, as
 # convert_hf_to_gguf.py leaves them without --sentence-transformers-dense-modules.
+# The Gemma 4 vision tower as an mmproj GGUF (rocm-convert --mmproj, arch gemma4_vision): every vision tensor, F32
+# (BF16 widened, exact), under v.* names: v.patch_embd.weight (the patch projection, [1152, 768]), v.position_embd.weight
+# ([2, 10240, 1152]), v.std_bias / v.std_scale, v.blk.N.{attn_q,attn_k,attn_v,attn_out,attn_q_norm,attn_k_norm,ffn_gate,
+# ffn_up,ffn_down,ln1,attn_post_norm,ffn_norm,ffn_post_norm}, and mm.input_projection.weight (the embedder, [2816, 1152]).
+# The hyperparameters are under gemma4_vision.*. No quantization: the tower is small, and its check is exact.
+sub vision_gname {
+    my ($n) = @_;
+    my %top = (
+        'model.vision_tower.patch_embedder.input_proj.weight' => 'v.patch_embd.weight',
+        'model.vision_tower.patch_embedder.position_embedding_table' => 'v.position_embd.weight',
+        'model.vision_tower.std_bias' => 'v.std_bias',
+        'model.vision_tower.std_scale' => 'v.std_scale',
+        'model.embed_vision.embedding_projection.weight' => 'mm.input_projection.weight',
+    );
+    return $top{$n} if exists $top{$n};
+    my %blk = (
+        'self_attn.q_proj.linear.weight' => 'attn_q.weight', 'self_attn.k_proj.linear.weight' => 'attn_k.weight',
+        'self_attn.v_proj.linear.weight' => 'attn_v.weight', 'self_attn.o_proj.linear.weight' => 'attn_out.weight',
+        'self_attn.q_norm.weight' => 'attn_q_norm.weight', 'self_attn.k_norm.weight' => 'attn_k_norm.weight',
+        'mlp.gate_proj.linear.weight' => 'ffn_gate.weight', 'mlp.up_proj.linear.weight' => 'ffn_up.weight',
+        'mlp.down_proj.linear.weight' => 'ffn_down.weight', 'input_layernorm.weight' => 'ln1.weight',
+        'post_attention_layernorm.weight' => 'attn_post_norm.weight', 'pre_feedforward_layernorm.weight' => 'ffn_norm.weight',
+        'post_feedforward_layernorm.weight' => 'ffn_post_norm.weight',
+    );
+    if ($n =~ /^model\.vision_tower\.encoder\.layers\.(\d+)\.(.+)$/ and exists $blk{$2}) {
+        return "v.blk.$1.$blk{$2}";
+    }
+    return;
+}
+
+sub convert_mmproj {
+    my ($self, $out, %a) = @_;
+    my $tc = $self->{config}{vision_config} // croak "$self->{dir}: no vision_config";
+    my $layers = 0;
+    $layers++ while grep { $_ eq "model.vision_tower.encoder.layers.$layers.input_layernorm.weight" } @{$self->st->{order}};
+    croak "$self->{dir}: no Gemma 4 vision tower" unless $layers;
+    my @kv = (
+        ['general.architecture', ROCm::Inference::Convert::STR, 'gemma4_vision'],
+        ['general.type', ROCm::Inference::Convert::STR, 'mmproj'],
+        ['general.file_type', ROCm::Inference::Convert::U32, 0],
+        ['gemma4_vision.block_count', ROCm::Inference::Convert::U32, $tc->{num_hidden_layers} // $layers],
+        ['gemma4_vision.embedding_length', ROCm::Inference::Convert::U32, $tc->{hidden_size}],
+        ['gemma4_vision.feed_forward_length', ROCm::Inference::Convert::U32, $tc->{intermediate_size}],
+        ['gemma4_vision.attention.head_count', ROCm::Inference::Convert::U32, $tc->{num_attention_heads}],
+        ['gemma4_vision.attention.key_length', ROCm::Inference::Convert::U32, $tc->{head_dim}],
+        ['gemma4_vision.patch_size', ROCm::Inference::Convert::U32, $tc->{patch_size}],
+        ['gemma4_vision.pooling_kernel_size', ROCm::Inference::Convert::U32, $tc->{pooling_kernel_size}],
+        ['gemma4_vision.position_embedding_size', ROCm::Inference::Convert::U32, $tc->{position_embedding_size}],
+        ['gemma4_vision.projection_dim', ROCm::Inference::Convert::U32, $self->{config}{text_config}{hidden_size} // 2816],
+        ['gemma4_vision.hidden_act', ROCm::Inference::Convert::STR, $tc->{hidden_activation} // 'gelu_pytorch_tanh'],
+        ['gemma4_vision.layer_norm_epsilon', ROCm::Inference::Convert::F32, $tc->{rms_norm_eps} // 1e-6],
+        ['gemma4_vision.rope_theta', ROCm::Inference::Convert::F32, 100.0],
+        ['gemma4_vision.standardize', ROCm::Inference::Convert::BOOL, $tc->{standardize} ? 1 : 0],
+    );
+    my @specs;
+    for my $name (@{$self->st->{order}}) {
+        next unless $name =~ /^model\.(?:vision_tower|embed_vision)\./;
+        my $g = vision_gname($name) // croak "$name: no mmproj tensor name (a vision tensor the engine does not know)";
+        my $t = $self->t($name);
+        push @specs, {name => $g, ne => [reverse @{$t->{shape}}], f32 => 1,
+                      type => ROCm::Inference::Convert::gguf_type_id('f32'), from => lc $t->{dtype},
+                      in_bytes => $t->{bytes}, uses => [$t], data => sub { pack 'f<*', $self->floats($t) }};
+    }
+    croak "$self->{dir}: no vision tensors" unless @specs;
+    return ROCm::Inference::Convert::write_file($out, \@kv, \@specs, 32, %a, reader => $self);
+}
+
 package ROCm::Inference::Convert::GemmaEmbedding;
 use Carp qw(croak);
 our @ISA = ('ROCm::Inference::Convert::Decoder');

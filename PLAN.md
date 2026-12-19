@@ -522,8 +522,10 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     picture in its chat prompt (CPU, the checkpoint's bfloat16): 278 prompt tokens, the image block at position 5 (256 tokens), the
     last logits, the top 20 and a 16-token greedy answer, in `/data/gemma4-ref/text-vase` ("A single, ornate black vase with
     decorative circular motifs and a flared base stands centered"). The engine's image prefill is checked against these.
-    Still open: the attention change (the image block attends both ways), the GGUF mmproj and the server's loader for arch
-    `gemma4_vision` (vision.cpp and the Perl binding are Qwen's), and the GPU path.
+    mmproj GGUF done (2026-12-19): `rocm-convert --mmproj` writes arch `gemma4_vision` (Convert.pm, Gemma4 package; v.* names, F32).
+    `build/gemma4_mmproj_check CHECKPOINT MMPROJ` passes all 356 tensors bit for bit (the file is in /data/gemma4-ref/mmproj).
+    Still open: the attention change (the image block attends both ways), the server's loader for arch `gemma4_vision`
+    (vision.cpp and the Perl binding are Qwen's), and the GPU path.
     Host reference done (2026-12-18): `src/gemma4_vision.cpp` reads the tower from the checkpoint in place (`st_open`), and
     `build/gemma4_vision_verify /workspace1/gemma-4-26B-A4B-it /data/gemma4-ref/vase` passes all 30 stages against transformers
     (relative L2 from 4e-7 at the patch embedding to 1e-5 at the soft tokens, the rest between). Open, in order: the image
