@@ -18,6 +18,8 @@
 
 #include "inference.h"
 #include "vision.h"
+#include "gemma4_vision.h"
+#include "gemma4_preprocess.h"
 #include "image.h"
 #include "mrope.h"
 #include "whisper.h"
@@ -1389,6 +1391,107 @@ _image_pixels(bytes, patch, merge, temporal, mean, sd, min_px, max_px)
     PUSHs(sv_2mortal(out));
     PUSHs(sv_2mortal(newSViv(gh)));
     PUSHs(sv_2mortal(newSViv(gw)));
+
+# ---- Gemma 4's vision tower (gemma4_vision.h, gemma4_preprocess.h): the tower from its mmproj, the processor on a picture's
+# bytes, the device encode. The kind of an mmproj is its general.architecture (gemma4_vision for these)
+
+void
+_vision_arch(path)
+    const char* path
+  PPCODE:
+    char arch[64];
+    if (vision_mmproj_arch(path, arch, sizeof arch) != 0) croak("ROCm::Inference: vision_arch: cannot read %s", path);
+    PUSHs(sv_2mortal(newSVpv(arch, 0)));
+
+IV
+_g4v_open(path)
+    const char* path
+  CODE:
+    gemma4_vision_t* m = g4v_open(path);
+    if (!m) croak("ROCm::Inference: g4v_open: %s", g4v_last_error());
+    RETVAL = PTR2IV(m);
+  OUTPUT:
+    RETVAL
+
+void
+_g4v_close(h)
+    IV h
+  CODE:
+    g4v_close(INT2PTR(gemma4_vision_t*, h));
+
+int
+_g4v_text_hidden(h)
+    IV h
+  CODE:
+    RETVAL = g4v_text_hidden(INT2PTR(gemma4_vision_t*, h));
+  OUTPUT:
+    RETVAL
+
+void
+_g4v_pixels(bytes)
+    SV* bytes
+  PPCODE:
+    /* an image file's bytes -> (packed float pixel rows [max][768], packed int32 positions [max][2], soft tokens, max) */
+    STRLEN len;
+    const unsigned char* data = (const unsigned char*)SvPV(bytes, len);
+    unsigned char* rgb = NULL;
+    int w = 0, h = 0;
+    if (image_decode_rgb(data, len, &rgb, &w, &h) != 0) croak("ROCm::Inference: cannot decode the image");
+    const int patch = 16, pool = 3, max_soft = 280;
+    const size_t maxp = (size_t)max_soft * pool * pool;
+    const size_t pix = (size_t)3 * patch * patch;
+    unsigned char* chw = (unsigned char*)malloc((size_t)3 * w * h);
+    float* px = (float*)malloc(maxp * pix * sizeof(float));
+    int32_t* pos = (int32_t*)malloc(maxp * 2 * sizeof(int32_t));
+    if (!chw || !px || !pos) croak("ROCm::Inference: g4v_pixels: out of memory");
+    for (int c = 0; c < 3; c++)
+        for (int i = 0; i < w * h; i++) chw[(size_t)c * w * h + i] = rgb[(size_t)i * 3 + c];
+    int n_soft = 0;
+    const int rc = g4p_preprocess(chw, 3, h, w, patch, pool, max_soft, px, pos, &n_soft);
+    free(chw);
+    image_free(rgb);
+    if (rc != 0) {
+        const char* err = g4p_last_error();
+        free(px);
+        free(pos);
+        croak("ROCm::Inference: g4v_pixels: %s", err);
+    }
+    SV* psv = newSVpvn((const char*)px, maxp * pix * sizeof(float));
+    SV* posv = newSVpvn((const char*)pos, maxp * 2 * sizeof(int32_t));
+    free(px);
+    free(pos);
+    EXTEND(SP, 4);
+    PUSHs(sv_2mortal(psv));
+    PUSHs(sv_2mortal(posv));
+    PUSHs(sv_2mortal(newSViv(n_soft)));
+    PUSHs(sv_2mortal(newSViv((IV)maxp)));
+
+SV*
+_g4v_encode(h, pixels, pos, n_soft)
+    IV h
+    SV* pixels
+    SV* pos
+    int n_soft
+  CODE:
+    /* packed float pixel rows and packed int32 positions as _g4v_pixels gives them; the result: packed floats [n_soft][text hidden] */
+    gemma4_vision_t* m = INT2PTR(gemma4_vision_t*, h);
+    STRLEN lp, lpos;
+    const char* pp = SvPV(pixels, lp);
+    const char* ps = SvPV(pos, lpos);
+    const int N = (int)(lpos / (2 * sizeof(int32_t)));
+    if (N <= 0 || lp != (STRLEN)N * 3 * 16 * 16 * sizeof(float) || lpos != (STRLEN)N * 2 * sizeof(int32_t))
+        croak("ROCm::Inference: g4v_encode: %lu pixel bytes and %lu position bytes", (unsigned long)lp, (unsigned long)lpos);
+    const int TH = g4v_text_hidden(m);
+    SV* out = newSV((size_t)n_soft * TH * sizeof(float) + 1);
+    SvPOK_on(out);
+    if (g4v_encode_device(m, (const float*)pp, (const int32_t*)ps, N, n_soft, (float*)SvPVX(out), NULL, NULL) != 0) {
+        SvREFCNT_dec(out);
+        croak("ROCm::Inference: g4v_encode_device: %s", g4v_last_error());
+    }
+    SvCUR_set(out, (size_t)n_soft * TH * sizeof(float));
+    RETVAL = out;
+  OUTPUT:
+    RETVAL
 
 void
 _mrope_positions(ids_ref, hw_ref, merge, image_token)

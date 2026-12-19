@@ -668,6 +668,7 @@ sub vision_load {
 # prefill at position 0, with the M-RoPE positions. Returns the expanded ids.
 sub image_prompt {
     my ($m, $v, $ids, $images) = @_;
+    return image_prompt_gemma(@_) if $v->{kind} eq 'gemma4';
     my $pad = tokenize($m, '<|image_pad|>');
     croak 'ROCm::Inference::image_prompt: the tokenizer has no <|image_pad|>' unless @$pad == 1;
     $pad = $pad->[0];
@@ -697,17 +698,58 @@ sub image_prompt {
     return \@out;
 }
 
+# image_prompt_gemma($m, $vision, \@ids, \@images): Gemma 4's placeholders. Each image's <|image|> token becomes what the
+# processor writes: the begin token, one image token per soft token (its features as the rows set_mm gives), the end token.
+# The picture's rows come from the tower (gemma_pixels, gemma_encode). No M-RoPE positions: the rows take plain RoPE.
+sub image_prompt_gemma {
+    my ($m, $v, $ids, $images) = @_;
+    my ($pad, $boi, $eoi) = map { _text_ids($m, $_) } '<|image|>', '<|image>', '<image|>';  # (no BOS)
+    croak 'ROCm::Inference::image_prompt: the tokenizer has no single <|image|>, <|image>, <image|>'
+        unless @$pad == 1 && @$boi == 1 && @$eoi == 1;
+    ($pad, $boi, $eoi) = ($pad->[0], $boi->[0], $eoi->[0]);
+    my @pads = grep { $ids->[$_] == $pad } 0 .. $#$ids;
+    croak sprintf('ROCm::Inference::image_prompt: %d image pads in the prompt, %d images', scalar @pads, scalar @$images)
+        unless @pads == @$images;
+    my $E = hidden_size($m);
+    my $n_out = $v->n_out;
+    croak "ROCm::Inference::image_prompt: the vision tower's output ($n_out) is not the model's width ($E)" unless $n_out == $E;
+    my (@out, @emb, @use);
+    my $last = 0;
+    for my $i (0 .. $#pads) {
+        my ($rows, $pos, $n_soft) = $v->gemma_pixels($images->[$i]);
+        my $feat = $v->gemma_encode($rows, $pos, $n_soft);
+        push @out, @$ids[$last .. $pads[$i] - 1], $boi, ($pad) x $n_soft, $eoi;
+        push @use, (0) x ($pads[$i] - $last), 0, (1) x $n_soft, 0;
+        push @emb, pack('f<*', (0) x ($E * ($pads[$i] - $last + 1))), $feat, pack('f<*', (0) x $E);
+        $last = $pads[$i] + 1;
+    }
+    push @out, @$ids[$last .. $#$ids];
+    push @use, (0) x (@$ids - $last);
+    push @emb, pack('f<*', (0) x ($E * (@$ids - $last)));
+    set_mm($m, 0, scalar @out, join('', @emb), pack('C*', @use), undef);
+    return \@out;
+}
+
 package ROCm::Inference::Vision;
 
 sub new {
     my ($class, $path) = @_;
+    my ($arch) = ROCm::Inference::_vision_arch($path);
+    if ($arch eq 'gemma4_vision') {
+        my $p = ROCm::Inference::_g4v_open($path);
+        return bless { kind => 'gemma4', p => $p, path => $path, info => [] }, $class;
+    }
     my $p = ROCm::Inference::_vision_open($path);
     my @info = ROCm::Inference::_vision_info($p);
-    return bless { p => $p, path => $path, info => \@info }, $class;
+    return bless { kind => 'qwen', p => $p, path => $path, info => \@info }, $class;
 }
 
+# Gemma 4: the picture's pixel rows and positions (the processor), and the soft tokens (the device tower)
+sub gemma_pixels { my ($v, $bytes) = @_; return ROCm::Inference::_g4v_pixels($bytes) }
+sub gemma_encode { my ($v, $rows, $pos, $n_soft) = @_; return ROCm::Inference::_g4v_encode($v->{p}, $rows, $pos, $n_soft) }
+
 sub info { @{ $_[0]{info} } }
-sub n_out { $_[0]{info}[0] }
+sub n_out { $_[0]{kind} eq 'gemma4' ? ROCm::Inference::_g4v_text_hidden($_[0]{p}) : $_[0]{info}[0] }
 
 # the image processor: ($rows, $grid_h, $grid_w) for an image file's bytes. The pixel bounds: at least 65536 pixels (a smaller
 # picture is enlarged); no maximum unless max_pixels is given, so a bigger picture keeps its size (the processor's 16 MP
@@ -726,7 +768,8 @@ sub encode {
 
 sub DESTROY {
     my ($v) = @_;
-    ROCm::Inference::_vision_close($v->{p}) if $v->{p};
+    ROCm::Inference::_g4v_close($v->{p}) if $v->{p} && $v->{kind} eq 'gemma4';
+    ROCm::Inference::_vision_close($v->{p}) if $v->{p} && $v->{kind} eq 'qwen';
     $v->{p} = 0;
 }
 

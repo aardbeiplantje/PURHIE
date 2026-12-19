@@ -16,6 +16,9 @@ typedef struct vision_model vision_model_t;
 vision_model_t* vision_open(const char* path);
 void            vision_close(vision_model_t* vm);
 const char*     vision_last_error(void);
+/* The mmproj's general.architecture (vision_open's Qwen towers say qwen3_5_vision, Gemma 4's gemma4_vision): copied into
+ * out (n bytes, NUL-terminated). 0, or -1 (cannot open or read the file). */
+int             vision_mmproj_arch(const char* path, char* out, int n);
 
 /* Hyperparameters: the LM's embedding width (projection dim), the spatial merge, the patch size. */
 int vision_n_out(const vision_model_t* vm);

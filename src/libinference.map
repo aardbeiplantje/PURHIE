@@ -1,5 +1,5 @@
 /* libinference.so: export the public C API only (inference.h, tokenizer.h, sampler.h, vision.h, image.h, mrope.h, whisper.h, mel.h,
-   qwen3tts*.h, minimax_pipe.h, zimage_pipe.h, audioldm2_api.h, trellis2_api.h, nemotron_asr.h); the engine's internals
+   gemma4_vision.h, gemma4_preprocess.h, qwen3tts*.h, minimax_pipe.h, zimage_pipe.h, audioldm2_api.h, trellis2_api.h, nemotron_asr.h); the engine's internals
    (qwen_model_*, qmatvec_*, kernels) stay hidden. */
 LIBINFERENCE_1 {
     global:
@@ -7,6 +7,8 @@ LIBINFERENCE_1 {
         tokenizer_*;
         sampler_*;
         vision_*;
+        g4v_*;
+        g4p_*;
         image_*;
         mrope_*;
         whisper_*;

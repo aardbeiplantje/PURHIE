@@ -459,3 +459,19 @@ int vision_encode(vision_model_t* vm, const float* pixels, int h, int w, float* 
 }
 
 }  // extern "C"
+
+extern "C" int vision_mmproj_arch(const char* path, char* out, int n) {
+    if (!path || !out || n <= 0) return -1;
+    gguf_model_t* g = gguf_mmap_open(path);
+    if (!g) return -1;
+    int rc = -1;
+    out[0] = 0;
+    for (int64_t i = 0; i < gguf_n_kv(g); i++) {
+        if (std::strcmp(gguf_kv_key(g, i), "general.architecture") != 0) continue;
+        std::snprintf(out, (size_t)n, "%s", gguf_kv_str_val(g, i));
+        rc = 0;
+        break;
+    }
+    gguf_mmap_close(g);
+    return rc;
+}
