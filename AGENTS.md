@@ -7,7 +7,7 @@ only: it is git-ignored and not part of the repository.
 
 See `ARCHITECTURE.md` for how it is built. See `PLAN.md` for current status and roadmap. **On any request involving progress, next steps, or work planning, read `PLAN.md` first** to understand what is done and what remains. Do not read it for git maintenance or one-off code changes that don't affect the project trajectory.
 
-## State (2026-12-07)
+## State (2026-12-19)
 
 - **Image jobs:** FLUX.2 klein 4B, klein 9B (NVFP4 and BF16) and dev run as image jobs (`POST /v1/images/jobs`). The server drives
   one sampler step per round and answers between rounds, with no callback. The job API is `f2_job_*` (klein, `src/flux2_api.h`),
@@ -15,6 +15,8 @@ See `ARCHITECTURE.md` for how it is built. See `PLAN.md` for current status and 
   z-image-turbo, minimax-h3-image and sd.
 - **Audio jobs:** AudioLDM 2 runs one DDIM step per round (`POST /v1/audio/jobs`; its stages are `aud_gen_*` in
   `src/audioldm2_api.h`, and `ROCm::Inference::AudioLDM2::Job` is the Perl side). `POST /v1/audio/generations` waits on such a job.
+- **Gemma 4 vision:** `gemma-4-26B-A4B-it-Q4_0_ROCMFP4` takes pictures through its `NAME.mmproj.gguf` tower (the device path, the
+  Perl route `image_prompt_gemma`). Open parts: PLAN.md item 26.
 - **OCR jobs:** `POST /v1/ocr/jobs` (Nanonets-OCR2-3B, `--ocr`) runs its transcription on the model's thread, one at a time, as the
   synchronous `POST /v1/ocr` does. Transcription (`POST /v1/audio/transcriptions`) runs on the speech model's thread too
   (`whisper_start/poll/take`), so it does not hold the event loop.

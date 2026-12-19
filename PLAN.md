@@ -10,14 +10,14 @@ How the work runs: each open item is a package with its check. The main session 
 
 ## ▶ Next
 
-Refreshed 2026-12-16. Each item names its open part only.
+Refreshed 2026-12-19. Each item names its open part only.
 
 1. **Decisions: none open for the engine.** The vision fallback is Qwen3.5-4B (the user's decision, 2026-12-04; confirmed 2026-12-06: aicli's `vision_label` picks it when it is listed). The user dropped qwen-image-1's speed on 2026-12-06 (its DiT pass takes about 25 s at 1024 against 2.1's 3 s; not profiled). The user dropped offloading an idle conversation's KV to make room (2026-12-14): a model's KV caches are allocated at its load for all its conversations (at most `--kv-budget`, 16 GB; 3.1 to 4.5 GB at full context for Qwen3.6-35B, Qwen3.8-Flash-Next and Nemotron-3, only Gemma 4 26B at the 16 GB), so an idle conversation's blocks freed nothing, and a few GB is small against the weights (13.6 to 114 GB); the conversations are in the store already, and an idle model is evicted whole (LRU, its KV with it). It may matter only for a model whose KV is large: its cache could grow with its conversations rather than be taken whole at the load (not needed so far).
 4. **FLUX.2 and the image jobs (item 18; MiniMax is item 7).** The open parts are listed under item 18. The klein 4B edit is in (2026-12-14/15, item 18), the klein 9B NVFP4 edit (2026-12-15, item 18), and the klein 9B BF16 edit (served 2026-12-17, item 18). Done 2026-12-17: the two-part BF16 products are the default for the all-BF16 FLUX.2 models (klein 4B and klein 9B's BF16 file; item 18). The klein 9B gates pass against f32; the step is about 2.0x (23.8 s against 12.0 s a pass at 1024 px). Dev and the NVFP4 file keep their results. Dev's edit (its C API is in, 2026-12-16; the server gate stays closed for dev until its sampler is checked, item 18), and dev's 50-step default through the server (over HTTP: not run; the engine's run at 1024 px with the server's defaults took 1082 s, 21.65 s a step, 2026-12-16). Dev's NVFP4 file (`/data/flux2-dev-nvfp4/`, not served) takes 28 s a step at 1024 px since the decode fix (`09fcf58`, 2026-12-16; 46 s before). Decided by the user (2026-12-16): dev keeps the original's results. So the server's dev default stays the FP8 file, and the NVFP4 lo product stays (dropping it would change the activations' precision). Speed work on dev must be bit-identical. Open: the edit's accuracy check against f32 for both dev files. The aicli progress bar (`e99f2c3`) is deployed (in the 2026-12-13 deploy of aicli `76357ec`).
 6. **Live speech (item 22).** Served, and the web mic streams into the message box; the user tested it on 2026-12-09 and 2026-12-10. The legacy `/voice` fallback is FLM through `AI_ASR_FILE_URL` (aicli `acd05dd`; not yet run against a live FLM). Open: (a) the web mic's socket is one WebSocket per recording (aicli `e84cbfd`, deployed 2026-12-12), with a cancel and a "transcribing, N s behind" line (aicli `f46e65c`, deployed; not run in a browser here). The speech falls behind during a chat's prefill: 12 s of audio took 30 s during a 13,892-token prefill (purhie.log 2026-12-12), because the loop takes and answers a stream's push only between rounds (about two rounds a push), and aicli pushes one 80 ms piece at a time. The engine side: a prompt's chunk is now 256 tokens a round, and 128 while a live speech stream is open, changed each round (`--prefill-chunk`, `--prefill-chunk-live`, `inference_stream_set_prefill_chunk`). On qwen4-35b-a3b (a 6144-token prompt, two runs): 512 is 1194-1334 tok/s in 385 ms rounds, 256 1139-1191 in 220 ms, 128 about 885 in 144 ms, 64 about 650 in 99 ms. The cause was the GPU queue: the speech encoder and the chat both ran on the null stream, so each encoder chunk waited behind the prefill work queued before it. The encoder now has its own non-blocking stream at the highest priority (`sddev::StreamScope`, `priority_stream_create`), and aicli pushes all the pending audio in one request (aicli `live_speech.pm` `$PUSH_MAX` 10 s). Measured 2026-12-12 (a test server, qwen4-35b-a3b and the successor, a 5.9 s clip at real-time pace during an 18.6k-token prefill): the last words came 14.3 s after the audio ended with one piece a push (on the null stream or on its own), and 1.5 s with both changes (twice), the chat still prefilling; the prefill went 898 → 1002 tok/s. Not measured: a real mic through the page. A client that leaves cancels its prefill between rounds (purhie.log 2026-12-07 shows aicli stops doing it); (b) the revision window is 8 s (aicli `ff40e60`): the server keeps up on long speech, and the 8 s and 32 s WERs on ten clips are 4.6% and 5.3% (one word apart on 152 words); (c) the browser check `tools/ui-check/live-mic.js` has not run here (no browser; it now counts the socket as a `/voice/live` entry). Look-ahead 0 would show words about 0.2 s sooner without revision; its accuracy is not measured. The defaults are R=1 (English) and R=3 (the successor). The CLI's live input is later (Tabled).
 
 7. **Vision (items 24 to 26).** Picture turns run on qwen4 with its own tower, and the open work is the cap on tool rounds (24), the
-   choice of the vision model with a comparison on our pictures (25), and Gemma 4 vision, which needs the official weights (26).
+   choice of the vision model with a comparison on our pictures (25), and Gemma 4 vision (26), served since 2026-12-19; its open part is the greedy text match and the answer quality on our pictures.
 
 ## Finished: Qwen4-35B-A3B (2026-12-07)
 
@@ -443,9 +443,9 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
         `Qwen3.6-35B-A3B-ROCMFP4`, `Qwen3.5-4B-ROCMFP4`, `Qwen3.5-0.8B-UD-Q8_K_XL`, `Qwen3-0.6B-Q8_0`, `gemma-4-26B-A4B-it-Q4_0_ROCMFP4`,
         `embeddinggemma-300M-Q8_0`. Their source checkpoints and conversion options are not recorded in the repository: writing them down
         is the first step.
-      - Vision towers (`NAME.mmproj.gguf` beside the chat GGUF; five of them): four come from the tower source on Qwen/Qwen3.5-4B-Base,
+      - Vision towers (`NAME.mmproj.gguf` beside the chat GGUF; five of them, and Gemma's from the official checkpoint (item 26): four come from the tower source on Qwen/Qwen3.5-4B-Base,
         Qwen/Qwen3.6-35B-A3B, Qwen/Qwen3.8-27B and Qwen/Qwen3.8-Flash-Next, then `rocm-convert --mmproj`; the 0.8B's is a copy of
-        `/data/vision-ref/q35-0.8b-mmproj.gguf`. Gemma has none (the engine has no gemma vision).
+        `/data/vision-ref/q35-0.8b-mmproj.gguf`.
       - Speech: `qwen3tts-talker.gguf` (BF16), `qwen3tts-codec.gguf` (`rocm-convert` of the 0.6B Base checkpoint and of its speech
         tokenizer's decoder), `whisper-tiny.gguf`, `voices/`.
       - Image and 3D: `trellis2/` (TRELLIS.2-4B, TRELLIS-image-large; DINOv3 and BiRefNet are links into the ComfyUI tree), `audioldm2/`,
@@ -506,61 +506,19 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     question on qwen4, the 27B, the 35B-A3B and the 4B (`AI_VISION_MODEL` for each run, no code change); compare the answers and the
     prefill time in the log; then set the wrapper (`AI_MODEL` for the chat, `AI_VISION_MODEL` for pictures, no `AI_VISION=1`), and
     redeploy with `./serve.sh` on the host.
-26. **Gemma 4 vision (started 2026-12-18).** Done: the weights are local (`/workspace1/gemma-4-26B-A4B-it`, the official shard
-    `model-00001-of-00002.safetensors` holds the tower; none of the GGUFs has vision tensors), and `tools/gemma4_vision_ref.py` dumps
-    the reference stages from transformers 5.5.1 on CPU (`/data/gemma4-ref/vase`: patch embed, 27 layers, pooled, soft tokens: 256 x
-    2816 for the 2000 x 2000 test picture, which resizes to 768 x 768 px, a 48 x 48 patch grid). Still open: the engine's host
-    reference (the tower's code in C++), then the GPU path, the image preprocessing matched to the processor, the stage checks, and
-    the wiring into `image_prompt`. The earlier lines below are the plan.
-    Preprocessing done (2026-12-18): `src/gemma4_preprocess.cpp` (the processor's size rule, Pillow's bicubic antialias resize,
-    rescale, patchify, padding) against the processor's output (`build/gemma4_preprocess_verify /data/gemma4-ref/vase-pre`): the
-    largest difference is 1 level of 255, 0.06% of the values are above half a level, the positions match exactly. Chat wiring
-    facts (not done): the processor expands each `<|image|>` to `<|image>` + 256 x image token (258880) + `<image|>`; Gemma 4
-    attends causally except inside one image's block (`token_type_ids_mask_function`: image tokens see each other both ways),
-    so the engine's prefill needs a per-image unmasked block (a kernel change, not just `image_prompt`); no M-RoPE.
-    Text reference with a picture (2026-12-19): `tools/gemma4_text_image_ref.py` runs the Gemma 4 language model on the test
-    picture in its chat prompt (CPU, the checkpoint's bfloat16): 278 prompt tokens, the image block at position 5 (256 tokens), the
-    last logits, the top 20 and a 16-token greedy answer, in `/data/gemma4-ref/text-vase` ("A single, ornate black vase with
-    decorative circular motifs and a flared base stands centered"). The engine's image prefill is checked against these.
-    mmproj GGUF done (2026-12-19): `rocm-convert --mmproj` writes arch `gemma4_vision` (Convert.pm, Gemma4 package; v.* names, F32).
-    `build/gemma4_mmproj_check CHECKPOINT MMPROJ` passes all 356 tensors bit for bit (the file is in /data/gemma4-ref/mmproj).
-    The host tower reads that GGUF too (`g4v_open` on a `.gguf` path, same F32 weights): `gemma4_vision_verify` passes its 30
-    stages from the mmproj and from the checkpoint, with the same numbers.
-    Image block attention done (2026-12-19): `attention_opts.img_span` (attention.h) and the two partial kernel bodies
-    (attention.hip): a token in an image block sees the whole block; the flash kernels are not used with it. The Gemma prefill
-    (qwen_model.cpp) takes the image rows from inference_set_mm, cuts its batches so no block is split, and embeds the soft
-    tokens unscaled. `build/gemma4_image_verify BF16.gguf /data/gemma4-ref/text-vase /data/gemma4-ref/vase/soft_tokens.f32`
-    passes: last logits max |d| 1.39 of 27.4 (top-1 equal), 16 of 16 greedy tokens equal the transformers answer. The control
-    with the block off gives |d| 3.17 and 8 of 16 greedy tokens, so the block is what matches. attn_decode_verify and
-    attn_split_verify still pass.
-    Device tower done (2026-12-19): `g4v_encode_device` (gemma4_vision.cpp) runs the host's steps on the device (sd_gpu.hip
-    `g4v_*` kernels plus sddev's linears, GELU and add); the weights are read in place from the mmproj mapping. `GEMMA4_VERIFY_DEVICE=1
-    build/gemma4_vision_verify /data/gemma4-ref/mmproj/gemma4-26b-a4b.mmproj.gguf /data/gemma4-ref/vase` passes all 30 stages
-    (relative L2 at most 1.1e-5, the host's own). About 0.8 s of device time per picture; the slowest launch 10.6 ms (attention,
-    64-key tiles in LDS).
-    Perl route done (2026-12-19): `vision_load` opens a Gemma mmproj by its `general.architecture` (`vision_mmproj_arch`);
-    `_g4v_pixels` runs the processor on the picture's bytes, `_g4v_encode` the device tower; `image_prompt_gemma` expands each
-    `<|image|>` into `<|image>` + one image token per soft token + `<image|>` and calls `set_mm` (no M-RoPE). Checked with a
-    picture chat on the BF16 model (`/workspace1/gemma-4-26B-A4B-it/gemma-4-26B-A4B-it-BF16.gguf`): the prompt ids are the
-    reference's 278 of 278; the reply is a correct description of the vase but diverges from the transformers greedy text after
-    "motifs". The processor's own rows through the same call differ from the reference by 6e-4, and 1238 random one-level pixel
-    flips move the soft tokens by 1.8: the pixel rounding decides the divergence, not the tower.
-    Still open: the server end to end (a rebuild and a picture request on the server); the greedy text may still differ from
-    transformers on the same picture (the one-level pixel rounding). Gemma's image rows are a plain-RoPE prompt, no M-RoPE.
-    Host reference done (2026-12-18): `src/gemma4_vision.cpp` reads the tower from the checkpoint in place (`st_open`), and
-    `build/gemma4_vision_verify /workspace1/gemma-4-26B-A4B-it /data/gemma4-ref/vase` passes all 30 stages against transformers
-    (relative L2 from 4e-7 at the patch embedding to 1e-5 at the soft tokens, the rest between). Open, in order: the image
-    preprocessing in C++ against the processor (its resize is torch's antialias bicubic, so this needs its own check); the
-    mmproj GGUF for serving (`rocm-convert --mmproj` for arch `gemma4_vision`; the server finds NAME.mmproj.gguf as for Qwen);
-    the GPU path (`vision_encode_device` style) checked against this reference; the chat wiring (`image_prompt`: the soft
-    tokens go in place of `<|image|>`-style placeholders, checked against the processor's token layout).
-    Earlier note: the tower has to come from the safetensors (none of the GGUFs has vision tensors). The engine serves Gemma 4 text (`gemma-4-26B-A4B-it-Q4_0_ROCMFP4`), but it has no Gemma vision
-    tower; the vision code is Qwen3.5's (`src/vision.cpp`). The sources disagree on the tower: community mmproj files of about 940 MB to
-    1.1 GB in F16 (`prithivMLmods/gemma-4-E4B-it-GGUF`, `mgpwnz/gemma4-q5-vision`), a separate encoder of 569.6M parameters
-    (`rnagabh/gemma4-vision-encoder`), and one repo that says Gemma 4 has no separate tower. Open: the official Gemma 4 vision weights
-    (may be gated: the license must be accepted on Hugging Face, which needs the user); the real tensors read first, to define the tower
-    and projector; the image preprocessing matched to the reference; the host reference, then the GPU path; the stage checks against a
-    transformers reference (the math SDPA backend on this build); then the wiring into `image_prompt`, as the Qwen towers are wired.
+26. **Gemma 4 vision (started 2026-12-18; served 2026-12-19).** The engine has the whole path: the tower is read from the
+    official checkpoint (`/workspace1/gemma-4-26B-A4B-it`, its safetensors shard) and from the mmproj GGUF
+    (`rocm-convert --mmproj`, arch `gemma4_vision`, all 356 tensors bit for bit: `build/gemma4_mmproj_check`). The host
+    reference passes its 30 stages against transformers (`build/gemma4_vision_verify`), the device tower passes the same
+    (`GEMMA4_VERIFY_DEVICE=1`, about 0.8 s per picture), and the preprocessing matches the processor (1 level of 255 at most).
+    The image block is attended whole (`attention_opts.img_span`), and `build/gemma4_image_verify` matches the transformers
+    text reference (16 of 16 greedy tokens). The Perl route is in: `image_prompt_gemma` expands `<|image|>` into the image
+    block and calls `set_mm` (no M-RoPE). The server serves it: `gemma-4-26B-A4B-it-Q4_0_ROCMFP4` takes pictures with
+    `NAME.mmproj.gguf` in /models (copied 2026-12-19, the user's approval), and the 2026-12-19 log shows a three-picture request
+    through its tower.
+    Open: (a) the greedy text on the BF16 vase picture diverges from transformers after "motifs"; the processor's own rows
+    differ by 6e-4, and 1238 random one-level pixel flips move the soft tokens by up to 1.8, so the pixel rounding decides it,
+    not the tower; (b) the answer quality of the served model on the user's pictures (not yet judged on the page).
 
 ## Audio, vision and image: what is open per feature
 
