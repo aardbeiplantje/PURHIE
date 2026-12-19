@@ -135,3 +135,12 @@ Do not run the watchers or `serve.sh` yourself, and do not check whether they ar
 shell, and their state does not matter here. Touch the trigger, then watch `build-watch.log` for `done, exit N` and report
 that; nothing else. Once the build is done, the running server takes the new image almost immediately, so there is no
 serve step to check or report on. The image runs nothing by itself.
+
+## Auto build and deploy
+
+When a change is ready (committed and pushed), trigger the builds and deploys it needs without asking first:
+
+- **rocm-inference image** (Perl, XS, engine, Makefile or Dockerfile changes in this repository): `touch .build-trigger` in the repository root, then watch `build-watch.log` for `done, exit N` and report it.
+- **aicli** (changes in the `aicli.git` submodule, pushed to its `origin main`): `touch .setup-trigger` in `aicli.git`. The watcher redeploys and logs the run to `aicli.git/watch-file.log`; report its `done, exit N` line when it appears.
+- Bump the submodule pointer in this repository and push it with the aicli change, so the checkout and the deployed code agree.
+- Do not run the watchers or `serve.sh` yourself (see above).
