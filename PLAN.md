@@ -524,8 +524,10 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     decorative circular motifs and a flared base stands centered"). The engine's image prefill is checked against these.
     mmproj GGUF done (2026-12-19): `rocm-convert --mmproj` writes arch `gemma4_vision` (Convert.pm, Gemma4 package; v.* names, F32).
     `build/gemma4_mmproj_check CHECKPOINT MMPROJ` passes all 356 tensors bit for bit (the file is in /data/gemma4-ref/mmproj).
-    Still open: the attention change (the image block attends both ways), the server's loader for arch `gemma4_vision`
-    (vision.cpp and the Perl binding are Qwen's), and the GPU path.
+    The host tower reads that GGUF too (`g4v_open` on a `.gguf` path, same F32 weights): `gemma4_vision_verify` passes its 30
+    stages from the mmproj and from the checkpoint, with the same numbers. Still open: the attention change (the image block
+    attends both ways), the Perl side (`src/vision.h` and `_vision_open` are Qwen's; Gemma needs its own route and the
+    `<|image>` placeholder expansion), and the GPU path.
     Host reference done (2026-12-18): `src/gemma4_vision.cpp` reads the tower from the checkpoint in place (`st_open`), and
     `build/gemma4_vision_verify /workspace1/gemma-4-26B-A4B-it /data/gemma4-ref/vase` passes all 30 stages against transformers
     (relative L2 from 4e-7 at the patch embedding to 1e-5 at the soft tokens, the rest between). Open, in order: the image

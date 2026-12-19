@@ -1,9 +1,11 @@
 /* The Gemma 4 vision tower on the host, float32 (see gemma4_vision.h). The steps are transformers' (modeling_gemma4.py):
  * Gemma4VisionPatchEmbedder, Gemma4VisionEncoder (Gemma4VisionEncoderLayer, Gemma4VisionAttention with the 2-D rotary
  * embedding of apply_multidimensional_rope, Gemma4VisionMLP), Gemma4VisionPooler, the standardization, and
- * Gemma4MultimodalEmbedder. Weights are read from the checkpoint's mapping (st_open) and converted to float once. */
+ * Gemma4MultimodalEmbedder. Weights are read from the checkpoint's mapping (st_open), or from the mmproj GGUF (rocm-convert --mmproj,
+ * names v.*; the same weights, F32), and converted to float once. */
 #include "gemma4_vision.h"
 #include "safetensors_mmap.h"
+#include "gguf_mmap.h"
 
 #include <algorithm>
 #include <cmath>
@@ -57,6 +59,7 @@ float f16_to_f(uint16_t h) {
 
 struct gemma4_vision {
     st_model_t* st = nullptr;
+    gguf_model_t* g = nullptr;  /* the mmproj, when the tower was opened from one */
     int hidden = 0, layers = 0, heads = 0, head_dim = 0, inter = 0, text_hidden = 0, pos_size = 0;
     std::vector<float> patch_w;      /* [hidden][768] */
     std::vector<float> pos_table;    /* [2][pos_size][hidden] */
@@ -71,33 +74,100 @@ struct gemma4_vision {
     std::vector<Layer> L;
 };
 
-static std::vector<float> load(st_model_t* st, const std::string& name) {
-    const st_tensor_t* t = st_find(st, name.c_str());
-    if (!t) {
+/* A tensor by its checkpoint name, from the checkpoint or the mmproj GGUF (which names them v.*, see vision_gname in
+ * Convert.pm) */
+struct Found {
+    const void* data = nullptr;
+    char dtype[8] = {0};
+    int ndim = 0;
+    int64_t shape[8] = {0};
+};
+
+static std::string gguf_name(const std::string& name) {
+    std::string P = kPrefix;
+    if (name == "model.vision_tower.patch_embedder.input_proj.weight") return "v.patch_embd.weight";
+    if (name == "model.vision_tower.patch_embedder.position_embedding_table") return "v.position_embd.weight";
+    if (name == "model.vision_tower.std_bias") return "v.std_bias";
+    if (name == "model.vision_tower.std_scale") return "v.std_scale";
+    if (name == kEmbed) return "mm.input_projection.weight";
+    static const char* kBlk[][2] = {
+        {"self_attn.q_proj.linear.weight", "attn_q.weight"}, {"self_attn.k_proj.linear.weight", "attn_k.weight"},
+        {"self_attn.v_proj.linear.weight", "attn_v.weight"}, {"self_attn.o_proj.linear.weight", "attn_out.weight"},
+        {"self_attn.q_norm.weight", "attn_q_norm.weight"}, {"self_attn.k_norm.weight", "attn_k_norm.weight"},
+        {"mlp.gate_proj.linear.weight", "ffn_gate.weight"}, {"mlp.up_proj.linear.weight", "ffn_up.weight"},
+        {"mlp.down_proj.linear.weight", "ffn_down.weight"}, {"input_layernorm.weight", "ln1.weight"},
+        {"post_attention_layernorm.weight", "attn_post_norm.weight"},
+        {"pre_feedforward_layernorm.weight", "ffn_norm.weight"},
+        {"post_feedforward_layernorm.weight", "ffn_post_norm.weight"},
+    };
+    std::string E = P + "encoder.layers.";
+    if (name.compare(0, E.size(), E) == 0) {
+        size_t dot = name.find('.', E.size());
+        if (dot == std::string::npos) return "";
+        std::string blk = name.substr(E.size(), dot - E.size());
+        std::string rest = name.substr(dot + 1);
+        for (auto& k : kBlk)
+            if (rest == k[0]) return "v.blk." + blk + "." + k[1];
+    }
+    return "";
+}
+
+static bool find_t(const gemma4_vision* m, const std::string& name, Found& f) {
+    if (m->g) {
+        std::string gn = gguf_name(name);
+        if (gn.empty()) return false;
+        size_t bytes = 0;
+        const void* p = gguf_mmap_get_tensor(m->g, gn.c_str(), &bytes);
+        if (!p) return false;
+        for (int64_t i = 0; i < gguf_n_tensors(m->g); i++) {
+            if (gn != gguf_tensor_name(m->g, i)) continue;
+            int nd = gguf_tensor_dims(m->g, i);
+            int64_t* ne = gguf_tensor_ne(m->g, i);
+            f.ndim = nd;
+            for (int d = 0; d < nd; d++) f.shape[d] = ne[nd - 1 - d];  /* GGUF lists the fastest axis first */
+            break;
+        }
+        f.data = p;
+        std::strcpy(f.dtype, "F32");
+        return f.ndim > 0;
+    }
+    const st_tensor_t* t = st_find(m->st, name.c_str());
+    if (!t) return false;
+    f.data = t->data;
+    std::strncpy(f.dtype, t->dtype, sizeof f.dtype - 1);
+    f.ndim = t->ndim;
+    for (int d = 0; d < t->ndim && d < 8; d++) f.shape[d] = t->shape[d];
+    return true;
+}
+
+static std::vector<float> load(const gemma4_vision* m, const std::string& name) {
+    Found t;
+    if (!find_t(m, name, t)) {
         g_err = "missing tensor " + name;
         return {};
     }
     int64_t n = 1;
-    for (int i = 0; i < t->ndim; i++) n *= t->shape[i];
+    for (int i = 0; i < t.ndim; i++) n *= t.shape[i];
     std::vector<float> out((size_t)n);
-    const uint8_t* p = (const uint8_t*)t->data;
-    if (!std::strcmp(t->dtype, "BF16")) {
+    const uint8_t* p = (const uint8_t*)t.data;
+    const char* dt = t.dtype;
+    if (!std::strcmp(dt, "BF16")) {
         for (int64_t i = 0; i < n; i++) out[i] = bf16_to_f(((const uint16_t*)p)[i]);
-    } else if (!std::strcmp(t->dtype, "F16")) {
+    } else if (!std::strcmp(dt, "F16")) {
         for (int64_t i = 0; i < n; i++) out[i] = f16_to_f(((const uint16_t*)p)[i]);
-    } else if (!std::strcmp(t->dtype, "F32")) {
+    } else if (!std::strcmp(dt, "F32")) {
         std::memcpy(out.data(), p, (size_t)n * 4);
     } else {
-        g_err = std::string("tensor ") + name + ": dtype " + t->dtype + " is not BF16, F16 or F32";
+        g_err = std::string("tensor ") + name + ": dtype " + dt + " is not BF16, F16 or F32";
         return {};
     }
     return out;
 }
 
-static int64_t dim0(st_model_t* st, const std::string& name, int axis) {
-    const st_tensor_t* t = st_find(st, name.c_str());
-    if (!t || axis >= t->ndim) return -1;
-    return t->shape[axis];
+static int64_t dim0(const gemma4_vision* m, const std::string& name, int axis) {
+    Found t;
+    if (!find_t(m, name, t) || axis >= t.ndim) return -1;
+    return t.shape[axis];
 }
 
 /* y[r][o] = sum_i x[r][i] * W[o][i] */
@@ -135,48 +205,63 @@ static float gelu_tanh(float x) {
 
 gemma4_vision_t* g4v_open(const char* dir) {
     gemma4_vision_t* m = new gemma4_vision_t();
-    m->st = st_open(dir);
-    if (!m->st) {
-        g_err = std::string("cannot open ") + dir + ": " + st_last_error();
-        delete m;
-        return nullptr;
+    std::string path = dir;
+    bool from_gguf = path.size() > 5 && path.compare(path.size() - 5, 5, ".gguf") == 0;
+    if (from_gguf) {
+        m->g = gguf_mmap_open(dir);
+        if (!m->g) {
+            g_err = std::string("cannot open ") + dir;
+            delete m;
+            return nullptr;
+        }
+    } else {
+        m->st = st_open(dir);
+        if (!m->st) {
+            g_err = std::string("cannot open ") + dir + ": " + st_last_error();
+            delete m;
+            return nullptr;
+        }
     }
     std::string P = kPrefix;
-    m->hidden = (int)dim0(m->st, P + "encoder.layers.0.input_layernorm.weight", 0);
-    m->head_dim = (int)dim0(m->st, P + "encoder.layers.0.self_attn.q_norm.weight", 0);
-    m->heads = (int)(dim0(m->st, P + "encoder.layers.0.self_attn.q_proj.linear.weight", 0) / m->head_dim);
-    m->inter = (int)dim0(m->st, P + "encoder.layers.0.mlp.gate_proj.linear.weight", 0);
-    m->pos_size = (int)dim0(m->st, P + "patch_embedder.position_embedding_table", 1);
-    m->text_hidden = (int)dim0(m->st, kEmbed, 0);
+    m->hidden = (int)dim0(m, P + "encoder.layers.0.input_layernorm.weight", 0);
+    m->head_dim = (int)dim0(m, P + "encoder.layers.0.self_attn.q_norm.weight", 0);
+    m->heads = (int)(dim0(m, P + "encoder.layers.0.self_attn.q_proj.linear.weight", 0) / m->head_dim);
+    m->inter = (int)dim0(m, P + "encoder.layers.0.mlp.gate_proj.linear.weight", 0);
+    m->pos_size = (int)dim0(m, P + "patch_embedder.position_embedding_table", 1);
+    m->text_hidden = (int)dim0(m, kEmbed, 0);
     m->layers = 0;
-    while (st_find(m->st, (P + "encoder.layers." + std::to_string(m->layers) + ".input_layernorm.weight").c_str())) m->layers++;
+    while (true) {
+        Found f;
+        if (!find_t(m, P + "encoder.layers." + std::to_string(m->layers) + ".input_layernorm.weight", f)) break;
+        m->layers++;
+    }
     if (m->hidden <= 0 || m->head_dim <= 0 || m->heads <= 0 || m->layers <= 0 || m->text_hidden <= 0) {
         g_err = "the checkpoint has no Gemma 4 vision tower (no " + P + "encoder.layers.*)";
         g4v_close(m);
         return nullptr;
     }
-    m->patch_w = load(m->st, P + "patch_embedder.input_proj.weight");
-    m->pos_table = load(m->st, P + "patch_embedder.position_embedding_table");
-    m->std_bias = load(m->st, P + "std_bias");
-    m->std_scale = load(m->st, P + "std_scale");
-    m->emb_w = load(m->st, kEmbed);
+    m->patch_w = load(m, P + "patch_embedder.input_proj.weight");
+    m->pos_table = load(m, P + "patch_embedder.position_embedding_table");
+    m->std_bias = load(m, P + "std_bias");
+    m->std_scale = load(m, P + "std_scale");
+    m->emb_w = load(m, kEmbed);
     m->L.resize(m->layers);
     for (int i = 0; i < m->layers; i++) {
         std::string b = P + "encoder.layers." + std::to_string(i) + ".";
         auto& L = m->L[i];
-        L.q = load(m->st, b + "self_attn.q_proj.linear.weight");
-        L.k = load(m->st, b + "self_attn.k_proj.linear.weight");
-        L.v = load(m->st, b + "self_attn.v_proj.linear.weight");
-        L.o = load(m->st, b + "self_attn.o_proj.linear.weight");
-        L.q_norm = load(m->st, b + "self_attn.q_norm.weight");
-        L.k_norm = load(m->st, b + "self_attn.k_norm.weight");
-        L.gate = load(m->st, b + "mlp.gate_proj.linear.weight");
-        L.up = load(m->st, b + "mlp.up_proj.linear.weight");
-        L.down = load(m->st, b + "mlp.down_proj.linear.weight");
-        L.ln_in = load(m->st, b + "input_layernorm.weight");
-        L.ln_post_attn = load(m->st, b + "post_attention_layernorm.weight");
-        L.ln_pre_ff = load(m->st, b + "pre_feedforward_layernorm.weight");
-        L.ln_post_ff = load(m->st, b + "post_feedforward_layernorm.weight");
+        L.q = load(m, b + "self_attn.q_proj.linear.weight");
+        L.k = load(m, b + "self_attn.k_proj.linear.weight");
+        L.v = load(m, b + "self_attn.v_proj.linear.weight");
+        L.o = load(m, b + "self_attn.o_proj.linear.weight");
+        L.q_norm = load(m, b + "self_attn.q_norm.weight");
+        L.k_norm = load(m, b + "self_attn.k_norm.weight");
+        L.gate = load(m, b + "mlp.gate_proj.linear.weight");
+        L.up = load(m, b + "mlp.up_proj.linear.weight");
+        L.down = load(m, b + "mlp.down_proj.linear.weight");
+        L.ln_in = load(m, b + "input_layernorm.weight");
+        L.ln_post_attn = load(m, b + "post_attention_layernorm.weight");
+        L.ln_pre_ff = load(m, b + "pre_feedforward_layernorm.weight");
+        L.ln_post_ff = load(m, b + "post_feedforward_layernorm.weight");
         if (L.q.empty() || L.down.empty() || L.ln_post_ff.empty()) {
             g4v_close(m);
             return nullptr;
@@ -192,6 +277,7 @@ gemma4_vision_t* g4v_open(const char* dir) {
 void g4v_close(gemma4_vision_t* m) {
     if (!m) return;
     if (m->st) st_close(m->st);
+    if (m->g) gguf_mmap_close(m->g);
     delete m;
 }
 

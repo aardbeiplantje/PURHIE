@@ -371,8 +371,8 @@ $(G4M_CHECK): $(TESTSDIR)/gemma4_mmproj_check.cpp $(SRCDIR)/gguf_mmap.cpp $(SRCD
 $(G4P_VERIFY): $(TESTSDIR)/gemma4_preprocess_verify.cpp $(SRCDIR)/gemma4_preprocess.cpp $(SRCDIR)/gemma4_preprocess.h
 	$(CLANG) $(CXXFLAGS) -fopenmp -I. $(TESTSDIR)/gemma4_preprocess_verify.cpp $(SRCDIR)/gemma4_preprocess.cpp -o $@
 
-$(G4V_VERIFY): $(TESTSDIR)/gemma4_vision_verify.cpp $(SRCDIR)/gemma4_vision.cpp $(SRCDIR)/gemma4_vision.h $(SRCDIR)/safetensors_mmap.cpp $(SRCDIR)/safetensors_mmap.h
-	$(CLANG) $(CXXFLAGS) -fopenmp -I. $(TESTSDIR)/gemma4_vision_verify.cpp $(SRCDIR)/gemma4_vision.cpp $(SRCDIR)/safetensors_mmap.cpp -o $@
+$(G4V_VERIFY): $(TESTSDIR)/gemma4_vision_verify.cpp $(SRCDIR)/gemma4_vision.cpp $(SRCDIR)/gemma4_vision.h $(SRCDIR)/safetensors_mmap.cpp $(SRCDIR)/safetensors_mmap.h $(SRCDIR)/gguf_mmap.cpp $(SRCDIR)/quant_types.cpp
+	$(CLANG) $(CXXFLAGS) -fopenmp -I. $(TESTSDIR)/gemma4_vision_verify.cpp $(SRCDIR)/gemma4_vision.cpp $(SRCDIR)/safetensors_mmap.cpp $(SRCDIR)/gguf_mmap.cpp $(SRCDIR)/quant_types.cpp -o $@
 
 $(VISION_VERIFY): $(TESTSDIR)/vision_verify.cpp $(SRCDIR)/vision.cpp $(SRCDIR)/vision.h $(SRCDIR)/quant_types.cpp $(SRCDIR)/gguf_mmap.cpp
 	$(CLANG) $(CXXFLAGS) -fopenmp -I. $(TESTSDIR)/vision_verify.cpp $(SRCDIR)/vision.cpp $(SRCDIR)/quant_types.cpp $(SRCDIR)/gguf_mmap.cpp -o $@
