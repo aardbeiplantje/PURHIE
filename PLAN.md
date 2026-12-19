@@ -521,9 +521,10 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
     path; the high-resolution set answered and ended `stop` (the user's check: the model finds it is a step-up). Gemma's processor
     scales every picture to its soft-token budget, so pixels above that budget add nothing; the upload path does not shrink
     (`upload_pictures`, 20 MB cap), and no shrink of uploads is needed for these sizes.
-    Open: (a) the greedy text on the BF16 vase picture diverges from transformers after "motifs"; the processor's own rows
-    differ by 6e-4, and 1238 random one-level pixel flips move the soft tokens by up to 1.8, so the pixel rounding decides it,
-    not the tower; (b) the answer quality of the served model on the user's pictures (not yet judged on the page).
+    Closed (2026-12-19): the answer quality on the user's pictures (the high-resolution set gets a correct reply).
+    Open (low priority): the greedy text on the BF16 vase picture diverges from transformers after "motifs"; the processor's own
+    rows differ by 6e-4, and 1238 random one-level pixel flips move the soft tokens by up to 1.8, so the pixel rounding decides it,
+    not the tower.
 
 ## Audio, vision and image: what is open per feature
 
