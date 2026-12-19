@@ -490,7 +490,8 @@ Served as `qwen4-35b-a3b` (arch `qwen4exp`, `q4_0_rocmfp4_fast`); the user finis
       this plan), the account key (the `acct` uuid or the header string), retention of finished jobs (`IMG_KEEP` 32 today), and whether a
       restart re-runs a `failed` job.
 
-24. **Picture turns in aicli (open: a cap on tool rounds).** A turn with a picture leaves out the `image`, `ocr` and `convert` tools
+24. **Picture turns in aicli (closed 2026-12-19: not reproduced on Gemma; the loop was measured on qwen4 on 2026-12-18).** The server log of 2026-12-19 has five picture turns, all on gemma-4-26B-A4B-it-Q4_0_ROCMFP4: each ended after at most two requests (one tool round, then `stop`), so no cap is needed for now. Reopen if qwen4 serves picture turns again and the loop comes back.
+    The earlier note follows. A turn with a picture leaves out the `image`, `ocr` and `convert` tools
     (aicli a2d1033, 6c8424b, 3aa7539, 090a965) and the note says the picture is shown as it is. `generate_image` attaches its PNG to the
     next message (6f9a545), so the model needs no `image` call. Measured 2026-12-18 (server log): the picture turns still end in
     `tool_calls`, in a loop of about six requests, each about 1,000 tokens longer; the tool is not in the server log. `search` and
