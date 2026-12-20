@@ -3143,6 +3143,46 @@ _t2_take(h)
   OUTPUT:
     RETVAL
 
+UV
+_f2dev_registered_bytes()
+  CODE:
+    /* the bytes the device has registered now, of every model (flux2_dev_api.h): a load's progress */
+    RETVAL = (UV)f2dev_registered_bytes();
+  OUTPUT:
+    RETVAL
+
+IV
+_f2dev_open_begin(dit, vae, text, tokenizer)
+    const char* dit
+    const char* vae
+    const char* text
+    const char* tokenizer
+  CODE:
+    /* FLUX.2 dev's open on a thread of its own (flux2_dev_api.h): poll it, then take it */
+    f2dev_open_task_t* t = f2dev_open_begin(dit, vae, text, tokenizer);
+    if (!t) croak("ROCm::Inference: f2dev_open_begin: %s", f2dev_last_error());
+    RETVAL = PTR2IV(t);
+  OUTPUT:
+    RETVAL
+
+IV
+_f2dev_open_poll(task)
+    IV task
+  CODE:
+    RETVAL = f2dev_open_poll(INT2PTR(f2dev_open_task_t*, task));
+  OUTPUT:
+    RETVAL
+
+IV
+_f2dev_open_take(task)
+    IV task
+  CODE:
+    f2dev_t* d = f2dev_open_take(INT2PTR(f2dev_open_task_t*, task));
+    if (!d) croak("ROCm::Inference: f2dev_open: %s", f2dev_last_error());
+    RETVAL = PTR2IV(d);
+  OUTPUT:
+    RETVAL
+
 IV
 _f2dev_open(dit, vae, text, tokenizer)
     const char* dit

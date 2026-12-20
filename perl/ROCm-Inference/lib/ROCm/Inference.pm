@@ -1853,8 +1853,9 @@ package ROCm::Inference::Flux2::Dev;
 # loras => { NAME => { file => FILE, recipe => 'turbo' | 'plain' } }: the LoRAs the server has (name => file and the recipe a request
 # with "lora": NAME runs on: 'turbo' is the Turbo recipe, 8 steps, guidance 2.5, fal's sigmas; 'plain' is the default schedule with the
 # request's steps and guidance). One LoRA is loaded at a time: a job with another name swaps it in (no job may run meanwhile).
-sub new {
-    my ($class, %o) = @_;
+# the arguments' checks (the files, the LoRAs): the LoRAs, as a hash
+sub _check {
+    my (%o) = @_;
     for my $k (qw(transformer vae text tokenizer)) { die "flux2 dev: no $k\n" unless $o{$k} }
     for my $file (@o{qw(transformer vae text tokenizer)}) { die "flux2 dev: no file $file\n" unless -f $file }
     my %loras = %{ $o{loras} // {} };
@@ -1864,8 +1865,46 @@ sub new {
         die "flux2 dev: LoRA '$name' recipe is turbo or plain, not '$l->{recipe}'\n"
             unless ($l->{recipe} // '') =~ /\A(?:turbo|plain)\z/;
     }
+    return %loras;
+}
+
+sub new {
+    my ($class, %o) = @_;
+    my %loras = _check(%o);
     my $h = ROCm::Inference::_f2dev_open(@o{qw(transformer vae text tokenizer)});
     return bless { h => $h, transformer => $o{transformer}, loras => \%loras, loaded => undef }, $class;
+}
+
+# ROCm::Inference::Flux2::Dev->begin(%o): the same as new, but the load runs on a thread of its own, so the caller goes on meanwhile.
+# ready is true once the files are loaded; finish then gives the model (it dies when the load failed). progress is 0 to 1: the
+# device's registered bytes that the load has added, against the transformer's and the VAE's files (the two it registers whole).
+sub begin {
+    my ($class, %o) = @_;
+    my %loras = _check(%o);
+    my $task = ROCm::Inference::_f2dev_open_begin(@o{qw(transformer vae text tokenizer)});
+    my $bytes = 0;
+    $bytes += -s $o{$_} for qw(transformer vae);
+    return bless { task => $task, base => ROCm::Inference::_f2dev_registered_bytes(), bytes => $bytes, transformer => $o{transformer},
+                   loras => \%loras, loaded => undef }, $class;
+}
+
+sub ready { my ($img) = @_; return $img->{h} ? 1 : ROCm::Inference::_f2dev_open_poll($img->{task}) != 0 }
+
+sub finish {
+    my ($img) = @_;
+    return $img if $img->{h};
+    my $done = ROCm::Inference::_f2dev_open_poll($img->{task});
+    die "flux2 dev: the load is not done\n" unless $done;
+    $img->{h} = ROCm::Inference::_f2dev_open_take(delete $img->{task});  # (dies with the load's error when it failed)
+    return $img;
+}
+
+sub progress {
+    my ($img) = @_;
+    return 1 if $img->{h} || !$img->{bytes};
+    my $n = ROCm::Inference::_f2dev_registered_bytes() - $img->{base};
+    my $f = $n <= 0 ? 0 : $n / $img->{bytes};  # (the last 1% is the text encoder's and the tokenizer's: 99 until it is loaded)
+    return $f > 0.99 ? 0.99 : $f;
 }
 
 # the names of the LoRAs (for the server's model list and the error messages)
@@ -1924,6 +1963,8 @@ sub generate {
 
 sub DESTROY {
     my ($img) = @_;
+    # a load still running is waited for, and its model closed (its thread holds the device until it ends)
+    $img->{h} = eval { ROCm::Inference::_f2dev_open_take(delete $img->{task}) } || 0 if $img->{task};
     ROCm::Inference::_f2dev_close($img->{h}) if $img->{h};
     $img->{h} = 0;
 }

@@ -9,18 +9,22 @@
 #include "zimage_dit.h"
 #include "zimage_vae.h"
 
+#include "sd_device.h"
+
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <thread>
 #include <string>
 #include <vector>
 
 namespace {
 
-std::string g_error;
+thread_local std::string g_error;  /* per thread: an open on its own thread (f2dev_open_begin) has its own */
 
 /* the sizes the sampler takes: multiples of 16 from 64 to 2048 */
 bool size_ok(int height, int width) {
@@ -135,6 +139,51 @@ f2dev_t* f2dev_open(const char* dit_path, const char* vae_path, const char* text
 void f2dev_close(f2dev_t* dev) { delete dev; }
 
 const char* f2dev_last_error(void) { return g_error.c_str(); }
+
+struct f2dev_open_task {
+    std::thread th;
+    std::atomic<int> state{0};  /* 0 loading, 1 loaded, -1 failed */
+    f2dev_t* dev = nullptr;
+    std::string error;
+};
+
+f2dev_open_task_t* f2dev_open_begin(const char* dit_path, const char* vae_path, const char* text_path, const char* tokenizer_path) {
+    g_error.clear();
+    if (!dit_path || !vae_path || !text_path || !tokenizer_path) {
+        g_error = "flux2 dev: the transformer, the VAE, the text encoder and the tokenizer paths are needed";
+        return nullptr;
+    }
+    /* the device is set up here, on the caller's thread (its first use is not raced by the load's) */
+    sddev::enabled();
+    std::unique_ptr<f2dev_open_task> t(new f2dev_open_task);
+    const std::string dit(dit_path), vae(vae_path), text(text_path), tok(tokenizer_path);
+    f2dev_open_task* raw = t.get();
+    try {
+        t->th = std::thread([raw, dit, vae, text, tok] {
+            raw->dev = f2dev_open(dit.c_str(), vae.c_str(), text.c_str(), tok.c_str());
+            if (!raw->dev) raw->error = f2dev_last_error();
+            raw->state = raw->dev ? 1 : -1;
+        });
+    } catch (const std::exception& e) {
+        g_error = std::string("flux2 dev: cannot start the load: ") + e.what();
+        return nullptr;
+    }
+    return t.release();
+}
+
+size_t f2dev_registered_bytes(void) { return sddev::registered_bytes(); }
+
+int f2dev_open_poll(f2dev_open_task_t* task) {
+    return task ? task->state.load() : -1;
+}
+
+f2dev_t* f2dev_open_take(f2dev_open_task_t* task) {
+    if (!task) return nullptr;
+    std::unique_ptr<f2dev_open_task> t(task);
+    if (t->th.joinable()) t->th.join();
+    if (!t->dev) g_error = t->error;
+    return t->dev;
+}
 
 }  // extern "C"
 

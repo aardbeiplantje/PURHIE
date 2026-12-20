@@ -169,10 +169,49 @@ sub nemotron_summary {
     my $lang = @langs ? scalar(@langs) . ' locale names (aliases included), default ' . $m->default_language : 'English only';
     return "$lang; look-aheads " . join(',', $m->lookaheads) . ", stream default " . $m->stream_lookahead;
 }
+# FLUX.2 dev's load runs on a thread of its own (ROCm::Inference::Flux2::Dev->begin), so the server answers meanwhile: the first call
+# makes the room and starts it, and the calls after it wait (undef) until it is loaded; $a->{pending} is the load, whose progress
+# /v1/models and the image jobs show. A load that fails for the registration unloads the least recently used idle model and starts
+# again on the next call; with none left, it fails as before.
+sub flux2_dev_load {
+    my ($a) = @_;
+    my $p = $a->{pending};
+    if (!$p) {
+        make_room($a);
+        $a->{pending} = ROCm::Inference::Flux2::Dev->begin(transformer => $a->{path}, %{ $a->{dev} });
+        return undef;
+    }
+    return undef unless $p->ready;
+    delete $a->{pending};
+    my $m = eval { $p->finish };
+    return $m if $m;
+    my $why = ($@ || 'no model') =~ s/ at \S+ line \d+\.?\n?\z//r;
+    my $victim = $why =~ /regist/ ? lru_idle_model($a) : undef;
+    if (!$victim) {
+        $LOG->error(event => 'audio', msg => "flux2-dev $a->{path}: $why");
+        die "$why\n";
+    }
+    $LOG->info('audio', event => 'unload', msg => "$victim->{id}: its registered memory for flux2-dev");
+    unload($victim);
+    return undef;
+}
+sub aux_loaded {  # a record's model is loaded: its use counts from now
+    my ($a, $kind, $m) = @_;
+    $a->{m} = $m;
+    $a->{used} = ++$stamp;
+    $LOG->info('audio', event => 'load', msg => $kind eq 'tts' ? "speech $a->{path} (codec $a->{codec})"
+               : $kind eq 'nemotron' ? "nemotron $a->{path}: " . nemotron_summary($m)
+               : "$kind $a->{path}");
+    return $m;
+}
 sub aux_load {
     my ($kind) = @_;
     my $a = $AUX{$kind} or return undef;
     return $a->{m} if $a->{m};
+    if ($kind eq 'flux2-dev') {  # (on its own thread: flux2_dev_load)
+        my $m = flux2_dev_load($a) or return undef;
+        return aux_loaded($a, $kind, $m);
+    }
     make_room($a);
     my $m;
     while (1) {
@@ -185,7 +224,6 @@ sub aux_load {
           : $kind eq 'qwenimage1' ? ROCm::Inference::QwenImage1->new($a->{path})
           : $kind eq 'ocr' ? ROCm::Inference::OCR->new($a->{path})
           : $kind eq 'flux2-4b' ? ROCm::Inference::Flux2->new($a->{path})
-          : $kind eq 'flux2-dev' ? ROCm::Inference::Flux2::Dev->new(transformer => $a->{path}, %{ $a->{dev} })
           : $kind =~ /\Aflux2-9b/ ? flux2_9b($a, $kind eq 'flux2-9b')
           :                      sd_load($a->{path});
         };
@@ -202,12 +240,7 @@ sub aux_load {
         $LOG->info('audio', event => 'unload', msg => "$victim->{id}: its registered memory for $kind");
         unload($victim);
     }
-    $a->{m} = $m;
-    $a->{used} = ++$stamp;
-    $LOG->info('audio', event => 'load', msg => $kind eq 'tts' ? "speech $a->{path} (codec $a->{codec})"
-               : $kind eq 'nemotron' ? "nemotron $a->{path}: " . nemotron_summary($m)
-               : "$kind $a->{path}");
-    return $m;
+    return aux_loaded($a, $kind, $m);
 }
 # the loaded model of a kind for a request (loaded now when it is not; it stays loaded until another model needs the room)
 sub aux_get {
@@ -382,7 +415,12 @@ sub flux2_9b {
 }
 # a flag's model is loaded at the start: an error there ends the start
 for my $kind (sort grep { $AUX_FLAG{$_} } keys %AUX) {
-    eval { aux_load($kind); 1 } or die "--$kind: " . ($@ =~ s/\n\z//r) . "\n";
+    while (1) {  # (a load on its own thread, FLUX.2 dev: undef until it is loaded)
+        my $m = eval { aux_load($kind) };
+        die "--$kind: " . ($@ =~ s/\n\z//r) . "\n" if $@;
+        last if $m;
+        Time::HiRes::sleep(0.1);
+    }
 }
 # ---- ffmpeg (--ffmpeg PATH, else ROCM_FFMPEG, else ffmpeg on the PATH): the encoder of the mp3, opus and aac speech
 # formats, found once here. Without one those formats are refused (400); nothing else depends on it.
@@ -1211,7 +1249,9 @@ sub aux_entry {
     my $kind = $AUX_KIND{ $a->{aux} };
     my $loras = $a->{id} eq 'flux2-dev' ? [ map { { name => $_, recipe => $a->{dev}{loras}{$_}{recipe} } } sort keys %{ $a->{dev}{loras} } ] : undef;
     return { id => $a->{id}, object => 'model', created => $created, owned_by => 'rocm-inference',
-             status => { value => $a->{m} ? 'loaded' : 'unloaded' }, kind => $kind, arch => undef, endpoints => $ENDPOINTS{$kind}, capabilities => $a->{caps} // [$kind], limits => model_limits($kind),
+             status => { value => $a->{m} ? 'loaded' : $a->{pending} ? 'loading' : 'unloaded',
+                         $a->{pending} && !$a->{m} ? (progress => 0 + sprintf('%.3f', $a->{pending}->progress)) : () },
+             kind => $kind, arch => undef, endpoints => $ENDPOINTS{$kind}, capabilities => $a->{caps} // [$kind], limits => model_limits($kind),
              context_length => undef, n_ctx_train => undef, bytes => $a->{info}{bytes}, (defined $loras ? (loras => $loras) : ()) };
 }
 # What each image model is for and how to call it (GET /v1/models lists these with the model; GET /v1/models?kind=image
@@ -3204,6 +3244,12 @@ sub img_of {  # the job of the request's id when it is the request's user's (an 
         unless $j && $j->{user} eq img_user($req) && !$j->{sync} && img_audio($j) == ($audio ? 1 : 0);
     return $j;
 }
+# a waiting job's model load, in per cent (the record's pending load)
+sub img_load_percent {
+    my ($j) = @_;
+    my $a = $AUX{ $j->{kind} };
+    return 100 * ($a && $a->{pending} ? $a->{pending}->progress : 1);
+}
 sub img_entry {
     my ($j) = @_;
     my $secs = $j->{t0} ? ($j->{ended} // Time::HiRes::time()) - $j->{t0} : 0;
@@ -3213,6 +3259,7 @@ sub img_entry {
     return { id => $j->{id}, object => img_audio($j) ? 'audio.job' : 'image.job', model => $j->{model}, created => $j->{created},
              status => $j->{status}, options => $j->{options}, seconds => 0 + sprintf('%.1f', $secs),
              ($j->{status} eq 'queued' && defined $at ? (position => $at + 1) : ()),
+             ($j->{status} eq 'queued' && $j->{loading} ? (progress => { stage => 'loading', percent => 0 + sprintf('%.1f', img_load_percent($j)) }) : ()),
              ($j->{status} eq 'in_progress' ? (progress => { step => $j->{step}, steps => $j->{steps_total},
                  ($j->{staged} ? (stage => $j->{stage}, percent => 0 + sprintf('%.1f', $j->{percent})) : ()) }) : ()),
              ($j->{status} eq 'completed' ? (bytes => $j->{bytes}, content => "$base/$j->{id}/content") : ()),
@@ -3442,7 +3489,14 @@ sub stage_model {  # the model of a staged kind: the Z-Image or MiniMax pipeline
 }
 sub stage_start {
     my ($j) = @_;
-    my $F = eval { stage_model($j->{kind}) } or return img_fail($j, "$j->{model}: " . (($@ // 'not loaded') =~ s/ at \S+ line \d+\.?\n?\z//r));
+    my $F = eval { stage_model($j->{kind}) };
+    my $ld = $AUX{ $j->{kind} };
+    if (!$F && !$@ && $ld && $ld->{pending}) {  # its model is loading (on its thread): the job waits, its progress is the load's
+        $j->{loading} = 1;
+        return 0;
+    }
+    delete $j->{loading};
+    $F or return img_fail($j, "$j->{model}: " . (($@ // 'not loaded') =~ s/ at \S+ line \d+\.?\n?\z//r));
     my $o = $j->{options};
     my %g = map { $_ => $o->{$_} } grep { defined $o->{$_} } qw(size seed steps guidance fast seconds negative lora);  # (the model's defaults for the rest)
     $g{image} = $j->{image} if defined $j->{image};  # (qwen-image-2.1's edit: the picture's bytes)
@@ -3520,7 +3574,7 @@ sub stage_request {
                               staged => 1, sync => 1, prompt => $prompt, options => \%options };
     $j->{revised} = $x->{revised} if defined $x && defined $x->{revised};
     $j->{image} = $x->{image} if defined $x && defined $x->{image};
-    if (!stage_start($j)) {
+    if (!stage_start($j) && !$j->{loading}) {
         my $why = $j->{error};
         delete $IMG_JOB{$id};
         error(500, $why, 'server_error');
@@ -3529,7 +3583,7 @@ sub stage_request {
     return pull(200, ['Content-Type' => $fmt eq 'png' ? 'image/png' : 'application/json'], sub {
         return body_send($answer) if $answer;
         return undef if $done;
-        return '' if $j->{status} eq 'in_progress';
+        return '' if $j->{status} eq 'in_progress' || $j->{loading};
         $done = 1;
         delete $IMG_JOB{$id};
         $answer = { body => $j->{status} eq 'completed' ? $j->{body} : $J->encode({ error => { message => $j->{error}, type => 'server_error' } }),

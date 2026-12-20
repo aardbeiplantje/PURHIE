@@ -6,6 +6,8 @@
 #ifndef FLUX2_DEV_API_H
 #define FLUX2_DEV_API_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -17,6 +19,19 @@ typedef struct f2dev f2dev_t;
 f2dev_t* f2dev_open(const char* dit_path, const char* vae_path, const char* text_path, const char* tokenizer_path);
 void f2dev_close(f2dev_t* dev);
 const char* f2dev_last_error(void);
+
+/* the same open on a thread of its own, so that the caller can answer meanwhile. Its progress: sddev's registered bytes (the
+ * transformer and the VAE are registered whole here), which the caller reads itself. f2dev_open_begin returns the task (null: no
+ * thread); f2dev_open_poll gives 0 while it loads, 1 when it is loaded, -1 when it failed; f2dev_open_take waits for it, gives the
+ * pipeline (null when it failed: f2dev_last_error says why) and frees the task. Take every task once. */
+typedef struct f2dev_open_task f2dev_open_task_t;
+f2dev_open_task_t* f2dev_open_begin(const char* dit_path, const char* vae_path, const char* text_path, const char* tokenizer_path);
+int f2dev_open_poll(f2dev_open_task_t* task);
+f2dev_t* f2dev_open_take(f2dev_open_task_t* task);
+
+/* the bytes the device layer has registered now, of every model: a load's progress is the growth of this (any model's weights are
+ * registered as they load) */
+size_t f2dev_registered_bytes(void);
 
 /* prompt -> rgb (height * width * 3 bytes, 8 bits). height and width: multiples of 16 from 64 to 2048. steps: the sampler's steps (the
  * pipeline's default 50). guidance: the guidance scale (the pipeline's default 4.0). The seed draws the initial noise: torch.randn after

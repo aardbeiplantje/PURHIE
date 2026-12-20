@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -205,6 +206,9 @@ bool enabled() {
 
 /* the ranges registered now, by start (checked on a failure: an overlap with one of them is the usual cause of hipErrorInvalidValue) */
 static std::map<uintptr_t, size_t> g_regs;
+/* g_regs and the byte count are read and changed from a load's thread too (flux2_dev_api's begin): under g_regs_mu */
+static std::mutex g_regs_mu;
+static std::atomic<size_t> g_reg_bytes{0};
 
 bool register_weights(const void* base, size_t bytes) {
     if (!enabled() || !base) {
@@ -212,6 +216,7 @@ bool register_weights(const void* base, size_t bytes) {
         return false;
     }
     const hipError_t e = hipHostRegister(const_cast<void*>(base), bytes, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained);
+    std::lock_guard<std::mutex> lk(g_regs_mu);
     if (e != hipSuccess) {
         const uintptr_t a = reinterpret_cast<uintptr_t>(base), b = a + bytes;
         fprintf(stderr, "sddev: hipHostRegister of %zu bytes at %p failed: %s (hipError_t %d); %zu ranges registered\n", bytes, base,
@@ -225,7 +230,10 @@ bool register_weights(const void* base, size_t bytes) {
         fprintf(stderr, "sddev:   %.2f GiB registered in all\n", (double)total / (1024.0 * 1024.0 * 1024.0));
         return false;
     }
-    g_regs[reinterpret_cast<uintptr_t>(base)] = bytes;
+    auto& slot = g_regs[reinterpret_cast<uintptr_t>(base)];
+    g_reg_bytes -= slot;  // (a base registered again: its old size goes)
+    slot = bytes;
+    g_reg_bytes += bytes;
     return true;
 }
 
@@ -235,7 +243,16 @@ void wait_device() {
 
 void unregister_weights(const void* base) {
     if (base && g_state == 1) HIP_NOTE(hipHostUnregister(const_cast<void*>(base)));
-    if (base) g_regs.erase(reinterpret_cast<uintptr_t>(base));
+    if (!base) return;
+    std::lock_guard<std::mutex> lk(g_regs_mu);
+    auto it = g_regs.find(reinterpret_cast<uintptr_t>(base));
+    if (it == g_regs.end()) return;
+    g_reg_bytes -= it->second;
+    g_regs.erase(it);
+}
+
+size_t registered_bytes() {
+    return g_reg_bytes.load();
 }
 
 std::recursive_mutex& run_mutex() { return g_run; }

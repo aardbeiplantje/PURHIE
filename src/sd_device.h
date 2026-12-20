@@ -20,6 +20,8 @@ bool enabled();
 // when the registration fails. unregister_weights is the mapping's release (a no-op for an unregistered base).
 bool register_weights(const void* base, size_t bytes);
 void unregister_weights(const void* base);
+// The bytes registered now, of every model (a load's progress reads it: a load registers its weights as it runs). Safe from any thread.
+size_t registered_bytes();
 // Waits until the device's queued work is done: a registration is released only after the kernels that read it have finished.
 void wait_device();
 
