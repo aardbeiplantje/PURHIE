@@ -1850,50 +1850,71 @@ sub DESTROY {
 # tokenizer => FILE (its tokenizer.json). The three files are registered whole when the pipeline opens (src/flux2_dev_api.h).
 package ROCm::Inference::Flux2::Dev;
 
+# loras => { NAME => { file => FILE, recipe => 'turbo' | 'plain' } }: the LoRAs the server has (name => file and the recipe a request
+# with "lora": NAME runs on: 'turbo' is the Turbo recipe, 8 steps, guidance 2.5, fal's sigmas; 'plain' is the default schedule with the
+# request's steps and guidance). One LoRA is loaded at a time: a job with another name swaps it in (no job may run meanwhile).
 sub new {
     my ($class, %o) = @_;
     for my $k (qw(transformer vae text tokenizer)) { die "flux2 dev: no $k\n" unless $o{$k} }
     for my $file (@o{qw(transformer vae text tokenizer)}) { die "flux2 dev: no file $file\n" unless -f $file }
-    die "flux2 dev: no file $o{lora}\n" if defined $o{lora} && !-f $o{lora};
+    my %loras = %{ $o{loras} // {} };
+    for my $name (keys %loras) {
+        my $l = $loras{$name};
+        die "flux2 dev: LoRA '$name' has no file\n" unless $l->{file} && -f $l->{file};
+        die "flux2 dev: LoRA '$name' recipe is turbo or plain, not '$l->{recipe}'\n"
+            unless ($l->{recipe} // '') =~ /\A(?:turbo|plain)\z/;
+    }
     my $h = ROCm::Inference::_f2dev_open(@o{qw(transformer vae text tokenizer)});
-    # lora => FILE: the FLUX.2 dev Turbo LoRA (Flux_2-Turbo-LoRA), needed by turbo => 1 in job(); mapped here, its tensors
-    # registered per block as the blocks run
-    ROCm::Inference::_f2dev_lora_load($h, $o{lora}) if defined $o{lora};
-    return bless { h => $h, transformer => $o{transformer}, lora => $o{lora} }, $class;
+    return bless { h => $h, transformer => $o{transformer}, loras => \%loras, loaded => undef }, $class;
 }
 
-# $img->job($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X, turbo => 1): a ROCm::Inference::Flux2::Job (the text
-# stage has run). turbo => 1 is the Turbo recipe: 8 steps, guidance 2.5, fal's sigmas, with the LoRA given to new(lora => FILE); steps and
-# guidance are then not taken
+# the names of the LoRAs (for the server's model list and the error messages)
+sub lora_names { my ($img) = @_; return sort keys %{ $img->{loras} } }
+
+# $img->job($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X, lora => NAME): a ROCm::Inference::Flux2::Job (the text
+# stage has run). With lora => NAME the LoRA's recipe is used: a 'turbo' one takes no steps or guidance of the request's.
 sub job {
     my ($img, $prompt, %o) = @_;
-    if ($o{turbo}) {
-        die "turbo: the pipeline needs lora => FILE (the Turbo LoRA)\n" unless defined $img->{lora};
-        my ($w, $h) = (1024, 1024);
-        if (defined $o{size}) {
-            ($w, $h) = $o{size} =~ /\A(\d+)x(\d+)\z/ or die "size: WIDTHxHEIGHT, not '$o{size}'\n";
-        }
-        die "size: multiples of 16 from 64 to 1024, not ${w}x$h\n"
-            unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % 16 == 0 && $h % 16 == 0;
-        my $handle = ROCm::Inference::_f2dev_job_begin_turbo($img->{h}, $prompt, $o{seed} // 0, $w, $h);
-        return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 1, width => $w, height => $h);
-    }
     my ($w, $h) = (1024, 1024);
     if (defined $o{size}) {
         ($w, $h) = $o{size} =~ /\A(\d+)x(\d+)\z/ or die "size: WIDTHxHEIGHT, not '$o{size}'\n";
     }
     die "size: multiples of 16 from 64 to 1024, not ${w}x$h\n"
         unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % 16 == 0 && $h % 16 == 0;
+    my $lora = defined $o{lora} ? $img->{loras}{ $o{lora} } : undef;
+    die "lora: no LoRA '$o{lora}' (this server has: ".join(', ', $img->lora_names).")\n"
+        if defined $o{lora} && !$lora;
+    if ($lora && $lora->{recipe} eq 'turbo') {
+        die "lora '$o{lora}' (Turbo) takes 8 steps and guidance 2.5; leave steps and guidance out\n"
+            if defined $o{steps} || defined $o{guidance};
+        $img->_load_lora($lora->{file});
+        my $handle = ROCm::Inference::_f2dev_job_begin_turbo($img->{h}, $prompt, $o{seed} // 0, $w, $h);
+        return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 1, width => $w, height => $h);
+    }
     my $steps = $o{steps} // 50;
     die "steps: 1 to 50, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
     my $guidance = $o{guidance} // 4;
     die "guidance: a number from 0 to 20, not '$guidance'\n" unless $guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20;
+    if ($lora) {
+        $img->_load_lora($lora->{file});
+        my $handle = ROCm::Inference::_f2dev_job_begin_lora($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps, $guidance + 0);
+        return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 1, width => $w, height => $h);
+    }
     my $handle = ROCm::Inference::_f2dev_job_begin($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps, $guidance + 0);
     return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 1, width => $w, height => $h);
 }
 
-# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X): PNG bytes (1024 x 1024, 50 steps and guidance
-# 4 by default; the sizes are multiples of 16 from 64 to 1024 here, the engine takes up to 2048)
+# _load_lora($file): the LoRA in the pipeline is this file (loaded when it is not)
+sub _load_lora {
+    my ($img, $file) = @_;
+    return if defined $img->{loaded} && $img->{loaded} eq $file;
+    ROCm::Inference::_f2dev_lora_load($img->{h}, $file);
+    $img->{loaded} = $file;
+    return;
+}
+
+# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X, lora => NAME): PNG bytes (1024 x 1024, 50 steps and
+# guidance 4 by default; the sizes are multiples of 16 from 64 to 1024 here, the engine takes up to 2048)
 sub generate {
     my ($img, $prompt, %o) = @_;
     my $job = $img->job($prompt, %o);

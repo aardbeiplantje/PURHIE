@@ -30,6 +30,7 @@ int f2dev_generate_noise(f2dev_t* dev, const char* prompt, int height, int width
 
 /* the Turbo LoRA (FLUX.2 dev's distilled adapter, fal/FLUX.2-dev-Turbo's comfy file): loaded and registered for the device once; the
  * Turbo recipe below uses it. Returns 0, or -1. */
+/* (not while a job of this pipeline runs: the job holds the LoRA's mapping) */
 int f2dev_lora_load(f2dev_t* dev, const char* path);
 
 /* FLUX.2 dev Turbo: 8 steps, guidance 2.5, fal's sigmas, with the loaded LoRA; the noise as f2dev_generate_noise's. Returns 0, or -1
@@ -54,6 +55,10 @@ f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int w
 /* the Turbo run by stages (f2dev_generate_turbo_noise's job): 8 steps, guidance 2.5, fal's sigmas, with the LoRA loaded by
  * f2dev_lora_load (it fails without one). The noise and the seed as f2dev_job_begin's. Returns NULL on error, with f2dev_last_error. */
 f2dev_job_t* f2dev_job_begin_turbo(f2dev_t* dev, const char* prompt, int height, int width, unsigned long long seed, const float* noise);
+/* the run by stages with the LoRA loaded by f2dev_lora_load on the default schedule (the given steps and guidance, as f2dev_job_begin
+ * takes them; the pipeline's sigmas): the plain recipe of a LoRA that is not Turbo. Fails without a LoRA loaded. */
+f2dev_job_t* f2dev_job_begin_lora(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance,
+                                  unsigned long long seed, const float* noise);
 /* the edit by stages (f2dev_generate_edit's job): f2dev_job_begin_edit runs the text stage, takes the noise as f2dev_job_begin does, and sets
  * up the reference's encoder; no sampler step runs until the reference is encoded. f2dev_job_part runs the encoder's stages in its budget,
  * then the steps and the decode; f2dev_job_step encodes whatever of the reference is left before its first step. Free the job before the

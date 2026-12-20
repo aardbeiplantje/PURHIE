@@ -51,7 +51,7 @@ GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'k
            'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'readahead!', 'load-step-ms=f', 'share-step-ms=f', 'kv-type=s',
            'parallel=i', 'prefill-chunk=i', 'prefill-chunk-live=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
            'thinking-low=i', 'thinking-medium=i', 'thinking-high=i',
-           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'nemotron=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'flux2-9b-nvfp4=s', 'flux2-9b=s', 'flux2-9b-text=s', 'flux2-dev=s', 'flux2-dev-text=s', 'flux2-dev-tokenizer=s', 'flux2-dev-lora=s', 'flux2-vae=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'image-queue-wait=i', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'minimax-fast!', 'help')
+           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'nemotron=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'flux2-9b-nvfp4=s', 'flux2-9b=s', 'flux2-9b-text=s', 'flux2-dev=s', 'flux2-dev-text=s', 'flux2-dev-tokenizer=s', 'flux2-dev-lora=s@', 'flux2-vae=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'image-queue-wait=i', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'minimax-fast!', 'help')
     or pod2usage(2);
 # The log: --nolog is level none; --log-level, --log-format, --log-color are checked by the formatter
 our $LOG = eval { ROCm::Inference::Log->new(level => ($o{log} // 1) ? ($o{'log-level'} // 'info') : 'none',
@@ -293,6 +293,30 @@ sub scan_flux2 {
         elsif ($cur && !$cur->{m} && !$FLUX2_FLAG{$kind}) { delete $AUX{$kind} }
     }
 }
+# The FLUX.2 dev LoRAs: --flux2-dev-lora NAME=FILE[,recipe=turbo|plain] (repeatable). A request names one with "lora": NAME; the recipe
+# turbo is the Turbo recipe (8 steps, guidance 2.5, fal's sigmas), plain the default schedule with the request's steps and guidance.
+# Without the flag, the --zimage tree's Turbo LoRA is turbo-comfyui (recipe turbo) when its file is there.
+sub flux2_loras {
+    my $z = $o{zimage};
+    my @spec = @{ $o{'flux2-dev-lora'} // [] };
+    @spec = ("turbo-comfyui=$z/loras/Flux_2-Turbo-LoRA_comfyui.safetensors,recipe=turbo")
+        if !@spec && $z && -f "$z/loras/Flux_2-Turbo-LoRA_comfyui.safetensors";
+    my %loras;
+    for my $s (@spec) {
+        my ($name, $rest) = $s =~ /\A([A-Za-z0-9][A-Za-z0-9._-]{0,63})=(.+)\z/
+            or die "--flux2-dev-lora: NAME=FILE[,recipe=turbo|plain], not '$s'\n";
+        my ($file, @opts) = split /,/, $rest;
+        my $recipe = 'plain';
+        for my $opt (@opts) {
+            if ($opt =~ /\Arecipe=(turbo|plain)\z/) { $recipe = $1 }
+            else { die "--flux2-dev-lora $name: '$opt' is not recipe=turbo or recipe=plain\n" }
+        }
+        die "--flux2-dev-lora $name: no file $file\n" unless -f $file;
+        die "--flux2-dev-lora: '$name' is given twice\n" if $loras{$name};
+        $loras{$name} = { file => $file, recipe => $recipe };
+    }
+    return %loras;
+}
 # FLUX.2 dev (text to image, ROCm::Inference::Flux2::Dev): one aux record, 'flux2-dev', a unit of the memory policy (its files are about
 # 71 GB: the transformer, the Mistral text encoder and the VAE, so loading it makes the room the others need). The files: the transformer
 # (--flux2-dev FILE, else --zimage's diffusion_models/flux2_dev_fp8mixed.safetensors), the text encoder (--flux2-dev-text FILE, else
@@ -311,11 +335,9 @@ sub flux2_dev_record {
         return undef unless defined $file && -f $file;
         $bytes += (-s _) || 0;
     }
-    # the Turbo LoRA (turbo => true in a request): optional; without it the model serves the plain recipe only
-    my $lora = $o{'flux2-dev-lora'} // ($z ? "$z/loras/Flux_2-Turbo-LoRA_comfyui.safetensors" : undef);
-    $f{lora} = $lora if defined $lora && -f $lora;
     my %dev = %f;
     my $path = delete $dev{dit};
+    $dev{loras} = { flux2_loras() };  # the LoRAs a request may name ("lora": NAME); optional
     return { id => 'flux2-dev', aux => 'flux2-dev', path => $path, dev => \%dev, info => { bytes => $bytes }, dir => 1, m => undef,
              used => 0, queue => [], running => [] };
 }
@@ -1187,9 +1209,10 @@ sub capabilities {
 sub aux_entry {
     my ($a) = @_;
     my $kind = $AUX_KIND{ $a->{aux} };
+    my $loras = $a->{id} eq 'flux2-dev' ? [ map { { name => $_, recipe => $a->{dev}{loras}{$_}{recipe} } } sort keys %{ $a->{dev}{loras} } ] : undef;
     return { id => $a->{id}, object => 'model', created => $created, owned_by => 'rocm-inference',
              status => { value => $a->{m} ? 'loaded' : 'unloaded' }, kind => $kind, arch => undef, endpoints => $ENDPOINTS{$kind}, capabilities => $a->{caps} // [$kind], limits => model_limits($kind),
-             context_length => undef, n_ctx_train => undef, bytes => $a->{info}{bytes} };
+             context_length => undef, n_ctx_train => undef, bytes => $a->{info}{bytes}, (defined $loras ? (loras => $loras) : ()) };
 }
 # What each image model is for and how to call it (GET /v1/models lists these with the model; GET /v1/models?kind=image
 # lists the image models alone). The keys are the model ids; "sd" is the sd-turbo file (its id is the file's name).
@@ -1265,7 +1288,8 @@ my %IMAGE_INFO = (
             steps => { type => 'integer', default => 50, min => 1, max => 50 },
             guidance => { type => 'number', default => 4, min => 0, max => 20, note => 'the guidance scale (one pass with the guidance embedding; 0 is none)' },
             seed => { type => 'integer', default => 0, min => 0, note => 'the same prompt, size, steps, guidance and seed give the same image' },
-            turbo => { type => 'boolean', default => 0, note => 'the Turbo recipe: 8 steps, guidance 2.5, fal\'s sigmas, with the Turbo LoRA (--flux2-dev-lora); send neither steps nor guidance' } },
+            lora => { type => 'string', note => 'the name of a LoRA the server has (GET /v1/models lists them with their recipes); a turbo recipe takes no steps or guidance' },
+            turbo => { type => 'boolean', default => 0, note => 'the server\'s Turbo LoRA: the same as "lora" with its turbo recipe' } },
     },
     'z-image-turbo' => {
         description => 'Text to image with Z-Image-Turbo (--zimage: the ComfyUI files). Nine steps, the default size 1024 x 1024.',
@@ -2721,8 +2745,7 @@ route::post '/v1/images/generations' => sub {
     # one image at a time: the loop is busy while it is generated, so other requests wait in the socket queue (no 503)
     my $t0 = Time::HiRes::time();
     # steps: Z-Image-Turbo's (9 by default, as the ComfyUI workflow; the sd-turbo file takes its own one step)
-    my $turbo = $staged && $staged->{id} eq 'flux2-dev' && turbo_flag($p);
-    turbo_check($staged, $p) if $turbo;
+    my $lora = $staged ? flux2_request_lora($staged, $p) : undef;  # (a LoRA's name, checked; its turbo recipe takes no steps)
     my $steps = $p->{steps};
     error(400, 'steps: a whole number from 1 to 50') if defined $steps && !($steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50);
     # guidance: FLUX.2 dev's guidance scale (0 to 20; 4 by default); the klein models have none, so a request's is refused for them
@@ -2730,7 +2753,7 @@ route::post '/v1/images/generations' => sub {
     error(400, 'guidance: a number from 0 to 20') if defined $guidance && !($guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20);
     error(400, 'guidance: FLUX.2 dev only') if defined $guidance && $staged && $staged->{aux} =~ /\Aflux2-/ && $model ne 'flux2-dev';
     # MiniMax-H3-Image's options: its linears (minimax_fast) and the expanded prompt's caption (the revised prompt of its answer)
-    my $x = $staged->{aux} eq 'minimax' ? { fast => minimax_fast($p), revised => $revised } : $turbo ? { turbo => 1 } : undef;
+    my $x = $staged->{aux} eq 'minimax' ? { fast => minimax_fast($p), revised => $revised } : defined $lora ? { lora => $lora } : undef;
     return stage_request($req, $staged, $prompt, $size, $seed, $steps, $guidance, $fmt, $x);  # (every model is staged: see the dispatch above)
 };
 
@@ -3358,19 +3381,26 @@ sub stage_size_check {
     error(400, "size: multiples of $m from 64 to 1024, not $size")
         unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % $m == 0 && $h % $m == 0;
 }
-# turbo_flag($p) / turbo_check($f, $p): a request's "turbo" (JSON true, or 1): FLUX.2 dev's Turbo recipe (8 steps, guidance 2.5, fal's
-# sigmas, the LoRA given by --flux2-dev-lora). It takes no steps or guidance of its own; refused without the LoRA.
-sub turbo_flag {
-    my ($p) = @_;
-    return $p->{turbo} ? 1 : 0;
-}
-sub turbo_check {
+# flux2_request_lora($f, $p): the LoRA a request names: "lora": NAME, or "turbo": true (the server's turbo LoRA). Returns the name, or undef
+# for none. Checked here: FLUX.2 dev only, a name the server has, and a turbo recipe with no steps or guidance from the request.
+sub flux2_request_lora {
     my ($f, $p) = @_;
-    error(400, 'turbo: FLUX.2 dev only') unless $f->{id} eq 'flux2-dev';
-    error(400, 'turbo: this server has no Turbo LoRA (--flux2-dev-lora FILE, or the --zimage tree\'s loras/Flux_2-Turbo-LoRA_comfyui.safetensors)')
-        unless $f->{dev} && defined $f->{dev}{lora};
-    error(400, 'turbo: takes 8 steps and guidance 2.5; send neither steps nor guidance') if defined $p->{steps} || defined $p->{guidance};
-    return 1;
+    my $loras = $f->{dev} ? ($f->{dev}{loras} // {}) : {};
+    my $name = $p->{lora};
+    if ($p->{turbo}) {
+        error(400, 'turbo: FLUX.2 dev only') unless $f->{id} eq 'flux2-dev';
+        my ($t) = sort grep { $loras->{$_}{recipe} eq 'turbo' } keys %$loras;
+        error(400, 'turbo: this server has no Turbo LoRA (--flux2-dev-lora NAME=FILE,recipe=turbo)') unless defined $t;
+        error(400, 'turbo and lora: send one of them') if defined $name;
+        $name = $t;
+    }
+    return undef unless defined $name;
+    error(400, 'lora: a name, as a string') if ref $name;
+    error(400, 'lora: FLUX.2 dev only') unless $f->{id} eq 'flux2-dev';
+    error(400, "lora: this server has no LoRA '$name' (it has: ".join(', ', sort keys %$loras).")") unless $loras->{$name};
+    error(400, "lora '$name' is a turbo recipe: it takes 8 steps and guidance 2.5; send neither steps nor guidance")
+        if $loras->{$name}{recipe} eq 'turbo' && (defined $p->{steps} || defined $p->{guidance});
+    return $name;
 }
 # stage_options($p, $f, $ratio): the options of a request for the staged model $f: the size (1024 x 1024; 512 x 512 for sd-turbo, as the
 # synchronous route's default; for MiniMax-H3-Image the expanded prompt's aspect ratio when the request gives none), the seed and the
@@ -3390,17 +3420,16 @@ sub stage_options {
     my $fmt = $p->{response_format} // 'b64_json';
     error(400, "response_format: b64_json or png, not '$fmt'") unless $fmt =~ /\A(?:b64_json|png)\z/;
     return { size => $size, seed => 0 + $seed, response_format => $fmt, fast => minimax_fast($p) } if $mm;
-    if ($dev && turbo_flag($p)) {
-        turbo_check($f, $p);
-        return { size => $size, seed => 0 + $seed, response_format => $fmt, turbo => 1 };
-    }
+    my $lora = flux2_request_lora($f, $p);
+    return { size => $size, seed => 0 + $seed, response_format => $fmt, lora => $lora }
+        if defined $lora && $f->{dev}{loras}{$lora}{recipe} eq 'turbo';
     my $steps = $f->{aux} eq 'sd' ? 1 : ($p->{steps} // ($dev ? 50 : $f->{aux} eq 'zimage' ? 9 : 4));  # (sd-turbo: one step)
     error(400, 'steps: a whole number from 1 to 50') unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
     my $guidance = $p->{guidance};
     error(400, 'guidance: a number from 0 to 20') if defined $guidance && !($guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20);
     error(400, 'guidance: FLUX.2 dev only') if defined $guidance && !$dev;
     return { size => $size, steps => 0 + $steps, seed => 0 + $seed, response_format => $fmt,
-             (defined $guidance ? (guidance => 0 + $guidance) : ()) };
+             (defined $guidance ? (guidance => 0 + $guidance) : ()), (defined $lora ? (lora => $lora) : ()) };
 }
 # stage_start($j): the job's model (loaded now when it is not; the Z-Image pipeline is loaded) and its run, the text stage here; 1 when
 # it runs, 0 when it failed (its status says). The device is busy from here until stage_end.
@@ -3415,7 +3444,7 @@ sub stage_start {
     my ($j) = @_;
     my $F = eval { stage_model($j->{kind}) } or return img_fail($j, "$j->{model}: " . (($@ // 'not loaded') =~ s/ at \S+ line \d+\.?\n?\z//r));
     my $o = $j->{options};
-    my %g = map { $_ => $o->{$_} } grep { defined $o->{$_} } qw(size seed steps guidance fast seconds negative turbo);  # (the model's defaults for the rest)
+    my %g = map { $_ => $o->{$_} } grep { defined $o->{$_} } qw(size seed steps guidance fast seconds negative lora);  # (the model's defaults for the rest)
     $g{image} = $j->{image} if defined $j->{image};  # (qwen-image-2.1's edit: the picture's bytes)
     my $run = eval { $j->{kind} =~ /\Aflux2-/ && defined $j->{image}  # (FLUX.2's edit: the picture's bytes, decoded by the job)
         ? $F->edit_job($j->{prompt}, picture => $j->{image}, %g) : $F->job($j->{prompt}, %g) }
@@ -3485,7 +3514,7 @@ sub stage_request {
     my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
     my %options = (size => $size, seed => 0 + $seed, response_format => $fmt, (defined $steps ? (steps => 0 + $steps) : ()),
                    (defined $guidance ? (guidance => 0 + $guidance) : ()), (defined $x && defined $x->{fast} ? (fast => $x->{fast}) : ()),
-                   (defined $x && $x->{turbo} ? (turbo => 1) : ()));
+                   (defined $x && $x->{lora} ? (lora => $x->{lora}) : ()));
     $options{edit} = JSON::PP::true if defined $x && defined $x->{image};
     my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $f->{id}, kind => $f->{aux},
                               staged => 1, sync => 1, prompt => $prompt, options => \%options };
@@ -5124,11 +5153,13 @@ the room.
 
 =item --flux2-dev F<file>
 
-=item --flux2-dev-lora F<file>
+=item --flux2-dev-lora NAME=F<file>[,recipe=turbo|plain]
 
-The FLUX.2 Turbo LoRA (C<Flux_2-Turbo-LoRA_comfyui.safetensors>; default: the C<--zimage> tree's C<loras/>). Optional: with it, a
-C<flux2-dev> request may set C<"turbo": true> (8 steps, guidance 2.5, fal's sigmas, the LoRA applied to every pass). Without it that
-request is refused, and the rest of the model is unchanged.
+A FLUX.2 dev LoRA under a name, repeatable. A C<flux2-dev> request names one with C<"lora": NAME>; the recipe C<turbo> is the Turbo
+recipe (8 steps, guidance 2.5, fal's sigmas, the LoRA on every pass; the request sends neither steps nor guidance), C<plain> (the
+default) is the default schedule with the request's steps and guidance. C<"turbo": true> is the server's turbo LoRA. Without the flag,
+the C<--zimage> tree's C<loras/Flux_2-Turbo-LoRA_comfyui.safetensors> is C<turbo-comfyui>. One LoRA is in the pipeline at a time: a request
+with another name swaps it. C<GET /v1/models> lists the names and recipes.
 
 =item --flux2-dev-text F<file>
 

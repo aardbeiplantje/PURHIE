@@ -335,6 +335,17 @@ f2dev_job_t* f2dev_job_begin_turbo(f2dev_t* dev, const char* prompt, int height,
     return job_begin(dev, prompt, height, width, (int)kTurboSigmas.size(), 2.5f, seed, noise, &recipe);
 }
 
+f2dev_job_t* f2dev_job_begin_lora(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance,
+                                  unsigned long long seed, const float* noise) {
+    if (!dev || !dev->lora) {
+        g_error = "flux2 dev: a LoRA run needs its LoRA (f2dev_lora_load)";
+        return nullptr;
+    }
+    flux2::DevRecipe recipe;  /* no sigmas: the default schedule; the LoRA on every pass */
+    recipe.lora = dev->lora.get();
+    return job_begin(dev, prompt, height, width, steps, guidance, seed, noise, &recipe);
+}
+
 f2dev_job_t* f2dev_job_begin_edit(f2dev_t* dev, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height,
                                   int width, int steps, float guidance, unsigned long long seed, const float* noise) {
     try {

@@ -3201,6 +3201,24 @@ _f2dev_lora_load(h, path)
     if (f2dev_lora_load(INT2PTR(f2dev_t*, h), path) != 0) croak("ROCm::Inference: f2dev_lora_load: %s", f2dev_last_error());
 
 IV
+_f2dev_job_begin_lora(h, prompt, seed, width, height, steps, guidance)
+    IV h
+    SV* prompt
+    UV seed
+    int width
+    int height
+    int steps
+    NV guidance
+  CODE:
+    /* a run with the loaded LoRA on the plain recipe (flux2_dev_api.h's f2dev_job_begin_lora) */
+    f2dev_job_t* j = f2dev_job_begin_lora(INT2PTR(f2dev_t*, h), SvPV_nolen(prompt), height, width, steps, (float)guidance,
+                                          (unsigned long long)seed, NULL);
+    if (!j) croak("ROCm::Inference: f2dev_job_begin_lora: %s", f2dev_last_error());
+    RETVAL = PTR2IV(j);
+  OUTPUT:
+    RETVAL
+
+IV
 _f2dev_job_begin_turbo(h, prompt, seed, width, height)
     IV h
     SV* prompt
