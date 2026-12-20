@@ -25,6 +25,11 @@ HIPFLAGS  := -Xarch_device -mno-wavefrontsize64 -isystem $(ROCM_PATH)/include --
 
 LDFLAGS   := -L$(ROCM_PATH)/lib -lamdhip64 -lhsa-runtime64 -lhipblaslt -lpthread -lz -ljpeg -Wl,-rpath,$(ROCM_PATH)/lib
 
+# 16 jobs at once (the host's 16 cores) unless the command line gives its own -j
+ifeq ($(filter -j%,$(MAKEFLAGS)),)
+MAKEFLAGS += -j16
+endif
+
 # `all` is the default goal; its rule is at the end of the file, after every variable it names is defined
 .DEFAULT_GOAL := all
 
