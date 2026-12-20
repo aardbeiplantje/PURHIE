@@ -1,5 +1,6 @@
 // kernel_loader.cpp -- see kernel_loader.h.
 
+#include "hip_note.h"
 #include "kernel_loader.h"
 
 #include <stdlib.h>
@@ -80,15 +81,15 @@ std::string part_name(const char* name, int k) {
 hipError_t kernel_module_load(hipModule_t* module, const char* name) {
     const char* base = base_of(name);
     if (const char* dir = getenv("INFERENCE_KERNEL_DIR")) {
-        if (dir[0]) return hipModuleLoad(module, (std::string(dir) + "/" + base).c_str());
+        if (dir[0]) return HIP_NOTE_V(hipModuleLoad(module, (std::string(dir) + "/" + base).c_str()));
     }
-    if (const Embedded* e = embedded(base)) return hipModuleLoadData(module, e->begin);
-    return hipModuleLoad(module, name);
+    if (const Embedded* e = embedded(base)) return HIP_NOTE_V(hipModuleLoadData(module, e->begin));
+    return HIP_NOTE_V(hipModuleLoad(module, name));
 }
 
 void kernel_set_unload(kernel_set_t* set) {
     for (int i = 0; i < set->n; ++i)
-        if (set->mod[i]) (void)hipModuleUnload(set->mod[i]);
+        if (set->mod[i]) HIP_NOTE(hipModuleUnload(set->mod[i]));
     set->n = 0;
 }
 
@@ -119,7 +120,8 @@ hipError_t kernel_set_load(kernel_set_t* set, const char* name) {
         whole = embedded(base) != nullptr;
     }
     if (whole) {
-        hipError_t e = files ? hipModuleLoad(&set->mod[0], (where + base).c_str()) : hipModuleLoadData(&set->mod[0], embedded(base)->begin);
+        hipError_t e = files ? HIP_NOTE_V(hipModuleLoad(&set->mod[0], (where + base).c_str()))
+                             : HIP_NOTE_V(hipModuleLoadData(&set->mod[0], embedded(base)->begin));
         if (e == hipSuccess) set->n = 1;
         return e;
     }
@@ -129,11 +131,11 @@ hipError_t kernel_set_load(kernel_set_t* set, const char* name) {
         hipError_t e;
         if (files) {
             if (!mtime_ns(where + part)) break;
-            e = hipModuleLoad(&set->mod[set->n], (where + part).c_str());
+            e = HIP_NOTE_V(hipModuleLoad(&set->mod[set->n], (where + part).c_str()));
         } else {
             const Embedded* em = embedded(part.c_str());
             if (!em) break;
-            e = hipModuleLoadData(&set->mod[set->n], em->begin);
+            e = HIP_NOTE_V(hipModuleLoadData(&set->mod[set->n], em->begin));
         }
         if (e != hipSuccess) {
             kernel_set_unload(set);

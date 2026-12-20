@@ -55,7 +55,7 @@ class Buf {
 
 // one launch on the thread's stream (the encoder's own, sddev::StreamScope): gx x gy blocks of threads threads, shm bytes of shared memory
 void launch(hipFunction_t f, unsigned gx, unsigned gy, unsigned threads, unsigned shm, void** args) {
-    if (hipModuleLaunchKernel(f, gx, gy, 1, threads, 1, 1, shm, static_cast<hipStream_t>(sddev::thread_stream()), args, nullptr) != hipSuccess)
+    if (HIP_NOTE_V(hipModuleLaunchKernel(f, gx, gy, 1, threads, 1, 1, shm, static_cast<hipStream_t>(sddev::thread_stream()), args, nullptr)) != hipSuccess)
         throw std::runtime_error("a kernel launch failed");
 }
 
@@ -274,7 +274,7 @@ int encode(nemotron_asr* m, nemotron_stream* s, const float* mel, int M, float* 
         sddev::audio_layer_norm_f32(x, T, HIDDEN, L.out_ln_w, L.out_ln_b, LN_EPS, xn);
         std::swap(x, xn);
     }
-    if (hipStreamSynchronize(static_cast<hipStream_t>(sddev::thread_stream())) != hipSuccess) throw std::runtime_error("the stream failed");
+    if (HIP_NOTE_V(hipStreamSynchronize(static_cast<hipStream_t>(sddev::thread_stream()))) != hipSuccess) throw std::runtime_error("the stream failed");
     s->kv_len = keep;  // the caches are complete: the chunk is done
     std::memcpy(out, x, sizeof(float) * (size_t)T * HIDDEN);
     return T;
@@ -293,7 +293,7 @@ bool load_kernels(Kernels& k) {
                              {"nem_cache_update", &k.cache_update}, {"nem_axpy", &k.axpy},         {"nem_copy", &k.copy},
                              {"nem_linear", &k.linear}};
     for (const Entry& e : entries)
-        if (hipModuleGetFunction(e.f, k.mod, e.name) != hipSuccess) return false;
+        if (HIP_NOTE_V(hipModuleGetFunction(e.f, k.mod, e.name)) != hipSuccess) return false;
     return true;
 }
 

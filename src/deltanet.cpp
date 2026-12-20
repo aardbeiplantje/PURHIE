@@ -20,11 +20,11 @@ int deltanet_init(const char* co_path) {
         g_mod = nullptr;
         return -1;
     }
-    if (hipModuleGetFunction(&g_pre, g_mod, "deltanet_pre") != hipSuccess ||
-        hipModuleGetFunction(&g_conv, g_mod, "deltanet_conv") != hipSuccess ||
-        hipModuleGetFunction(&g_conv_state, g_mod, "deltanet_conv_state") != hipSuccess ||
-        hipModuleGetFunction(&g_rule, g_mod, "deltanet_rule") != hipSuccess ||
-        hipModuleGetFunction(&g_norm, g_mod, "deltanet_norm") != hipSuccess) {
+    if (HIP_NOTE_V(hipModuleGetFunction(&g_pre, g_mod, "deltanet_pre")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_conv, g_mod, "deltanet_conv")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_conv_state, g_mod, "deltanet_conv_state")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_rule, g_mod, "deltanet_rule")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_norm, g_mod, "deltanet_norm")) != hipSuccess) {
         INFER_LOG("[deltanet] kernels missing in %s\n", co_path);
         deltanet_free();
         return -1;

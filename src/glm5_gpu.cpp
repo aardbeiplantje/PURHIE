@@ -24,7 +24,7 @@ int glm5_gpu_init(const char* co_path) {
         {&f_score, "glm_index_score"}, {&f_select, "glm_index_select"}, {&f_mla, "glm_mla_part"},
         {&f_mla_comb, "glm_mla_combine"}};
     for (const auto& e : fs)
-        if (hipModuleGetFunction(e.f, g_mod, e.name) != hipSuccess) {
+        if (HIP_NOTE_V(hipModuleGetFunction(e.f, g_mod, e.name)) != hipSuccess) {
             INFER_LOG("[glm5_gpu] kernel %s missing in %s\n", e.name, co_path);
             glm5_gpu_free();
             return -1;

@@ -135,11 +135,11 @@ bool ready() {
     if (want != "gpu" && want != "linear") return false;
     per_linear = want == "linear";
     int n = 0;
-    if (hipGetDeviceCount(&n) != hipSuccess || n < 1) return false;
+    if (HIP_NOTE_V(hipGetDeviceCount(&n)) != hipSuccess || n < 1) return false;
     if (qmatvec_init("matvec_q.co") != 0) return false;
     stage_cap = (size_t)1 << 20;  // 4 MB each: a prefill's 84 rows of the widest input or output fit many times over
-    if (hipHostMalloc(reinterpret_cast<void**>(&stage_in), sizeof(float) * stage_cap, hipHostMallocDefault) != hipSuccess) return false;
-    if (hipHostMalloc(reinterpret_cast<void**>(&stage_out), sizeof(float) * stage_cap, hipHostMallocDefault) != hipSuccess) return false;
+    if (HIP_NOTE_V(hipHostMalloc(reinterpret_cast<void**>(&stage_in), sizeof(float) * stage_cap, hipHostMallocDefault)) != hipSuccess) return false;
+    if (HIP_NOTE_V(hipHostMalloc(reinterpret_cast<void**>(&stage_out), sizeof(float) * stage_cap, hipHostMallocDefault)) != hipSuccess) return false;
     state = 1;
     return true;
 }
@@ -148,7 +148,7 @@ bool ready() {
 // the rows of one matvec). Returns 1 when registered.
 int map(const void* base, size_t size) {
     if (!ready() || !base) return 0;
-    if (hipHostRegister(const_cast<void*>(base), size, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained) != hipSuccess)
+    if (HIP_NOTE_V(hipHostRegister(const_cast<void*>(base), size, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained)) != hipSuccess)
         return 0;
     std::lock_guard<std::mutex> lk(mu);
     mapped.emplace_back(base, size);
@@ -260,7 +260,7 @@ void linear(const float* x, int T, const Lin& L, float* y) {
         std::memcpy(gpu::stage_in, x, sizeof(float) * (size_t)T * L.in);
         if (qmatvec_launch_bf16f(L.w.h, sizeof(uint16_t) * (size_t)L.in, gpu::stage_in, gpu::stage_out, L.out, L.in, T, 0) ==
                 hipSuccess &&
-            hipStreamSynchronize(0) == hipSuccess) {
+            HIP_NOTE_V(hipStreamSynchronize(0)) == hipSuccess) {
             for (int t = 0; t < T; ++t)
                 for (int o = 0; o < L.out; ++o)
                     y[(size_t)t * L.out + o] = gpu::stage_out[(size_t)t * L.out + o] + (L.b ? L.b[o] : 0.0f);
@@ -659,7 +659,7 @@ bool load() {
                            "tk_gemm",    "tk_sample_next", "tk_sample_c0", "tk_gather_row",
                            "tk_qkv_q8",  "tk_oproj_add_q8", "tk_gateup_q8", "tk_down_add_q8"};
     for (int i = 0; i < 20; ++i)
-        if (hipModuleGetFunction(fns[i], mod, names[i]) != hipSuccess) return false;
+        if (HIP_NOTE_V(hipModuleGetFunction(fns[i], mod, names[i])) != hipSuccess) return false;
     return true;
 }
 
@@ -670,7 +670,7 @@ struct Arena {
     bool open(size_t bytes) {
         void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return false;
-        if (hipHostRegister(p, bytes, hipExtHostRegisterCoarseGrained) != hipSuccess) {
+        if (HIP_NOTE_V(hipHostRegister(p, bytes, hipExtHostRegisterCoarseGrained)) != hipSuccess) {
             munmap(p, bytes);
             return false;
         }
@@ -704,7 +704,7 @@ std::vector<KTime>* ktimes = nullptr;  // (set for a profiled run)
 
 // a launch with a two-dimensional grid (gx, gy) of blocks
 void launch2(hipFunction_t f, unsigned gx, unsigned gy, unsigned threads, unsigned shm, void** args) {
-    if (hipModuleLaunchKernel(f, gx, gy, 1, threads, 1, 1, shm, stream, args, nullptr) != hipSuccess)
+    if (HIP_NOTE_V(hipModuleLaunchKernel(f, gx, gy, 1, threads, 1, 1, shm, stream, args, nullptr)) != hipSuccess)
         throw std::runtime_error("qwen3tts device: a kernel launch failed");
 }
 
@@ -714,13 +714,13 @@ void launch(hipFunction_t f, unsigned blocks, unsigned threads, unsigned shm, vo
         HIP_CHECK(hipEventCreate(&k.a));
         HIP_CHECK(hipEventCreate(&k.b));
         HIP_CHECK(hipEventRecord(k.a, 0));
-        const hipError_t e = hipModuleLaunchKernel(f, blocks, 1, 1, threads, 1, 1, shm, stream, args, nullptr);
+        const hipError_t e = HIP_NOTE_V(hipModuleLaunchKernel(f, blocks, 1, 1, threads, 1, 1, shm, stream, args, nullptr));
         HIP_CHECK(hipEventRecord(k.b, 0));
         ktimes->push_back(k);
         if (e != hipSuccess) throw std::runtime_error("qwen3tts device: a kernel launch failed");
         return;
     }
-    if (hipModuleLaunchKernel(f, blocks, 1, 1, threads, 1, 1, shm, stream, args, nullptr) != hipSuccess)
+    if (HIP_NOTE_V(hipModuleLaunchKernel(f, blocks, 1, 1, threads, 1, 1, shm, stream, args, nullptr)) != hipSuccess)
         throw std::runtime_error("qwen3tts device: a kernel launch failed");
 }
 
@@ -1505,7 +1505,7 @@ int qwen3tts_generate(qwen3tts_model_t* m, const int* text_ids, int n_text, cons
             pb.o = arena.alloc((size_t)P * C);
             pb.g = arena.alloc((size_t)P * d.FF);
             pb.u = arena.alloc((size_t)P * d.FF);
-            if (hipStreamCreateWithFlags(&devrun.s, hipStreamNonBlocking) != hipSuccess)
+            if (HIP_NOTE_V(hipStreamCreateWithFlags(&devrun.s, hipStreamNonBlocking)) != hipSuccess)
                 throw std::runtime_error("qwen3tts device: the stream");
             dev::stream = devrun.s;
         } else {
@@ -1535,7 +1535,7 @@ int qwen3tts_generate(qwen3tts_model_t* m, const int* text_ids, int n_text, cons
             if (dev_on) {
                 std::memcpy(pxa, src, sizeof(float) * (size_t)Tn * C);
                 for (int l = 0; l < m->n_layer; ++l) dev::prefill_block(m->blk[l], d, pxa, Tn, pos0, kc[l], vc[l], rcs, rsn, pb);
-                if (hipStreamSynchronize(devrun.s) != hipSuccess) throw std::runtime_error("qwen3tts device: the stream failed");
+                if (HIP_NOTE_V(hipStreamSynchronize(devrun.s)) != hipSuccess) throw std::runtime_error("qwen3tts device: the stream failed");
             } else {
                 std::vector<float> xr(src, src + (size_t)Tn * C);
                 for (int l = 0; l < m->n_layer; ++l) block_step(m->blk[l], d, xr.data(), Tn, pos0, kc[l], vc[l]);
@@ -1594,7 +1594,7 @@ int qwen3tts_generate(qwen3tts_model_t* m, const int* text_ids, int n_text, cons
             prefill_rows(prefill.data() + (size_t)Pv * C, P - Pv, Pv);
             if (prof) t_req_ms = ms_since(t_req);
             dev::head(pxa + (size_t)(P - Pv - 1) * C, m->out_norm, m->codec_head.w, m->eps, C, hid, logits);
-            if (hipStreamSynchronize(devrun.s) != hipSuccess) throw std::runtime_error("qwen3tts device: the stream failed");
+            if (HIP_NOTE_V(hipStreamSynchronize(devrun.s)) != hipSuccess) throw std::runtime_error("qwen3tts device: the stream failed");
         } else {
             std::vector<float> x(prefill.begin() + (size_t)Pv * C, prefill.begin() + (size_t)P * C);
             for (int l = 0; l < m->n_layer; ++l) block_step(m->blk[l], d, x.data(), P - Pv, Pv, kc[l], vc[l]);
@@ -1609,14 +1609,14 @@ int qwen3tts_generate(qwen3tts_model_t* m, const int* text_ids, int n_text, cons
         std::vector<int> frame(ncb);
         std::vector<float> lv(m->pvocab);  // the host predictor's logits (the device path writes plogits)
         auto sync = [&]() {
-            if (hipStreamSynchronize(devrun.s ? devrun.s : 0) != hipSuccess) throw std::runtime_error("qwen3tts device: the stream failed");
+            if (HIP_NOTE_V(hipStreamSynchronize(devrun.s ? devrun.s : 0)) != hipSuccess) throw std::runtime_error("qwen3tts device: the stream failed");
         };
         // the device's work of a step as a graph: captured once (the kernels and their arguments are the same every step; the
         // position is pos_dev's value). With dev::ktimes set (the per-kernel profile) the launches are direct.
         auto capture = [&](const std::function<void()>& body) {
             hipGraph_t g = nullptr;
             hipGraphExec_t e = nullptr;
-            if (hipStreamBeginCapture(devrun.s, hipStreamCaptureModeGlobal) != hipSuccess)
+            if (HIP_NOTE_V(hipStreamBeginCapture(devrun.s, hipStreamCaptureModeGlobal)) != hipSuccess)
                 throw std::runtime_error("qwen3tts device: graph capture");
             try {
                 body();
@@ -1626,8 +1626,8 @@ int qwen3tts_generate(qwen3tts_model_t* m, const int* text_ids, int n_text, cons
                 if (tmp) HIP_WARN(hipGraphDestroy(tmp));
                 throw;
             }
-            if (hipStreamEndCapture(devrun.s, &g) != hipSuccess) throw std::runtime_error("qwen3tts device: graph capture");
-            if (hipGraphInstantiate(&e, g, nullptr, nullptr, 0) != hipSuccess) throw std::runtime_error("qwen3tts device: graph");
+            if (HIP_NOTE_V(hipStreamEndCapture(devrun.s, &g)) != hipSuccess) throw std::runtime_error("qwen3tts device: graph capture");
+            if (HIP_NOTE_V(hipGraphInstantiate(&e, g, nullptr, nullptr, 0)) != hipSuccess) throw std::runtime_error("qwen3tts device: graph");
             HIP_WARN(hipGraphDestroy(g));
             return e;
         };
@@ -1642,7 +1642,7 @@ int qwen3tts_generate(qwen3tts_model_t* m, const int* text_ids, int n_text, cons
         }
         auto run = [&](hipGraphExec_t exec, const std::function<void()>& direct) {
             if (!exec) { direct(); return; }
-            if (hipGraphLaunch(exec, devrun.s) != hipSuccess) throw std::runtime_error("qwen3tts device: graph launch");
+            if (HIP_NOTE_V(hipGraphLaunch(exec, devrun.s)) != hipSuccess) throw std::runtime_error("qwen3tts device: graph launch");
         };
         auto pred_stack = [&]() {  // one token of the predictor at the device's position, through its layers (pin in place)
             const clk::time_point t0 = clk::now();

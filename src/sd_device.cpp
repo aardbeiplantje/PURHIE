@@ -14,6 +14,13 @@
 #include <hipblaslt/hipblaslt.h>
 #pragma clang diagnostic pop
 
+// HIPBLAS_NOTE_V(call): a hipBLASLt call's status is logged on failure (file, line, status) and returned to the caller as before
+static inline hipblasStatus_t hipblas_note_result(hipblasStatus_t s, const char* call, const char* file, int line) {
+    if (s != HIPBLAS_STATUS_SUCCESS) fprintf(stderr, "hipblasLt: %s failed at %s:%d: status %d\n", call, file, line, (int)s);
+    return s;
+}
+#define HIPBLAS_NOTE_V(call) hipblas_note_result((call), #call, __FILE__, __LINE__)
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -131,7 +138,7 @@ bool init() {
     const std::string want = env ? env : "gpu";
     if (want != "gpu") return false;
     int n = 0;
-    if (hipGetDeviceCount(&n) != hipSuccess || n < 1) return false;
+    if (HIP_NOTE_V(hipGetDeviceCount(&n)) != hipSuccess || n < 1) return false;
     if (kernel_module_load(&g_mod, "sd_gpu.co") != hipSuccess) return false;
     struct Entry {
         hipFunction_t* f;
@@ -155,12 +162,12 @@ bool init() {
         {&f_qi21_lnm16, "qi21_ln_mod_bf16"}, {&f_qi21_ga16, "qi21_gated_add_bf16"}, {&f_solid_hollow, "solid_hollow"}, {&f_solid_reach_init, "solid_reach_init"}, {&f_solid_unreached, "solid_unreached"}, {&f_solid_fill_u32, "solid_fill_u32"}, {&f_solid_udf, "solid_udf"}, {&f_solid_sources, "solid_sources"}, {&f_solid_edt, "solid_edt"}, {&f_solid_flood_init, "solid_flood_init"}, {&f_solid_flood_sweep, "solid_flood_sweep"}, {&f_solid_field, "solid_field"}, {&f_solid_row_cells, "solid_row_cells"}, {&f_solid_cell_edges, "solid_cell_edges"}, {&f_solid_edge_verts, "solid_edge_verts"}, {&f_solid_cell_tris, "solid_cell_tris"},
     };
     for (const Entry& e : entries)
-        if (hipModuleGetFunction(e.f, g_mod, e.name) != hipSuccess) return false;
+        if (HIP_NOTE_V(hipModuleGetFunction(e.f, g_mod, e.name)) != hipSuccess) return false;
     for (const Entry& e : entries) g_names.push_back({*e.f, e.name});
     const Entry g4v[] = {{&f_g4v_pos_add, "g4v_pos_add"}, {&f_g4v_rms, "g4v_rms"}, {&f_g4v_rope, "g4v_rope"},
                          {&f_g4v_attn72, "g4v_attn72"}, {&f_g4v_cell_add, "g4v_cell_add"}, {&f_g4v_pool_out, "g4v_pool_out"}};
     for (const Entry& e : g4v)
-        if (hipModuleGetFunction(e.f, g_mod, e.name) != hipSuccess) return false;
+        if (HIP_NOTE_V(hipModuleGetFunction(e.f, g_mod, e.name)) != hipSuccess) return false;
     if (const char* t = std::getenv("SD_TIME"); t && std::atoi(t) != 0) {
         g_time_on = true;
         if (const char* m = std::getenv("SD_TIME_MS")) g_time_slow_ms = std::atof(m);
@@ -215,7 +222,7 @@ bool register_weights(const void* base, size_t bytes) {
         fprintf(stderr, "sddev: register_weights(%zu bytes at %p) refused: enabled %d\n", bytes, base, (int)enabled());
         return false;
     }
-    const hipError_t e = hipHostRegister(const_cast<void*>(base), bytes, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained);
+    const hipError_t e = HIP_NOTE_V(hipHostRegister(const_cast<void*>(base), bytes, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained));
     std::lock_guard<std::mutex> lk(g_regs_mu);
     if (e != hipSuccess) {
         const uintptr_t a = reinterpret_cast<uintptr_t>(base), b = a + bytes;
@@ -270,9 +277,9 @@ void* thread_stream() { return t_scope ? t_scope->stream_ : nullptr; }
 void* priority_stream_create() {
     if (!enabled()) return nullptr;
     int least = 0, greatest = 0;
-    if (hipDeviceGetStreamPriorityRange(&least, &greatest) != hipSuccess) greatest = 0;
+    if (HIP_NOTE_V(hipDeviceGetStreamPriorityRange(&least, &greatest)) != hipSuccess) greatest = 0;
     hipStream_t s = nullptr;
-    if (hipStreamCreateWithPriority(&s, hipStreamNonBlocking, greatest) != hipSuccess) return nullptr;
+    if (HIP_NOTE_V(hipStreamCreateWithPriority(&s, hipStreamNonBlocking, greatest)) != hipSuccess) return nullptr;
     return s;
 }
 
@@ -330,7 +337,7 @@ void* alloc(size_t bytes, bool zero) {
         }
     }
     void* p = nullptr;
-    if (hipHostMalloc(&p, need, hipHostMallocDefault) != hipSuccess) {
+    if (HIP_NOTE_V(hipHostMalloc(&p, need, hipHostMallocDefault)) != hipSuccess) {
         // the cached blocks go back to the system, and the request is made once more
         size_t live = 0;
         {
@@ -338,7 +345,7 @@ void* alloc(size_t bytes, bool zero) {
             trim_pinned(0);
             live = g_live_bytes;
         }
-        if (hipHostMalloc(&p, need, hipHostMallocDefault) != hipSuccess)
+        if (HIP_NOTE_V(hipHostMalloc(&p, need, hipHostMallocDefault)) != hipSuccess)
             throw std::runtime_error("sd device: out of pinned memory (" + std::to_string(need) + " bytes requested, " + std::to_string(live) +
                                      " bytes in use)");
     }
@@ -417,12 +424,12 @@ void* dalloc(size_t bytes) {
         }
     }
     void* p = nullptr;
-    if (hipMalloc(&p, need) != hipSuccess) {
+    if (HIP_NOTE_V(hipMalloc(&p, need)) != hipSuccess) {
         {
             std::lock_guard<std::mutex> lk(g_dpool_mu);
             trim_device(0);
         }
-        if (hipMalloc(&p, need) != hipSuccess) throw std::runtime_error("sd device: out of device memory (" + std::to_string(need) + " bytes)");
+        if (HIP_NOTE_V(hipMalloc(&p, need)) != hipSuccess) throw std::runtime_error("sd device: out of device memory (" + std::to_string(need) + " bytes)");
     }
     {
         std::lock_guard<std::mutex> lk(g_dpool_mu);
@@ -1166,7 +1173,7 @@ void* device_scratch(size_t bytes) {
         if (buf) HIP_NOTE(hipFree(buf));
         buf = nullptr;
         cap = 0;
-        if (hipMalloc(&buf, bytes) != hipSuccess) throw std::runtime_error("sd device: out of device memory");
+        if (HIP_NOTE_V(hipMalloc(&buf, bytes)) != hipSuccess) throw std::runtime_error("sd device: out of device memory");
         cap = bytes;
     }
     return buf;
@@ -1286,7 +1293,7 @@ bool ensure_workspace(size_t bytes) {
     if (g_ws) HIP_NOTE(hipFree(g_ws));
     g_ws = nullptr;
     g_ws_cap = 0;
-    if (hipMalloc(&g_ws, bytes) != hipSuccess) return false;  // device-only: the host never touches it
+    if (HIP_NOTE_V(hipMalloc(&g_ws, bytes)) != hipSuccess) return false;  // device-only: the host never touches it
     g_ws_cap = bytes;
     return true;
 }
@@ -1318,10 +1325,10 @@ bool enabled() {
 // one product with the algorithm given (its workspace: p.ws bytes of g_ws)
 bool run_once(const Plan& p, const hipblasLtMatmulAlgo_t& algo, const uint16_t* W, const uint16_t* xb, void* y,
               const void* bias_ptr, bool has_bias) {
-    if (has_bias) hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr, sizeof(bias_ptr));
+    if (has_bias) HIPBLAS_NOTE_V(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr, sizeof(bias_ptr)));
     const float alpha = 1.0f, beta = 0.0f;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = hipblasLtMatmul(g_handle, p.desc, &alpha, W, p.la, xb, p.lb, &beta, y, p.lc, y, p.lc, &algo, g_ws, p.ws, nullptr) ==
+    const bool ok = HIPBLAS_NOTE_V(hipblasLtMatmul(g_handle, p.desc, &alpha, W, p.la, xb, p.lb, &beta, y, p.lc, y, p.lc, &algo, g_ws, p.ws, nullptr)) ==
                     HIPBLAS_STATUS_SUCCESS;
     if (g_time_on) {  /* SD_TIME: the products' wall time (synchronous), in the same table as the kernels' */
         HIP_NOTE(hipStreamSynchronize(nullptr));
@@ -1337,7 +1344,7 @@ bool run_once(const Plan& p, const hipblasLtMatmulAlgo_t& algo, const uint16_t* 
 
 // the plan for (out, T, in, bias): created and tuned on its first call (with that call's operands)
 Plan* plan_for(int out, int T, int in, bool has_bias, bool out16, const uint16_t* W, const uint16_t* xb, void* y, const float* b) {
-    if (!g_handle && hipblasLtCreate(&g_handle) != HIPBLAS_STATUS_SUCCESS) {
+    if (!g_handle && HIPBLAS_NOTE_V(hipblasLtCreate(&g_handle)) != HIPBLAS_STATUS_SUCCESS) {
         g_init_failed = true;
         g_handle = nullptr;
         return nullptr;
@@ -1346,22 +1353,22 @@ Plan* plan_for(int out, int T, int in, bool has_bias, bool out16, const uint16_t
     auto it = g_plans.find(key);
     if (it == g_plans.end()) {
         Plan p;
-        bool ok = hipblasLtMatmulDescCreate(&p.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS;
+        bool ok = HIPBLAS_NOTE_V(hipblasLtMatmulDescCreate(&p.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F)) == HIPBLAS_STATUS_SUCCESS;
         const hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
-        ok = ok && hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == HIPBLAS_STATUS_SUCCESS;
-        ok = ok && hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == HIPBLAS_STATUS_SUCCESS;
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT))) == HIPBLAS_STATUS_SUCCESS;
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN))) == HIPBLAS_STATUS_SUCCESS;
         if (has_bias) {
             const hipblasLtEpilogue_t epi = HIPBLASLT_EPILOGUE_BIAS;
             const hipDataType bt = HIP_R_32F;
-            ok = ok && hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi)) == HIPBLAS_STATUS_SUCCESS;
-            ok = ok && hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof(bt)) == HIPBLAS_STATUS_SUCCESS;
+            ok = ok && HIPBLAS_NOTE_V(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi))) == HIPBLAS_STATUS_SUCCESS;
+            ok = ok && HIPBLAS_NOTE_V(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof(bt))) == HIPBLAS_STATUS_SUCCESS;
         }
-        ok = ok && hipblasLtMatrixLayoutCreate(&p.la, HIP_R_16BF, in, out, in) == HIPBLAS_STATUS_SUCCESS;   // W^T: in x out
-        ok = ok && hipblasLtMatrixLayoutCreate(&p.lb, HIP_R_16BF, in, T, in) == HIPBLAS_STATUS_SUCCESS;     // xb^T: in x T
-        ok = ok && hipblasLtMatrixLayoutCreate(&p.lc, out16 ? HIP_R_16BF : HIP_R_32F, out, T, out) == HIPBLAS_STATUS_SUCCESS;  // y: out x T
-        ok = ok && hipblasLtMatmulPreferenceCreate(&p.pref) == HIPBLAS_STATUS_SUCCESS;
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatrixLayoutCreate(&p.la, HIP_R_16BF, in, out, in)) == HIPBLAS_STATUS_SUCCESS;   // W^T: in x out
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatrixLayoutCreate(&p.lb, HIP_R_16BF, in, T, in)) == HIPBLAS_STATUS_SUCCESS;     // xb^T: in x T
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatrixLayoutCreate(&p.lc, out16 ? HIP_R_16BF : HIP_R_32F, out, T, out)) == HIPBLAS_STATUS_SUCCESS;  // y: out x T
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatmulPreferenceCreate(&p.pref)) == HIPBLAS_STATUS_SUCCESS;
         const uint64_t maxws = (uint64_t)256 << 20;
-        ok = ok && hipblasLtMatmulPreferenceSetAttribute(p.pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &maxws, sizeof(maxws)) ==
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatmulPreferenceSetAttribute(p.pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &maxws, sizeof(maxws))) ==
                        HIPBLAS_STATUS_SUCCESS;
         p.failed = !ok;
         it = g_plans.emplace(key, p).first;
@@ -1374,7 +1381,7 @@ Plan* plan_for(int out, int T, int in, bool has_bias, bool out16, const uint16_t
          * anyway) */
         hipblasLtMatmulHeuristicResult_t heur[32];
         int n = 0;
-        if (hipblasLtMatmulAlgoGetHeuristic(g_handle, p.desc, p.la, p.lb, p.lc, p.lc, p.pref, 32, heur, &n) != HIPBLAS_STATUS_SUCCESS ||
+        if (HIPBLAS_NOTE_V(hipblasLtMatmulAlgoGetHeuristic(g_handle, p.desc, p.la, p.lb, p.lc, p.lc, p.pref, 32, heur, &n)) != HIPBLAS_STATUS_SUCCESS ||
             n < 1) {
             p.failed = true;
             return nullptr;
@@ -1442,7 +1449,7 @@ std::map<std::array<long, 8>, PlanF32> g_f32_plans;
 
 bool gemm_impl(bool bf16, int M, int N, int K, const void* A, long lda, const void* B, long sbk, long sbn, float* C, long cs_m, float alpha) {
     if (M <= 0 || N <= 0 || K <= 0) return true;
-    if (!g_handle && hipblasLtCreate(&g_handle) != HIPBLAS_STATUS_SUCCESS) {
+    if (!g_handle && HIPBLAS_NOTE_V(hipblasLtCreate(&g_handle)) != HIPBLAS_STATUS_SUCCESS) {
         g_init_failed = true;
         g_handle = nullptr;
         return false;
@@ -1456,17 +1463,17 @@ bool gemm_impl(bool bf16, int M, int N, int K, const void* A, long lda, const vo
     auto it = g_f32_plans.find(key);
     if (it == g_f32_plans.end()) {
         PlanF32 p;
-        bool ok = hipblasLtMatmulDescCreate(&p.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS;
+        bool ok = HIPBLAS_NOTE_V(hipblasLtMatmulDescCreate(&p.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F)) == HIPBLAS_STATUS_SUCCESS;
         const hipblasOperation_t opA = opN ? HIPBLAS_OP_N : HIPBLAS_OP_T, opB = HIPBLAS_OP_N;
-        ok = ok && hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)) == HIPBLAS_STATUS_SUCCESS;
-        ok = ok && hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)) == HIPBLAS_STATUS_SUCCESS;
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA))) == HIPBLAS_STATUS_SUCCESS;
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB))) == HIPBLAS_STATUS_SUCCESS;
         /* the stored B: n x k (opN, ld = sbk) or k x n (ld = sbn); A: k x m (ld = lda); C: n x m (ld = cs_m) */
-        ok = ok && hipblasLtMatrixLayoutCreate(&p.la, dt, opN ? N : K, opN ? K : N, ldb) == HIPBLAS_STATUS_SUCCESS;
-        ok = ok && hipblasLtMatrixLayoutCreate(&p.lb, dt, K, M, lda) == HIPBLAS_STATUS_SUCCESS;
-        ok = ok && hipblasLtMatrixLayoutCreate(&p.lc, HIP_R_32F, N, M, cs_m) == HIPBLAS_STATUS_SUCCESS;
-        ok = ok && hipblasLtMatmulPreferenceCreate(&p.pref) == HIPBLAS_STATUS_SUCCESS;
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatrixLayoutCreate(&p.la, dt, opN ? N : K, opN ? K : N, ldb)) == HIPBLAS_STATUS_SUCCESS;
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatrixLayoutCreate(&p.lb, dt, K, M, lda)) == HIPBLAS_STATUS_SUCCESS;
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatrixLayoutCreate(&p.lc, HIP_R_32F, N, M, cs_m)) == HIPBLAS_STATUS_SUCCESS;
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatmulPreferenceCreate(&p.pref)) == HIPBLAS_STATUS_SUCCESS;
         const uint64_t maxws = (uint64_t)512 << 20;
-        ok = ok && hipblasLtMatmulPreferenceSetAttribute(p.pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &maxws, sizeof(maxws)) ==
+        ok = ok && HIPBLAS_NOTE_V(hipblasLtMatmulPreferenceSetAttribute(p.pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &maxws, sizeof(maxws))) ==
                        HIPBLAS_STATUS_SUCCESS;
         p.failed = !ok;
         it = g_f32_plans.emplace(key, p).first;
@@ -1482,7 +1489,7 @@ bool gemm_impl(bool bf16, int M, int N, int K, const void* A, long lda, const vo
     if (!p.tuned && p.tu.cands.empty()) {
         hipblasLtMatmulHeuristicResult_t heur[16];
         int n = 0;
-        if (hipblasLtMatmulAlgoGetHeuristic(g_handle, p.desc, p.la, p.lb, p.lc, p.lc, p.pref, 16, heur, &n) != HIPBLAS_STATUS_SUCCESS ||
+        if (HIPBLAS_NOTE_V(hipblasLtMatmulAlgoGetHeuristic(g_handle, p.desc, p.la, p.lb, p.lc, p.lc, p.pref, 16, heur, &n)) != HIPBLAS_STATUS_SUCCESS ||
             n < 1) {
             p.failed = true;
             return false;

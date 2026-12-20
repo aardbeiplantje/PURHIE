@@ -48,7 +48,7 @@ bool ExpertPager::edge_ref(int i) {
     if (i < 0 || edges[i].refs++ > 0) return true;
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     (void)mlock(edges[i].p, page);
-    if (hipHostRegister(edges[i].p, page, hipHostRegisterReadOnly) == hipSuccess) return true;
+    if (HIP_NOTE_V(hipHostRegister(edges[i].p, page, hipHostRegisterReadOnly)) == hipSuccess) return true;
     --edges[i].refs;
     return false;
 }

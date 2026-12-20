@@ -895,17 +895,17 @@ bool load() {
     const char* e = std::getenv("QWEN3TTS_CODEC_DEVICE");
     if (e && std::string(e) != "gpu") return false;
     int n = 0;
-    if (hipGetDeviceCount(&n) != hipSuccess || n < 1) return false;
+    if (HIP_NOTE_V(hipGetDeviceCount(&n)) != hipSuccess || n < 1) return false;
     if (kernel_module_load(&mod, "codec_gpu.co") != hipSuccess) return false;
-    if (hipModuleGetFunction(&f_pad, mod, "cd_pad_act") != hipSuccess || hipModuleGetFunction(&f_conv, mod, "cd_conv") != hipSuccess ||
-        hipModuleGetFunction(&f_tconv, mod, "cd_tconv") != hipSuccess)
+    if (HIP_NOTE_V(hipModuleGetFunction(&f_pad, mod, "cd_pad_act")) != hipSuccess || HIP_NOTE_V(hipModuleGetFunction(&f_conv, mod, "cd_conv")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&f_tconv, mod, "cd_tconv")) != hipSuccess)
         return false;
     state = 1;
     return true;
 }
 
 void launch(const CodecDev& d, hipFunction_t f, unsigned gx, unsigned gy, unsigned shm, void** args) {
-    if (hipModuleLaunchKernel(f, gx, gy, 1, 256, 1, 1, shm, d.stream, args, nullptr) != hipSuccess)
+    if (HIP_NOTE_V(hipModuleLaunchKernel(f, gx, gy, 1, 256, 1, 1, shm, d.stream, args, nullptr)) != hipSuccess)
         throw std::runtime_error("qwen3tts_codec device: a kernel launch failed");
 }
 
@@ -986,7 +986,7 @@ void dev_init(qwen3tts_codec* m) {
         d->bytes = ((floats * sizeof(float) + (size_t)256 * (allocs + 8) + 4095) / 4096) * 4096;
         void* mem = mmap(nullptr, d->bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED) return;
-        if (hipHostRegister(mem, d->bytes, hipExtHostRegisterCoarseGrained) != hipSuccess) {
+        if (HIP_NOTE_V(hipHostRegister(mem, d->bytes, hipExtHostRegisterCoarseGrained)) != hipSuccess) {
             munmap(mem, d->bytes);
             return;
         }
@@ -1032,10 +1032,10 @@ void dev_init(qwen3tts_codec* m) {
         d->osnake = snake_of(m->out_snake);
         size_t map_size = 0;
         const void* wb = gguf_map_base(m->g, &map_size);
-        if (!wb || hipHostRegister(const_cast<void*>(wb), map_size, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained) != hipSuccess)
+        if (!wb || HIP_NOTE_V(hipHostRegister(const_cast<void*>(wb), map_size, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained)) != hipSuccess)
             return;
         d->wbase = wb;
-        if (hipStreamCreateWithFlags(&d->stream, hipStreamNonBlocking) != hipSuccess) return;
+        if (HIP_NOTE_V(hipStreamCreateWithFlags(&d->stream, hipStreamNonBlocking)) != hipSuccess) return;
         m->dev = std::move(d);
     } catch (const std::exception&) {
         // (the host's decoder runs)
@@ -1069,7 +1069,7 @@ void decode_dev(const qwen3tts_codec* m, DecState& st, const float* cur, int L0,
     std::chrono::steady_clock::time_point t_last = std::chrono::steady_clock::now();
     auto tick = [&](int kind) {
         if (!lay) return;
-        if (hipStreamSynchronize(d.stream) != hipSuccess) throw std::runtime_error("qwen3tts_codec device: the stream failed");
+        if (HIP_NOTE_V(hipStreamSynchronize(d.stream)) != hipSuccess) throw std::runtime_error("qwen3tts_codec device: the stream failed");
         const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
         ms[kind] += std::chrono::duration<double, std::milli>(now - t_last).count();
         t_last = now;
@@ -1107,7 +1107,7 @@ void decode_dev(const qwen3tts_codec* m, DecState& st, const float* cur, int L0,
     tick(K_OPAD);
     cdev::conv(d, d.x1, gout + L, m->out_conv, d.outw, L, L, 0, nullptr);
     tick(K_OCONV);
-    if (hipStreamSynchronize(d.stream) != hipSuccess) throw std::runtime_error("qwen3tts_codec device: the stream failed");
+    if (HIP_NOTE_V(hipStreamSynchronize(d.stream)) != hipSuccess) throw std::runtime_error("qwen3tts_codec device: the stream failed");
     for (int id = L_DEC_BLOCK0; id < L_COUNT; ++id)
         if (d.tout[id]) std::memcpy(st.tail[id].data(), d.tout[id], sizeof(float) * st.tail[id].size());
     if (lay) {  // QWEN3TTS_CODEC_PROFILE=2: the piece's table (ms)

@@ -107,7 +107,7 @@ struct ShmRegion {
         void* p = sized ? mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
         close(fd);
         if (p == MAP_FAILED) return false;
-        if (hipHostRegister(p, total, flags) != hipSuccess) {
+        if (HIP_NOTE_V(hipHostRegister(p, total, flags)) != hipSuccess) {
             munmap(p, total);
             return false;
         }
@@ -175,7 +175,7 @@ struct LazyRows {
             const size_t need = std::min(a.alloc_bytes, (rows * a.row_bytes + STEP - 1) / STEP * STEP);
             if (need <= a.reg) continue;
             char* p = (char*)*a.ptr + a.reg;
-            if (hipHostRegister(p, need - a.reg, hipExtHostRegisterCoarseGrained) != hipSuccess) return false;
+            if (HIP_NOTE_V(hipHostRegister(p, need - a.reg, hipExtHostRegisterCoarseGrained)) != hipSuccess) return false;
             regs.push_back({p, need - a.reg});
             a.reg = need;
         }
@@ -395,7 +395,7 @@ struct RecurrentState {
     }
 
     hipError_t reset() {
-        return mem.base ? hipMemsetAsync(mem.base, 0, mem.total, 0) : hipSuccess;
+        return mem.base ? HIP_NOTE_V(hipMemsetAsync(mem.base, 0, mem.total, 0)) : hipSuccess;
     }
 
     // Snapshots of the whole state (prefix reuse: the recurrent state cannot be rewound, so a sequence can only
@@ -543,8 +543,8 @@ struct GlmState {
         const int H = m->n_head, HD = m->kda_head_dim, DI = H * HD, NC = m->ssm_d_conv - 1;
         for (size_t l = 0; l < conv.size(); ++l)
             if (conv[l]) {
-                hipError_t e = hipMemsetAsync(conv[l], 0, sizeof(float) * 3 * DI * NC, 0);
-                if (e == hipSuccess) e = hipMemsetAsync(S[l], 0, sizeof(float) * H * HD * HD, 0);
+                hipError_t e = HIP_NOTE_V(hipMemsetAsync(conv[l], 0, sizeof(float) * 3 * DI * NC, 0));
+                if (e == hipSuccess) e = HIP_NOTE_V(hipMemsetAsync(S[l], 0, sizeof(float) * H * HD * HD, 0));
                 if (e != hipSuccess) return e;
             }
         return hipSuccess;
@@ -1405,13 +1405,13 @@ struct QwenModel {
                 if (mpos_dev) HIP_NOTE(hipFree(mpos_dev));
                 mpos_dev = nullptr;
                 mpos_cap = 0;
-                if (hipMalloc((void**)&mpos_dev, sizeof(int) * 3 * (size_t)T) != hipSuccess) {
+                if (HIP_NOTE_V(hipMalloc((void**)&mpos_dev, sizeof(int) * 3 * (size_t)T)) != hipSuccess) {
                     qwen_set_error("no memory for the M-RoPE positions");
                     return -1;
                 }
                 mpos_cap = 3 * T;
             }
-            const hipError_t e = hipMemcpy(mpos_dev, mm_pos.data() + 3 * g0, sizeof(int) * 3 * (size_t)T, hipMemcpyHostToDevice);
+            const hipError_t e = HIP_NOTE_V(hipMemcpy(mpos_dev, mm_pos.data() + 3 * g0, sizeof(int) * 3 * (size_t)T, hipMemcpyHostToDevice));
             if (e != hipSuccess) {
                 qwen_set_error("cannot upload the M-RoPE positions (%d tokens, g0 %lld, %zu values): %s", T, (long long)g0,
                                mm_pos.size(), hipGetErrorString(e));
@@ -3070,11 +3070,11 @@ struct QwenModel {
             for (const Blk& b : blocks)
                 for (int p = std::max(0, b.s); p <= b.e && p < maxp; ++p) span[2 * (size_t)p] = b.s, span[2 * (size_t)p + 1] = b.e;
             int* dev = nullptr;
-            if (hipMalloc((void**)&dev, sizeof(int) * span.size()) != hipSuccess) {
+            if (HIP_NOTE_V(hipMalloc((void**)&dev, sizeof(int) * span.size())) != hipSuccess) {
                 qwen_set_error("image blocks: no device memory for %zu ints", span.size());
                 return -1;
             }
-            if (hipMemcpy(dev, span.data(), sizeof(int) * span.size(), hipMemcpyHostToDevice) != hipSuccess) {
+            if (HIP_NOTE_V(hipMemcpy(dev, span.data(), sizeof(int) * span.size(), hipMemcpyHostToDevice)) != hipSuccess) {
                 HIP_NOTE(hipFree(dev));
                 qwen_set_error("image blocks: the span copy failed");
                 return -1;

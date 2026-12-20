@@ -24,29 +24,29 @@ int gpu_ops_init(const char* co_path) {
         g_mod = nullptr;
         return -1;
     }
-    if (hipModuleGetFunction(&g_norm, g_mod, "add_rmsnorm") != hipSuccess ||
-        hipModuleGetFunction(&g_norm_rows, g_mod, "add_rmsnorm_rows") != hipSuccess ||
-        hipModuleGetFunction(&g_swiglu, g_mod, "swiglu") != hipSuccess ||
-        hipModuleGetFunction(&g_router, g_mod, "moe_router") != hipSuccess ||
-        hipModuleGetFunction(&g_combine, g_mod, "moe_combine") != hipSuccess ||
-        hipModuleGetFunction(&g_group, g_mod, "moe_group") != hipSuccess ||
-        hipModuleGetFunction(&g_hc_norm, g_mod, "hc_norm") != hipSuccess ||
-        hipModuleGetFunction(&g_hc_lowrank, g_mod, "hc_lowrank") != hipSuccess ||
-        hipModuleGetFunction(&g_hc_mix, g_mod, "hc_mix") != hipSuccess ||
-        hipModuleGetFunction(&g_ple_gate, g_mod, "ple_gate") != hipSuccess ||
-        hipModuleGetFunction(&g_ple_conv, g_mod, "ple_conv") != hipSuccess ||
-        hipModuleGetFunction(&g_mtp_concat, g_mod, "mtp_concat") != hipSuccess ||
-        hipModuleGetFunction(&g_add_normed, g_mod, "add_normed") != hipSuccess ||
-        hipModuleGetFunction(&g_attn_post, g_mod, "gemma_attn_post") != hipSuccess ||
-        hipModuleGetFunction(&g_ffn_post, g_mod, "gemma_ffn_post") != hipSuccess ||
-        hipModuleGetFunction(&g_mconv, g_mod, "mamba_conv") != hipSuccess ||
-        hipModuleGetFunction(&g_mconv_state, g_mod, "mamba_conv_state") != hipSuccess ||
-        hipModuleGetFunction(&g_mscan, g_mod, "mamba_scan") != hipSuccess ||
-        hipModuleGetFunction(&g_mgnorm, g_mod, "mamba_gnorm") != hipSuccess ||
-        hipModuleGetFunction(&g_router_sig, g_mod, "moe_router_sigmoid") != hipSuccess ||
-        hipModuleGetFunction(&g_relu2, g_mod, "relu2") != hipSuccess ||
-        hipModuleGetFunction(&g_geglu, g_mod, "geglu") != hipSuccess ||
-        hipModuleGetFunction(&g_softcap, g_mod, "softcap") != hipSuccess) {
+    if (HIP_NOTE_V(hipModuleGetFunction(&g_norm, g_mod, "add_rmsnorm")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_norm_rows, g_mod, "add_rmsnorm_rows")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_swiglu, g_mod, "swiglu")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_router, g_mod, "moe_router")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_combine, g_mod, "moe_combine")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_group, g_mod, "moe_group")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_hc_norm, g_mod, "hc_norm")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_hc_lowrank, g_mod, "hc_lowrank")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_hc_mix, g_mod, "hc_mix")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_ple_gate, g_mod, "ple_gate")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_ple_conv, g_mod, "ple_conv")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_mtp_concat, g_mod, "mtp_concat")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_add_normed, g_mod, "add_normed")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_attn_post, g_mod, "gemma_attn_post")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_ffn_post, g_mod, "gemma_ffn_post")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_mconv, g_mod, "mamba_conv")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_mconv_state, g_mod, "mamba_conv_state")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_mscan, g_mod, "mamba_scan")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_mgnorm, g_mod, "mamba_gnorm")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_router_sig, g_mod, "moe_router_sigmoid")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_relu2, g_mod, "relu2")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_geglu, g_mod, "geglu")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_softcap, g_mod, "softcap")) != hipSuccess) {
         INFER_LOG("[gpu_ops] kernels missing in %s\n", co_path);
         gpu_ops_free();
         return -1;

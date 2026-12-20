@@ -257,7 +257,7 @@ int kv_cache_reserve(inference_kv_cache_t *c, int n_positions) {
         if (!register_slot(c, i, ro)) return -1;
         if (i == 0) {  // the device view of the mapping: the host address on this UMA (checked once)
             void* dev = nullptr;
-            if (hipHostGetDevicePointer(&dev, c->base, 0) == hipSuccess) {
+            if (HIP_NOTE_V(hipHostGetDevicePointer(&dev, c->base, 0)) == hipSuccess) {
                 c->dev_base = dev;
                 c->zero_copy_ok = dev == c->base;
             }

@@ -22,7 +22,7 @@ int qsa_gpu_init(const char* co_path) {
         {&f_store, "qsa_store_raw"}, {&f_pool, "qsa_pool"}, {&f_index_q, "qsa_index_q"},
         {&f_score, "qsa_score"},     {&f_select, "qsa_select"}, {&f_part, "qsa_attn_part"}};
     for (const auto& e : fs)
-        if (hipModuleGetFunction(e.f, g_mod, e.name) != hipSuccess) {
+        if (HIP_NOTE_V(hipModuleGetFunction(e.f, g_mod, e.name)) != hipSuccess) {
             INFER_LOG("[qsa] kernel %s missing in %s\n", e.name, co_path);
             qsa_gpu_free();
             return -1;

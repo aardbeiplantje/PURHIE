@@ -16,4 +16,13 @@
                     hipGetErrorString(hip_note_e_), (int)hip_note_e_);                                           \
     } while (0)
 
+/* HIP_NOTE_V(call): the same report, but the call's result is returned: for `if (HIP_NOTE_V(hipX(...)) != hipSuccess) return ...;`
+ * and `return HIP_NOTE_V(hipX(...));`, where the failure is logged once here and the code goes on to the caller as before. */
+static inline hipError_t hip_note_result(hipError_t e, const char* call, const char* file, int line) {
+    if (e != hipSuccess)
+        fprintf(stderr, "hip: %s failed at %s:%d: %s (hipError_t %d)\n", call, file, line, hipGetErrorString(e), (int)e);
+    return e;
+}
+#define HIP_NOTE_V(call) hip_note_result((call), #call, __FILE__, __LINE__)
+
 #endif /* HIP_NOTE_H */
