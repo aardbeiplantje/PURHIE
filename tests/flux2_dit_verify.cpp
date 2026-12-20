@@ -7,6 +7,7 @@
 // Usage: flux2_dit_verify [REF] [WEIGHTS]
 //   REF      the oracle's directory (meta.txt, packed.f32, text.f32, the taps, out; default /data/flux2-klein-ref/dit-a;
 //            klein 9B: /data/flux2-klein9b-ref/dit-full)
+//   LORA     dev only (optional): the LoRA's file, registered and added to the layers (the reference's --lora merges it too)
 //   WEIGHTS  the transformer (default /data/flux2-klein-4b/transformer.safetensors; dev: /comfyui/diffusion_models/flux2_dev_fp8mixed.safetensors;
 //            klein 9B: /models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors)
 // Run from build/co (the kernels), as the other device checks.
@@ -131,6 +132,16 @@ int main(int argc, char** argv) {
     if (!st.ok()) {
         printf("[FAIL] the weights: %s\n", st.error().c_str());
         return 1;
+    }
+    /* the fourth argument: a LoRA (dev only): registered for the device, its deltas added to the layers (flux2_lora.h) */
+    zimage::SafeTensors lora(argc > 4 ? argv[4] : "");
+    if (argc > 4) {
+        if (!dev || !lora.ok() || !lora.register_device()) {
+            printf("[FAIL] the LoRA: %s\n", dev ? lora.error().c_str() : "dev only");
+            return 1;
+        }
+        opt.lora = &lora;
+        printf("LoRA %s\n", argv[4]);
     }
     if (!opt.window) {
         const bool registered = dev ? st.register_tensors(flux2::dit_tensor_names(st, opt)) : st.register_device();

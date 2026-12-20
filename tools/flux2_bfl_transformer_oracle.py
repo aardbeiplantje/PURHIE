@@ -89,6 +89,43 @@ def load_bfl(path, keys, dtype=torch.float32):
     return out, quantised
 
 
+def merge_lora(bfl, path, dim, dtype):
+    """Merge a LoRA into the BFL tensors in float32 (or float64): W += B A for each module, before the conversion to diffusers' layout.
+    A diffusers q, k, v (or add_ q, k, v) module is the rows [k D, (k + 1) D) of the fused qkv tensor; to_out.0 and to_add_out are the
+    img and txt attention projections; a BFL module is its own tensor. Returns (merged, skipped): a module whose tensor is not among bfl
+    (a block the run does not take) is skipped and counted."""
+    merged, skipped = 0, 0
+    with safe_open(path, framework="pt") as f:
+        names = set(f.keys())
+        modules = sorted(k[: -len(".lora_A.weight")] for k in names
+                         if k.endswith(".lora_A.weight") and k[: -len(".lora_A.weight")] + ".lora_B.weight" in names)
+        for m in modules:
+            A = f.get_tensor(m + ".lora_A.weight").to(dtype)
+            B = f.get_tensor(m + ".lora_B.weight").to(dtype)
+            delta = B @ A  # alpha is absent: the scale is 1
+            if m.startswith("transformer.transformer_blocks."):
+                parts = m[len("transformer.transformer_blocks."):].split(".attn.")
+                n, tail = parts[0], parts[1]
+                qkv = {"to_q": 0, "to_k": 1, "to_v": 2, "add_q_proj": 0, "add_k_proj": 1, "add_v_proj": 2}
+                if tail in qkv:
+                    w = f"double_blocks.{n}.{'img' if tail.startswith('to_') else 'txt'}_attn.qkv.weight"
+                    rows = slice(qkv[tail] * dim, (qkv[tail] + 1) * dim)
+                    target = (bfl[w], rows) if w in bfl else None
+                else:
+                    w = f"double_blocks.{n}.{'img_attn.proj' if tail == 'to_out.0' else 'txt_attn.proj'}.weight"
+                    target = (bfl[w], slice(None)) if w in bfl and tail in ("to_out.0", "to_add_out") else None
+            else:
+                base = m[len("diffusion_model."):] if m.startswith("diffusion_model.") else m
+                w = base + ".weight"
+                target = (bfl[w], slice(None)) if w in bfl else None
+            if target is None:
+                skipped += 1
+                continue
+            target[0][target[1]] += delta
+            merged += 1
+    return merged, skipped
+
+
 def bf16_modules(shapes, quantised):
     """The diffusers modules' weights (name.weight) stored BF16 in the checkpoint: the converter run on markers (one column, the first
     dimension as the BFL tensor's rows, 1 where the BFL tensor is quantised), so the BF16 layers are the ones it renames."""
@@ -112,6 +149,7 @@ def main():
                                                        "the noise's at the time coordinate 10, and out is the noise rows only")
     ap.add_argument("--refs-w", type=int, default=0, help="an edit: the reference latent's packed width")
     ap.add_argument("--weights", default=None)
+    ap.add_argument("--lora", default=None, help="a LoRA (ComfyUI or diffusers names) merged into the weights in float32 before the run")
     ap.add_argument("--bf16-linear-inputs", action="store_true")
     ap.add_argument("--text", default=None, help="the text conditioning: a float32 [T][ctx] raw file (default: seeded random text)")
     ap.add_argument("--float64", action="store_true",
@@ -145,6 +183,9 @@ def main():
 
     keys = needed_keys(double, single, v["guidance"])
     bfl, quantised = load_bfl(weights, keys, dtype)
+    if a.lora:
+        merged, skipped = merge_lora(bfl, a.lora, dim, dtype)
+        print(f"lora {a.lora}: {merged} modules merged, {skipped} for blocks the run does not take", flush=True)
     shapes = {k: tuple(bfl[k].shape) for k in keys}
     diffusers_sd = convert_flux2_transformer_checkpoint_to_diffusers(bfl)
     del bfl
