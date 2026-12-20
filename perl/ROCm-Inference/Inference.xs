@@ -3192,6 +3192,29 @@ _f2dev_generate_png(h, prompt, seed, width, height, steps, guidance)
   OUTPUT:
     RETVAL
 
+void
+_f2dev_lora_load(h, path)
+    IV h
+    const char* path
+  CODE:
+    /* the FLUX.2 dev Turbo LoRA (flux2_dev_api.h's f2dev_lora_load): mapped, its tensors registered per block as the blocks run */
+    if (f2dev_lora_load(INT2PTR(f2dev_t*, h), path) != 0) croak("ROCm::Inference: f2dev_lora_load: %s", f2dev_last_error());
+
+IV
+_f2dev_job_begin_turbo(h, prompt, seed, width, height)
+    IV h
+    SV* prompt
+    UV seed
+    int width
+    int height
+  CODE:
+    /* the Turbo run by stages (f2dev_job_begin_turbo): 8 steps, guidance 2.5, the loaded LoRA */
+    f2dev_job_t* j = f2dev_job_begin_turbo(INT2PTR(f2dev_t*, h), SvPV_nolen(prompt), height, width, (unsigned long long)seed, NULL);
+    if (!j) croak("ROCm::Inference: f2dev_job_begin_turbo: %s", f2dev_last_error());
+    RETVAL = PTR2IV(j);
+  OUTPUT:
+    RETVAL
+
 IV
 _f2dev_job_begin(h, prompt, seed, width, height, steps, guidance)
     IV h

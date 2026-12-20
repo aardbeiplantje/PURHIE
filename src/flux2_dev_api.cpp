@@ -288,8 +288,8 @@ int f2dev_generate_edit(f2dev_t* dev, const char* prompt, const unsigned char* r
     return rc;
 }
 
-f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance,
-                             unsigned long long seed, const float* noise) {
+static f2dev_job_t* job_begin(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance,
+                              unsigned long long seed, const float* noise, const flux2::DevRecipe* recipe) {
     try {
         if (!dev || !prompt) throw std::runtime_error("a pipeline and a prompt are needed");
         if (!size_ok(height, width) || steps < 1)
@@ -309,7 +309,7 @@ f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int w
             torch_randn(seed, drawn.data(), drawn.size());  /* torch.randn after manual_seed(seed): the CPU generator */
             noise = drawn.data();
         }
-        job->gen = flux2::DevGen::begin(dev->dit, dev->vae, job->text.data(), T, noise, gh, gw, steps, false, guidance);
+        job->gen = flux2::DevGen::begin(dev->dit, dev->vae, job->text.data(), T, noise, gh, gw, steps, false, guidance, nullptr, recipe);
         if (!job->gen) throw std::runtime_error("the sampler refuses the transformer");
         job->t_sample = std::chrono::steady_clock::now();
         return job.release();
@@ -317,6 +317,22 @@ f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int w
         g_error = std::string("flux2 dev: ") + e.what();
         return nullptr;
     }
+}
+
+f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance,
+                             unsigned long long seed, const float* noise) {
+    return job_begin(dev, prompt, height, width, steps, guidance, seed, noise, nullptr);
+}
+
+f2dev_job_t* f2dev_job_begin_turbo(f2dev_t* dev, const char* prompt, int height, int width, unsigned long long seed, const float* noise) {
+    if (!dev || !dev->lora) {
+        g_error = "flux2 dev: the Turbo recipe needs its LoRA (f2dev_lora_load)";
+        return nullptr;
+    }
+    flux2::DevRecipe recipe;
+    recipe.sigmas = kTurboSigmas;
+    recipe.lora = dev->lora.get();
+    return job_begin(dev, prompt, height, width, (int)kTurboSigmas.size(), 2.5f, seed, noise, &recipe);
 }
 
 f2dev_job_t* f2dev_job_begin_edit(f2dev_t* dev, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height,

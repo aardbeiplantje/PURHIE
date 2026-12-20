@@ -51,6 +51,9 @@ int f2dev_generate_edit(f2dev_t* dev, const char* prompt, const unsigned char* r
 typedef struct f2dev_job f2dev_job_t;
 f2dev_job_t* f2dev_job_begin(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance,
                              unsigned long long seed, const float* noise);
+/* the Turbo run by stages (f2dev_generate_turbo_noise's job): 8 steps, guidance 2.5, fal's sigmas, with the LoRA loaded by
+ * f2dev_lora_load (it fails without one). The noise and the seed as f2dev_job_begin's. Returns NULL on error, with f2dev_last_error. */
+f2dev_job_t* f2dev_job_begin_turbo(f2dev_t* dev, const char* prompt, int height, int width, unsigned long long seed, const float* noise);
 /* the edit by stages (f2dev_generate_edit's job): f2dev_job_begin_edit runs the text stage, takes the noise as f2dev_job_begin does, and sets
  * up the reference's encoder; no sampler step runs until the reference is encoded. f2dev_job_part runs the encoder's stages in its budget,
  * then the steps and the decode; f2dev_job_step encodes whatever of the reference is left before its first step. Free the job before the

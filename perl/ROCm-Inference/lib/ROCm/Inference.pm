@@ -1854,13 +1854,30 @@ sub new {
     my ($class, %o) = @_;
     for my $k (qw(transformer vae text tokenizer)) { die "flux2 dev: no $k\n" unless $o{$k} }
     for my $file (@o{qw(transformer vae text tokenizer)}) { die "flux2 dev: no file $file\n" unless -f $file }
+    die "flux2 dev: no file $o{lora}\n" if defined $o{lora} && !-f $o{lora};
     my $h = ROCm::Inference::_f2dev_open(@o{qw(transformer vae text tokenizer)});
-    return bless { h => $h, transformer => $o{transformer} }, $class;
+    # lora => FILE: the FLUX.2 dev Turbo LoRA (Flux_2-Turbo-LoRA), needed by turbo => 1 in job(); mapped here, its tensors
+    # registered per block as the blocks run
+    ROCm::Inference::_f2dev_lora_load($h, $o{lora}) if defined $o{lora};
+    return bless { h => $h, transformer => $o{transformer}, lora => $o{lora} }, $class;
 }
 
-# $img->job($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X): a ROCm::Inference::Flux2::Job (the text stage has run)
+# $img->job($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X, turbo => 1): a ROCm::Inference::Flux2::Job (the text
+# stage has run). turbo => 1 is the Turbo recipe: 8 steps, guidance 2.5, fal's sigmas, with the LoRA given to new(lora => FILE); steps and
+# guidance are then not taken
 sub job {
     my ($img, $prompt, %o) = @_;
+    if ($o{turbo}) {
+        die "turbo: the pipeline needs lora => FILE (the Turbo LoRA)\n" unless defined $img->{lora};
+        my ($w, $h) = (1024, 1024);
+        if (defined $o{size}) {
+            ($w, $h) = $o{size} =~ /\A(\d+)x(\d+)\z/ or die "size: WIDTHxHEIGHT, not '$o{size}'\n";
+        }
+        die "size: multiples of 16 from 64 to 1024, not ${w}x$h\n"
+            unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % 16 == 0 && $h % 16 == 0;
+        my $handle = ROCm::Inference::_f2dev_job_begin_turbo($img->{h}, $prompt, $o{seed} // 0, $w, $h);
+        return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 1, width => $w, height => $h);
+    }
     my ($w, $h) = (1024, 1024);
     if (defined $o{size}) {
         ($w, $h) = $o{size} =~ /\A(\d+)x(\d+)\z/ or die "size: WIDTHxHEIGHT, not '$o{size}'\n";
