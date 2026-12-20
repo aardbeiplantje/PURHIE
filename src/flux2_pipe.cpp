@@ -8,14 +8,57 @@
 #include "flux2_dit.h"
 #include "zimage_vae.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 namespace flux2 {
 
 namespace {
+
+/* the device call the sampler is in now (the block of a step, or the decode's stage): a heartbeat thread reports one that has not
+ * returned for 30 s, so a hang in the device shows in the log with the step and the block (a 0 start time: no call is in progress) */
+std::atomic<long long> g_call_ns{0};
+std::atomic<int> g_call_step{0}, g_call_block{0};
+
+long long steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void heartbeat_start() {
+    static const bool started = [] {
+        std::thread([] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(30));
+                const long long t0 = g_call_ns.load();
+                if (!t0) continue;
+                const double s = (double)(steady_ns() - t0) / 1e9;
+                if (s >= 30.0)
+                    fprintf(stderr, "flux2: the device has not returned for %.0f s: step %d, block %d (the sampler waits in it)\n",
+                            s, g_call_step.load(), g_call_block.load());
+            }
+        }).detach();
+        return true;
+    }();
+    (void)started;
+}
+
+/* marks a device call for the heartbeat for its scope */
+struct CallMark {
+    CallMark(int step, int block) {
+        heartbeat_start();
+        g_call_step = step;
+        g_call_block = block;
+        g_call_ns = steady_ns();
+        fprintf(stderr, "flux2: device call started: step %d, block %d\n", step, block);
+    }
+    ~CallMark() { g_call_ns = 0; }
+    CallMark(const CallMark&) = delete;
+    CallMark& operator=(const CallMark&) = delete;
+};
 
 /* diffusers' compute_empirical_mu (the pipeline's): a linear fit of the shift over the image's token count, in the number of steps */
 double empirical_mu(int N, int steps) {
@@ -187,21 +230,36 @@ bool DevGen::part(double ms, bool* stepped) {
         pass_.reset();
         return false;
     };
+    const int step = done_ + 1;  /* (the step's number in the log: 1 to steps) */
     if (!pass_) {
+        fprintf(stderr, "flux2: step %d/%d started\n", step, steps_);
         Options opt;
         opt.window = window_;
         opt.guidance = guidance_;  /* the guidance embedding (dev's file only; klein has none, and ignores it) */
         opt.refs = refs_;  /* an edit's reference images (none: a text to image) */
         opt.lora = lora_;  /* the recipe's LoRA (none: the base model) */
         /* the transformer gets the pipeline's timestep / 1000, which is the sigma (it multiplies by 1000 itself) */
-        pass_ = DitPass::begin(*dit_, text_, T_, x_.data(), h_, w_, sigmas_[(size_t)done_], nullptr, opt);
+        {
+            CallMark mark(step, 0);
+            pass_ = DitPass::begin(*dit_, text_, T_, x_.data(), h_, w_, sigmas_[(size_t)done_], nullptr, opt);
+        }
         if (!pass_) return fail();
     }
     do {
-        if (!pass_->run(1)) return fail();
+        const int block = pass_->done() + 1;
+        const auto tb = std::chrono::steady_clock::now();
+        {
+            CallMark mark(step, block);
+            if (!pass_->run(1)) return fail();
+        }
+        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb).count();
+        if (took >= 5.0) fprintf(stderr, "flux2: step %d, block %d took %.1f s\n", step, block, took);
     } while (pass_->done() < pass_->blocks() && spent() < ms);
     if (pass_->done() < pass_->blocks()) return true;
-    if (!pass_->finish(v_.data())) return fail();
+    {
+        CallMark mark(step, pass_->blocks() + 1);  /* (the last window's release, and the step's output) */
+        if (!pass_->finish(v_.data())) return fail();
+    }
     pass_.reset();  /* (its buffers and a windowed pass's last window go) */
     const float dt = sigmas_[(size_t)done_ + 1] - sigmas_[(size_t)done_];
     for (size_t k = 0; k < x_.size(); ++k) x_[k] += dt * v_[k];
@@ -225,7 +283,12 @@ bool DevGen::decode_part(double ms, float* image_out, bool* decoded) {
         if (!dec_) return false;
     }
     do {  /* (a call ends with the decode's output, so a stage is left here) */
-        if (!dec_->run(1)) {
+        bool ran;
+        {
+            CallMark mark(steps_ + 1, dec_->done() + 1);  /* (the decode is the step after the last: its stages are its blocks) */
+            ran = dec_->run(1);
+        }
+        if (!ran) {
             dec_.reset();
             return false;
         }
