@@ -66,6 +66,23 @@ The `/dev/shm` files of the scratch, the recurrent state and the GLM-5.3 state a
 processes loading a model at the same moment could map one file, each writing its activations into the other's (garbage text in both;
 `t/12-scratch-private.t`).
 
+### Registration limit (amdgpu SVM) and upstream references
+
+`hipHostRegister` of a whole weight mapping can fail with `hipErrorInvalidValue` (1), and the kernel log then shows
+`amdgpu: SVM mapping failed, exceeds resident system memory limit` with `User Buffer Address ... already allocated by SVM`. The
+limit is the CPU-visible system RAM (`amdgpu_amdkfd_gpuvm_init_mem_limits`), reduced by resident SVM ranges; gfx1151 runs with
+XNACK off, so a registered range must be resident at once. On the host, `amdgpu.no_system_mem_limit=1` (kernel command line,
+reboot) clears it; the host's boot line (`/etc/default/grub`, `GRUB_CMDLINE_LINUX_DEFAULT`, the running kernel's command line too) is
+`iommu=pt amdgpu.gttsize=131072 ttm.pages_limit=33554432 ttm.page_pool_size=33554432 amdgpu.uni_mes=1 amdgpu.cwsr_enable=1 amdgpu.noretry=1 amdgpu.no_system_mem_limit=1`; `sddev::register_weights` prints the HIP error and the registered ranges when a registration fails. Windowed
+registration (one block's tensors at a time) avoids the whole-range charge.
+
+- ROCm/TheRock#9267 (closed completed 2026-11-18, reopen if seen again): gfx1151 mmap-backed upload stalls with those SVM messages.
+  AMD's answer: the limit is the resident system RAM, the retry storm is a work item that reschedules itself with no back-off.
+  https://github.com/ROCm/TheRock/issues/9267
+- ROCm/rocm-systems#10962 (merged 2026-09-23 into develop, CLR): skips host pinning for `hipMemcpy` H2D on unified-memory devices
+  (staging instead). It is the `hipMemcpy` path, not `hipHostRegister`; tested on ROCm 7.11.
+  https://github.com/ROCm/rocm-systems/pull/10962
+
 ## 4. Weights and matmuls
 
 Weights stay in their GGUF blocks; each type has a CPU decoder (tests) and GPU kernels.
