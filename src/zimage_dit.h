@@ -28,6 +28,13 @@ public:
     bool device_registered() const { return registered_; }
     const std::string& error() const { return error_; }
     bool has(const std::string& name) const { return t_.count(name) != 0; }
+    /* every tensor's name, sorted (the file's order is its own: a caller that maps names reads them from here) */
+    std::vector<std::string> names() const {
+        std::vector<std::string> v;
+        v.reserve(t_.size());
+        for (const auto& kv : t_) v.push_back(kv.first);
+        return v;
+    }
     /* a tensor's dtype (its safetensors name: BF16, F32, F8_E4M3, U8, ...) and shape; false if absent */
     bool info(const std::string& name, std::string& dtype, std::vector<size_t>& shape) const {
         auto it = t_.find(name);
