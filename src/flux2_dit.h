@@ -42,6 +42,9 @@ struct Options {
     /* windowed residency (dev, for a file larger than the process's registration limit): the caller registers nothing; dev_dit
      * registers the tensors of each block just before it runs, and releases them after the device is idle */
     bool window = false;
+    /* a LoRA on dev (flux2_lora.h): the file's tensors must be registered for the device (SafeTensors::register_device) before the
+     * pass begins; each module's delta is added to its layer's product (the layers' weights stay as the checkpoint has them) */
+    const zimage::SafeTensors* lora = nullptr;
 };
 
 /* the tensors a run reads (the names of the blocks it runs), for SafeTensors::register_tensors: the file is larger than the process's

@@ -8,6 +8,7 @@
  * the text and the image are two parts of one buffer (the text rows first), so the joint attention and the single blocks work on it
  * in place. */
 #include "flux2_dit.h"
+#include "flux2_lora.h"
 
 #include "sd_device.h"
 
@@ -68,6 +69,7 @@ struct Lin {
     const uint8_t* bs = nullptr;  /* NVFP4: the E4M3 block scales [out][in / 16], in the checkpoint's blocked order (see sd_gpu.hip) */
     float scale = 1.f;            /* E4M3: the per-tensor scale (value = fp8 * scale); NVFP4: the F32 per-tensor scale (weight_scale_2) */
     bool split = false;           /* BF16: the input in two BF16 parts (sddev::linear_bf16_split), set by load for an all-BF16 model */
+    LoraAdapter ad;               /* a LoRA on this layer (A null: none); its piece's rows of the adapter's B (see attach_lora) */
 };
 
 /* the layer's rows from row0 on, each with `in` columns (a slice of a fused tensor: q, k, v; the SwiGLU's gate and value). An NVFP4
@@ -98,7 +100,7 @@ void attend(bool split, const float* q, int S, const float* k, const float* v, i
 /* y[T][out] = x[T][in] W^T: the BF16 product (the input rounded to BF16: the tensor cores; in two parts when the layer's model is
  * all BF16, see Lin::split), or the E4M3 or NVFP4 product with the scale (the activations in FP32); zeros: at least out zeros (the
  * bias of the BF16 product) */
-void apply(const float* x, int T, const Lin& L, int in, int out, const float* zeros, float* y) {
+void apply_product(const float* x, int T, const Lin& L, int in, int out, const float* zeros, float* y) {
     switch (L.q) {
         case Q::BF16:
             if (L.split)
@@ -109,6 +111,14 @@ void apply(const float* x, int T, const Lin& L, int in, int out, const float* ze
         case Q::F8: sddev::linear_f8_mx(x, T, static_cast<const uint8_t*>(L.w), L.scale, in, out, nullptr, 0, y); break;
         case Q::FP4: sddev::linear_fp4_mx(x, T, static_cast<const uint8_t*>(L.w), L.bs, L.scale, in, out, nullptr, 0, y); break;
     }
+}
+
+/* y = the layer's product, then its LoRA's delta (if any: the scratch is per call) */
+void apply(const float* x, int T, const Lin& L, int in, int out, const float* zeros, float* y) {
+    apply_product(x, T, L, in, out, zeros, y);
+    if (!L.ad.A) return;
+    DevBuf ta((size_t)T * L.ad.r), tb((size_t)T * out);
+    lora_delta(x, T, in, L.ad, zeros, ta.get(), tb.get(), y);
 }
 
 /* a BF16 tensor by name (in place), of the expected shape */
@@ -349,6 +359,91 @@ std::vector<Lin*> all_lins(Weights& W) {
  * linears are all BF16 (klein 4B; klein 9B's BF16 file). Those are the checkpoints whose f32 gates the one-part products fail (PLAN.md
  * item 18). A model with an FP8 or NVFP4 linear keeps its one-part products (dev, klein 9B's NVFP4 file): its results do not change.
  * FLUX2_BF16_SPLIT=0 turns the split off, for the comparison with the one-part products. */
+/* the LoRA's adapters on the layers of dev (BFL layout): a diffusers q, k, v or add_ module is its own piece of a fused qkv (its
+ * own A and B: the layer is the slice), the output projections and the single blocks' linear2 are whole layers, the single blocks'
+ * linear1 is split into q, k, v, the gate and the value (each piece's rows of the module's B), the embedders and modulations whole */
+bool attach_lora(const zimage::SafeTensors& lora, const zimage::SafeTensors& dit, const Cfg& c, Weights& W) {
+    if (!lora.device_registered()) {
+        fprintf(stderr, "flux2 dit: the LoRA file is not registered for the device (register_device)\n");
+        return false;
+    }
+    std::vector<LoraTarget> plan;
+    std::string err;
+    if (!lora_plan(lora, dit, plan, err)) {
+        fprintf(stderr, "flux2 dit: LoRA: %s\n", err.c_str());
+        return false;
+    }
+    const size_t D = c.D, MLP = c.MLP;
+    for (const LoraTarget& t : plan) {
+        const uint16_t *A = nullptr, *B = nullptr;
+        std::vector<size_t> sa, sb;
+        if (!lora.bf16_in_place(t.module + ".lora_A.weight", A, sa) || !lora.bf16_in_place(t.module + ".lora_B.weight", B, sb)) {
+            fprintf(stderr, "flux2 dit: LoRA %s is not BF16\n", t.module.c_str());
+            return false;
+        }
+        LoraAdapter a;
+        a.A = A;
+        a.B = B;
+        a.r = (int)t.rank;
+        /* the layer that takes the adapter: its name's parts */
+        Lin* L = nullptr;
+        size_t rows = t.rows;  /* the layer's output rows */
+        int n = -1;
+        const std::string& wn = t.weight;
+        if (t.slice) {
+            if (sscanf(wn.c_str(), "double_blocks.%d.", &n) != 1 || n < 0 || n >= (int)W.dbl.size()) return false;
+            DoubleW& b = W.dbl[n];
+            const bool img = wn.find("img_attn") != std::string::npos;
+            const size_t k = t.row0 / D;  /* 0 q, 1 k, 2 v */
+            Lin* qkv[3] = {img ? &b.wq : &b.waq, img ? &b.wk : &b.wak, img ? &b.wv : &b.wav};
+            L = qkv[k];
+            rows = D;
+        } else if (sscanf(wn.c_str(), "double_blocks.%d.", &n) == 1) {
+            if (n < 0 || n >= (int)W.dbl.size()) return false;
+            DoubleW& b = W.dbl[n];
+            if (wn.find("img_attn.proj") != std::string::npos) L = &b.wo;
+            else if (wn.find("txt_attn.proj") != std::string::npos) L = &b.woadd;
+            else return false;
+        } else if (sscanf(wn.c_str(), "single_blocks.%d.", &n) == 1) {
+            if (n < 0 || n >= (int)W.sgl.size()) return false;
+            SingleW& s = W.sgl[n];
+            if (wn.find("linear2") != std::string::npos) {
+                L = &s.wo;
+            } else {
+                /* linear1: the fused [3 D + 2 MLP][D]: q, k, v, gate, value */
+                struct Piece { Lin* lin; size_t off; size_t rows; };
+                const Piece pieces[5] = {{&s.wq, 0, D}, {&s.wk, D, D}, {&s.wv, 2 * D, D}, {&s.wga, 3 * D, MLP}, {&s.wgu, 3 * D + MLP, MLP}};
+                for (const Piece& p : pieces) {
+                    if (!p.lin->w || p.lin->ad.A) return false;
+                    LoraAdapter pa = a;
+                    pa.B = B + p.off * (size_t)a.r;
+                    pa.rows = (int)p.rows;
+                    p.lin->ad = pa;
+                }
+                continue;
+            }
+        } else {
+            static const struct { const char* name; int which; } top[] = {
+                {"img_in.weight", 0}, {"txt_in.weight", 1}, {"time_in.in_layer.weight", 2}, {"time_in.out_layer.weight", 3},
+                {"guidance_in.in_layer.weight", 4}, {"guidance_in.out_layer.weight", 5},
+                {"double_stream_modulation_img.lin.weight", 6}, {"double_stream_modulation_txt.lin.weight", 7},
+                {"single_stream_modulation.lin.weight", 8}, {"final_layer.linear.weight", 9},
+            };
+            Lin* tops[10] = {&W.x_emb, &W.ctx_emb, &W.t1, &W.t2, &W.g1, &W.g2, &W.mod_img, &W.mod_txt, &W.mod_single, &W.proj_out};
+            for (const auto& e : top)
+                if (wn == e.name) L = tops[e.which];
+            if (!L) return false;
+        }
+        if (!L || !L->w || L->ad.A) {
+            fprintf(stderr, "flux2 dit: LoRA %s has no free layer for %s\n", t.module.c_str(), wn.c_str());
+            return false;
+        }
+        a.rows = (int)rows;
+        L->ad = a;
+    }
+    return true;
+}
+
 bool load(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
     if (!(c.bfl ? load_bfl(st, c, W) : load_klein(st, c, W))) return false;
     const char* off = std::getenv("FLUX2_BF16_SPLIT");
@@ -584,6 +679,10 @@ std::unique_ptr<DitPass> DitPass::begin(const zimage::SafeTensors& st, const flo
     const int N = s.N = Nn + Nr, S = s.S = T + N;
     Weights& W = s.W;
     if (!load(st, c, W)) return nullptr;
+    if (opt.lora && (!c.bfl || !attach_lora(*opt.lora, st, c, W))) {
+        if (!c.bfl) fprintf(stderr, "flux2 dit: a LoRA is for the BFL layout (dev)\n");
+        return nullptr;
+    }
     bfl_top_names(st, c.guidance, s.names);
     if (!s.win.open(s.names)) return nullptr;  /* the embedders and the modulations: used before the blocks */
     s.zeros = DevBuf((size_t)(3 * D + 2 * MLP), true);  /* the bias of every BF16 linear: none (zeros) */

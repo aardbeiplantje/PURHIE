@@ -1,5 +1,6 @@
 /* FLUX.2 dev's LoRA mapping (see flux2_lora.h): host only, names and shapes. */
 #include "flux2_lora.h"
+#include "sd_device.h"
 
 #include <algorithm>
 #include <set>
@@ -114,6 +115,13 @@ bool lora_plan(const zimage::SafeTensors& lora, const zimage::SafeTensors& dit, 
         return false;
     }
     return true;
+}
+
+void lora_delta(const float* x, int T, int in, const LoraAdapter& a, const float* zeros, float* tA, float* tB, float* y) {
+    if (T <= 0 || a.r <= 0 || a.rows <= 0) return;
+    sddev::linear_bf16(x, T, a.A, in, a.r, zeros, tA);          /* tA = x A^T */
+    sddev::linear_bf16(tA, T, a.B, a.r, a.rows, zeros, tB);     /* tB = tA B^T */
+    sddev::add(y, tB, (size_t)T * a.rows);                       /* y += tB */
 }
 
 }  // namespace flux2

@@ -14,6 +14,7 @@
 #include "zimage_dit.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,19 @@ bool lora_plan(const zimage::SafeTensors& lora, const zimage::SafeTensors& dit, 
 
 /* the LoRA module base names of a file (the modules with both lora_A.weight and lora_B.weight), sorted */
 std::vector<std::string> lora_modules(const zimage::SafeTensors& lora);
+
+/* one LoRA on a device layer: A [r][in] and B [rows][r] as BF16 bits, in place (the file's registered tensors; B is the rows of this
+ * layer's output: a fused tensor's piece has its own rows of B) */
+struct LoraAdapter {
+    const uint16_t* A = nullptr;
+    const uint16_t* B = nullptr;
+    int r = 0;
+    int rows = 0;
+};
+
+/* y [T][rows] += (x A^T) B^T on the device: x [T][in] (FP32, rounded to BF16 for the product as the layer's own), zeros: at least
+ * max(r, rows) zeros, tA [T][r] and tB [T][rows]: device-accessible scratch */
+void lora_delta(const float* x, int T, int in, const LoraAdapter& a, const float* zeros, float* tA, float* tB, float* y);
 
 }  // namespace flux2
 

@@ -665,6 +665,9 @@ $(FLUX2_VAE_VERIFY): $(TESTSDIR)/flux2_vae_verify.cpp $(SRCDIR)/zimage_vae.h $(Q
 # FLUX.2 klein's C API (the Perl module's): the prompt's ids, the seeded noise, the four-step image against the oracle (run from build/co)
 # FLUX.2 dev's LoRA plan (src/flux2_lora.cpp): every module of a LoRA file maps to a dev tensor of the right shape (host only)
 FLUX2_LORA_PLAN_VERIFY = $(BINDIR)/flux2_lora_plan_verify
+FLUX2_LORA_DELTA_VERIFY = $(BINDIR)/flux2_lora_delta_verify
+$(FLUX2_LORA_DELTA_VERIFY): $(TESTSDIR)/flux2_lora_delta_verify.cpp $(SRCDIR)/flux2_lora.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
+	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/flux2_lora_delta_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 $(FLUX2_LORA_PLAN_VERIFY): $(TESTSDIR)/flux2_lora_plan_verify.cpp $(SRCDIR)/flux2_lora.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/flux2_lora_plan_verify.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -o $@
 
