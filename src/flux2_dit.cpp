@@ -644,7 +644,7 @@ std::vector<std::string> dit_tensor_names(const zimage::SafeTensors& st, const O
 /* a pass's state between its pieces: the dimensions, the weights' views, the windows (declared before the buffers, so the buffers go
  * first at the end, as in one call), and the device buffers the blocks read: the modulations, the joint stream, the RoPE table */
 struct DitPass::State {
-    State(const zimage::SafeTensors& s, const Options& o) : st(s), opt(o), win(s, o.window), lwin(o.lora ? *o.lora : s, o.lora != nullptr) {}
+    State(const zimage::SafeTensors& s, const Options& o) : st(s), opt(o), win(s, o.window), lwin(o.lora ? *o.lora : s, o.lora != nullptr && !o.lora->device_registered()) {}
     const zimage::SafeTensors& st;
     Options opt;
     Taps* taps = nullptr;
@@ -653,7 +653,7 @@ struct DitPass::State {
     int T = 0, h = 0, w = 0, N = 0, Nn = 0, S = 0, NDB = 0, NSB = 0, at = 0;  /* Nn: the noise's tokens (the first of the N) */
     bool finished = false;
     Windows win;
-    Windows lwin;  /* the LoRA's tensors, registered for the blocks that use them (the file is never registered whole here) */
+    Windows lwin;  /* the LoRA's tensors, registered for the blocks that use them; off when the file is registered whole (f2dev_lora_load) */
     std::vector<std::string> names;
     DevBuf zeros, mod_i, mod_t, mod_s, mod_o, joint, fr;
 };

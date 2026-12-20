@@ -306,7 +306,11 @@ int f2dev_lora_load(f2dev_t* dev, const char* path) {
         if (!dev || !path) throw std::runtime_error("a pipeline and a LoRA file are needed");
         std::unique_ptr<zimage::SafeTensors> l(new zimage::SafeTensors(path));
         if (!l->ok()) throw std::runtime_error("the LoRA file: " + l->error());
-        /* not registered whole: the transformer's blocks register the LoRA's tensors as they run (flux2_dit.cpp's lwin) */
+        /* registered whole, once (2.8 GB for the Turbo LoRA): the blocks then read it in place, with no registration per block. A
+         * registration that fails leaves it unregistered: the blocks then register its tensors as they run (flux2_dit.cpp's lwin) */
+        if (!l->register_device())
+            fprintf(stderr, "flux2 dev: the LoRA %s is not registered whole; its tensors are registered per block\n", path);
+        sddev::wait_device();  /* (the LoRA it replaces: no kernel may still read it when it goes) */
         dev->lora = std::move(l);
     } catch (const std::exception& e) {
         g_error = std::string("flux2 dev: ") + e.what();
