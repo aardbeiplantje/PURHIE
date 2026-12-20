@@ -55,7 +55,7 @@ WORKDIR /src/rocm-hip
 # Minijinja first: its C library goes into /opt/rocm-hip/lib, which the install below creates as well
 RUN mkdir -p /opt/rocm-hip/lib
 RUN cd perl-minijinja-xs \
-    && bash scripts/setup-minijinja.sh \
+    && CARGO_BUILD_JOBS=16 bash scripts/setup-minijinja.sh \
     && cp minijinja/target/release/libminijinja_cabi.so /opt/rocm-hip/lib/ \
     && MINIJINJA_RPATH=/opt/rocm-hip/lib perl Makefile.PL INSTALL_BASE=/opt/rocm-hip/perl5 \
     && make -j16 && make install
