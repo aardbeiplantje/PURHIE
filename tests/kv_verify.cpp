@@ -57,8 +57,12 @@ static bool load_kernel(const char* co_path, const char* func_name, hipModule_t&
     void* coData = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, kfd, 0);
     bool ok = true;
     HIP_CHECK(hipInit(0));
-    if (hipModuleLoadData(&mod_out, coData) != hipSuccess) { fprintf(stderr, "load %s: %s\n", co_path, hipGetErrorString(hipGetLastError())); ok = false; }
-    else if (hipModuleGetFunction(&func_out, mod_out, func_name) != hipSuccess) { fprintf(stderr, "symbol %s: %s\n", func_name, hipGetErrorString(hipGetLastError())); ok = false; }
+    const hipError_t e_load = hipModuleLoadData(&mod_out, coData);
+    if (e_load != hipSuccess) { fprintf(stderr, "load %s: %s\n", co_path, hipGetErrorString(e_load)); ok = false; }
+    else {
+        const hipError_t e_sym = hipModuleGetFunction(&func_out, mod_out, func_name);
+        if (e_sym != hipSuccess) { fprintf(stderr, "symbol %s: %s\n", func_name, hipGetErrorString(e_sym)); ok = false; }
+    }
     munmap(coData, st.st_size);
     close(kfd);
     return ok;

@@ -5,6 +5,7 @@
 // Usage: linear_f8_verify. Needs the device path (the default).
 
 #include "sd_device.h"
+#include "hip_check.h"
 
 #include <cmath>
 #include <cstdint>
@@ -69,31 +70,31 @@ int main() {
         }
         void *wbase, *dw;
         float *dx, *dy_ref, *dy_mx, *dbias;
-        hipMalloc(&wbase, nw + 16);
+        HIP_CHECK(hipMalloc(&wbase, nw + 16));
         dw = static_cast<char*>(wbase) + c.woff;
-        hipMalloc(&dx, 4 * nx);
-        hipMalloc(&dy_ref, 4 * ny);
-        hipMalloc(&dy_mx, 4 * ny);
-        hipMalloc(&dbias, 4 * (size_t)c.out);
-        hipMemcpy(dw, hw.data(), nw, hipMemcpyHostToDevice);
-        hipMemcpy(dx, hx.data(), 4 * nx, hipMemcpyHostToDevice);
+        HIP_CHECK(hipMalloc(&dx, 4 * nx));
+        HIP_CHECK(hipMalloc(&dy_ref, 4 * ny));
+        HIP_CHECK(hipMalloc(&dy_mx, 4 * ny));
+        HIP_CHECK(hipMalloc(&dbias, 4 * (size_t)c.out));
+        HIP_CHECK(hipMemcpy(dw, hw.data(), nw, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dx, hx.data(), 4 * nx, hipMemcpyHostToDevice));
         const void* bias = nullptr;
         if (c.bias_kind == 3) {
-            hipMemcpy(dbias, hb.data(), 4 * (size_t)c.out, hipMemcpyHostToDevice);
+            HIP_CHECK(hipMemcpy(dbias, hb.data(), 4 * (size_t)c.out, hipMemcpyHostToDevice));
             bias = dbias;
         } else if (c.bias_kind == 2) {
-            hipMemcpy(dbias, hb16.data(), 2 * (size_t)c.out, hipMemcpyHostToDevice);
+            HIP_CHECK(hipMemcpy(dbias, hb16.data(), 2 * (size_t)c.out, hipMemcpyHostToDevice));
             bias = dbias;
         } else if (c.bias_kind == 1) {
-            hipMemcpy(dbias, hb8.data(), (size_t)c.out, hipMemcpyHostToDevice);
+            HIP_CHECK(hipMemcpy(dbias, hb8.data(), (size_t)c.out, hipMemcpyHostToDevice));
             bias = dbias;
         }
         const float wscale = 0.0123f;
         sddev::linear_f8(dx, c.T, static_cast<const uint8_t*>(dw), wscale, c.in, c.out, bias, c.bias_kind, dy_ref);
         sddev::linear_f8_mx(dx, c.T, static_cast<const uint8_t*>(dw), wscale, c.in, c.out, bias, c.bias_kind, dy_mx);
         std::vector<float> yr(ny), ym(ny);
-        hipMemcpy(yr.data(), dy_ref, 4 * ny, hipMemcpyDeviceToHost);
-        hipMemcpy(ym.data(), dy_mx, 4 * ny, hipMemcpyDeviceToHost);
+        HIP_CHECK(hipMemcpy(yr.data(), dy_ref, 4 * ny, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(ym.data(), dy_mx, 4 * ny, hipMemcpyDeviceToHost));
         double maxerr = 0, maxref = 0, sq = 0;
         size_t nonfinite = 0;
         for (size_t i = 0; i < ny; ++i) {
@@ -108,11 +109,11 @@ int main() {
         std::printf("%-36s T %4d in %5d out %5d  max err %.2e of max %.2e (rel %.2e, rms %.2e)  %s\n", c.name, c.T, c.in, c.out, maxerr,
                     maxref, rel, rms, ok ? "ok" : "FAIL");
         if (!ok) rc = 1;
-        hipFree(wbase);
-        hipFree(dx);
-        hipFree(dy_ref);
-        hipFree(dy_mx);
-        hipFree(dbias);
+        HIP_WARN(hipFree(wbase));
+        HIP_WARN(hipFree(dx));
+        HIP_WARN(hipFree(dy_ref));
+        HIP_WARN(hipFree(dy_mx));
+        HIP_WARN(hipFree(dbias));
     }
     std::printf(rc == 0 ? "[PASS] linear_f8_mx against linear_f8\n" : "[FAIL] linear_f8_mx against linear_f8\n");
     return rc;

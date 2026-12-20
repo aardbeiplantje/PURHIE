@@ -192,19 +192,19 @@ int main() {
         printf("%-30s: %s (%d of %d rows differ)\n", c.name, bad_rows == 0 ? "ok" : "MISMATCH", bad_rows, c.T);
     }
 
-    (void)hipFree(dixk);
-    (void)hipFree(dixq);
-    (void)hipFree(dixk1);
-    (void)hipFree(dixq1);
-    (void)hipFree(dsel1);
-    (void)hipFree(dnsel1);
-    (void)hipFree(dqn);
-    (void)hipFree(dkn);
-    (void)hipFree(dsc);
-    (void)hipFree(dI);
-    (void)hipFree(dP);
-    (void)hipFree(dsel);
-    (void)hipFree(dnsel);
+    CK(hipFree(dixk));
+    CK(hipFree(dixq));
+    CK(hipFree(dixk1));
+    CK(hipFree(dixq1));
+    CK(hipFree(dsel1));
+    CK(hipFree(dnsel1));
+    CK(hipFree(dqn));
+    CK(hipFree(dkn));
+    CK(hipFree(dsc));
+    CK(hipFree(dI));
+    CK(hipFree(dP));
+    CK(hipFree(dsel));
+    CK(hipFree(dnsel));
     printf("%s\n", fails == 0 ? "PASS" : "FAIL");
     return fails == 0 ? 0 : 1;
 }

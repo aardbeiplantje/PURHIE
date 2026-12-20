@@ -29,6 +29,7 @@
 #include "quant_types.h"
 #include "qwen_model.h"
 #include "qwen_ops.h"
+#include "hip_check.h"
 
 #include <hip/hip_runtime.h>
 
@@ -128,11 +129,16 @@ struct ShmBuf {
         if (m == MAP_FAILED) return false;
         p = (float*)m;
         n = floats;
-        return hipHostRegister(m, floats * sizeof(float), hipHostRegisterMapped) == hipSuccess;
+        const hipError_t e = hipHostRegister(m, floats * sizeof(float), hipHostRegisterMapped);
+        if (e != hipSuccess) {
+            fprintf(stderr, "hipHostRegister(/dev/shm/%s, %zu bytes) failed: %s\n", name, floats * sizeof(float), hipGetErrorString(e));
+            return false;
+        }
+        return true;
     }
     ~ShmBuf() {
         if (p) {
-            (void)hipHostUnregister(p);
+            HIP_WARN(hipHostUnregister(p));
             munmap(p, n * sizeof(float));
         }
     }

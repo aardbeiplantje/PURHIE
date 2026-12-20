@@ -269,7 +269,14 @@ int main(int argc, char** argv) {
         struct stat st; fstat(kf, &st);
         void* cd = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, kf, 0);
         bool ok = true;
-        if (hipModuleLoadData(&m, cd) != hipSuccess || hipModuleGetFunction(&f, m, sym) != hipSuccess) ok = false;
+        const hipError_t e_load = hipModuleLoadData(&m, cd);
+        if (e_load != hipSuccess) {
+            fprintf(stderr, "load %s: %s\n", co, hipGetErrorString(e_load));
+            ok = false;
+        } else {
+            const hipError_t e_sym = hipModuleGetFunction(&f, m, sym);
+            if (e_sym != hipSuccess) { fprintf(stderr, "symbol %s: %s\n", sym, hipGetErrorString(e_sym)); ok = false; }
+        }
         munmap(cd, st.st_size); close(kf); return ok;
     };
     hipModule_t m_ln, m_g4, m_rope, m_kvs, m_g16, m_sm;

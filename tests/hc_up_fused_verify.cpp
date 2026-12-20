@@ -126,12 +126,12 @@ int main() {
                trial, fused_ok ? "bit-identical" : "DIFFER", differ, N, err, ymax, ref_ok ? "ok" : "TOO LARGE");
     }
 
-    (void)hipFree(dW);
-    (void)hipFree(dlo);
-    (void)hipFree(dhlo);
-    (void)hipFree(dyf);
-    (void)hipFree(dyu);
-    (void)hipFree(qmem);
+    CK(hipFree(dW));
+    CK(hipFree(dlo));
+    CK(hipFree(dhlo));
+    CK(hipFree(dyf));
+    CK(hipFree(dyu));
+    CK(hipFree(qmem));
     printf("%s\n", fails == 0 ? "PASS" : "FAIL");
     return fails == 0 ? 0 : 1;
 }

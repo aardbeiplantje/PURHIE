@@ -61,7 +61,7 @@ int ref_sample(const std::vector<float>& lg, float T, int top_k, uint64_t& st) {
     do {                                                                            \
         hipError_t err_ = (e);                                                      \
         if (err_ != hipSuccess) {                                                   \
-            std::printf("hip error %s at line %d\n", hipGetErrorString(err_), __LINE__); \
+            std::printf("%s:%d: hip error %s\n", __FILE__, __LINE__, hipGetErrorString(err_)); \
             return 1;                                                               \
         }                                                                           \
     } while (0)
@@ -214,8 +214,8 @@ int main(int argc, char** argv) {
                                 pos_after);
             }
         }
-        (void)hipFree(d_seen);
-        (void)hipFree(d_lg3);
+        CHECK(hipFree(d_seen));
+        CHECK(hipFree(d_lg3));
         std::printf("first codebook: %d rows, %d mismatches %s\n", c0_trials, c0_fails, c0_fails ? "FAIL" : "ok");
         fails += c0_fails;
     }
@@ -244,12 +244,12 @@ int main(int argc, char** argv) {
         std::printf("gather: the row and the position %s\n", ok ? "ok" : "FAIL");
         if (!ok) fails++;
     }
-    (void)hipFree(d_table);
-    (void)hipFree(d_lg);
-    (void)hipFree(d_row);
-    (void)hipFree(d_tok);
-    (void)hipFree(d_pos);
-    (void)hipFree(d_state);
+    CHECK(hipFree(d_table));
+    CHECK(hipFree(d_lg));
+    CHECK(hipFree(d_row));
+    CHECK(hipFree(d_tok));
+    CHECK(hipFree(d_pos));
+    CHECK(hipFree(d_state));
     std::printf("sampler: %d rows (%d with ties), %d mismatches %s\n", trials, tie_rows, fails, fails ? "FAIL" : "ok");
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

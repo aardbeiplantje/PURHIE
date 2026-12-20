@@ -15,6 +15,7 @@
 #include "inference_internal.h"
 #include "qmatvec.h"
 #include "quant_types.h"
+#include "hip_check.h"
 
 #include <hip/hip_runtime.h>
 
@@ -29,7 +30,12 @@
 
 static float* pinned(size_t n) {
     void* p = mmap(nullptr, n * 4, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED || hipHostRegister(p, n * 4, hipExtHostRegisterCoarseGrained) != hipSuccess) return nullptr;
+    if (p == MAP_FAILED) return nullptr;
+    const hipError_t e = hipHostRegister(p, n * 4, hipExtHostRegisterCoarseGrained);
+    if (e != hipSuccess) {
+        fprintf(stderr, "hipHostRegister(%zu bytes) failed: %s\n", n * 4, hipGetErrorString(e));
+        return nullptr;
+    }
     for (size_t i = 0; i < n; ++i) ((float*)p)[i] = 0.01f * (float)(i % 97) - 0.4f;
     return (float*)p;
 }
@@ -56,7 +62,12 @@ int main(int argc, char** argv) {
     {
         const size_t qb = (qmatvec_q8_bytes(max_k) + 4095) & ~(size_t)4095;
         qmem = mmap(nullptr, qb, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-        if (qmem == MAP_FAILED || hipHostRegister(qmem, qb, hipExtHostRegisterCoarseGrained) != hipSuccess) return 1;
+        if (qmem == MAP_FAILED) return 1;
+        const hipError_t e = hipHostRegister(qmem, qb, hipExtHostRegisterCoarseGrained);
+        if (e != hipSuccess) {
+            fprintf(stderr, "hipHostRegister(%zu bytes) failed: %s\n", qb, hipGetErrorString(e));
+            return 1;
+        }
     }
     qmatvec_q8 q8;
     qmatvec_q8_bind(&q8, qmem, max_k);
@@ -88,7 +99,7 @@ int main(int argc, char** argv) {
         double best = 1e9;
         const bool q = !f32_only && qmatvec_q8_supported(r.w[0]->type, r.w[0]->K);
         for (int it = 0; it < reps + 1; ++it) {
-            (void)hipDeviceSynchronize();
+            HIP_CHECK(hipDeviceSynchronize());
             const double t0 = now();
             if (q && qmatvec_quantize(x, T * r.w[0]->K, &q8, 0) != hipSuccess) return 1;
             for (const QuantWeight* w : r.w) {
@@ -98,7 +109,7 @@ int main(int argc, char** argv) {
                             : qmatvec_launch_q8(w->type, w->data, w->row_bytes, &q8, y, w->N, w->K, 0);
                 if (e != hipSuccess) return 1;
             }
-            (void)hipDeviceSynchronize();
+            HIP_CHECK(hipDeviceSynchronize());
             if (it > 0) best = std::min(best, now() - t0);  // pass 0 warms up code and TLB
         }
         const QuantWeight& w0 = *r.w[0];

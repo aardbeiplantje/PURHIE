@@ -19,6 +19,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include "hip_check.h"
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -114,8 +116,10 @@ int main(int argc, char** argv) {
         fclose(f);
     }
     printf("amdgpu noretry = %d%s\n", noretry, noretry == 0 ? " (GPU faults are retried)" : "");
-    if (hipInit(0) != hipSuccess || hipHostMalloc((void**)&g_out, 4096, 0) != hipSuccess) {
-        fprintf(stderr, "no GPU\n");
+    const hipError_t e_init = hipInit(0);
+    const hipError_t e_out = e_init == hipSuccess ? hipHostMalloc((void**)&g_out, 4096, 0) : e_init;
+    if (e_out != hipSuccess) {
+        fprintf(stderr, "no GPU: %s\n", hipGetErrorString(e_out));
         return 2;
     }
     volatile char sink = 0;
@@ -127,9 +131,10 @@ int main(int argc, char** argv) {
         const size_t sz = 16 * MB;
         const unsigned long long want = cpu_sum(p, sz);
         touch(p, sz);
-        if (hipHostRegister(p, sz, hipHostRegisterReadOnly) != hipSuccess) { printf("  hipHostRegister failed\n"); return 2; }
+        const hipError_t e_reg = hipHostRegister(p, sz, hipHostRegisterReadOnly);
+        if (e_reg != hipSuccess) { printf("  hipHostRegister failed: %s\n", hipGetErrorString(e_reg)); return 2; }
         launch(p, sz, want, "registered");
-        (void)hipHostUnregister(p);
+        HIP_WARN(hipHostUnregister(p));
         // (unregistering leaves the range with the driver: the next steps use other ranges)
     }
     if (noretry != 0 && !force) {
@@ -190,7 +195,11 @@ int main(int argc, char** argv) {
                 *g_out = 0;
                 // 4456448 = 16384 * 272: the kernel's threads divide it evenly
                 hipLaunchKernelGGL(sum_k, dim3(64), dim3(256), 0, 0, (const unsigned char*)(p + i * 8 * MB), usz, g_out);
-                if (hipDeviceSynchronize() != hipSuccess) ++bad;
+                const hipError_t e_sync = hipDeviceSynchronize();
+                if (e_sync != hipSuccess) {
+                    if (bad == 0) fprintf(stderr, "  sweep at block %zu: %s\n", i, hipGetErrorString(e_sync));
+                    ++bad;
+                }
                 if (pass == 0) want[i] = *g_out;
                 else if (*g_out != want[i]) ++bad;
             }

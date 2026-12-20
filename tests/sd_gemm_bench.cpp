@@ -2,6 +2,7 @@
  * per call (the best of the repeats), the TFLOPS, and the error of sampled outputs against a CPU dot product (the activations
  * rounded to BF16 as the kernels do). Usage: sd_gemm_bench [repeats]. Needs the device path (the default). */
 #include "sd_device.h"
+#include "hip_check.h"
 
 #include <hip/hip_runtime.h>
 
@@ -74,9 +75,9 @@ int main(int argc, char** argv) {
         float* y = static_cast<float*>(devmem ? nullptr : sddev::alloc(4 * ny, false));
         if (devmem) {
             void *dW, *dx, *dy;
-            hipMalloc(&dW, 2 * nw);
-            hipMalloc(&dx, 4 * nx);
-            hipMalloc(&dy, 4 * ny);
+            HIP_CHECK(hipMalloc(&dW, 2 * nw));
+            HIP_CHECK(hipMalloc(&dx, 4 * nx));
+            HIP_CHECK(hipMalloc(&dy, 4 * ny));
             W = static_cast<uint16_t*>(dW);
             x = static_cast<float*>(dx);
             y = static_cast<float*>(dy);
@@ -89,8 +90,8 @@ int main(int argc, char** argv) {
         float* bias = static_cast<float*>(sddev::alloc(4 * (size_t)s.out, false));
         std::memcpy(bias, hb.data(), 4 * (size_t)s.out);
         if (devmem) {
-            hipMemcpy(W, hW.data(), 2 * nw, hipMemcpyHostToDevice);
-            hipMemcpy(x, hx.data(), 4 * nx, hipMemcpyHostToDevice);
+            HIP_CHECK(hipMemcpy(W, hW.data(), 2 * nw, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(x, hx.data(), 4 * nx, hipMemcpyHostToDevice));
         } else {
             std::memcpy(W, hW.data(), 2 * nw);
             std::memcpy(x, hx.data(), 4 * nx);
@@ -138,7 +139,7 @@ int main(int argc, char** argv) {
         }
         /* sampled outputs against the CPU dot product (the activations rounded to BF16, the products in double) */
         std::vector<float> hy(ny);
-        if (devmem) hipMemcpy(hy.data(), y, 4 * ny, hipMemcpyDeviceToHost);
+        if (devmem) HIP_CHECK(hipMemcpy(hy.data(), y, 4 * ny, hipMemcpyDeviceToHost));
         else std::memcpy(hy.data(), y, 4 * ny);
         double maxerr = 0, maxref = 0;
         for (int q = 0; q < 256; ++q) {

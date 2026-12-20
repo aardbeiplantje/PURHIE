@@ -161,18 +161,18 @@ int main() {
                             printf("  first difference at %zu (y) or in y2 at %zu\n", d1, d2);
                     }
 
-        (void)hipFree(dW);
-        (void)hipFree(dW2);
-        (void)hipFree(dWx);
-        (void)hipFree(dW2x);
-        (void)hipFree(dy);
-        (void)hipFree(dy2);
-        (void)hipFree(dyr);
-        (void)hipFree(dy2r);
-        (void)hipFree(dids);
+        CK(hipFree(dW));
+        CK(hipFree(dW2));
+        CK(hipFree(dWx));
+        CK(hipFree(dW2x));
+        CK(hipFree(dy));
+        CK(hipFree(dy2));
+        CK(hipFree(dyr));
+        CK(hipFree(dy2r));
+        CK(hipFree(dids));
     }
     qmatvec_set_expert_reads_shared(1);
-    (void)hipFree(qmem);
+    CK(hipFree(qmem));
     printf("%d of %d cases bit-identical\n%s\n", cases - fails, cases, fails == 0 ? "PASS" : "FAIL");
     return fails == 0 ? 0 : 1;
 }

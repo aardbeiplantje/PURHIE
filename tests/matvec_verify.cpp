@@ -14,6 +14,7 @@
 #include "gguf_mmap.h"
 #include "qmatvec.h"
 #include "quant_types.h"
+#include "hip_check.h"
 
 #include <hip/hip_runtime.h>
 
@@ -41,11 +42,16 @@ struct ShmBuf {
         unlink(path.c_str());
         if (p == MAP_FAILED) return false;
         n = bytes;
-        return hipHostRegister(p, bytes, hipHostRegisterMapped) == hipSuccess;
+        const hipError_t e = hipHostRegister(p, bytes, hipHostRegisterMapped);
+        if (e != hipSuccess) {
+            fprintf(stderr, "hipHostRegister(/dev/shm/%s, %zu bytes) failed: %s\n", name, bytes, hipGetErrorString(e));
+            return false;
+        }
+        return true;
     }
     ~ShmBuf() {
         if (p && p != MAP_FAILED) {
-            (void)hipHostUnregister(p);
+            HIP_WARN(hipHostUnregister(p));
             munmap(p, n);
         }
     }
@@ -327,7 +333,7 @@ int main(int argc, char **argv) {
 
     int fail = 0;
     for (int64_t i : todo) fail += !run_one(g, i, xb, yb);
-    (void)hipHostUnregister(base);
+    HIP_WARN(hipHostUnregister(base));
     gguf_mmap_close(g);
     qmatvec_free();
     printf("matvec_verify: %zu tensors, %d failed\n", todo.size(), fail);
