@@ -1010,9 +1010,50 @@ __device__ __forceinline__ void attn_partial_gqa_body(const float* q, const __ha
     ATTN_GQA_KERNEL(attn_partial_gqa16_##D, D, 16, 256)                                                       \
     ATTN_GQA_KERNEL(attn_partial_gqa8s_##D, D, 8, 64)                                                         \
     ATTN_GQA_KERNEL(attn_partial_gqa16s_##D, D, 16, 64)
-ATTN_GQA_KERNELS(64)
-ATTN_GQA_KERNELS(128)
-ATTN_GQA_KERNELS(256)
+// The build compiles this file in parts, side by side (Makefile: KPARTS; kernel_loader.cpp loads every part): -DKPART=k
+// -DKPARTS=N keeps every Nth instantiation below, from the kth. Without KPART every kernel is compiled (one code object).
+#ifdef KPART
+#define KPART_ON(i) ((i) % KPARTS == KPART)
+#else
+#define KPART_ON(i) 1
+#endif
+
+#if KPART_ON(0)
+ATTN_GQA_KERNEL(attn_partial_gqa8_64, 64, 8, 256)
+#endif
+#if KPART_ON(1)
+ATTN_GQA_KERNEL(attn_partial_gqa16_64, 64, 16, 256)
+#endif
+#if KPART_ON(2)
+ATTN_GQA_KERNEL(attn_partial_gqa8s_64, 64, 8, 64)
+#endif
+#if KPART_ON(3)
+ATTN_GQA_KERNEL(attn_partial_gqa16s_64, 64, 16, 64)
+#endif
+#if KPART_ON(4)
+ATTN_GQA_KERNEL(attn_partial_gqa8_128, 128, 8, 256)
+#endif
+#if KPART_ON(5)
+ATTN_GQA_KERNEL(attn_partial_gqa16_128, 128, 16, 256)
+#endif
+#if KPART_ON(6)
+ATTN_GQA_KERNEL(attn_partial_gqa8s_128, 128, 8, 64)
+#endif
+#if KPART_ON(7)
+ATTN_GQA_KERNEL(attn_partial_gqa16s_128, 128, 16, 64)
+#endif
+#if KPART_ON(8)
+ATTN_GQA_KERNEL(attn_partial_gqa8_256, 256, 8, 256)
+#endif
+#if KPART_ON(9)
+ATTN_GQA_KERNEL(attn_partial_gqa16_256, 256, 16, 256)
+#endif
+#if KPART_ON(10)
+ATTN_GQA_KERNEL(attn_partial_gqa8s_256, 256, 8, 64)
+#endif
+#if KPART_ON(11)
+ATTN_GQA_KERNEL(attn_partial_gqa16s_256, 256, 16, 64)
+#endif
 
 // The kernels for each head size: attn_<kernel>_64 (Qwen2.5-0.5B), attn_<kernel>_128 (Qwen2 / Qwen3), attn_<kernel>_256
 // (Qwen3.5 and later, Gemma-4's sliding layers), attn_<kernel>_512 (Gemma-4's global layers; its flash kernel is
@@ -1086,19 +1127,63 @@ ATTN_GQA_KERNELS(256)
     ATTN_FLASH_KERNEL_KQ(NAME##_q8, D, NG, NH, TT, DS, 1)                                                     \
     ATTN_FLASH_KERNEL_KQ(NAME##_q4, D, NG, NH, TT, DS, 2)
 
-ATTN_KERNELS(64)
-ATTN_KERNELS(128)
-ATTN_KERNELS(256)
+#if KPART_ON(12)
+ATTN_DECODE_KERNELS(64)
+#endif
+#if KPART_ON(13)
+ATTN_BIDIR_KERNEL(64)
+#endif
+#if KPART_ON(14)
+ATTN_FLASH_KERNEL_NAMED(attn_flash_64, 64, 1, 4, 1, 1)
+#endif
+#if KPART_ON(15)
+ATTN_DECODE_KERNELS(128)
+#endif
+#if KPART_ON(16)
+ATTN_BIDIR_KERNEL(128)
+#endif
+#if KPART_ON(17)
+ATTN_FLASH_KERNEL_NAMED(attn_flash_128, 128, 1, 4, 1, 1)
+#endif
+#if KPART_ON(18)
+ATTN_DECODE_KERNELS(256)
+#endif
+#if KPART_ON(19)
+ATTN_BIDIR_KERNEL(256)
+#endif
+#if KPART_ON(20)
+ATTN_FLASH_KERNEL_NAMED(attn_flash_256, 256, 1, 4, 1, 1)
+#endif
+#if KPART_ON(21)
 ATTN_DECODE_KERNELS(512)
+#endif
+#if KPART_ON(22)
 ATTN_BIDIR_KERNEL(512)
+#endif
 // Two KV heads per workgroup (Qwen3: ratio 2): head_dim 128 only (256 would need over 64 KB of LDS)
+#if KPART_ON(23)
 ATTN_FLASH_KERNEL_NAMED(attn_flash_128_g2, 128, 2, 4, 1, 1)
+#endif
 // Gemma-4: sliding layers (D 256, ratio 2), global layers (D 512, ratio 8; 59 KB of LDS)
+#if KPART_ON(24)
 ATTN_FLASH_KERNEL_NAMED(attn_flash_256_h2t2, 256, 1, 2, 2, 1)
+#endif
+#if KPART_ON(25)
 ATTN_FLASH_KERNEL_NAMED(attn_flash_512_h2s2, 512, 1, 2, 1, 2)
+#endif
 // Other ratios (Qwen2 / Qwen2.5: 6 and 7): 2 heads x 32 tokens (ratio a multiple of 2), 1 head x 64 tokens (any)
+#if KPART_ON(26)
 ATTN_FLASH_KERNEL_NAMED(attn_flash_64_h2t2, 64, 1, 2, 2, 1)
+#endif
+#if KPART_ON(27)
 ATTN_FLASH_KERNEL_NAMED(attn_flash_128_h2t2, 128, 1, 2, 2, 1)
+#endif
+#if KPART_ON(28)
 ATTN_FLASH_KERNEL_NAMED(attn_flash_64_h1t4, 64, 1, 1, 4, 1)
+#endif
+#if KPART_ON(29)
 ATTN_FLASH_KERNEL_NAMED(attn_flash_128_h1t4, 128, 1, 1, 4, 1)
+#endif
+#if KPART_ON(30)
 ATTN_FLASH_KERNEL_NAMED(attn_flash_256_h1t4, 256, 1, 1, 4, 1)
+#endif

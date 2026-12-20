@@ -12,7 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static hipModule_t g_mod = nullptr;
+static kernel_set_t g_ks;  // the kernel file's modules (its parts: kernel_loader.h)
 // [0]: head_dim 128 (attn_*_128), [1]: 256, [2]: 512 (no attn_flash_512), [3]: 64
 #define ATTN_NDIMS 4
 static int attn_dim(int i) { return i < 3 ? 128 << i : 64; }
@@ -51,14 +51,14 @@ static bool g_flash_off = false;
 static void get_fn(hipFunction_t& f, const char* name, int kq = 0) {
     char n[64];
     snprintf(n, sizeof(n), "%s%s", name, kKqSuffix[kq]);
-    if (hipModuleGetFunction(&f, g_mod, n) != hipSuccess) f = nullptr;
+    if (kernel_set_function(&f, &g_ks, n) != hipSuccess) f = nullptr;
 }
 
 int attention_init(const char* co_path) {
-    if (g_mod) return 0;
-    if (kernel_module_load(&g_mod, co_path) != hipSuccess) {
+    if (g_ks.n) return 0;
+    if (kernel_set_load(&g_ks, co_path) != hipSuccess) {
         INFER_LOG("[attention] cannot load %s\n", co_path);
-        g_mod = nullptr;
+        g_ks.n = 0;
         return -1;
     }
     for (int i = 0; i < ATTN_NDIMS; ++i) {
@@ -103,8 +103,7 @@ int attention_init(const char* co_path) {
 }
 
 void attention_free(void) {
-    if (g_mod) HIP_NOTE(hipModuleUnload(g_mod));
-    g_mod = nullptr;
+    kernel_set_unload(&g_ks);
     for (int i = 0; i < ATTN_NDIMS; ++i) {
         g_prep[i] = g_combine[i] = g_bidir[i] = nullptr;
         for (int kq = 0; kq < ATTN_NKQ; ++kq) {

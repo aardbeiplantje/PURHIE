@@ -20,7 +20,7 @@
 #define QMV_F32_PARTS 4       // must match F32_PARTS in matvec_q.hip
 #define QMV_MAX_TYPE 128
 
-static hipModule_t g_mod = nullptr;
+static kernel_set_t g_ks;  // the kernel file's modules (its parts: kernel_loader.h)
 static hipFunction_t g_fn[QMV_MAX_TYPE];
 static hipFunction_t g_fn_q8[QMV_MAX_TYPE];  // int8 kernels, matvec_q8_<type>
 static hipFunction_t g_quant = nullptr;
@@ -90,10 +90,10 @@ static int wmma_k_multiple(int type) {
 }
 
 int qmatvec_init(const char *co_path) {
-    if (g_mod) return 0;
-    if (kernel_module_load(&g_mod, co_path) != hipSuccess) {
+    if (g_ks.n) return 0;
+    if (kernel_set_load(&g_ks, co_path) != hipSuccess) {
         INFER_LOG("[qmatvec] cannot load %s\n", co_path);
-        g_mod = nullptr;
+        g_ks.n = 0;
         return -1;
     }
     memset(g_fn, 0, sizeof(g_fn));
@@ -115,49 +115,49 @@ int qmatvec_init(const char *co_path) {
         if (!tr) continue;
         char name[96];
         snprintf(name, sizeof(name), "matvec_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn[t], g_mod, name) != hipSuccess) g_fn[t] = nullptr;
+        if (kernel_set_function(&g_fn[t], &g_ks, name) != hipSuccess) g_fn[t] = nullptr;
         snprintf(name, sizeof(name), "matvec_q8_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_q8[t], g_mod, name) != hipSuccess) g_fn_q8[t] = nullptr;
+        if (kernel_set_function(&g_fn_q8[t], &g_ks, name) != hipSuccess) g_fn_q8[t] = nullptr;
         snprintf(name, sizeof(name), "matmul_q8_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_mm[t], g_mod, name) != hipSuccess) g_fn_mm[t] = nullptr;
+        if (kernel_set_function(&g_fn_mm[t], &g_ks, name) != hipSuccess) g_fn_mm[t] = nullptr;
         snprintf(name, sizeof(name), "matvec_q8_id_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_q8_id[t], g_mod, name) != hipSuccess) g_fn_q8_id[t] = nullptr;
+        if (kernel_set_function(&g_fn_q8_id[t], &g_ks, name) != hipSuccess) g_fn_q8_id[t] = nullptr;
         // a verify pass's owner kernel: matvec_q8_idt_<type> if the type has its own, else the generic matvec_q8_idts_<type>
         snprintf(name, sizeof(name), "matvec_q8_idt_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_q8_idt[t], g_mod, name) != hipSuccess) {
+        if (kernel_set_function(&g_fn_q8_idt[t], &g_ks, name) != hipSuccess) {
             snprintf(name, sizeof(name), "matvec_q8_idts_%s", tr->name);
-            if (hipModuleGetFunction(&g_fn_q8_idt[t], g_mod, name) != hipSuccess) g_fn_q8_idt[t] = nullptr;
+            if (kernel_set_function(&g_fn_q8_idt[t], &g_ks, name) != hipSuccess) g_fn_q8_idt[t] = nullptr;
         }
         snprintf(name, sizeof(name), "matvec_id_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_id[t], g_mod, name) != hipSuccess) g_fn_id[t] = nullptr;
+        if (kernel_set_function(&g_fn_id[t], &g_ks, name) != hipSuccess) g_fn_id[t] = nullptr;
         snprintf(name, sizeof(name), "matmul_q8_id_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_mm_id[t], g_mod, name) != hipSuccess) g_fn_mm_id[t] = nullptr;
+        if (kernel_set_function(&g_fn_mm_id[t], &g_ks, name) != hipSuccess) g_fn_mm_id[t] = nullptr;
         snprintf(name, sizeof(name), "matmul_wmma_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_wmma[t], g_mod, name) != hipSuccess) g_fn_wmma[t] = nullptr;
+        if (kernel_set_function(&g_fn_wmma[t], &g_ks, name) != hipSuccess) g_fn_wmma[t] = nullptr;
         snprintf(name, sizeof(name), "matmul_wmma_id_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_wmma_id[t], g_mod, name) != hipSuccess) g_fn_wmma_id[t] = nullptr;
+        if (kernel_set_function(&g_fn_wmma_id[t], &g_ks, name) != hipSuccess) g_fn_wmma_id[t] = nullptr;
         snprintf(name, sizeof(name), "matvec_q8t_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_q8t[t], g_mod, name) != hipSuccess) g_fn_q8t[t] = nullptr;
+        if (kernel_set_function(&g_fn_q8t[t], &g_ks, name) != hipSuccess) g_fn_q8t[t] = nullptr;
         snprintf(name, sizeof(name), "matmul_f_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_mmf[t], g_mod, name) != hipSuccess) g_fn_mmf[t] = nullptr;
+        if (kernel_set_function(&g_fn_mmf[t], &g_ks, name) != hipSuccess) g_fn_mmf[t] = nullptr;
         snprintf(name, sizeof(name), "matmul_f_id_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_mmf_id[t], g_mod, name) != hipSuccess) g_fn_mmf_id[t] = nullptr;
+        if (kernel_set_function(&g_fn_mmf_id[t], &g_ks, name) != hipSuccess) g_fn_mmf_id[t] = nullptr;
         snprintf(name, sizeof(name), "matmul_wmma_f_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_wmmaf[t], g_mod, name) != hipSuccess) g_fn_wmmaf[t] = nullptr;
+        if (kernel_set_function(&g_fn_wmmaf[t], &g_ks, name) != hipSuccess) g_fn_wmmaf[t] = nullptr;
         snprintf(name, sizeof(name), "matmul_wmma_h_%s", tr->name);
-        if (hipModuleGetFunction(&g_fn_wmmah[t], g_mod, name) != hipSuccess) g_fn_wmmah[t] = nullptr;
+        if (kernel_set_function(&g_fn_wmmah[t], &g_ks, name) != hipSuccess) g_fn_wmmah[t] = nullptr;
         snprintf(name, sizeof(name), "round_half_%s", tr->name);
-        if (hipModuleGetFunction(&g_round_half[t], g_mod, name) != hipSuccess) g_round_half[t] = nullptr;
+        if (kernel_set_function(&g_round_half[t], &g_ks, name) != hipSuccess) g_round_half[t] = nullptr;
     }
-    if (hipModuleGetFunction(&g_quant, g_mod, "quantize_q8") != hipSuccess) g_quant = nullptr;
-    if (hipModuleGetFunction(&g_mm_f32, g_mod, "matmul_f32") != hipSuccess) g_mm_f32 = nullptr;
-    if (hipModuleGetFunction(&g_fn_bf16f, g_mod, "matvec_bf16f") != hipSuccess) g_fn_bf16f = nullptr;
-    if (hipModuleGetFunction(&g_mm_bf16f, g_mod, "matmul_f_bf16f") != hipSuccess) g_mm_bf16f = nullptr;
-    if (hipModuleGetFunction(&g_mm_f32_tile, g_mod, "matmul_f32_tile") != hipSuccess) g_mm_f32_tile = nullptr;
-    if (hipModuleGetFunction(&g_lr_fast, g_mod, "matvec_q8_lr_q4_0_rocmfp4_fast") != hipSuccess) g_lr_fast = nullptr;
-    if (hipModuleGetFunction(&g_lr_q8, g_mod, "matvec_q8_lr_q8_0") != hipSuccess) g_lr_q8 = nullptr;
-    if (hipModuleGetFunction(&g_quant_rows_q8_0, g_mod, "quantize_rows_q8_0") != hipSuccess) g_quant_rows_q8_0 = nullptr;
-    if (hipModuleGetFunction(&g_mv_q8_0s, g_mod, "matvec_q8_0s") != hipSuccess) g_mv_q8_0s = nullptr;
+    if (kernel_set_function(&g_quant, &g_ks, "quantize_q8") != hipSuccess) g_quant = nullptr;
+    if (kernel_set_function(&g_mm_f32, &g_ks, "matmul_f32") != hipSuccess) g_mm_f32 = nullptr;
+    if (kernel_set_function(&g_fn_bf16f, &g_ks, "matvec_bf16f") != hipSuccess) g_fn_bf16f = nullptr;
+    if (kernel_set_function(&g_mm_bf16f, &g_ks, "matmul_f_bf16f") != hipSuccess) g_mm_bf16f = nullptr;
+    if (kernel_set_function(&g_mm_f32_tile, &g_ks, "matmul_f32_tile") != hipSuccess) g_mm_f32_tile = nullptr;
+    if (kernel_set_function(&g_lr_fast, &g_ks, "matvec_q8_lr_q4_0_rocmfp4_fast") != hipSuccess) g_lr_fast = nullptr;
+    if (kernel_set_function(&g_lr_q8, &g_ks, "matvec_q8_lr_q8_0") != hipSuccess) g_lr_q8 = nullptr;
+    if (kernel_set_function(&g_quant_rows_q8_0, &g_ks, "quantize_rows_q8_0") != hipSuccess) g_quant_rows_q8_0 = nullptr;
+    if (kernel_set_function(&g_mv_q8_0s, &g_ks, "matvec_q8_0s") != hipSuccess) g_mv_q8_0s = nullptr;
     g_use_wmma = getenv("QMATVEC_NO_WMMA") == nullptr && getenv("QMATVEC_NO_WMMA_MM") == nullptr;  // A/B: all / matmuls only
     if (const char *v = getenv("QMATVEC_WMMA_MIN_T")) g_wmma_min_t = atoi(v);  // tests: route small batches to WMMA
     g_expert_reads_shared = getenv("QMATVEC_EXPERT_SHARED") != nullptr;  // opt in: verify passes share each expert's rows
@@ -165,8 +165,7 @@ int qmatvec_init(const char *co_path) {
 }
 
 void qmatvec_free(void) {
-    if (g_mod) HIP_NOTE(hipModuleUnload(g_mod));
-    g_mod = nullptr;
+    kernel_set_unload(&g_ks);
     memset(g_fn, 0, sizeof(g_fn));
     memset(g_fn_q8, 0, sizeof(g_fn_q8));
     memset(g_fn_mm, 0, sizeof(g_fn_mm));
@@ -271,7 +270,7 @@ int qmatvec_supported(int type) {
 
 hipError_t qmatvec_launch_bf16f(const void *W, size_t row_bytes, const float *x, float *y, int N, int K, int T,
                                 hipStream_t stream) {
-    if (!g_mod || !g_fn_bf16f || !g_mm_bf16f || !W || !x || !y || T < 1 || row_bytes != (size_t)K * 2) return hipErrorInvalidValue;
+    if (!g_ks.n || !g_fn_bf16f || !g_mm_bf16f || !W || !x || !y || T < 1 || row_bytes != (size_t)K * 2) return hipErrorInvalidValue;
     long long rb = (long long)row_bytes;
     if (T == 1) {
         void *args[] = {(void *)&W, &rb, (void *)&x, (void *)&y, &N, &K};

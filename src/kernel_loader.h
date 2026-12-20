@@ -15,6 +15,19 @@ extern "C" {
 
 hipError_t kernel_module_load(hipModule_t* module, const char* name);
 
+// A kernel file built in parts (the Makefile's KPARTS: attention.hip and matvec_q.hip are compiled side by side as
+// NAME.p0.co, NAME.p1.co, ...; each part holds some of the kernels) or whole (NAME.co, as before). kernel_set_load
+// loads NAME.co when there is one (in INFERENCE_KERNEL_DIR: when it is newer than its parts), else every part;
+// kernel_set_function finds a kernel in any of them (hipErrorNotFound: in none).
+#define KERNEL_SET_MAX 16
+typedef struct {
+    hipModule_t mod[KERNEL_SET_MAX];
+    int n;
+} kernel_set_t;
+hipError_t kernel_set_load(kernel_set_t* set, const char* name);
+hipError_t kernel_set_function(hipFunction_t* f, const kernel_set_t* set, const char* kernel);
+void kernel_set_unload(kernel_set_t* set);
+
 #ifdef __cplusplus
 }
 #endif

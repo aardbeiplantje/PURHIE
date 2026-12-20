@@ -1073,31 +1073,89 @@ matmul_f_bf16f(const uint8_t *W, long long row_bytes, const float *x, float *y, 
     }
 }
 
+// The build compiles this file in parts, side by side (Makefile: KPARTS; kernel_loader.cpp loads every part): -DKPART=k
+// -DKPARTS=N keeps every Nth instantiation below, from the kth. Without KPART every kernel is compiled (one code object).
+#ifdef KPART
+#define KPART_ON(i) ((i) % KPARTS == KPART)
+#else
+#define KPART_ON(i) 1
+#endif
+
+#if KPART_ON(0)
 MATVEC_KERNEL(q4_0, BlkQ4_0)
+#endif
+#if KPART_ON(1)
 MATVEC_KERNEL(iq4_nl, BlkIQ4_NL)
+#endif
+#if KPART_ON(2)
 MATVEC_KERNEL(iq4_xs, BlkIQ4_XS)
+#endif
+#if KPART_ON(3)
 MATVEC_KERNEL(iq2_xxs, BlkIQ<IQ2XXS>)
+#endif
+#if KPART_ON(4)
 MATVEC_KERNEL(iq2_xs, BlkIQ<IQ2XS>)
+#endif
+#if KPART_ON(5)
 MATVEC_KERNEL(iq2_s, BlkIQ<IQ2S>)
+#endif
+#if KPART_ON(6)
 MATVEC_KERNEL(iq3_xxs, BlkIQ<IQ3XXS>)
+#endif
+#if KPART_ON(7)
 MATVEC_KERNEL(iq3_s, BlkIQ<IQ3S>)
+#endif
+#if KPART_ON(8)
 MATVEC_KERNEL(iq1_s, BlkIQ<IQ1S>)
+#endif
+#if KPART_ON(9)
 MATVEC_KERNEL(iq1_m, BlkIQ<IQ1M>)
+#endif
+#if KPART_ON(10)
 MATVEC_KERNEL(tq1_0, BlkIQ<TQ1>)
+#endif
+#if KPART_ON(11)
 MATVEC_KERNEL(tq2_0, BlkIQ<TQ2>)
+#endif
+#if KPART_ON(12)
 MATVEC_KERNEL(q4_1, BlkQ4_1)
+#endif
+#if KPART_ON(13)
 MATVEC_KERNEL(q5_0, BlkQ5_0)
+#endif
+#if KPART_ON(14)
 MATVEC_KERNEL(q5_1, BlkQ5_1)
+#endif
+#if KPART_ON(15)
 MATVEC_KERNEL(q8_0, BlkQ8_0)
+#endif
+#if KPART_ON(16)
 MATVEC_KERNEL(q2_K, BlkQ2_K)
+#endif
+#if KPART_ON(17)
 MATVEC_KERNEL(q3_K, BlkQ3_K)
+#endif
+#if KPART_ON(18)
 MATVEC_COOP_KERNEL(q4_K, BlkQ4_KCoop)
+#endif
+#if KPART_ON(19)
 MATVEC_COOP_KERNEL(q5_K, BlkQ5_KCoop)
+#endif
+#if KPART_ON(20)
 MATVEC_COOP_KERNEL(q6_K, BlkQ6_KCoop)
+#endif
+#if KPART_ON(21)
 MATVEC_KERNEL(q4_0_rocmfp4, BlkROCmFP4)
+#endif
+#if KPART_ON(22)
 MATVEC_KERNEL(q4_0_rocmfp4_fast, BlkROCmFP4Fast)
+#endif
+#if KPART_ON(23)
 MATVEC_KERNEL(mxfp4, BlkMXFP4)
+#endif
+#if KPART_ON(24)
 MATVEC_KERNEL(nvfp4, BlkNVFP4)
+#endif
 
 // Float expert-indexed (MoE) kernels, for types without an int8 kernel (and QWEN_MATVEC_FP32): same grid and
 // ids / x_per_slot convention as matvec_q8_id_<type> below, on the FP32 input rows.
@@ -1128,33 +1186,87 @@ __device__ void matvec_id_impl(const uint8_t *W, long long row_bytes, const int 
         matvec_id_impl<B, COOP>(W, row_bytes, ids, n_used, x_per_slot, x, y, N, K, osc);                   \
     }
 
+#if KPART_ON(25)
 MATVEC_ID_KERNEL(f32, BlkF32, false)
+#endif
+#if KPART_ON(26)
 MATVEC_ID_KERNEL(f16, BlkF16, false)
+#endif
+#if KPART_ON(27)
 MATVEC_ID_KERNEL(q4_0, BlkQ4_0, false)
+#endif
+#if KPART_ON(28)
 MATVEC_ID_KERNEL(iq4_nl, BlkIQ4_NL, false)
+#endif
+#if KPART_ON(29)
 MATVEC_ID_KERNEL(iq4_xs, BlkIQ4_XS, false)
+#endif
+#if KPART_ON(30)
 MATVEC_ID_KERNEL(iq2_xxs, BlkIQ<IQ2XXS>, false)
+#endif
+#if KPART_ON(31)
 MATVEC_ID_KERNEL(iq2_xs, BlkIQ<IQ2XS>, false)
+#endif
+#if KPART_ON(32)
 MATVEC_ID_KERNEL(iq2_s, BlkIQ<IQ2S>, false)
+#endif
+#if KPART_ON(33)
 MATVEC_ID_KERNEL(iq3_xxs, BlkIQ<IQ3XXS>, false)
+#endif
+#if KPART_ON(34)
 MATVEC_ID_KERNEL(iq3_s, BlkIQ<IQ3S>, false)
+#endif
+#if KPART_ON(35)
 MATVEC_ID_KERNEL(iq1_s, BlkIQ<IQ1S>, false)
+#endif
+#if KPART_ON(36)
 MATVEC_ID_KERNEL(iq1_m, BlkIQ<IQ1M>, false)
+#endif
+#if KPART_ON(37)
 MATVEC_ID_KERNEL(tq1_0, BlkIQ<TQ1>, false)
+#endif
+#if KPART_ON(38)
 MATVEC_ID_KERNEL(tq2_0, BlkIQ<TQ2>, false)
+#endif
+#if KPART_ON(39)
 MATVEC_ID_KERNEL(q4_1, BlkQ4_1, false)
+#endif
+#if KPART_ON(40)
 MATVEC_ID_KERNEL(q5_0, BlkQ5_0, false)
+#endif
+#if KPART_ON(41)
 MATVEC_ID_KERNEL(q5_1, BlkQ5_1, false)
+#endif
+#if KPART_ON(42)
 MATVEC_ID_KERNEL(q8_0, BlkQ8_0, false)
+#endif
+#if KPART_ON(43)
 MATVEC_ID_KERNEL(q2_K, BlkQ2_K, false)
+#endif
+#if KPART_ON(44)
 MATVEC_ID_KERNEL(q3_K, BlkQ3_K, false)
+#endif
+#if KPART_ON(45)
 MATVEC_ID_KERNEL(q4_K, BlkQ4_KCoop, true)
+#endif
+#if KPART_ON(46)
 MATVEC_ID_KERNEL(q5_K, BlkQ5_KCoop, true)
+#endif
+#if KPART_ON(47)
 MATVEC_ID_KERNEL(q6_K, BlkQ6_KCoop, true)
+#endif
+#if KPART_ON(48)
 MATVEC_ID_KERNEL(q4_0_rocmfp4, BlkROCmFP4, false)
+#endif
+#if KPART_ON(49)
 MATVEC_ID_KERNEL(q4_0_rocmfp4_fast, BlkROCmFP4Fast, false)
+#endif
+#if KPART_ON(50)
 MATVEC_ID_KERNEL(mxfp4, BlkMXFP4, false)
+#endif
+#if KPART_ON(51)
 MATVEC_ID_KERNEL(nvfp4, BlkNVFP4, false)
+#endif
 
 // BF16 experts: as matvec_bf16 (bf16_lane_dot), so that the expert-tiled batch below gives decoding's bits
 extern "C" __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK)
@@ -1211,30 +1323,78 @@ __device__ void matmul_f_id_impl(MMF_ID_ARGS, const OScaleId &osc) {
         matmul_f_id_impl<B>(W, row_bytes, x, y, N, K, n_tiles, tile_e, tile_start, tile_n, in_rows, out_rows, osc); \
     }
 
+#if KPART_ON(52)
 MATMUL_F_ID_KERNEL(f32, BlkF32)
+#endif
+#if KPART_ON(53)
 MATMUL_F_ID_KERNEL(f16, BlkF16)
+#endif
+#if KPART_ON(54)
 MATMUL_F_ID_KERNEL(q4_0, BlkQ4_0)
+#endif
+#if KPART_ON(55)
 MATMUL_F_ID_KERNEL(iq4_nl, BlkIQ4_NL)
+#endif
+#if KPART_ON(56)
 MATMUL_F_ID_KERNEL(iq4_xs, BlkIQ4_XS)
+#endif
+#if KPART_ON(57)
 MATMUL_F_ID_KERNEL(iq2_xxs, BlkIQ<IQ2XXS>)
+#endif
+#if KPART_ON(58)
 MATMUL_F_ID_KERNEL(iq2_xs, BlkIQ<IQ2XS>)
+#endif
+#if KPART_ON(59)
 MATMUL_F_ID_KERNEL(iq2_s, BlkIQ<IQ2S>)
+#endif
+#if KPART_ON(60)
 MATMUL_F_ID_KERNEL(iq3_xxs, BlkIQ<IQ3XXS>)
+#endif
+#if KPART_ON(61)
 MATMUL_F_ID_KERNEL(iq3_s, BlkIQ<IQ3S>)
+#endif
+#if KPART_ON(62)
 MATMUL_F_ID_KERNEL(iq1_s, BlkIQ<IQ1S>)
+#endif
+#if KPART_ON(63)
 MATMUL_F_ID_KERNEL(iq1_m, BlkIQ<IQ1M>)
+#endif
+#if KPART_ON(64)
 MATMUL_F_ID_KERNEL(tq1_0, BlkIQ<TQ1>)
+#endif
+#if KPART_ON(65)
 MATMUL_F_ID_KERNEL(tq2_0, BlkIQ<TQ2>)
+#endif
+#if KPART_ON(66)
 MATMUL_F_ID_KERNEL(q4_1, BlkQ4_1)
+#endif
+#if KPART_ON(67)
 MATMUL_F_ID_KERNEL(q5_0, BlkQ5_0)
+#endif
+#if KPART_ON(68)
 MATMUL_F_ID_KERNEL(q5_1, BlkQ5_1)
+#endif
+#if KPART_ON(69)
 MATMUL_F_ID_KERNEL(q8_0, BlkQ8_0)
+#endif
+#if KPART_ON(70)
 MATMUL_F_ID_KERNEL(q2_K, BlkQ2_K)
+#endif
+#if KPART_ON(71)
 MATMUL_F_ID_KERNEL(q3_K, BlkQ3_K)
+#endif
+#if KPART_ON(72)
 MATMUL_F_ID_KERNEL(q4_0_rocmfp4, BlkROCmFP4)
+#endif
+#if KPART_ON(73)
 MATMUL_F_ID_KERNEL(q4_0_rocmfp4_fast, BlkROCmFP4Fast)
+#endif
+#if KPART_ON(74)
 MATMUL_F_ID_KERNEL(mxfp4, BlkMXFP4)
+#endif
+#if KPART_ON(75)
 MATMUL_F_ID_KERNEL(nvfp4, BlkNVFP4)
+#endif
 
 extern "C" __global__ void __launch_bounds__(32 * ROWS_PER_BLOCK) matmul_f_id_bf16(MMF_ID_ARGS) {
     const int lane = threadIdx.x & 31;
@@ -2251,31 +2411,81 @@ matvec_q8_lr_q8_0(const uint8_t *W, long long row_bytes, const float *lo, int n,
     if (gl == 0) y[row] = acc * osc.s[0];
 }
 
+#if KPART_ON(76)
 MATVEC_Q8_KERNELS(q4_0_rocmfp4, mv_rocmfp4, 0)
+#endif
+#if KPART_ON(77)
 MATVEC_Q8_KERNELS(q4_0, mv_q4_0, 0)
+#endif
+#if KPART_ON(78)
 MATVEC_Q8_KERNELS(iq4_nl, mv_iq4_nl, 0)
+#endif
+#if KPART_ON(79)
 MATVEC_Q8_KERNELS(q4_0_rocmfp4_fast, mv_rocmfp4_fast, 0)
+#endif
+#if KPART_ON(80)
 MATVEC_Q8_KERNELS(mxfp4, mv_mxfp4, 0)
+#endif
+#if KPART_ON(81)
 MATVEC_Q8_KERNELS(nvfp4, mv_nvfp4, 0)
+#endif
+#if KPART_ON(82)
 MATVEC_Q8_KERNELS(q8_0, mv_q8_0, 0)
+#endif
+#if KPART_ON(83)
 MATVEC_Q8_KERNELS(q5_1, mv_q5_1, 2)
+#endif
+#if KPART_ON(84)
 MATVEC_Q8_KERNELS(q4_1, mv_q4_1, 2)
+#endif
+#if KPART_ON(85)
 MATVEC_Q8_KERNELS(q5_0, mv_q5_0, 2)
+#endif
+#if KPART_ON(86)
 MATVEC_Q8_KERNELS(q4_K, mv_q4_K, 1)
+#endif
+#if KPART_ON(87)
 MATVEC_Q8_KERNELS(q5_K, mv_q5_K, 1)
+#endif
+#if KPART_ON(88)
 MATVEC_Q8_KERNELS(q6_K, mv_q6_K, 1)
+#endif
+#if KPART_ON(89)
 MATVEC_Q8_KERNELS(q2_K, mv_q2_K, 1)
+#endif
+#if KPART_ON(90)
 MATVEC_Q8_KERNELS(q3_K, mv_q3_K, 1)
+#endif
+#if KPART_ON(91)
 MATVEC_Q8_KERNELS(iq4_xs, mv_iq4_xs, 1)
+#endif
+#if KPART_ON(92)
 MATVEC_Q8_KERNELS(iq2_xxs, mv_iqk<IQ2XXS>, 1)
+#endif
+#if KPART_ON(93)
 MATVEC_Q8_KERNELS(iq2_xs, mv_iqk<IQ2XS>, 1)
+#endif
+#if KPART_ON(94)
 MATVEC_Q8_KERNELS(iq2_s, mv_iqk<IQ2S>, 1)
+#endif
+#if KPART_ON(95)
 MATVEC_Q8_KERNELS(iq3_xxs, mv_iqk<IQ3XXS>, 1)
+#endif
+#if KPART_ON(96)
 MATVEC_Q8_KERNELS(iq3_s, mv_iqk<IQ3S>, 1)
+#endif
+#if KPART_ON(97)
 MATVEC_Q8_KERNELS(iq1_s, mv_iqk<IQ1S>, 1)
+#endif
+#if KPART_ON(98)
 MATVEC_Q8_KERNELS(iq1_m, mv_iqk<IQ1M>, 1)
+#endif
+#if KPART_ON(99)
 MATVEC_Q8_KERNELS(tq1_0, mv_iqk<TQ1>, 1)
+#endif
+#if KPART_ON(100)
 MATVEC_Q8_KERNELS(tq2_0, mv_iqk<TQ2>, 1)
+#endif
 
 // ================================================================ batched int8 matmul (prefill)
 //
@@ -2653,31 +2863,81 @@ __device__ __forceinline__ void mmb_q5_K_exp(MM_BARGS, const RowsExpert &rm) { m
         BODY_EXP(W, row_bytes, q8, d8, bs, y, N, N, K, rm);                                               \
     }
 
+#if KPART_ON(101)
 MATMUL_Q8_KERNELS(q4_0_rocmfp4, (mmb_p4<P4ROCmFP4, RowsLinear>), (mmb_p4<P4ROCmFP4, RowsExpert>))
+#endif
+#if KPART_ON(102)
 MATMUL_Q8_KERNELS(q4_0, (mmb_p4<P4Q4_0, RowsLinear>), (mmb_p4<P4Q4_0, RowsExpert>))
+#endif
+#if KPART_ON(103)
 MATMUL_Q8_KERNELS(iq4_nl, (mmb_p4<P4IQ4_NL, RowsLinear>), (mmb_p4<P4IQ4_NL, RowsExpert>))
+#endif
+#if KPART_ON(104)
 MATMUL_Q8_KERNELS(q4_0_rocmfp4_fast, (mmb_fast<PFROCmFP4, RowsLinear>), (mmb_fast<PFROCmFP4, RowsExpert>))
+#endif
+#if KPART_ON(105)
 MATMUL_Q8_KERNELS(mxfp4, (mmb_fast<PFMXFP4, RowsLinear>), (mmb_fast<PFMXFP4, RowsExpert>))
+#endif
+#if KPART_ON(106)
 MATMUL_Q8_KERNELS(nvfp4, (mmb_p4<P4NVFP4, RowsLinear>), (mmb_p4<P4NVFP4, RowsExpert>))
+#endif
+#if KPART_ON(107)
 MATMUL_Q8_KERNELS(q8_0, mmb_q8_0<RowsLinear>, mmb_q8_0<RowsExpert>)
+#endif
+#if KPART_ON(108)
 MATMUL_Q8_KERNELS(q5_1, (mmb_pb<PBQ5_1, RowsLinear>), (mmb_pb<PBQ5_1, RowsExpert>))
+#endif
+#if KPART_ON(109)
 MATMUL_Q8_KERNELS(q4_1, (mmb_pb<PBQ4_1, RowsLinear>), (mmb_pb<PBQ4_1, RowsExpert>))
+#endif
+#if KPART_ON(110)
 MATMUL_Q8_KERNELS(q5_0, (mmb_pb<PBQ5_0, RowsLinear>), (mmb_pb<PBQ5_0, RowsExpert>))
+#endif
+#if KPART_ON(111)
 MATMUL_Q8_KERNELS(q6_K, mmb_q6_K<RowsLinear>, mmb_q6_K<RowsExpert>)
+#endif
+#if KPART_ON(112)
 MATMUL_Q8_KERNELS(q4_K, mmb_q4_K_lin, mmb_q4_K_exp)
+#endif
+#if KPART_ON(113)
 MATMUL_Q8_KERNELS(q5_K, mmb_q5_K_lin, mmb_q5_K_exp)
+#endif
+#if KPART_ON(114)
 MATMUL_Q8_KERNELS(q2_K, (mmb_k2<false, RowsLinear>), (mmb_k2<false, RowsExpert>))
+#endif
+#if KPART_ON(115)
 MATMUL_Q8_KERNELS(q3_K, (mmb_k2<true, RowsLinear>), (mmb_k2<true, RowsExpert>))
+#endif
+#if KPART_ON(116)
 MATMUL_Q8_KERNELS(iq4_xs, mmb_iq4_xs<RowsLinear>, mmb_iq4_xs<RowsExpert>)
+#endif
+#if KPART_ON(117)
 MATMUL_Q8_KERNELS(iq2_xxs, (mmb_iqk<IQ2XXS, RowsLinear>), (mmb_iqk<IQ2XXS, RowsExpert>))
+#endif
+#if KPART_ON(118)
 MATMUL_Q8_KERNELS(iq2_xs, (mmb_iqk<IQ2XS, RowsLinear>), (mmb_iqk<IQ2XS, RowsExpert>))
+#endif
+#if KPART_ON(119)
 MATMUL_Q8_KERNELS(iq2_s, (mmb_iqk<IQ2S, RowsLinear>), (mmb_iqk<IQ2S, RowsExpert>))
+#endif
+#if KPART_ON(120)
 MATMUL_Q8_KERNELS(iq3_xxs, (mmb_iqk<IQ3XXS, RowsLinear>), (mmb_iqk<IQ3XXS, RowsExpert>))
+#endif
+#if KPART_ON(121)
 MATMUL_Q8_KERNELS(iq3_s, (mmb_iqk<IQ3S, RowsLinear>), (mmb_iqk<IQ3S, RowsExpert>))
+#endif
+#if KPART_ON(122)
 MATMUL_Q8_KERNELS(iq1_s, (mmb_iqk<IQ1S, RowsLinear>), (mmb_iqk<IQ1S, RowsExpert>))
+#endif
+#if KPART_ON(123)
 MATMUL_Q8_KERNELS(iq1_m, (mmb_iqk<IQ1M, RowsLinear>), (mmb_iqk<IQ1M, RowsExpert>))
+#endif
+#if KPART_ON(124)
 MATMUL_Q8_KERNELS(tq1_0, (mmb_iqk<TQ1, RowsLinear>), (mmb_iqk<TQ1, RowsExpert>))
+#endif
+#if KPART_ON(125)
 MATMUL_Q8_KERNELS(tq2_0, (mmb_iqk<TQ2, RowsLinear>), (mmb_iqk<TQ2, RowsExpert>))
+#endif
 
 // ================================================================ WMMA tiled matmul (prefill, Phase 20 W2)
 //
@@ -3077,16 +3337,36 @@ __device__ __forceinline__ void wmma_q80(const uint8_t *W, long long row_bytes, 
             wmma_q80<WS, 4>(W, row_bytes, q8, d8, bs, y, N, N, K, rm, sm);                                   \
     }
 
+#if KPART_ON(126)
 MATMUL_WMMA_Q80_KERNELS(q4_0_rocmfp4, WStageP4<P4ROCmFP4>)
+#endif
+#if KPART_ON(127)
 MATMUL_WMMA_Q80_KERNELS(q4_0, WStageP4<P4Q4_0>)
+#endif
+#if KPART_ON(128)
 MATMUL_WMMA_Q80_KERNELS(iq4_nl, WStageP4<P4IQ4_NL>)
+#endif
+#if KPART_ON(129)
 MATMUL_WMMA_Q80_KERNELS(q4_0_rocmfp4_fast, WStageFast<>)
+#endif
+#if KPART_ON(130)
 MATMUL_WMMA_Q80_KERNELS(mxfp4, WStageFast<PFMXFP4>)
+#endif
+#if KPART_ON(131)
 MATMUL_WMMA_Q80_KERNELS(nvfp4, WStageP4<P4NVFP4>)
+#endif
+#if KPART_ON(132)
 MATMUL_WMMA_Q80_KERNELS(q8_0, WStageQ8_0)
+#endif
+#if KPART_ON(133)
 MATMUL_WMMA_Q80_KERNELS(q5_1, WStagePB<PBQ5_1>)
+#endif
+#if KPART_ON(134)
 MATMUL_WMMA_Q80_KERNELS(q4_1, WStagePB<PBQ4_1>)
+#endif
+#if KPART_ON(135)
 MATMUL_WMMA_Q80_KERNELS(q5_0, WStagePB<PBQ5_0>)
+#endif
 
 // ---------------------------------------------------------------- WMMA for K-quants x Q8_K (Phase 20 W3)
 //
@@ -3456,12 +3736,24 @@ __device__ __forceinline__ void wmma_q8k(const uint8_t *W, long long row_bytes, 
         else wmma_q8k<WS, 4>(W, row_bytes, q8, d8, bs, y, N, N, K, rm, sm);                                   \
     }
 
+#if KPART_ON(136)
 MATMUL_WMMA_Q8K_KERNELS(q2_K, WStageK<2>)
+#endif
+#if KPART_ON(137)
 MATMUL_WMMA_Q8K_KERNELS(q3_K, WStageK<3>)
+#endif
+#if KPART_ON(138)
 MATMUL_WMMA_Q8K_KERNELS(q4_K, WStageK<4>)
+#endif
+#if KPART_ON(139)
 MATMUL_WMMA_Q8K_KERNELS(q5_K, WStageK<5>)
+#endif
+#if KPART_ON(140)
 MATMUL_WMMA_Q8K_KERNELS(q6_K, WStageK<6>)
+#endif
+#if KPART_ON(141)
 MATMUL_WMMA_Q8K_KERNELS(iq4_xs, WStageK<7>)
+#endif
 
 // The IQ1 / IQ2 / IQ3 / TQ types: each thread decodes its two 32-value sub-blocks of the chunk with the policy's
 // sub() straight from global memory in store() (load() only notes the block)
@@ -3494,15 +3786,33 @@ struct WStageIQ {
     }
 };
 
+#if KPART_ON(142)
 MATMUL_WMMA_Q8K_KERNELS(iq2_xxs, WStageIQ<IQ2XXS>)
+#endif
+#if KPART_ON(143)
 MATMUL_WMMA_Q8K_KERNELS(iq2_xs, WStageIQ<IQ2XS>)
+#endif
+#if KPART_ON(144)
 MATMUL_WMMA_Q8K_KERNELS(iq2_s, WStageIQ<IQ2S>)
+#endif
+#if KPART_ON(145)
 MATMUL_WMMA_Q8K_KERNELS(iq3_xxs, WStageIQ<IQ3XXS>)
+#endif
+#if KPART_ON(146)
 MATMUL_WMMA_Q8K_KERNELS(iq3_s, WStageIQ<IQ3S>)
+#endif
+#if KPART_ON(147)
 MATMUL_WMMA_Q8K_KERNELS(iq1_s, WStageIQ<IQ1S>)
+#endif
+#if KPART_ON(148)
 MATMUL_WMMA_Q8K_KERNELS(iq1_m, WStageIQ<IQ1M>)
+#endif
+#if KPART_ON(149)
 MATMUL_WMMA_Q8K_KERNELS(tq1_0, WStageIQ<TQ1>)
+#endif
+#if KPART_ON(150)
 MATMUL_WMMA_Q8K_KERNELS(tq2_0, WStageIQ<TQ2>)
+#endif
 
 // ---------------------------------------------------------------- WMMA for F16 / BF16 weights (dense prefill)
 //
@@ -3659,8 +3969,12 @@ __device__ __forceinline__ void wmma_f(const uint8_t *W, long long row_bytes, co
         xh[j] = uint4{P::pack(a.x, a.y), P::pack(a.z, a.w), P::pack(b.x, b.y), P::pack(b.z, b.w)};             \
     }
 
+#if KPART_ON(151)
 MATMUL_WMMA_F_KERNELS(f16, WFF16)
+#endif
+#if KPART_ON(152)
 MATMUL_WMMA_F_KERNELS(bf16, WFBF16)
+#endif
 
 // ================================================================ int8 copy of a float LM head (opt-in)
 //
