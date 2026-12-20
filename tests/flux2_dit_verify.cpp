@@ -133,10 +133,10 @@ int main(int argc, char** argv) {
         printf("[FAIL] the weights: %s\n", st.error().c_str());
         return 1;
     }
-    /* the fourth argument: a LoRA (dev only): registered for the device, its deltas added to the layers (flux2_lora.h) */
+    /* the fourth argument: a LoRA (dev only): its tensors registered as the blocks run, its deltas added to the layers (flux2_lora.h) */
     zimage::SafeTensors lora(argc > 4 ? argv[4] : "");
     if (argc > 4) {
-        if (!dev || !lora.ok() || !lora.register_device()) {
+        if (!dev || !lora.ok()) {
             printf("[FAIL] the LoRA: %s\n", dev ? lora.error().c_str() : "dev only");
             return 1;
         }

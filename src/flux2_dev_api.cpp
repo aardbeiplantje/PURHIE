@@ -118,10 +118,8 @@ f2dev_t* f2dev_open(const char* dit_path, const char* vae_path, const char* text
         g_error = "flux2 dev: the transformer's registration failed";
         return nullptr;
     }
-    if (!d->text.register_device()) {
-        g_error = "flux2 dev: the text encoder's registration failed";
-        return nullptr;
-    }
+    /* the text encoder is not registered whole: its layers are registered as the stack runs (flux2_text's windows, the text stage
+     * once per prompt), so the registration stays under the process's limit with the transformer whole */
     if (!d->vae.register_device()) {
         g_error = "flux2 dev: the VAE's registration failed";
         return nullptr;
@@ -157,7 +155,7 @@ int run(f2dev_t* dev, const char* prompt, int height, int width, int steps, floa
         if (n_real < 0) throw std::runtime_error("the prompt does not tokenize");
         std::vector<float> text((size_t)T * dev->text_dim);
         const auto t_text = std::chrono::steady_clock::now();
-        if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, text.data(), false))
+        if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, text.data(), true))
             throw std::runtime_error("the text encoder failed");
         fprintf(stderr, "flux2: text stage, %d tokens, %.1f s\n", n_real,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count());
@@ -183,7 +181,7 @@ void stage_text(f2dev_job* job, const char* prompt) {
     if (n_real < 0) throw std::runtime_error("the prompt does not tokenize");
     job->text.resize((size_t)T * dev->text_dim);
     const auto t_text = std::chrono::steady_clock::now();
-    if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, job->text.data(), false))
+    if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, job->text.data(), true))
         throw std::runtime_error("the text encoder failed");
     fprintf(stderr, "flux2: text stage, %d tokens, %.1f s\n", n_real,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count());
@@ -259,7 +257,7 @@ int f2dev_lora_load(f2dev_t* dev, const char* path) {
         if (!dev || !path) throw std::runtime_error("a pipeline and a LoRA file are needed");
         std::unique_ptr<zimage::SafeTensors> l(new zimage::SafeTensors(path));
         if (!l->ok()) throw std::runtime_error("the LoRA file: " + l->error());
-        if (!l->register_device()) throw std::runtime_error("the LoRA file is not registered for the device: " + l->error());
+        /* not registered whole: the transformer's blocks register the LoRA's tensors as they run (flux2_dit.cpp's lwin) */
         dev->lora = std::move(l);
     } catch (const std::exception& e) {
         g_error = std::string("flux2 dev: ") + e.what();

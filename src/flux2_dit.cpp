@@ -345,6 +345,23 @@ bool load_bfl(const zimage::SafeTensors& st, const Cfg& c, Weights& W) {
     return true;
 }
 
+/* the LoRA's tensors (A and B of each module) for one part: prefix "transformer.transformer_blocks.N." (a double block), "diffusion_model.
+ * single_blocks.N." (a single block) or "" (every module that is neither: the embedders and the modulations, the output projection) */
+void lora_names(const zimage::SafeTensors& lora, const std::string& prefix, std::vector<std::string>& n) {
+    const std::string dbl = "transformer.transformer_blocks.", sgl = "diffusion_model.single_blocks.";
+    for (const std::string& name : lora.names()) {
+        const size_t dot = name.rfind(".lora_");
+        if (dot == std::string::npos) continue;
+        const std::string module = name.substr(0, dot);
+        if (prefix.empty()) {
+            if (module.compare(0, dbl.size(), dbl) == 0 || module.compare(0, sgl.size(), sgl) == 0) continue;
+        } else if (module.compare(0, prefix.size(), prefix) != 0) {
+            continue;
+        }
+        n.push_back(name);
+    }
+}
+
 /* every linear of a model (the views into W; the fields a checkpoint does not load stay BF16 and unused) */
 std::vector<Lin*> all_lins(Weights& W) {
     std::vector<Lin*> v = {&W.x_emb, &W.ctx_emb, &W.t1, &W.t2, &W.g1, &W.g2, &W.mod_img, &W.mod_txt, &W.mod_single, &W.norm_out, &W.proj_out};
@@ -363,10 +380,6 @@ std::vector<Lin*> all_lins(Weights& W) {
  * own A and B: the layer is the slice), the output projections and the single blocks' linear2 are whole layers, the single blocks'
  * linear1 is split into q, k, v, the gate and the value (each piece's rows of the module's B), the embedders and modulations whole */
 bool attach_lora(const zimage::SafeTensors& lora, const zimage::SafeTensors& dit, const Cfg& c, Weights& W) {
-    if (!lora.device_registered()) {
-        fprintf(stderr, "flux2 dit: the LoRA file is not registered for the device (register_device)\n");
-        return false;
-    }
     std::vector<LoraTarget> plan;
     std::string err;
     if (!lora_plan(lora, dit, plan, err)) {
@@ -631,7 +644,7 @@ std::vector<std::string> dit_tensor_names(const zimage::SafeTensors& st, const O
 /* a pass's state between its pieces: the dimensions, the weights' views, the windows (declared before the buffers, so the buffers go
  * first at the end, as in one call), and the device buffers the blocks read: the modulations, the joint stream, the RoPE table */
 struct DitPass::State {
-    State(const zimage::SafeTensors& s, const Options& o) : st(s), opt(o), win(s, o.window) {}
+    State(const zimage::SafeTensors& s, const Options& o) : st(s), opt(o), win(s, o.window), lwin(o.lora ? *o.lora : s, o.lora != nullptr) {}
     const zimage::SafeTensors& st;
     Options opt;
     Taps* taps = nullptr;
@@ -640,6 +653,7 @@ struct DitPass::State {
     int T = 0, h = 0, w = 0, N = 0, Nn = 0, S = 0, NDB = 0, NSB = 0, at = 0;  /* Nn: the noise's tokens (the first of the N) */
     bool finished = false;
     Windows win;
+    Windows lwin;  /* the LoRA's tensors, registered for the blocks that use them (the file is never registered whole here) */
     std::vector<std::string> names;
     DevBuf zeros, mod_i, mod_t, mod_s, mod_o, joint, fr;
 };
@@ -684,7 +698,18 @@ std::unique_ptr<DitPass> DitPass::begin(const zimage::SafeTensors& st, const flo
         return nullptr;
     }
     bfl_top_names(st, c.guidance, s.names);
-    if (!s.win.open(s.names)) return nullptr;  /* the embedders and the modulations: used before the blocks */
+    if (!s.win.open(s.names)) {  /* the embedders and the modulations: used before the blocks */
+        fprintf(stderr, "flux2 dit: the embedder tensors (%zu) do not register\n", s.names.size());
+        return nullptr;
+    }
+    if (opt.lora) {
+        std::vector<std::string> ln;
+        lora_names(*opt.lora, "", ln);
+        if (!s.lwin.open(ln)) {
+            fprintf(stderr, "flux2 dit: the LoRA's embedder tensors (%zu) do not register\n", ln.size());
+            return nullptr;
+        }
+    }
     s.zeros = DevBuf((size_t)(3 * D + 2 * MLP), true);  /* the bias of every BF16 linear: none (zeros) */
     const float* zeros = s.zeros.get();
 
@@ -756,6 +781,14 @@ bool double_block(DitPass::State& s, int l) {
         bfl_double_names(s.st, l, s.names);
         if (!s.win.open(s.names)) return false;
     }
+    if (s.opt.lora) {
+        std::vector<std::string> ln;
+        lora_names(*s.opt.lora, "transformer.transformer_blocks." + std::to_string(l) + ".", ln);
+        if (!s.lwin.open(ln)) {
+            fprintf(stderr, "flux2 dit: double block %d's LoRA tensors (%zu) do not register\n", l, ln.size());
+            return false;
+        }
+    }
     const float* zeros = s.zeros.get();
     float* txt = s.joint.get();
     float* img = s.joint.get() + (size_t)T * D;
@@ -808,6 +841,14 @@ bool single_block(DitPass::State& s, int l) {
         s.names.clear();
         bfl_single_names(s.st, l, s.names);
         if (!s.win.open(s.names)) return false;
+    }
+    if (s.opt.lora) {
+        std::vector<std::string> ln;
+        lora_names(*s.opt.lora, "diffusion_model.single_blocks." + std::to_string(l) + ".", ln);
+        if (!s.lwin.open(ln)) {
+            fprintf(stderr, "flux2 dit: single block %d's LoRA tensors (%zu) do not register\n", l, ln.size());
+            return false;
+        }
     }
     const float* zeros = s.zeros.get();
     const float* fr = s.fr.get();
@@ -872,6 +913,11 @@ bool DitPass::finish(float* out) {
         s.names.clear();
         linear_names(s.st, "final_layer.linear.weight", s.names);
         if (!s.win.open(s.names)) return false;
+    }
+    if (s.opt.lora) {
+        std::vector<std::string> ln;
+        lora_names(*s.opt.lora, "", ln);
+        if (!s.lwin.open(ln)) return false;
     }
     apply(nf.get(), N, s.W.proj_out, D, IN, s.zeros.get(), pr.get());
     sddev::to_chw(pr.get(), IN, N, outd.get());
