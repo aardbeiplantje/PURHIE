@@ -30,6 +30,9 @@ ifeq ($(filter -j%,$(MAKEFLAGS)),)
 MAKEFLAGS += -j16
 endif
 
+# every header in src/: a library object is rebuilt when any of them changes
+LIB_HDRS := $(wildcard $(SRCDIR)/*.h $(SRCDIR)/*.hpp $(SRCDIR)/*.inc $(SRCDIR)/third_party/*.h)
+
 # `all` is the default goal; its rule is at the end of the file, after every variable it names is defined
 .DEFAULT_GOAL := all
 
@@ -406,21 +409,47 @@ $(ATTN_VERIFY): $(TESTSDIR)/attn_verify.cpp $(SRCDIR)/kv_cache.cpp $(SRCDIR)/kv_
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/attn_verify.cpp $(SRCDIR)/kv_cache.cpp $(LDFLAGS) -o $@
 
 # Phase 4: Inference engine static library
-$(INFERENCE_LIB): $(SRCDIR)/inference.cpp $(SRCDIR)/inference.h $(SRCDIR)/gguf_mmap.cpp $(SRCDIR)/gguf_mmap.h $(SRCDIR)/quant_types.cpp $(SRCDIR)/quant_types.h $(SRCDIR)/quantize.cpp $(SRCDIR)/quantize.h $(SRCDIR)/quantize_iq.cpp $(SRCDIR)/quantize_iq.h $(SRCDIR)/iq_grids.h $(SRCDIR)/iq_kgrids.h $(SRCDIR)/kv_cache.cpp $(SRCDIR)/kv_cache.h $(SRCDIR)/tokenizer.cpp $(SRCDIR)/tokenizer.h $(SRCDIR)/tokenizer_hf.cpp $(SRCDIR)/unicode_flags.inc $(SRCDIR)/sampler.cpp $(SRCDIR)/sampler.h $(SRCDIR)/qwen_model.h $(SRCDIR)/sha256.cpp $(SRCDIR)/sha256.h $(SRCDIR)/inference_internal.h $(SRCDIR)/model_stage.cpp $(SRCDIR)/model_stage.h $(SRCDIR)/expert_pager.cpp $(SRCDIR)/expert_pager.h
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/inference.cpp -o $(OBJDIR)/inference.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/expert_pager.cpp -o $(OBJDIR)/expert_pager.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/gguf_mmap.cpp -o $(OBJDIR)/gguf_mmap.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/quant_types.cpp -o $(OBJDIR)/quant_types.o
-	$(CLANG) $(CXXFLAGS) -ffp-contract=off -I. -fPIC -c $(SRCDIR)/quantize.cpp -o $(OBJDIR)/quantize.o
-	$(CLANG) $(CXXFLAGS) -ffp-contract=off -I. -fPIC -c $(SRCDIR)/quantize_iq.cpp -o $(OBJDIR)/quantize_iq.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/kv_cache.cpp -o $(OBJDIR)/kv_cache.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/tokenizer.cpp -o $(OBJDIR)/tokenizer.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/tokenizer_hf.cpp -o $(OBJDIR)/tokenizer_hf.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/sampler.cpp -o $(OBJDIR)/sampler.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/sha256.cpp -o $(OBJDIR)/sha256.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/model_stage.cpp -o $(OBJDIR)/model_stage.o
+# its objects, one rule each (make -j builds them side by side)
+INFERENCE_OBJS = $(OBJDIR)/inference.o $(OBJDIR)/expert_pager.o $(OBJDIR)/gguf_mmap.o $(OBJDIR)/quant_types.o $(OBJDIR)/quantize.o $(OBJDIR)/quantize_iq.o $(OBJDIR)/kv_cache.o $(OBJDIR)/tokenizer.o $(OBJDIR)/tokenizer_hf.o $(OBJDIR)/sampler.o $(OBJDIR)/sha256.o $(OBJDIR)/model_stage.o
+$(INFERENCE_LIB): $(SRCDIR)/inference.cpp $(SRCDIR)/inference.h $(SRCDIR)/gguf_mmap.cpp $(SRCDIR)/gguf_mmap.h $(SRCDIR)/quant_types.cpp $(SRCDIR)/quant_types.h $(SRCDIR)/quantize.cpp $(SRCDIR)/quantize.h $(SRCDIR)/quantize_iq.cpp $(SRCDIR)/quantize_iq.h $(SRCDIR)/iq_grids.h $(SRCDIR)/iq_kgrids.h $(SRCDIR)/kv_cache.cpp $(SRCDIR)/kv_cache.h $(SRCDIR)/tokenizer.cpp $(SRCDIR)/tokenizer.h $(SRCDIR)/tokenizer_hf.cpp $(SRCDIR)/unicode_flags.inc $(SRCDIR)/sampler.cpp $(SRCDIR)/sampler.h $(SRCDIR)/qwen_model.h $(SRCDIR)/sha256.cpp $(SRCDIR)/sha256.h $(SRCDIR)/inference_internal.h $(SRCDIR)/model_stage.cpp $(SRCDIR)/model_stage.h $(SRCDIR)/expert_pager.cpp $(SRCDIR)/expert_pager.h $(INFERENCE_OBJS)
 	rm -f $@
 	ar rcs $@ $(OBJDIR)/inference.o $(OBJDIR)/gguf_mmap.o $(OBJDIR)/quant_types.o $(OBJDIR)/quantize.o $(OBJDIR)/quantize_iq.o $(OBJDIR)/kv_cache.o $(OBJDIR)/tokenizer.o $(OBJDIR)/tokenizer_hf.o $(OBJDIR)/sampler.o $(OBJDIR)/sha256.o $(OBJDIR)/model_stage.o $(OBJDIR)/expert_pager.o
+
+$(OBJDIR)/inference.o: $(SRCDIR)/inference.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/inference.cpp -o $(OBJDIR)/inference.o
+
+$(OBJDIR)/expert_pager.o: $(SRCDIR)/expert_pager.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/expert_pager.cpp -o $(OBJDIR)/expert_pager.o
+
+$(OBJDIR)/gguf_mmap.o: $(SRCDIR)/gguf_mmap.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/gguf_mmap.cpp -o $(OBJDIR)/gguf_mmap.o
+
+$(OBJDIR)/quant_types.o: $(SRCDIR)/quant_types.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/quant_types.cpp -o $(OBJDIR)/quant_types.o
+
+$(OBJDIR)/quantize.o: $(SRCDIR)/quantize.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -ffp-contract=off -I. -fPIC -c $(SRCDIR)/quantize.cpp -o $(OBJDIR)/quantize.o
+
+$(OBJDIR)/quantize_iq.o: $(SRCDIR)/quantize_iq.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -ffp-contract=off -I. -fPIC -c $(SRCDIR)/quantize_iq.cpp -o $(OBJDIR)/quantize_iq.o
+
+$(OBJDIR)/kv_cache.o: $(SRCDIR)/kv_cache.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/kv_cache.cpp -o $(OBJDIR)/kv_cache.o
+
+$(OBJDIR)/tokenizer.o: $(SRCDIR)/tokenizer.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/tokenizer.cpp -o $(OBJDIR)/tokenizer.o
+
+$(OBJDIR)/tokenizer_hf.o: $(SRCDIR)/tokenizer_hf.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/tokenizer_hf.cpp -o $(OBJDIR)/tokenizer_hf.o
+
+$(OBJDIR)/sampler.o: $(SRCDIR)/sampler.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/sampler.cpp -o $(OBJDIR)/sampler.o
+
+$(OBJDIR)/sha256.o: $(SRCDIR)/sha256.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/sha256.cpp -o $(OBJDIR)/sha256.o
+
+$(OBJDIR)/model_stage.o: $(SRCDIR)/model_stage.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/model_stage.cpp -o $(OBJDIR)/model_stage.o
 
 # Inference engine shared library (versioned): the whole engine (both archives, kernels embedded), exporting only
 # the public C API (src/libinference.map: inference_*, tokenizer_*, sampler_*)
@@ -494,92 +523,260 @@ ENGINE_COS = $(CODIR)/matvec_q.co $(CODIR)/gpu_ops.co $(CODIR)/deltanet.co $(COD
 $(OBJDIR)/kernels_embed.o: $(SRCDIR)/kernels_embed.S $(ENGINE_COS)
 	$(CLANG) -c -DKERNEL_DIR=$(abspath $(CODIR)) $< -o $@
 
-$(QWEN_MODEL_LIB): $(QWEN_SRCS) $(QWEN_HDRS) $(SRCDIR)/inference.h $(SRCDIR)/gguf_mmap.h $(SRCDIR)/kv_cache.h $(OBJDIR)/kernels_embed.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/qwen_model.cpp -o $(OBJDIR)/qwen_model.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/qwen_ops.cpp -o $(OBJDIR)/qwen_ops.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/qmatvec.cpp -o $(OBJDIR)/qmatvec.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/deltanet.cpp -o $(OBJDIR)/deltanet.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/attention.cpp -o $(OBJDIR)/attention.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/gpu_ops.cpp -o $(OBJDIR)/gpu_ops.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/kernel_loader.cpp -o $(OBJDIR)/kernel_loader.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/glm5_ref.cpp -o $(OBJDIR)/glm5_ref.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/glm5_gpu.cpp -o $(OBJDIR)/glm5_gpu.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/qsa.cpp -o $(OBJDIR)/qsa.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/expert_cpu.cpp -o $(OBJDIR)/expert_cpu.o
-	$(CLANG) $(CXXFLAGS) -fopenmp -I. -fPIC -c $(SRCDIR)/vision.cpp -o $(OBJDIR)/vision.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -I. -fPIC -c $(SRCDIR)/vision_gpu.cpp -o $(OBJDIR)/vision_gpu.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/gemma4_vision.cpp -o $(OBJDIR)/gemma4_vision.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/gemma4_preprocess.cpp -o $(OBJDIR)/gemma4_preprocess.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/image.cpp -o $(OBJDIR)/image.o
-	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/mrope.cpp -o $(OBJDIR)/mrope.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/whisper.cpp -o $(OBJDIR)/whisper.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/mel.cpp -o $(OBJDIR)/mel.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audio.cpp -o $(OBJDIR)/audio.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen3tts.cpp -o $(OBJDIR)/qwen3tts.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/sd.cpp -o $(OBJDIR)/sd.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/sd_device.cpp -o $(OBJDIR)/sd_device.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/nemotron_asr.cpp -o $(OBJDIR)/nemotron_asr.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/nemotron_gpu.cpp -o $(OBJDIR)/nemotron_gpu.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/minimax_vae.cpp -o $(OBJDIR)/minimax_vae.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/minimax_dit.cpp -o $(OBJDIR)/minimax_dit.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/minimax_pipe.cpp -o $(OBJDIR)/minimax_pipe.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/zimage_dit.cpp -o $(OBJDIR)/zimage_dit.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/zimage_vae.cpp -o $(OBJDIR)/zimage_vae.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/zimage_text.cpp -o $(OBJDIR)/zimage_text.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_dit.cpp -o $(OBJDIR)/flux2_dit.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_lora.cpp -o $(OBJDIR)/flux2_lora.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_text.cpp -o $(OBJDIR)/flux2_text.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_prompt.cpp -o $(OBJDIR)/flux2_prompt.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_pipe.cpp -o $(OBJDIR)/flux2_pipe.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_api.cpp -o $(OBJDIR)/flux2_api.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_dev_api.cpp -o $(OBJDIR)/flux2_dev_api.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_gpt2.cpp -o $(OBJDIR)/audioldm2_gpt2.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_projection.cpp -o $(OBJDIR)/audioldm2_projection.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_clap.cpp -o $(OBJDIR)/audioldm2_clap.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_t5.cpp -o $(OBJDIR)/audioldm2_t5.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_unet.cpp -o $(OBJDIR)/audioldm2_unet.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_vae.cpp -o $(OBJDIR)/audioldm2_vae.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_vocoder.cpp -o $(OBJDIR)/audioldm2_vocoder.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_pipeline.cpp -o $(OBJDIR)/audioldm2_pipeline.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_tokenizer.cpp -o $(OBJDIR)/audioldm2_tokenizer.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_api.cpp -o $(OBJDIR)/audioldm2_api.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_ss.cpp -o $(OBJDIR)/trellis_ss.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_ss_dec.cpp -o $(OBJDIR)/trellis_ss_dec.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_slat.cpp -o $(OBJDIR)/trellis_slat.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_sdec.cpp -o $(OBJDIR)/trellis_sdec.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_mesh.cpp -o $(OBJDIR)/trellis_mesh.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_shape.cpp -o $(OBJDIR)/trellis_shape.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_tex.cpp -o $(OBJDIR)/trellis_tex.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_fill.cpp -o $(OBJDIR)/trellis_fill.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -Ithird_party/xatlas -fPIC -c $(SRCDIR)/trellis_bake.cpp -o $(OBJDIR)/trellis_bake.o
-	$(CLANG) $(CXXFLAGS) -O2 -pthread -fPIC -c third_party/xatlas/xatlas.cpp -o $(OBJDIR)/xatlas.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/dinov3.cpp -o $(OBJDIR)/dinov3.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_image.cpp -o $(OBJDIR)/trellis_image.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_simplify.cpp -o $(OBJDIR)/trellis_simplify.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_solid.cpp -o $(OBJDIR)/trellis_solid.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_charts.cpp -o $(OBJDIR)/trellis_charts.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -Ithird_party/xatlas -fPIC -c $(SRCDIR)/trellis_image_to_3d.cpp -o $(OBJDIR)/trellis_image_to_3d.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/birefnet.cpp -o $(OBJDIR)/birefnet.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/zimage_pipe.cpp -o $(OBJDIR)/zimage_pipe.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage_text.cpp -o $(OBJDIR)/qwenimage_text.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage_dit.cpp -o $(OBJDIR)/qwenimage_dit.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage_vae.cpp -o $(OBJDIR)/qwenimage_vae.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage_pipe.cpp -o $(OBJDIR)/qwenimage_pipe.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage21_dit.cpp -o $(OBJDIR)/qwenimage21_dit.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage21_text.cpp -o $(OBJDIR)/qwenimage21_text.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage21_vae.cpp -o $(OBJDIR)/qwenimage21_vae.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage21_vision.cpp -o $(OBJDIR)/qwenimage21_vision.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen25vl_vision.cpp -o $(OBJDIR)/qwen25vl_vision.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen25vl_lm.cpp -o $(OBJDIR)/qwen25vl_lm.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen25vl_preprocess.cpp -o $(OBJDIR)/qwen25vl_preprocess.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen25vl_ocr.cpp -o $(OBJDIR)/qwen25vl_ocr.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage21_pipe.cpp -o $(OBJDIR)/qwenimage21_pipe.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage1_pipe.cpp -o $(OBJDIR)/qwenimage1_pipe.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/safetensors_mmap.cpp -o $(OBJDIR)/safetensors_mmap.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen3tts_codec.cpp -o $(OBJDIR)/qwen3tts_codec.o
-	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen3tts_speech.cpp -o $(OBJDIR)/qwen3tts_speech.o
+# its objects, one rule each (make -j builds them side by side)
+QWEN_OBJS = $(OBJDIR)/qwen_model.o $(OBJDIR)/qwen_ops.o $(OBJDIR)/qmatvec.o $(OBJDIR)/deltanet.o $(OBJDIR)/attention.o $(OBJDIR)/gpu_ops.o $(OBJDIR)/kernel_loader.o $(OBJDIR)/glm5_ref.o $(OBJDIR)/glm5_gpu.o $(OBJDIR)/qsa.o $(OBJDIR)/expert_cpu.o $(OBJDIR)/vision.o $(OBJDIR)/vision_gpu.o $(OBJDIR)/gemma4_vision.o $(OBJDIR)/gemma4_preprocess.o $(OBJDIR)/image.o $(OBJDIR)/mrope.o $(OBJDIR)/whisper.o $(OBJDIR)/mel.o $(OBJDIR)/audio.o $(OBJDIR)/qwen3tts.o $(OBJDIR)/sd.o $(OBJDIR)/sd_device.o $(OBJDIR)/nemotron_asr.o $(OBJDIR)/nemotron_gpu.o $(OBJDIR)/minimax_vae.o $(OBJDIR)/minimax_dit.o $(OBJDIR)/minimax_pipe.o $(OBJDIR)/zimage_dit.o $(OBJDIR)/zimage_vae.o $(OBJDIR)/zimage_text.o $(OBJDIR)/flux2_dit.o $(OBJDIR)/flux2_lora.o $(OBJDIR)/flux2_text.o $(OBJDIR)/flux2_prompt.o $(OBJDIR)/flux2_pipe.o $(OBJDIR)/flux2_api.o $(OBJDIR)/flux2_dev_api.o $(OBJDIR)/audioldm2_gpt2.o $(OBJDIR)/audioldm2_projection.o $(OBJDIR)/audioldm2_clap.o $(OBJDIR)/audioldm2_t5.o $(OBJDIR)/audioldm2_unet.o $(OBJDIR)/audioldm2_vae.o $(OBJDIR)/audioldm2_vocoder.o $(OBJDIR)/audioldm2_pipeline.o $(OBJDIR)/audioldm2_tokenizer.o $(OBJDIR)/audioldm2_api.o $(OBJDIR)/trellis_ss.o $(OBJDIR)/trellis_ss_dec.o $(OBJDIR)/trellis_slat.o $(OBJDIR)/trellis_sdec.o $(OBJDIR)/trellis_mesh.o $(OBJDIR)/trellis_shape.o $(OBJDIR)/trellis_tex.o $(OBJDIR)/trellis_fill.o $(OBJDIR)/trellis_bake.o $(OBJDIR)/xatlas.o $(OBJDIR)/dinov3.o $(OBJDIR)/trellis_image.o $(OBJDIR)/trellis_simplify.o $(OBJDIR)/trellis_solid.o $(OBJDIR)/trellis_charts.o $(OBJDIR)/trellis_image_to_3d.o $(OBJDIR)/birefnet.o $(OBJDIR)/zimage_pipe.o $(OBJDIR)/qwenimage_text.o $(OBJDIR)/qwenimage_dit.o $(OBJDIR)/qwenimage_vae.o $(OBJDIR)/qwenimage_pipe.o $(OBJDIR)/qwenimage21_dit.o $(OBJDIR)/qwenimage21_text.o $(OBJDIR)/qwenimage21_vae.o $(OBJDIR)/qwenimage21_vision.o $(OBJDIR)/qwen25vl_vision.o $(OBJDIR)/qwen25vl_lm.o $(OBJDIR)/qwen25vl_preprocess.o $(OBJDIR)/qwen25vl_ocr.o $(OBJDIR)/qwenimage21_pipe.o $(OBJDIR)/qwenimage1_pipe.o $(OBJDIR)/safetensors_mmap.o $(OBJDIR)/qwen3tts_codec.o $(OBJDIR)/qwen3tts_speech.o
+$(QWEN_MODEL_LIB): $(QWEN_SRCS) $(QWEN_HDRS) $(SRCDIR)/inference.h $(SRCDIR)/gguf_mmap.h $(SRCDIR)/kv_cache.h $(OBJDIR)/kernels_embed.o $(QWEN_OBJS)
 	rm -f $@
 	ar rcs $@ $(OBJDIR)/qwen_model.o $(OBJDIR)/qwen_ops.o $(OBJDIR)/qmatvec.o $(OBJDIR)/deltanet.o $(OBJDIR)/attention.o $(OBJDIR)/gpu_ops.o $(OBJDIR)/kernel_loader.o $(OBJDIR)/glm5_ref.o $(OBJDIR)/glm5_gpu.o $(OBJDIR)/qsa.o $(OBJDIR)/expert_cpu.o $(OBJDIR)/vision.o $(OBJDIR)/vision_gpu.o $(OBJDIR)/gemma4_vision.o $(OBJDIR)/gemma4_preprocess.o $(OBJDIR)/image.o $(OBJDIR)/mrope.o $(OBJDIR)/whisper.o $(OBJDIR)/mel.o $(OBJDIR)/audio.o $(OBJDIR)/sd.o $(OBJDIR)/sd_device.o $(OBJDIR)/minimax_vae.o $(OBJDIR)/minimax_dit.o $(OBJDIR)/minimax_pipe.o $(OBJDIR)/safetensors_mmap.o $(OBJDIR)/qwen3tts.o $(OBJDIR)/qwen3tts_codec.o $(OBJDIR)/qwen3tts_speech.o $(OBJDIR)/nemotron_asr.o $(OBJDIR)/nemotron_gpu.o $(OBJDIR)/kernels_embed.o $(OBJDIR)/zimage_dit.o $(OBJDIR)/zimage_vae.o $(OBJDIR)/zimage_text.o $(OBJDIR)/flux2_dit.o $(OBJDIR)/flux2_lora.o $(OBJDIR)/flux2_text.o $(OBJDIR)/flux2_prompt.o $(OBJDIR)/flux2_pipe.o $(OBJDIR)/flux2_api.o $(OBJDIR)/flux2_dev_api.o $(OBJDIR)/zimage_pipe.o $(OBJDIR)/audioldm2_gpt2.o $(OBJDIR)/audioldm2_projection.o $(OBJDIR)/audioldm2_clap.o $(OBJDIR)/audioldm2_t5.o $(OBJDIR)/audioldm2_unet.o $(OBJDIR)/audioldm2_vae.o $(OBJDIR)/audioldm2_vocoder.o $(OBJDIR)/audioldm2_pipeline.o $(OBJDIR)/audioldm2_tokenizer.o $(OBJDIR)/audioldm2_api.o $(OBJDIR)/qwenimage_text.o $(OBJDIR)/qwenimage_dit.o $(OBJDIR)/qwenimage_vae.o $(OBJDIR)/qwenimage_pipe.o $(OBJDIR)/qwenimage21_dit.o $(OBJDIR)/qwenimage21_text.o $(OBJDIR)/qwenimage21_vae.o $(OBJDIR)/qwenimage21_vision.o $(OBJDIR)/qwen25vl_vision.o $(OBJDIR)/qwen25vl_lm.o $(OBJDIR)/qwen25vl_preprocess.o $(OBJDIR)/qwen25vl_ocr.o $(OBJDIR)/qwenimage21_pipe.o $(OBJDIR)/qwenimage1_pipe.o $(OBJDIR)/trellis_ss.o $(OBJDIR)/trellis_ss_dec.o $(OBJDIR)/trellis_slat.o $(OBJDIR)/trellis_sdec.o $(OBJDIR)/trellis_mesh.o $(OBJDIR)/trellis_shape.o $(OBJDIR)/trellis_tex.o $(OBJDIR)/trellis_fill.o $(OBJDIR)/trellis_bake.o $(OBJDIR)/xatlas.o $(OBJDIR)/dinov3.o $(OBJDIR)/trellis_image.o $(OBJDIR)/trellis_simplify.o $(OBJDIR)/trellis_solid.o $(OBJDIR)/trellis_charts.o $(OBJDIR)/trellis_image_to_3d.o $(OBJDIR)/birefnet.o
+
+$(OBJDIR)/qwen_model.o: $(SRCDIR)/qwen_model.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/qwen_model.cpp -o $(OBJDIR)/qwen_model.o
+
+$(OBJDIR)/qwen_ops.o: $(SRCDIR)/qwen_ops.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/qwen_ops.cpp -o $(OBJDIR)/qwen_ops.o
+
+$(OBJDIR)/qmatvec.o: $(SRCDIR)/qmatvec.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/qmatvec.cpp -o $(OBJDIR)/qmatvec.o
+
+$(OBJDIR)/deltanet.o: $(SRCDIR)/deltanet.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/deltanet.cpp -o $(OBJDIR)/deltanet.o
+
+$(OBJDIR)/attention.o: $(SRCDIR)/attention.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/attention.cpp -o $(OBJDIR)/attention.o
+
+$(OBJDIR)/gpu_ops.o: $(SRCDIR)/gpu_ops.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/gpu_ops.cpp -o $(OBJDIR)/gpu_ops.o
+
+$(OBJDIR)/kernel_loader.o: $(SRCDIR)/kernel_loader.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/kernel_loader.cpp -o $(OBJDIR)/kernel_loader.o
+
+$(OBJDIR)/glm5_ref.o: $(SRCDIR)/glm5_ref.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/glm5_ref.cpp -o $(OBJDIR)/glm5_ref.o
+
+$(OBJDIR)/glm5_gpu.o: $(SRCDIR)/glm5_gpu.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/glm5_gpu.cpp -o $(OBJDIR)/glm5_gpu.o
+
+$(OBJDIR)/qsa.o: $(SRCDIR)/qsa.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/qsa.cpp -o $(OBJDIR)/qsa.o
+
+$(OBJDIR)/expert_cpu.o: $(SRCDIR)/expert_cpu.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/expert_cpu.cpp -o $(OBJDIR)/expert_cpu.o
+
+$(OBJDIR)/vision.o: $(SRCDIR)/vision.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -fopenmp -I. -fPIC -c $(SRCDIR)/vision.cpp -o $(OBJDIR)/vision.o
+
+$(OBJDIR)/vision_gpu.o: $(SRCDIR)/vision_gpu.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -I. -fPIC -c $(SRCDIR)/vision_gpu.cpp -o $(OBJDIR)/vision_gpu.o
+
+$(OBJDIR)/gemma4_vision.o: $(SRCDIR)/gemma4_vision.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/gemma4_vision.cpp -o $(OBJDIR)/gemma4_vision.o
+
+$(OBJDIR)/gemma4_preprocess.o: $(SRCDIR)/gemma4_preprocess.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/gemma4_preprocess.cpp -o $(OBJDIR)/gemma4_preprocess.o
+
+$(OBJDIR)/image.o: $(SRCDIR)/image.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/image.cpp -o $(OBJDIR)/image.o
+
+$(OBJDIR)/mrope.o: $(SRCDIR)/mrope.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/mrope.cpp -o $(OBJDIR)/mrope.o
+
+$(OBJDIR)/whisper.o: $(SRCDIR)/whisper.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/whisper.cpp -o $(OBJDIR)/whisper.o
+
+$(OBJDIR)/mel.o: $(SRCDIR)/mel.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/mel.cpp -o $(OBJDIR)/mel.o
+
+$(OBJDIR)/audio.o: $(SRCDIR)/audio.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audio.cpp -o $(OBJDIR)/audio.o
+
+$(OBJDIR)/qwen3tts.o: $(SRCDIR)/qwen3tts.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen3tts.cpp -o $(OBJDIR)/qwen3tts.o
+
+$(OBJDIR)/sd.o: $(SRCDIR)/sd.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/sd.cpp -o $(OBJDIR)/sd.o
+
+$(OBJDIR)/sd_device.o: $(SRCDIR)/sd_device.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/sd_device.cpp -o $(OBJDIR)/sd_device.o
+
+$(OBJDIR)/nemotron_asr.o: $(SRCDIR)/nemotron_asr.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/nemotron_asr.cpp -o $(OBJDIR)/nemotron_asr.o
+
+$(OBJDIR)/nemotron_gpu.o: $(SRCDIR)/nemotron_gpu.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/nemotron_gpu.cpp -o $(OBJDIR)/nemotron_gpu.o
+
+$(OBJDIR)/minimax_vae.o: $(SRCDIR)/minimax_vae.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/minimax_vae.cpp -o $(OBJDIR)/minimax_vae.o
+
+$(OBJDIR)/minimax_dit.o: $(SRCDIR)/minimax_dit.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/minimax_dit.cpp -o $(OBJDIR)/minimax_dit.o
+
+$(OBJDIR)/minimax_pipe.o: $(SRCDIR)/minimax_pipe.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/minimax_pipe.cpp -o $(OBJDIR)/minimax_pipe.o
+
+$(OBJDIR)/zimage_dit.o: $(SRCDIR)/zimage_dit.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/zimage_dit.cpp -o $(OBJDIR)/zimage_dit.o
+
+$(OBJDIR)/zimage_vae.o: $(SRCDIR)/zimage_vae.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/zimage_vae.cpp -o $(OBJDIR)/zimage_vae.o
+
+$(OBJDIR)/zimage_text.o: $(SRCDIR)/zimage_text.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/zimage_text.cpp -o $(OBJDIR)/zimage_text.o
+
+$(OBJDIR)/flux2_dit.o: $(SRCDIR)/flux2_dit.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_dit.cpp -o $(OBJDIR)/flux2_dit.o
+
+$(OBJDIR)/flux2_lora.o: $(SRCDIR)/flux2_lora.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_lora.cpp -o $(OBJDIR)/flux2_lora.o
+
+$(OBJDIR)/flux2_text.o: $(SRCDIR)/flux2_text.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_text.cpp -o $(OBJDIR)/flux2_text.o
+
+$(OBJDIR)/flux2_prompt.o: $(SRCDIR)/flux2_prompt.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_prompt.cpp -o $(OBJDIR)/flux2_prompt.o
+
+$(OBJDIR)/flux2_pipe.o: $(SRCDIR)/flux2_pipe.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_pipe.cpp -o $(OBJDIR)/flux2_pipe.o
+
+$(OBJDIR)/flux2_api.o: $(SRCDIR)/flux2_api.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_api.cpp -o $(OBJDIR)/flux2_api.o
+
+$(OBJDIR)/flux2_dev_api.o: $(SRCDIR)/flux2_dev_api.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/flux2_dev_api.cpp -o $(OBJDIR)/flux2_dev_api.o
+
+$(OBJDIR)/audioldm2_gpt2.o: $(SRCDIR)/audioldm2_gpt2.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_gpt2.cpp -o $(OBJDIR)/audioldm2_gpt2.o
+
+$(OBJDIR)/audioldm2_projection.o: $(SRCDIR)/audioldm2_projection.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_projection.cpp -o $(OBJDIR)/audioldm2_projection.o
+
+$(OBJDIR)/audioldm2_clap.o: $(SRCDIR)/audioldm2_clap.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_clap.cpp -o $(OBJDIR)/audioldm2_clap.o
+
+$(OBJDIR)/audioldm2_t5.o: $(SRCDIR)/audioldm2_t5.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_t5.cpp -o $(OBJDIR)/audioldm2_t5.o
+
+$(OBJDIR)/audioldm2_unet.o: $(SRCDIR)/audioldm2_unet.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_unet.cpp -o $(OBJDIR)/audioldm2_unet.o
+
+$(OBJDIR)/audioldm2_vae.o: $(SRCDIR)/audioldm2_vae.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_vae.cpp -o $(OBJDIR)/audioldm2_vae.o
+
+$(OBJDIR)/audioldm2_vocoder.o: $(SRCDIR)/audioldm2_vocoder.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_vocoder.cpp -o $(OBJDIR)/audioldm2_vocoder.o
+
+$(OBJDIR)/audioldm2_pipeline.o: $(SRCDIR)/audioldm2_pipeline.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_pipeline.cpp -o $(OBJDIR)/audioldm2_pipeline.o
+
+$(OBJDIR)/audioldm2_tokenizer.o: $(SRCDIR)/audioldm2_tokenizer.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_tokenizer.cpp -o $(OBJDIR)/audioldm2_tokenizer.o
+
+$(OBJDIR)/audioldm2_api.o: $(SRCDIR)/audioldm2_api.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/audioldm2_api.cpp -o $(OBJDIR)/audioldm2_api.o
+
+$(OBJDIR)/trellis_ss.o: $(SRCDIR)/trellis_ss.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_ss.cpp -o $(OBJDIR)/trellis_ss.o
+
+$(OBJDIR)/trellis_ss_dec.o: $(SRCDIR)/trellis_ss_dec.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_ss_dec.cpp -o $(OBJDIR)/trellis_ss_dec.o
+
+$(OBJDIR)/trellis_slat.o: $(SRCDIR)/trellis_slat.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_slat.cpp -o $(OBJDIR)/trellis_slat.o
+
+$(OBJDIR)/trellis_sdec.o: $(SRCDIR)/trellis_sdec.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_sdec.cpp -o $(OBJDIR)/trellis_sdec.o
+
+$(OBJDIR)/trellis_mesh.o: $(SRCDIR)/trellis_mesh.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_mesh.cpp -o $(OBJDIR)/trellis_mesh.o
+
+$(OBJDIR)/trellis_shape.o: $(SRCDIR)/trellis_shape.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_shape.cpp -o $(OBJDIR)/trellis_shape.o
+
+$(OBJDIR)/trellis_tex.o: $(SRCDIR)/trellis_tex.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_tex.cpp -o $(OBJDIR)/trellis_tex.o
+
+$(OBJDIR)/trellis_fill.o: $(SRCDIR)/trellis_fill.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_fill.cpp -o $(OBJDIR)/trellis_fill.o
+
+$(OBJDIR)/trellis_bake.o: $(SRCDIR)/trellis_bake.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -Ithird_party/xatlas -fPIC -c $(SRCDIR)/trellis_bake.cpp -o $(OBJDIR)/trellis_bake.o
+
+$(OBJDIR)/xatlas.o: third_party/xatlas/xatlas.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) -O2 -pthread -fPIC -c third_party/xatlas/xatlas.cpp -o $(OBJDIR)/xatlas.o
+
+$(OBJDIR)/dinov3.o: $(SRCDIR)/dinov3.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/dinov3.cpp -o $(OBJDIR)/dinov3.o
+
+$(OBJDIR)/trellis_image.o: $(SRCDIR)/trellis_image.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_image.cpp -o $(OBJDIR)/trellis_image.o
+
+$(OBJDIR)/trellis_simplify.o: $(SRCDIR)/trellis_simplify.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_simplify.cpp -o $(OBJDIR)/trellis_simplify.o
+
+$(OBJDIR)/trellis_solid.o: $(SRCDIR)/trellis_solid.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_solid.cpp -o $(OBJDIR)/trellis_solid.o
+
+$(OBJDIR)/trellis_charts.o: $(SRCDIR)/trellis_charts.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/trellis_charts.cpp -o $(OBJDIR)/trellis_charts.o
+
+$(OBJDIR)/trellis_image_to_3d.o: $(SRCDIR)/trellis_image_to_3d.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -Ithird_party/xatlas -fPIC -c $(SRCDIR)/trellis_image_to_3d.cpp -o $(OBJDIR)/trellis_image_to_3d.o
+
+$(OBJDIR)/birefnet.o: $(SRCDIR)/birefnet.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/birefnet.cpp -o $(OBJDIR)/birefnet.o
+
+$(OBJDIR)/zimage_pipe.o: $(SRCDIR)/zimage_pipe.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/zimage_pipe.cpp -o $(OBJDIR)/zimage_pipe.o
+
+$(OBJDIR)/qwenimage_text.o: $(SRCDIR)/qwenimage_text.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage_text.cpp -o $(OBJDIR)/qwenimage_text.o
+
+$(OBJDIR)/qwenimage_dit.o: $(SRCDIR)/qwenimage_dit.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage_dit.cpp -o $(OBJDIR)/qwenimage_dit.o
+
+$(OBJDIR)/qwenimage_vae.o: $(SRCDIR)/qwenimage_vae.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage_vae.cpp -o $(OBJDIR)/qwenimage_vae.o
+
+$(OBJDIR)/qwenimage_pipe.o: $(SRCDIR)/qwenimage_pipe.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage_pipe.cpp -o $(OBJDIR)/qwenimage_pipe.o
+
+$(OBJDIR)/qwenimage21_dit.o: $(SRCDIR)/qwenimage21_dit.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage21_dit.cpp -o $(OBJDIR)/qwenimage21_dit.o
+
+$(OBJDIR)/qwenimage21_text.o: $(SRCDIR)/qwenimage21_text.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage21_text.cpp -o $(OBJDIR)/qwenimage21_text.o
+
+$(OBJDIR)/qwenimage21_vae.o: $(SRCDIR)/qwenimage21_vae.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage21_vae.cpp -o $(OBJDIR)/qwenimage21_vae.o
+
+$(OBJDIR)/qwenimage21_vision.o: $(SRCDIR)/qwenimage21_vision.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage21_vision.cpp -o $(OBJDIR)/qwenimage21_vision.o
+
+$(OBJDIR)/qwen25vl_vision.o: $(SRCDIR)/qwen25vl_vision.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen25vl_vision.cpp -o $(OBJDIR)/qwen25vl_vision.o
+
+$(OBJDIR)/qwen25vl_lm.o: $(SRCDIR)/qwen25vl_lm.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen25vl_lm.cpp -o $(OBJDIR)/qwen25vl_lm.o
+
+$(OBJDIR)/qwen25vl_preprocess.o: $(SRCDIR)/qwen25vl_preprocess.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen25vl_preprocess.cpp -o $(OBJDIR)/qwen25vl_preprocess.o
+
+$(OBJDIR)/qwen25vl_ocr.o: $(SRCDIR)/qwen25vl_ocr.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen25vl_ocr.cpp -o $(OBJDIR)/qwen25vl_ocr.o
+
+$(OBJDIR)/qwenimage21_pipe.o: $(SRCDIR)/qwenimage21_pipe.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage21_pipe.cpp -o $(OBJDIR)/qwenimage21_pipe.o
+
+$(OBJDIR)/qwenimage1_pipe.o: $(SRCDIR)/qwenimage1_pipe.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwenimage1_pipe.cpp -o $(OBJDIR)/qwenimage1_pipe.o
+
+$(OBJDIR)/safetensors_mmap.o: $(SRCDIR)/safetensors_mmap.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/safetensors_mmap.cpp -o $(OBJDIR)/safetensors_mmap.o
+
+$(OBJDIR)/qwen3tts_codec.o: $(SRCDIR)/qwen3tts_codec.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen3tts_codec.cpp -o $(OBJDIR)/qwen3tts_codec.o
+
+$(OBJDIR)/qwen3tts_speech.o: $(SRCDIR)/qwen3tts_speech.cpp $(LIB_HDRS)
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. -fPIC -c $(SRCDIR)/qwen3tts_speech.cpp -o $(OBJDIR)/qwen3tts_speech.o
 
 # Phase 4: Qwen 3 demo binary
 $(QWEN_DEMO): $(SRCDIR)/demo_qwen.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB) $(CODIR)/matvec_q.co $(CODIR)/deltanet.co $(CODIR)/attention.co $(CODIR)/gpu_ops.co
