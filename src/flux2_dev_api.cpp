@@ -42,6 +42,7 @@ void to_rgb(const float* pix, int height, int width, unsigned char* rgb) {
 
 struct f2dev {
     zimage::SafeTensors dit, vae, text;
+    std::unique_ptr<zimage::SafeTensors> lora;  /* f2dev_lora_load: the Turbo LoRA, registered for the device (null: none loaded) */
     tokenizer_t* tok = nullptr;
     int text_dim = 0;  /* the text stage's row width (its three taps) = the transformer's text input */
     f2dev(const std::string& d, const std::string& v, const std::string& t) : dit(d), vae(v), text(t) {}
@@ -143,7 +144,8 @@ namespace {
 
 /* the pipeline with the noise given: the text stage (512 tokens, padded), the sampler, the decode, the 8-bit pixels (rgb: height x
  * width x 3) */
-int run(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance, const float* noise, unsigned char* rgb) {
+int run(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance, const float* noise, unsigned char* rgb,
+        const flux2::DevRecipe* recipe = nullptr) {
     try {
         if (!dev || !prompt || !noise || !rgb) throw std::runtime_error("a pipeline, a prompt, a noise and an output are needed");
         if (!size_ok(height, width) || steps < 1)
@@ -161,7 +163,8 @@ int run(f2dev_t* dev, const char* prompt, int height, int width, int steps, floa
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count());
         const int gh = height / 16, gw = width / 16;
         std::vector<float> pix((size_t)3 * height * width);
-        if (!flux2::dev_generate(dev->dit, dev->vae, text.data(), T, noise, gh, gw, steps, nullptr, pix.data(), false, guidance))
+        if (!flux2::dev_generate(dev->dit, dev->vae, text.data(), T, noise, gh, gw, steps, nullptr, pix.data(), false, guidance, nullptr,
+                                 recipe))
             throw std::runtime_error("the sampler or the decoder failed");
         to_rgb(pix.data(), height, width, rgb);
     } catch (const std::exception& e) {
@@ -243,6 +246,37 @@ int f2dev_generate_noise(f2dev_t* dev, const char* prompt, int height, int width
         return -1;
     }
     return run(dev, prompt, height, width, steps, guidance, noise, rgb);
+}
+
+/* FLUX.2 dev Turbo (fal's recipe, the model card): the LoRA loaded by f2dev_lora_load, 8 steps, guidance 2.5, and the sigmas
+ * [1.0, 0.6509, 0.4374, 0.2932, 0.1893, 0.1108, 0.0495, 0.00031] (the pipeline's schedule is not used) */
+namespace {
+const std::vector<float> kTurboSigmas = {1.0f, 0.6509f, 0.4374f, 0.2932f, 0.1893f, 0.1108f, 0.0495f, 0.00031f};
+}
+
+int f2dev_lora_load(f2dev_t* dev, const char* path) {
+    try {
+        if (!dev || !path) throw std::runtime_error("a pipeline and a LoRA file are needed");
+        std::unique_ptr<zimage::SafeTensors> l(new zimage::SafeTensors(path));
+        if (!l->ok()) throw std::runtime_error("the LoRA file: " + l->error());
+        if (!l->register_device()) throw std::runtime_error("the LoRA file is not registered for the device: " + l->error());
+        dev->lora = std::move(l);
+    } catch (const std::exception& e) {
+        g_error = std::string("flux2 dev: ") + e.what();
+        return -1;
+    }
+    return 0;
+}
+
+int f2dev_generate_turbo_noise(f2dev_t* dev, const char* prompt, int height, int width, const float* noise, unsigned char* rgb) {
+    if (!dev || !dev->lora) {
+        g_error = "flux2 dev: the Turbo recipe needs its LoRA (f2dev_lora_load)";
+        return -1;
+    }
+    flux2::DevRecipe recipe;
+    recipe.sigmas = kTurboSigmas;
+    recipe.lora = dev->lora.get();
+    return run(dev, prompt, height, width, (int)kTurboSigmas.size(), 2.5f, noise, rgb, &recipe);
 }
 
 int f2dev_generate_edit(f2dev_t* dev, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height, int width,

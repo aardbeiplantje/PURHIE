@@ -28,6 +28,14 @@ int f2dev_generate(f2dev_t* dev, const char* prompt, int height, int width, int 
 int f2dev_generate_noise(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance, const float* noise,
                          unsigned char* rgb);
 
+/* the Turbo LoRA (FLUX.2 dev's distilled adapter, fal/FLUX.2-dev-Turbo's comfy file): loaded and registered for the device once; the
+ * Turbo recipe below uses it. Returns 0, or -1. */
+int f2dev_lora_load(f2dev_t* dev, const char* path);
+
+/* FLUX.2 dev Turbo: 8 steps, guidance 2.5, fal's sigmas, with the loaded LoRA; the noise as f2dev_generate_noise's. Returns 0, or -1
+ * (no LoRA loaded: f2dev_lora_load first). */
+int f2dev_generate_turbo_noise(f2dev_t* dev, const char* prompt, int height, int width, const float* noise, unsigned char* rgb);
+
 /* an edit (as flux2_api.h's f2_generate_edit_steps): the reference picture (ref_rgb: ref_h x ref_w x 3 bytes, 8 bits; 16 pixels a side at
  * least) is encoded by the VAE, and its latent is the sampler's reference tokens. height and width: the output's (multiples of 16 from 64
  * to 2048). The seed draws the noise as f2dev_generate does. Returns 0, or -1. */

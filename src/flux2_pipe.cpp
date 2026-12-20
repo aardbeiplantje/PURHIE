@@ -117,8 +117,12 @@ bool edit_reference_pixels(const unsigned char* rgb, int h, int w, std::vector<f
 
 std::unique_ptr<DevGen> DevGen::begin(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T,
                                       const float* noise, int h, int w, int steps, bool window, float guidance,
-                                      const std::vector<RefLatent>* refs) {
+                                      const std::vector<RefLatent>* refs, const DevRecipe* recipe) {
     if (!text || !noise || T < 1 || h < 1 || w < 1 || steps < 1) return nullptr;
+    if (recipe && !recipe->sigmas.empty() && (int)recipe->sigmas.size() != steps) {
+        fprintf(stderr, "flux2 sampler: the recipe has %zu sigmas for %d steps\n", recipe->sigmas.size(), steps);
+        return nullptr;
+    }
     if (refs)
         for (const RefLatent& r : *refs)
             if (!r.packed || r.h < 1 || r.w < 1) return nullptr;
@@ -138,7 +142,16 @@ std::unique_ptr<DevGen> DevGen::begin(const zimage::SafeTensors& dit, const zima
     g->window_ = window;
     g->guidance_ = guidance;
     const int N = h * w, C = 128;
-    klein_schedule(N, steps, g->sigmas_, g->timesteps_);
+    if (recipe && !recipe->sigmas.empty()) {
+        /* the given sigmas, then the terminal 0 (as the pipeline appends it); the timesteps are 1000 sigma for each step */
+        g->sigmas_ = recipe->sigmas;
+        g->sigmas_.push_back(0.0f);
+        g->timesteps_.clear();
+        for (int i = 0; i < steps; ++i) g->timesteps_.push_back(1000.0f * g->sigmas_[(size_t)i]);
+    } else {
+        klein_schedule(N, steps, g->sigmas_, g->timesteps_);
+    }
+    g->lora_ = recipe ? recipe->lora : nullptr;
     g->x_.assign(noise, noise + (size_t)C * N);
     g->v_.assign((size_t)C * N, 0.0f);
     if (refs) {  /* the references' latents, copied into one buffer first (refs_ points into it: it does not grow after) */
@@ -179,6 +192,7 @@ bool DevGen::part(double ms, bool* stepped) {
         opt.window = window_;
         opt.guidance = guidance_;  /* the guidance embedding (dev's file only; klein has none, and ignores it) */
         opt.refs = refs_;  /* an edit's reference images (none: a text to image) */
+        opt.lora = lora_;  /* the recipe's LoRA (none: the base model) */
         /* the transformer gets the pipeline's timestep / 1000, which is the sigma (it multiplies by 1000 itself) */
         pass_ = DitPass::begin(*dit_, text_, T_, x_.data(), h_, w_, sigmas_[(size_t)done_], nullptr, opt);
         if (!pass_) return fail();
@@ -225,9 +239,9 @@ bool DevGen::decode_part(double ms, float* image_out, bool* decoded) {
 
 bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,
                   int w, int steps, float* latents_out, float* image_out, bool window, float guidance,
-                  const std::vector<RefLatent>* refs) {
+                  const std::vector<RefLatent>* refs, const DevRecipe* recipe) {
     if (!text || !noise || !image_out || T < 1 || h < 1 || w < 1 || steps < 1) return false;
-    std::unique_ptr<DevGen> g = DevGen::begin(dit, vae, text, T, noise, h, w, steps, window, guidance, refs);
+    std::unique_ptr<DevGen> g = DevGen::begin(dit, vae, text, T, noise, h, w, steps, window, guidance, refs, recipe);
     if (!g) return false;
     const auto t0 = std::chrono::steady_clock::now();
     auto elapsed = [&t0]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };

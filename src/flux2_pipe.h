@@ -30,6 +30,14 @@ bool edit_size_within(int h, int w, long long pixels, int& ph, int& pw);
  * (steps + 1 values), timesteps = 1000 sigma (steps values) */
 void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<float>& timesteps);
 
+/* a sampling recipe on top of the pipeline's schedule: sigmas, when given, are the steps' sigmas (steps values; the terminal 0 is
+ * appended), in place of klein_schedule's (FLUX.2 dev Turbo's 8-step list); lora, when set, is a LoRA on the transformer's layers for
+ * every pass (flux2_lora.h; its tensors registered by the caller). Empty and null: the pipeline's own schedule and no LoRA. */
+struct DevRecipe {
+    std::vector<float> sigmas;
+    const zimage::SafeTensors* lora = nullptr;
+};
+
 /* the start noise [128][h][w] (host, channel-major: the pipeline's packed latents) and the text conditioning [T][CTX] (host, CTX the
  * transformer's text input: 3 x the text encoder's width) -> latents_out [128][h][w] (after the last step, host) and image_out
  * [3][16h][16w] (the decoder's raw output, host). Returns false on an error. dit: the transformer's weights, vae: the VAE's. window:
@@ -39,7 +47,8 @@ void klein_schedule(int N, int steps, std::vector<float>& sigmas, std::vector<fl
  * image edit's reference images' packed latents (flux2_dit.h's RefLatent; copied), none for a text to image. */
 bool dev_generate(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T, const float* noise, int h,
                   int w, int steps, float* latents_out, float* image_out, bool window = false, float guidance = 0.0f,
-                  const std::vector<RefLatent>* refs = nullptr);
+                  const std::vector<RefLatent>* refs = nullptr, const DevRecipe* recipe = nullptr);
+
 
 /* the same sampler by steps, for the server's progress: begin takes the text conditioning and the start noise, step runs the next Euler
  * step (one transformer pass), decode runs the VAE on the latents once every step has run. dev_generate is begin, the steps, decode.
@@ -50,7 +59,7 @@ public:
      * (not windowed and not registered) or an argument is wrong */
     static std::unique_ptr<DevGen> begin(const zimage::SafeTensors& dit, const zimage::SafeTensors& vae, const float* text, int T,
                                          const float* noise, int h, int w, int steps, bool window, float guidance,
-                                         const std::vector<RefLatent>* refs = nullptr);
+                                         const std::vector<RefLatent>* refs = nullptr, const DevRecipe* recipe = nullptr);
     int steps() const { return steps_; }
     int done() const { return done_; }
     /* runs the next step (the sigma of step done()), or the rest of one begun by part; false on an error, and the generator is
@@ -82,6 +91,7 @@ private:
     bool window_ = false;
     float guidance_ = 0.0f;
     std::vector<float> sigmas_, timesteps_, x_, v_;
+    const zimage::SafeTensors* lora_ = nullptr;
     std::vector<float> refs_data_;  /* the references' packed latents, copied (refs_ points into it) */
     std::vector<RefLatent> refs_;
     std::unique_ptr<DitPass> pass_;  /* the step begun by part, until its end */
