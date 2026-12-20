@@ -1,6 +1,7 @@
 // gpu_ops.cpp -- see gpu_ops.h.
 
 #include "inference_log.h"
+#include "hip_note.h"
 #include "kernel_loader.h"
 #include "gpu_ops.h"
 
@@ -54,7 +55,7 @@ int gpu_ops_init(const char* co_path) {
 }
 
 void gpu_ops_free(void) {
-    if (g_mod) (void)hipModuleUnload(g_mod);
+    if (g_mod) HIP_NOTE(hipModuleUnload(g_mod));
     g_mod = nullptr;
     g_norm = g_norm_rows = g_swiglu = g_router = g_combine = g_group = nullptr;
     g_hc_norm = g_hc_lowrank = g_hc_mix = g_ple_gate = g_ple_conv = g_mtp_concat = nullptr;

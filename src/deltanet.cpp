@@ -1,6 +1,7 @@
 // deltanet.cpp -- see deltanet.h.
 
 #include "inference_log.h"
+#include "hip_note.h"
 #include "kernel_loader.h"
 #include "deltanet.h"
 
@@ -32,7 +33,7 @@ int deltanet_init(const char* co_path) {
 }
 
 void deltanet_free(void) {
-    if (g_mod) (void)hipModuleUnload(g_mod);
+    if (g_mod) HIP_NOTE(hipModuleUnload(g_mod));
     g_mod = nullptr;
     g_pre = g_conv = g_conv_state = g_rule = g_norm = nullptr;
 }

@@ -3,6 +3,7 @@
 // ConvNeXt's channel-wise steps. The transposed convolutions are written as gathers (each output sample sums the inputs
 // that reach it), so every output is independent and the loops parallelize without races.
 #include "qwen3tts_codec.h"
+#include "hip_note.h"
 
 #include "gguf_mmap.h"
 #include "kernel_loader.h"
@@ -322,14 +323,14 @@ struct CodecDev {
     }
     ~CodecDev() {
         if (stream) {
-            (void)hipStreamSynchronize(stream);
-            (void)hipStreamDestroy(stream);
+            HIP_NOTE(hipStreamSynchronize(stream));
+            HIP_NOTE(hipStreamDestroy(stream));
         }
         if (base) {
-            (void)hipHostUnregister(base);
+            HIP_NOTE(hipHostUnregister(base));
             munmap(base, bytes);
         }
-        if (wbase) (void)hipHostUnregister(const_cast<void*>(wbase));
+        if (wbase) HIP_NOTE(hipHostUnregister(const_cast<void*>(wbase)));
     }
 };
 

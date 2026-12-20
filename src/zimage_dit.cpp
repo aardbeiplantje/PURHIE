@@ -228,7 +228,10 @@ bool SafeTensors::register_tensors(const std::vector<std::string>& names) const 
     std::vector<std::pair<uintptr_t, uintptr_t>> spans;
     for (const std::string& name : names) {
         auto it = t_.find(name);
-        if (it == t_.end()) return false;
+        if (it == t_.end()) {
+            fprintf(stderr, "safetensors: register_tensors: %s is not in the file\n", name.c_str());
+            return false;
+        }
         const Map& m = maps_[it->second.file];
         const uintptr_t lo = reinterpret_cast<uintptr_t>(m.base);
         const uintptr_t hi = lo + ((m.size + page - 1) & ~(page - 1));

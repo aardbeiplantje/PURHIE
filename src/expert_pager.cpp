@@ -1,6 +1,7 @@
 // expert_pager.cpp -- see expert_pager.h.
 
 #include "expert_pager.h"
+#include "hip_note.h"
 
 #include <algorithm>
 #include <chrono>
@@ -55,7 +56,7 @@ bool ExpertPager::edge_ref(int i) {
 void ExpertPager::edge_unref(int i) {
     if (i < 0 || --edges[i].refs > 0) return;
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    (void)hipHostUnregister(edges[i].p);
+    HIP_NOTE(hipHostUnregister(edges[i].p));
     (void)gguf_remap(gguf, edges[i].p, page);
 }
 
@@ -96,7 +97,7 @@ void ExpertPager::push_front(int i) {
 bool ExpertPager::release(int i) {
     Unit& u = units[i];
     const auto t0 = std::chrono::steady_clock::now();
-    (void)hipHostUnregister(u.p);
+    HIP_NOTE(hipHostUnregister(u.p));
     const auto t1 = std::chrono::steady_clock::now();
     st_unreg_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     unlink(i);
@@ -371,14 +372,14 @@ void ExpertPager::release_all() {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     for (Unit& u : units)
         if (u.reg) {
-            (void)hipHostUnregister(u.p);
+            HIP_NOTE(hipHostUnregister(u.p));
             (void)gguf_remap(gguf, u.p, u.len);
             u.reg = false;
             u.prev = u.next = -1;
         }
     for (Edge& e : edges) {
         if (e.refs > 0) {
-            (void)hipHostUnregister(e.p);
+            HIP_NOTE(hipHostUnregister(e.p));
             (void)gguf_remap(gguf, e.p, page);
         }
         e.refs = 0;

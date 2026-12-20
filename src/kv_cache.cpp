@@ -4,6 +4,7 @@
 // -> hipHostRegister to pin pages. No copies anywhere; kernels address these pages directly.
 
 #include "inference_log.h"
+#include "hip_note.h"
 #include "kv_cache.h"
 
 #include <cstdio>
@@ -115,7 +116,7 @@ bool map_slot(inference_kv_cache_t* c, int slot, int fd, bool reg_now) {
     char* a = slot_addr(c, slot);
     const bool ro = (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
     if (c->slot_reg[slot]) {
-        (void)hipHostUnregister(a);
+        HIP_NOTE(hipHostUnregister(a));
         c->slot_reg[slot] = 0;
         if (slot < c->reg_prefix) c->reg_prefix = slot;
     }
@@ -236,7 +237,7 @@ void kv_cache_free(inference_kv_cache_t *c) {
     if (!c) return;
     if (c->base && c->base != MAP_FAILED) {
         for (size_t i = 0; i < c->slot_reg.size(); ++i)
-            if (c->slot_reg[i]) (void)hipHostUnregister(slot_addr(c, (int)i));
+            if (c->slot_reg[i]) HIP_NOTE(hipHostUnregister(slot_addr(c, (int)i)));
         munmap(c->base, c->total_bytes);
     }
     for (int fd : c->slot_fd)

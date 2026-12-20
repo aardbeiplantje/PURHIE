@@ -1,6 +1,7 @@
 // attention.cpp -- see attention.h.
 
 #include "inference_log.h"
+#include "hip_note.h"
 #include "kernel_loader.h"
 #include "attention.h"
 #include "qsa.h"
@@ -102,7 +103,7 @@ int attention_init(const char* co_path) {
 }
 
 void attention_free(void) {
-    if (g_mod) (void)hipModuleUnload(g_mod);
+    if (g_mod) HIP_NOTE(hipModuleUnload(g_mod));
     g_mod = nullptr;
     for (int i = 0; i < ATTN_NDIMS; ++i) {
         g_prep[i] = g_combine[i] = g_bidir[i] = nullptr;

@@ -13,6 +13,7 @@
 // KV cache for attention, RecurrentState (conv + delta-rule state) for DeltaNet. Phase 20 Steps 4-5.
 
 #include "inference_log.h"
+#include "hip_note.h"
 #include "qwen_model.h"
 #include "inference.h"
 #include "inference_internal.h"
@@ -117,7 +118,7 @@ struct ShmRegion {
 
     void free() {
         if (!base) return;
-        (void)hipHostUnregister(base);
+        HIP_NOTE(hipHostUnregister(base));
         munmap(base, total);
         base = nullptr;
     }
@@ -183,7 +184,7 @@ struct LazyRows {
 
     void free() {
         if (!base) return;
-        for (const auto& r : regs) (void)hipHostUnregister(r.first);
+        for (const auto& r : regs) HIP_NOTE(hipHostUnregister(r.first));
         regs.clear();
         munmap(base, total);
         base = nullptr;
@@ -632,7 +633,7 @@ struct QwenModel {
         rs.free();
         glm.free();
         s.mem.free();
-        if (mpos_dev) (void)hipFree(mpos_dev);
+        if (mpos_dev) HIP_NOTE(hipFree(mpos_dev));
         for (size_t j = 1; j < seqs.size(); ++j) {
             seqs[j].rs.free();
             seqs[j].logits_mem.free();
@@ -1401,7 +1402,7 @@ struct QwenModel {
         mpos_active = mm_on && !mm_pos.empty();
         if (mpos_active) {
             if (mpos_cap < 3 * T) {
-                if (mpos_dev) (void)hipFree(mpos_dev);
+                if (mpos_dev) HIP_NOTE(hipFree(mpos_dev));
                 mpos_dev = nullptr;
                 mpos_cap = 0;
                 if (hipMalloc((void**)&mpos_dev, sizeof(int) * 3 * (size_t)T) != hipSuccess) {
@@ -3058,7 +3059,7 @@ struct QwenModel {
         struct Span {
             QwenModel* m;
             ~Span() {
-                if (m->img_span_dev) (void)hipFree((void*)m->img_span_dev);
+                if (m->img_span_dev) HIP_NOTE(hipFree((void*)m->img_span_dev));
                 m->img_span_dev = nullptr;
                 m->img_on = false;
             }
@@ -3074,7 +3075,7 @@ struct QwenModel {
                 return -1;
             }
             if (hipMemcpy(dev, span.data(), sizeof(int) * span.size(), hipMemcpyHostToDevice) != hipSuccess) {
-                (void)hipFree(dev);
+                HIP_NOTE(hipFree(dev));
                 qwen_set_error("image blocks: the span copy failed");
                 return -1;
             }

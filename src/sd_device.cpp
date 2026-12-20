@@ -2,6 +2,7 @@
 // (the host reads the activations after it). The GEMM covers the convolutions (weights x im2col), the linear layers and the
 // attention; the attention's score rows are chunked so the scores of a chunk stay within 16 MB.
 #include "sd_device.h"
+#include "hip_note.h"
 
 #include "kernel_loader.h"
 #include "blt_calib.h"
@@ -202,9 +203,30 @@ bool enabled() {
     return init();
 }
 
+/* the ranges registered now, by start (checked on a failure: an overlap with one of them is the usual cause of hipErrorInvalidValue) */
+static std::map<uintptr_t, size_t> g_regs;
+
 bool register_weights(const void* base, size_t bytes) {
-    if (!enabled() || !base) return false;
-    return hipHostRegister(const_cast<void*>(base), bytes, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained) == hipSuccess;
+    if (!enabled() || !base) {
+        fprintf(stderr, "sddev: register_weights(%zu bytes at %p) refused: enabled %d\n", bytes, base, (int)enabled());
+        return false;
+    }
+    const hipError_t e = hipHostRegister(const_cast<void*>(base), bytes, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained);
+    if (e != hipSuccess) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(base), b = a + bytes;
+        fprintf(stderr, "sddev: hipHostRegister of %zu bytes at %p failed: %s (hipError_t %d); %zu ranges registered\n", bytes, base,
+                hipGetErrorString(e), (int)e, g_regs.size());
+        size_t total = 0;
+        for (const auto& kv : g_regs) {
+            total += kv.second;
+            if (kv.first < b && a < kv.first + kv.second)
+                fprintf(stderr, "sddev:   overlaps %p + %zu\n", reinterpret_cast<const void*>(kv.first), kv.second);
+        }
+        fprintf(stderr, "sddev:   %.2f GiB registered in all\n", (double)total / (1024.0 * 1024.0 * 1024.0));
+        return false;
+    }
+    g_regs[reinterpret_cast<uintptr_t>(base)] = bytes;
+    return true;
 }
 
 void wait_device() {
@@ -212,7 +234,8 @@ void wait_device() {
 }
 
 void unregister_weights(const void* base) {
-    if (base && g_state == 1) (void)hipHostUnregister(const_cast<void*>(base));
+    if (base && g_state == 1) HIP_NOTE(hipHostUnregister(const_cast<void*>(base)));
+    if (base) g_regs.erase(reinterpret_cast<uintptr_t>(base));
 }
 
 std::recursive_mutex& run_mutex() { return g_run; }
@@ -221,7 +244,7 @@ StreamScope::StreamScope(void* stream) : stream_(stream), outer_(t_scope) { t_sc
 
 StreamScope::~StreamScope() {
     t_scope = outer_;
-    if (g_state == 1) (void)hipStreamSynchronize(static_cast<hipStream_t>(stream_));  // (a failure shows at the next sync of the caller)
+    if (g_state == 1) HIP_NOTE(hipStreamSynchronize(static_cast<hipStream_t>(stream_)));  // (a failure shows at the next sync of the caller)
     for (const auto& b : held_) release(b.first, b.second);  // (to the outer scope, if any)
 }
 
@@ -238,8 +261,8 @@ void* priority_stream_create() {
 
 void stream_destroy(void* stream) {
     if (stream && g_state == 1) {
-        (void)hipStreamSynchronize(static_cast<hipStream_t>(stream));
-        (void)hipStreamDestroy(static_cast<hipStream_t>(stream));
+        HIP_NOTE(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
+        HIP_NOTE(hipStreamDestroy(static_cast<hipStream_t>(stream)));
     }
 }
 
@@ -254,12 +277,12 @@ constexpr size_t kPoolCacheBytes = (size_t)16 << 30;
 // the cached pinned blocks back to the system, the largest first, until at most keep bytes stay cached (g_pool_mu held)
 void trim_pinned(size_t keep) {
     if (g_cached_bytes <= keep) return;
-    (void)hipDeviceSynchronize();  // no kernel may still read a block that is freed
+    HIP_NOTE(hipDeviceSynchronize());  // no kernel may still read a block that is freed
     while (g_cached_bytes > keep && !g_free.empty()) {
         size_t big = 0;
         for (size_t i = 1; i < g_free.size(); ++i)
             if (g_free[i].cap > g_free[big].cap) big = i;
-        (void)hipHostFree(g_free[big].p);
+        HIP_NOTE(hipHostFree(g_free[big].p));
         g_cached_bytes -= g_free[big].cap;
         g_free.erase(g_free.begin() + (long)big);
     }
@@ -352,7 +375,7 @@ void trim_device(size_t keep) {
         size_t big = 0;
         for (size_t i = 1; i < g_dfree.size(); ++i)
             if (g_dfree[i].cap > g_dfree[big].cap) big = i;
-        (void)hipFree(g_dfree[big].p);
+        HIP_NOTE(hipFree(g_dfree[big].p));
         g_dcached_bytes -= g_dfree[big].cap;
         g_dfree.erase(g_dfree.begin() + (long)big);
     }
@@ -1123,7 +1146,7 @@ void* device_scratch(size_t bytes) {
     static void* buf = nullptr;
     static size_t cap = 0;
     if (bytes > cap) {
-        if (buf) (void)hipFree(buf);
+        if (buf) HIP_NOTE(hipFree(buf));
         buf = nullptr;
         cap = 0;
         if (hipMalloc(&buf, bytes) != hipSuccess) throw std::runtime_error("sd device: out of device memory");
@@ -1198,18 +1221,18 @@ bool tune_round(Tuning& tu, Run run, void* out, size_t nbytes, bool skip_slow, b
             drelease(ref, nbytes);
             return false;
         }
-        (void)hipDeviceSynchronize();
-        (void)hipMemcpy(ref, out, nbytes, hipMemcpyDeviceToDevice);
+        HIP_NOTE(hipDeviceSynchronize());
+        HIP_NOTE(hipMemcpy(ref, out, nbytes, hipMemcpyDeviceToDevice));
         have_ref = true;
     }
     while (tu.next < n && (!spread || tu.ref_i < 0 || ms_since(r0) < kTuneMs)) {
         const int i = tu.next++;
         auto w0 = std::chrono::steady_clock::now();
         if (!run(i)) continue;
-        (void)hipDeviceSynchronize();
+        HIP_NOTE(hipDeviceSynchronize());
         double t = ms_since(w0);
         if (!have_ref) {
-            (void)hipMemcpy(ref, out, nbytes, hipMemcpyDeviceToDevice);
+            HIP_NOTE(hipMemcpy(ref, out, nbytes, hipMemcpyDeviceToDevice));
             have_ref = true;
             tu.ref_i = i;
         } else if (!all_timed && diff_words(out, ref, nbytes) != 0) {
@@ -1222,7 +1245,7 @@ bool tune_round(Tuning& tu, Run run, void* out, size_t nbytes, bool skip_slow, b
         }
         w0 = std::chrono::steady_clock::now();
         run(i);
-        (void)hipDeviceSynchronize();
+        HIP_NOTE(hipDeviceSynchronize());
         t = ms_since(w0);
         report(i, t);
         if (t < tu.best) {
@@ -1243,7 +1266,7 @@ size_t g_ws_cap = 0;
 
 bool ensure_workspace(size_t bytes) {
     if (bytes <= g_ws_cap) return true;
-    if (g_ws) (void)hipFree(g_ws);
+    if (g_ws) HIP_NOTE(hipFree(g_ws));
     g_ws = nullptr;
     g_ws_cap = 0;
     if (hipMalloc(&g_ws, bytes) != hipSuccess) return false;  // device-only: the host never touches it
@@ -1255,14 +1278,14 @@ bool ensure_workspace(size_t bytes) {
 unsigned diff_words(const void* a, const void* b, size_t bytes) {
     unsigned* cnt = static_cast<unsigned*>(dalloc(sizeof(unsigned)));
     unsigned zero = 0;
-    (void)hipMemcpy(cnt, &zero, sizeof(unsigned), hipMemcpyHostToDevice);
+    HIP_NOTE(hipMemcpy(cnt, &zero, sizeof(unsigned), hipMemcpyHostToDevice));
     const long n = (long)(bytes / 4);
     const void* ap = a;
     const void* bp = b;
     void* args[] = {(void*)&ap, (void*)&bp, (void*)&n, (void*)&cnt};
     launch(f_count_diff, dim3((unsigned)((n + kThreads - 1) / kThreads), 1, 1), args);
     unsigned host = 0;
-    (void)hipMemcpy(&host, cnt, sizeof(unsigned), hipMemcpyDeviceToHost);
+    HIP_NOTE(hipMemcpy(&host, cnt, sizeof(unsigned), hipMemcpyDeviceToHost));
     drelease(cnt, sizeof(unsigned));
     return host;
 }
@@ -1284,7 +1307,7 @@ bool run_once(const Plan& p, const hipblasLtMatmulAlgo_t& algo, const uint16_t* 
     const bool ok = hipblasLtMatmul(g_handle, p.desc, &alpha, W, p.la, xb, p.lb, &beta, y, p.lc, y, p.lc, &algo, g_ws, p.ws, nullptr) ==
                     HIPBLAS_STATUS_SUCCESS;
     if (g_time_on) {  /* SD_TIME: the products' wall time (synchronous), in the same table as the kernels' */
-        (void)hipStreamSynchronize(nullptr);
+        HIP_NOTE(hipStreamSynchronize(nullptr));
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::lock_guard<std::mutex> lk(g_time_mu);
         TimeStat& st = g_time_stats["hipblaslt_gemm"];
@@ -1509,7 +1532,7 @@ bool gemm_impl(bool bf16, int M, int N, int K, const void* A, long lda, const vo
         return false;
     }
     if (g_time_on) {  /* SD_TIME: the convolutions' and attention's products, synchronous, in the table */
-        (void)hipStreamSynchronize(nullptr);
+        HIP_NOTE(hipStreamSynchronize(nullptr));
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
         std::lock_guard<std::mutex> lk(g_time_mu);
         TimeStat& st = g_time_stats["blt_product"];

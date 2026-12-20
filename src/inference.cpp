@@ -2,6 +2,7 @@
 // Thin FFI wrappers around the C++ HIP implementation. All state in inference_model_t.
 
 #include "inference_log.h"
+#include "hip_note.h"
 #include "inference.h"
 #include "inference_internal.h"
 #include "gguf_mmap.h"
@@ -199,7 +200,7 @@ static bool pin_gguf(gguf_model_t* gguf, std::vector<const QuantWeight*> cpu_onl
 }
 
 static void unpin(std::vector<std::pair<void*, size_t>>& pinned) {
-    for (const auto& r : pinned) (void)hipHostUnregister(r.first);
+    for (const auto& r : pinned) HIP_NOTE(hipHostUnregister(r.first));
     pinned.clear();
 }
 

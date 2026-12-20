@@ -1,6 +1,7 @@
 // glm5_gpu.cpp -- see glm5_gpu.h.
 
 #include "glm5_gpu.h"
+#include "hip_note.h"
 
 #include "inference_log.h"
 #include "kernel_loader.h"
@@ -32,7 +33,7 @@ int glm5_gpu_init(const char* co_path) {
 }
 
 void glm5_gpu_free(void) {
-    if (g_mod) (void)hipModuleUnload(g_mod);
+    if (g_mod) HIP_NOTE(hipModuleUnload(g_mod));
     g_mod = nullptr;
 }
 

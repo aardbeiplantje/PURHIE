@@ -1,6 +1,7 @@
 // qmatvec.cpp — see qmatvec.h.
 
 #include "inference_log.h"
+#include "hip_note.h"
 #include "kernel_loader.h"
 #include "qmatvec.h"
 #include "quant_types.h"
@@ -164,7 +165,7 @@ int qmatvec_init(const char *co_path) {
 }
 
 void qmatvec_free(void) {
-    if (g_mod) (void)hipModuleUnload(g_mod);
+    if (g_mod) HIP_NOTE(hipModuleUnload(g_mod));
     g_mod = nullptr;
     memset(g_fn, 0, sizeof(g_fn));
     memset(g_fn_q8, 0, sizeof(g_fn_q8));

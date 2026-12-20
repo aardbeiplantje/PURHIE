@@ -4,6 +4,7 @@
 // alloc). The front end (the log-mel) stays on the host, and the chunk's mel goes to the device per chunk. The host reference
 // (nemotron_asr.cpp, NEMOTRON_DEVICE=cpu) is the oracle of these steps: the same operations in the same order.
 #include "nemotron_asr_internal.h"
+#include "hip_note.h"
 
 #include "kernel_loader.h"
 #include "sd_device.h"
@@ -312,7 +313,7 @@ bool nemotron_gpu_open(nemotron_asr* m) {
     std::unique_ptr<DeviceState> d(new DeviceState());
     d->weights = base;
     if (!load_kernels(d->k)) {
-        if (d->k.mod) (void)hipModuleUnload(d->k.mod);
+        if (d->k.mod) HIP_NOTE(hipModuleUnload(d->k.mod));
         sddev::unregister_weights(base);
         nemotron_set_error("nemotron device encoder: nemotron_gpu.co cannot be loaded");
         return false;
@@ -328,7 +329,7 @@ void nemotron_gpu_close(nemotron_asr* m) {
     sddev::wait_device();  // no kernel may still read the weights when they are released (its own stream: synchronized here too)
     sddev::stream_destroy(d->stream);
     sddev::unregister_weights(d->weights);
-    if (d->k.mod) (void)hipModuleUnload(d->k.mod);
+    if (d->k.mod) HIP_NOTE(hipModuleUnload(d->k.mod));
     delete d;
     m->dev = nullptr;
 }

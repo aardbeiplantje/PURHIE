@@ -1,6 +1,7 @@
 // qsa.cpp -- see qsa.h. The kernels are in qsa.hip (qsa.co).
 
 #include "qsa.h"
+#include "hip_note.h"
 
 #include "inference_log.h"
 #include "kernel_loader.h"
@@ -30,7 +31,7 @@ int qsa_gpu_init(const char* co_path) {
 }
 
 void qsa_gpu_free(void) {
-    if (g_mod) (void)hipModuleUnload(g_mod);
+    if (g_mod) HIP_NOTE(hipModuleUnload(g_mod));
     g_mod = nullptr;
 }
 

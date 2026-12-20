@@ -4,6 +4,7 @@
 // 16 positions per frame). The rotary is the standard one: the talker's M-RoPE with its three position axes equal (text
 // only, no padding) is the same rotation.
 #include "qwen3tts.h"
+#include "hip_note.h"
 #include "hip_check.h"
 
 #include "gguf_mmap.h"
@@ -159,7 +160,7 @@ void unmap(const void* base) {
     std::lock_guard<std::mutex> lk(mu);
     for (size_t i = 0; i < mapped.size(); ++i)
         if (mapped[i].first == base) {
-            (void)hipHostUnregister(const_cast<void*>(base));
+            HIP_NOTE(hipHostUnregister(const_cast<void*>(base)));
             mapped.erase(mapped.begin() + (long)i);
             return;
         }
@@ -687,7 +688,7 @@ struct Arena {
     }
     void close() {
         if (!base) return;
-        (void)hipHostUnregister(base);
+        HIP_NOTE(hipHostUnregister(base));
         munmap(base, size);
         base = nullptr;
     }
