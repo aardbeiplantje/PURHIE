@@ -74,7 +74,7 @@ my $no_draft = ($o{draft} // '') eq 'none';  # (no draft head, not even a model'
 delete $o{draft} if $no_draft;
 die "--draft goes with --model\n" if $o{draft} && !$o{model};
 die "--models-dir: no directory $o{'models-dir'}\n" if $o{'models-dir'} && !-d $o{'models-dir'};
-# --expander NAME: the chat model that expands a MiniMax-H3-Image prompt, with the release's prompts from --expander-prompts DIR
+# --expander NAME: the chat model that expands an image prompt (image_expand), with the release's prompts from --expander-prompts DIR
 die "--expander needs --expander-prompts DIR (the PE repository's prompt/t2i)\n" if $o{expander} && !$o{'expander-prompts'};
 our $EXP = $o{expander} ? eval { ROCm::Inference::Expand::load_prompts($o{'expander-prompts'}) } : undef;
 die "--expander-prompts $o{'expander-prompts'}: " . ($@ =~ s/\s+\z//r) . "\n" if $o{expander} && !$EXP;
@@ -2756,6 +2756,7 @@ sub flux2_edit {
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
     error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
     my $image = qi21_picture($p);
+    no_edit_expand($p);
     my $o = stage_options($p, $f, undef, 1);
     return stage_request($req, $f, $prompt, $o->{size}, $o->{seed}, $o->{steps}, undef, $o->{response_format}, { image => $image });
 }
@@ -2817,11 +2818,9 @@ route::post '/v1/images/generations' => sub {
     error(400, "prompt: at most $max_prompt characters") if length $prompt > $max_prompt;
     my $n = $p->{n} // 1;
     error(400, 'n: 1 (one image per request)') unless $n =~ /\A1\z/;
-    # the prompt expansion (--expander): on by default for minimax-h3-image; "expand": false sends the prompt as it is. Its
-    # aspect ratio sizes the image when the request gives no size
-    error(400, 'expand: true needs --expander (for minimax-h3-image)') if $p->{expand} && !($EXP && $model eq 'minimax-h3-image');
+    # the prompt expansion (--expander, image_expand): every model's on "expand": true, minimax-h3-image's by default
     my ($revised, $ratio);
-    ($prompt, $revised, $ratio) = minimax_expand($p, $prompt) if $model eq 'minimax-h3-image';
+    ($prompt, $revised, $ratio) = image_expand($p, $prompt, $model);
     my $size = $p->{size} // ($ratio ? ROCm::Inference::Expand::ratio_size($ratio)
                 : $model eq 'minimax-h3-image' ? '1024x1024' : $model eq 'z-image-turbo' || $model eq 'flux2-klein-4b' || $model eq 'flux2-klein-9b-nvfp4' || $model eq 'flux2-klein-9b' || $model eq 'flux2-dev' ? '1024x1024' : '512x512');
     error(400, "size: WIDTHxHEIGHT, not '$size'") unless $size =~ /\A\d+x\d+\z/;
@@ -2840,8 +2839,9 @@ route::post '/v1/images/generations' => sub {
     my $guidance = $p->{guidance};
     error(400, 'guidance: a number from 0 to 20') if defined $guidance && !($guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20);
     error(400, 'guidance: FLUX.2 dev only') if defined $guidance && $staged && $staged->{aux} =~ /\Aflux2-/ && $model ne 'flux2-dev';
-    # MiniMax-H3-Image's options: its linears (minimax_fast) and the expanded prompt's caption (the revised prompt of its answer)
-    my $x = $staged->{aux} eq 'minimax' ? { fast => minimax_fast($p), revised => $revised } : defined $lora ? { lora => $lora } : undef;
+    # MiniMax-H3-Image's linears (minimax_fast), dev's LoRA, and the expanded prompt's caption (the revised prompt of the answer)
+    my $x = { ($staged->{aux} eq 'minimax' ? (fast => minimax_fast($p)) : ()), (defined $lora ? (lora => $lora) : ()),
+              (defined $revised ? (revised => $revised) : ()) };
     return stage_request($req, $staged, $prompt, $size, $seed, $steps, $guidance, $fmt, $x);  # (every model is staged: see the dispatch above)
 };
 
@@ -2878,14 +2878,38 @@ sub minimax_fast {
     error(400, 'fast: true or false') if defined $f && !(ref $f eq 'JSON::PP::Boolean' || (!ref $f && $f =~ /\A[01]\z/));
     return defined $f ? ($f ? 1 : 0) : $MM_FAST;
 }
-# minimax_expand($p, $prompt): the prompt as the expansion (--expander, on by default; "expand": false sends it as it is) writes it:
-# ($prompt, $revised, $ratio), the caption and its aspect ratio (the image's size when the request gives none). The prompt as it is when
-# the expansion does not run or fails (logged by expand_prompt). Both routes expand here.
-sub minimax_expand {
-    my ($p, $prompt) = @_;
-    return ($prompt) unless $EXP && ($p->{expand} // 1);
-    my $e = expand_prompt('minimax-h3-image', $prompt) or return ($prompt);
-    return ($e->{caption}, $e->{caption}, $e->{ratio});
+# image_expand($p, $prompt, $model): the prompt as the expansion (--expander) writes it, for every image model: on by default for
+# minimax-h3-image (its release expands every prompt), on "expand": true for the others; "expand": false sends the prompt as it is.
+# Returns ($prompt, $revised, $ratio): the caption (the answer's revised prompt) and, for minimax-h3-image, its aspect ratio (the image's
+# size when the request gives none; the other models keep their default size, whose limits the ratio's sizes may not meet). A caption
+# for another model is cut at a sentence end within $EXP_CHARS (the FLUX.2 pipelines read 512 tokens; sd-turbo's CLIP reads 77 anyway).
+# The prompt as it is when the expansion fails (logged by expand_prompt). An edit is not expanded (expand: true is refused there).
+# Every generation route expands here.
+my $EXP_CHARS = 2000;
+sub image_expand {
+    my ($p, $prompt, $model) = @_;
+    my $mm = defined $model && $model eq 'minimax-h3-image';
+    my $e = $p->{expand};
+    error(400, 'expand: true or false') if defined $e && !(ref $e eq 'JSON::PP::Boolean' || (!ref $e && $e =~ /\A(?:[01]|true|false)\z/));
+    $e = $e eq 'false' ? 0 : $e ? 1 : 0 if defined $e;
+    return ($prompt) unless $e // $mm;
+    error(400, 'expand: true needs --expander (the chat model that writes the caption)') if $e && !$EXP;
+    return ($prompt) unless $EXP;
+    my $x = expand_prompt($model // 'image', $prompt) or return ($prompt);
+    my $caption = $x->{caption};
+    if (!$mm && length $caption > $EXP_CHARS) {
+        my $cut = substr $caption, 0, $EXP_CHARS;
+        $cut =~ s/(?<=[.!?])\s[^.!?]*\z// or $cut =~ s/\s+\S*\z//;
+        $caption = $cut;
+    }
+    return ($caption, $caption, $mm ? $x->{ratio} : undef);
+}
+# an edit's prompt is the user's instruction, not a caption: no expansion
+sub no_edit_expand {
+    my ($p) = @_;
+    my $e = $p->{expand};
+    error(400, 'expand: not for an edit (its prompt is the change to make, sent as it is)')
+        if defined $e && (ref $e ? $$e : $e =~ /\A(?:1|true)\z/);
 }
 
 # The expansions of this process, by prompt (the expander samples: a repeat of a prompt would give another caption, and the text
@@ -3207,8 +3231,10 @@ sub qi21_staged {
     job3d_reap();
     error(503, 'the device is busy with a 3D generation' . job3d_running_note($req) . ': try again when it completes', 'server_error')
         if defined $JOB3D_RUN;
+    my $revised;
+    if (defined $image) { no_edit_expand($p) } else { ($prompt, $revised) = image_expand($p, $prompt, 'qwen-image-2.1') }
     return stage_request($req, { id => 'qwen-image-2.1', aux => 'qwenimage21' }, $prompt, $size, $seed, $steps, undef, $fmt,
-                         defined $image ? { image => $image } : undef);
+                         { (defined $image ? (image => $image) : ()), (defined $revised ? (revised => $revised) : ()) });
 }
 # qwen-image-1's image for a synchronous request, made on the pipeline's background thread (qwen-image-2.1's path before it was staged:
 # the $kind qwenimage21 still works here)
@@ -3218,6 +3244,7 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
     my $name = $kind eq 'qwenimage1' ? 'qwen-image-1' : 'qwen-image-2.1';
     my ($prompt, $size, $steps, $seed, $fmt) = qi21_options($p, $kind);
     my %x = $kind eq 'qwenimage1' ? qi1_extra($p) : ();
+    if ($image) { no_edit_expand($p) } else { ($prompt) = image_expand($p, $prompt, $name) }
     job3d_reap();
     error(503, 'the device is busy with a 3D generation' . job3d_running_note($req) . ': try again when it completes', 'server_error')
         if defined $JOB3D_RUN;
@@ -3383,7 +3410,7 @@ sub img_store {
     require MIME::Base64;
     my $as_png = $j->{options}{response_format} eq 'png';
     my %item = (b64_json => MIME::Base64::encode_base64($png, ''));
-    $item{revised_prompt} = $j->{revised} if defined $j->{revised};  # (MiniMax-H3-Image: the expanded prompt)
+    $item{revised_prompt} = $j->{revised} if defined $j->{revised};  # (the expanded prompt, when the expansion ran)
     my $body = $as_png ? $png : $J->encode({ created => time, data => [\%item] });
     @$j{qw(ctype bytes)} = ($as_png ? 'image/png' : 'application/json', length $body);
     $j->{file} = $j->{sync} ? undef : file_put($j->{id} . ($as_png ? '.png' : '.json'), $body);
@@ -3653,14 +3680,14 @@ sub stage_job {
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
     error(400, "prompt: at most $max characters") if length $prompt > $max;
-    error(400, 'expand: true needs --expander (for minimax-h3-image)') if $p->{expand} && !($EXP && $mm);
     my $image = staged_edit_picture($p, $f);
+    no_edit_expand($p) if defined $image;
     img_drive();
     my $open = grep { $IMG_JOB{$_}{status} =~ /\A(?:queued|in_progress)\z/ } @IMG_ORDER;
     error(429, "$open image jobs are queued or running (at most $IMG_OPEN_MAX): try again when one is done", 'rate_limit_error')
         if $open >= $IMG_OPEN_MAX;
     my ($revised, $ratio);
-    ($prompt, $revised, $ratio) = minimax_expand($p, $prompt) if $mm;
+    ($prompt, $revised, $ratio) = image_expand($p, $prompt, $f->{id}) unless defined $image;
     my $options = stage_options($p, $f, $ratio, defined $image ? 1 : 0);
     $options->{edit} = JSON::PP::true if defined $image;
     my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
@@ -3702,6 +3729,7 @@ route::post '/v1/images/jobs' => sub {
     my ($prompt, $size, $steps, $seed, $fmt) = qi21_options($p, $kind);
     my %x = $kind eq 'qwenimage1' ? qi1_extra($p) : ();
     my $image = defined $p->{image} ? qi21_picture($p) : undef;
+    no_edit_expand($p) if defined $image;
     img_drive();
     my $open = grep { $IMG_JOB{$_}{status} =~ /\A(?:queued|in_progress)\z/ } @IMG_ORDER;
     error(429, "$open image jobs are queued or running (at most $IMG_OPEN_MAX): try again when one is done", 'rate_limit_error')
@@ -3713,9 +3741,12 @@ route::post '/v1/images/jobs' => sub {
         $options{negative_prompt} = $x{negative} if defined $x{negative};
     }
     my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
+    my $revised;
+    ($prompt, $revised) = image_expand($p, $prompt, $model) unless defined $image;
     my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $model, kind => $kind,
                               prompt => $prompt, image => $image, options => \%options,
                               ($kind eq 'qwenimage21' ? (staged => 1) : ()) };  # (qwen-image-2.1: a staged run, stage_start)
+    $j->{revised} = $revised if defined $revised;
     push @IMG_ORDER, $id;
     img_drive();
     img_prune();
@@ -5214,10 +5245,13 @@ takes C<"fast": true> or C<"fast": false> for its own image, whatever the defaul
 
 =item --expander I<name>
 
-A chat model that expands a MiniMax-H3-Image prompt before the image, as the release does: a caption and an aspect ratio, from
-a thinking pass with the release's prompts (C<--expander-prompts>). A C<minimax-h3-image> request is expanded by default; C<"expand":
-false> sends the prompt as it is, and the response's C<data[0].revised_prompt> is the caption that was used. The ratio sizes the
-image when the request gives no C<size>. Synchronous: the server waits for the expansion, and the image after it.
+A chat model that expands an image prompt before the image, as MiniMax-H3-Image's release does: a caption and an aspect ratio, from
+a pass with the release's prompts (C<--expander-prompts>). Every image model's generation takes C<"expand": true> (the FLUX.2
+models, z-image-turbo, the Qwen-Image models, sd-turbo); a C<minimax-h3-image> request is expanded by default. C<"expand": false>
+sends the prompt as it is, and the response's C<data[0].revised_prompt> (a job's C<revised_prompt>) is the caption that was used.
+The ratio sizes a minimax-h3-image when the request gives no C<size>; the other models keep their default size, and a caption for
+them is cut at a sentence end within 2000 characters. An edit's prompt is not expanded (C<"expand": true> is refused there).
+Synchronous: the server waits for the expansion (about 8 s with the 4B), and the image after it.
 
 =item --expander-prompts F<dir>
 
