@@ -371,6 +371,9 @@ sub flux2_dev_record {
     my %dev = %f;
     my $path = delete $dev{dit};
     $dev{loras} = { flux2_loras() };  # the LoRAs a request may name ("lora": NAME); optional
+    # the largest LoRA counts too: a request's LoRA is registered whole next to the transformer (the Turbo LoRA: 2.8 GB)
+    my ($lora) = sort { $b <=> $a } map { (-s $_->{file}) || 0 } values %{ $dev{loras} };
+    $bytes += $lora // 0;
     return { id => 'flux2-dev', aux => 'flux2-dev', path => $path, dev => \%dev, info => { bytes => $bytes }, dir => 1, m => undef,
              used => 0, queue => [], running => [] };
 }
@@ -893,6 +896,13 @@ sub make_room {
     while (1) {
         my $avail = mem_available();
         if (defined $avail) { $avail -= $_->{info}{bytes} + ($_->{tower_bytes} // 0) for grep { $_->{m} } values %M, values %AUX }
+        # the KV store, while a chat model that reads and writes it stays: its files are page cache that MemAvailable counts as
+        # free, but they are in use (FLUX.2 dev next to Gemma 4 26B and a 32 GB store on disk: 126 GB for 124, the GPU's weights
+        # evicted and read in again, a step's block 735 s with the GPU idle)
+        if (defined $avail && $o{store} && grep { $_->{m} } values %M) {
+            my ($store) = eval { store_usage($o{store}) };
+            $avail -= $store // 0;
+        }
         my $fits = !defined $avail || $avail - $o{'models-margin'} * 2**30 >= $need;
         my $count_ok = !$o{'models-max'} || (grep { $_->{m} } values %M, values %AUX) < $o{'models-max'};
         last if $fits && $count_ok;
