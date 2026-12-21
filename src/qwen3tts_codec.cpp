@@ -3,6 +3,7 @@
 // ConvNeXt's channel-wise steps. The transposed convolutions are written as gathers (each output sample sums the inputs
 // that reach it), so every output is independent and the loops parallelize without races.
 #include "qwen3tts_codec.h"
+#include "weights_pin.h"
 #include "hip_note.h"
 
 #include "gguf_mmap.h"
@@ -311,6 +312,7 @@ struct CodecDev {
     char* base = nullptr;  // the arena
     size_t bytes = 0, used = 0;
     const void* wbase = nullptr;  // the registered GGUF mapping
+    size_t wbytes = 0;            // its size (weights_unpin)
     float *xin = nullptr, *u[2] = {nullptr, nullptr}, *p = nullptr, *x1 = nullptr, *z = nullptr, *outw = nullptr;
     std::vector<float*> tin, tout;  // per layer id: its history in and out [ch][g] (null: no history on the device)
     SnakeDev bsnake[4], rsnake[4][3][2], osnake;
@@ -330,7 +332,7 @@ struct CodecDev {
             HIP_NOTE(hipHostUnregister(base));
             munmap(base, bytes);
         }
-        if (wbase) HIP_NOTE(hipHostUnregister(const_cast<void*>(wbase)));
+        if (wbase) weights_unpin(const_cast<void*>(wbase), wbytes);
     }
 };
 
@@ -1032,9 +1034,10 @@ void dev_init(qwen3tts_codec* m) {
         d->osnake = snake_of(m->out_snake);
         size_t map_size = 0;
         const void* wb = gguf_map_base(m->g, &map_size);
-        if (!wb || HIP_NOTE_V(hipHostRegister(const_cast<void*>(wb), map_size, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained)) != hipSuccess)
-            return;
+        if (!wb || weights_pin(const_cast<void*>(wb), map_size, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained) != hipSuccess)
+            return;  // (locked and registered: weights_pin.h)
         d->wbase = wb;
+        d->wbytes = map_size;
         if (HIP_NOTE_V(hipStreamCreateWithFlags(&d->stream, hipStreamNonBlocking)) != hipSuccess) return;
         m->dev = std::move(d);
     } catch (const std::exception&) {

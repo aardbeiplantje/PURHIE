@@ -46,14 +46,15 @@ public:
     /* the tensor as float (BF16 converted), its shape; false if absent (host path) */
     bool get(const std::string& name, std::vector<float>& out, std::vector<size_t>& shape) const;
     /* device path: the mapping registered for the GPU (read in place, no copy); false if the registration fails. The registration
-     * is released with the object (hipHostUnregister before the unmap: an unmapped range that stays registered keeps its bytes
-     * against the process's registration limit, about 29 GB, until the process ends) */
+     * is released with the object (hipHostUnregister before the unmap: an unmapped range that stays registered stays with the
+     * driver until the process ends). The file is read in first and locked in memory (sddev::register_weights, weights_pin.h): a
+     * registration fails when there is not enough memory to lock it */
     bool register_device() const;
-    /* the registration of the named tensors only: the page-aligned runs of the mapping that hold them, merged (for a file larger than
-     * the process's registration limit, as FLUX.2 dev's 35 GB). Released with the object, as register_device. False if a tensor is
+    /* the registration of the named tensors only: the page-aligned runs of the mapping that hold them, merged (a window: for a file
+     * that is not registered whole, as the text encoders' layers when the whole file does not fit). Released with the object, as register_device. False if a tensor is
      * absent or a registration fails (the runs this call registered are released again). Call it once per object. */
     bool register_tensors(const std::vector<std::string>& names) const;
-    /* releases the runs register_tensors registered (a window, for a file larger than the registration limit); the device must be
+    /* releases the runs register_tensors registered (a window); the device must be
      * idle (sddev::wait_device) first. The next window may register the same pages again. */
     void release_registered() const;
     /* a BF16 tensor's bits in the mapping (read in place by the GPU), its shape; false if absent or not BF16 */

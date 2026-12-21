@@ -60,8 +60,16 @@ All binaries use the same zero-copy approach:
   the others without manual steps: the server unloads, holds back and reloads models itself, and aicli's tools take a small
   model's sloppy arguments. Fix the policy or the tool, not the user's workflow. How it is done (ARCHITECTURE.md section 3,
   "The memory policy"):
-  - `make_room` unloads idle models before a load. It counts the KV store as in use while a chat model stays (its files
-    are page cache that MemAvailable calls free), and a FLUX.2 dev load counts its LoRA.
+  - **Weights are locked in memory** (`mlock`, then `hipHostRegister`: `src/weights_pin.h`, used by `sddev::register_weights`
+    and the GGUF pin). A registered page that the kernel reclaims or moves stops the GPU until the driver validates it again
+    (the GPU idle, one or two cores busy, blocks of seconds to minutes). Locked pages are not reclaimed and MemAvailable no
+    longer counts them. When there is not enough memory to lock a model, its load fails with "registration" in the message,
+    and the server unloads its least recently used idle model and tries again. The host keeps
+    `vm.compact_unevictable_allowed=0` (compaction does not move locked pages). Every new registration of file-backed weights
+    goes through `weights_pin` / `weights_unpin` or `sddev::register_weights`; `/dev/shm` buffers need no lock (no swap).
+  - `make_room` unloads idle models before a load, against MemAvailable (which leaves the locked weights out). It counts the KV
+    store as in use while a chat model stays (its files are page cache that MemAvailable calls free), and a FLUX.2 dev load
+    counts its LoRA.
   - `held_back`: a request for a model that does not fit next to a running image or audio job waits (deferred) until
     the job is done, instead of loading anyway and pushing out the pages the GPU reads.
   - A file is read into memory before its registration (`SafeTensors::register_device` / `register_tensors`, the

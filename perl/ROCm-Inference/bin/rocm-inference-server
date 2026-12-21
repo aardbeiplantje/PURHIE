@@ -229,9 +229,9 @@ sub aux_load {
         };
         last if $m;
         my $why = ($@ || 'no model') =~ s/ at \S+ line \d+\.?\n?\z//r;
-        # the device layer registers each loaded model's files for the GPU, and a process can hold only about 29 GB registered
-        # (make_room counts RAM, not this): a registration that fails unloads the least recently used idle model, and the load tries
-        # again; with none left to unload, the load fails as before
+        # the device layer locks and registers each loaded model's weights (weights_pin.h): when there is not enough memory to lock
+        # them, the registration fails, the least recently used idle model is unloaded, and the load tries again; with none left to
+        # unload, the load fails
         my $victim = $why =~ /regist/ ? lru_idle_model($a) : undef;
         if (!$victim) {
             $LOG->error(event => 'audio', msg => "$kind $a->{path}: $why");
@@ -886,23 +886,25 @@ sub unload {
 
 # Before loading r: unload idle models (least recently used first, never --model / --embedding-model) until r fits
 # in the memory available less --models-margin GB, and --models-max allows one more. Loaded anyway when nothing more
-# can go. Available: MemAvailable (what other programs hold, llama-server's too, is not in it) less the files of the
-# models loaded here: their pages are pinned, but the kernel still counts them as page cache it could reclaim
-# (Qwen3.6-35B, 20 GB pinned: MemAvailable 2.7 GB lower, its KV cache and scratch).
+# can go: the load then fails if its weights cannot be locked (weights_pin.h), and the load unloads more and tries again.
+# Available: MemAvailable. The loaded models' weights are locked in memory (mlock, weights_pin.h), so MemAvailable no longer
+# counts them (it did when they were plain registered page cache: they had to be taken off by hand); what is still counted
+# is the KV store, while a chat model that reads and writes it stays (its files are page cache in use: FLUX.2 dev next to
+# Gemma 4 26B and a 32 GB store on disk was 126 GB for 124, a step's block 735 s with the GPU idle, 2026-12-21).
+sub mem_room {
+    my $avail = mem_available() // return undef;
+    if ($o{store} && grep { $_->{m} } values %M) {
+        my ($store) = eval { store_usage($o{store}) };
+        $avail -= $store // 0;
+    }
+    return $avail;
+}
 sub make_room {
     my ($r) = @_;
     my $need = footprint($r);
     my @lru = sort { $a->{used} <=> $b->{used} } grep { $_->{m} && $_->{dir} && $_ != $r } values %M, values %AUX;
     while (1) {
-        my $avail = mem_available();
-        if (defined $avail) { $avail -= $_->{info}{bytes} + ($_->{tower_bytes} // 0) for grep { $_->{m} } values %M, values %AUX }
-        # the KV store, while a chat model that reads and writes it stays: its files are page cache that MemAvailable counts as
-        # free, but they are in use (FLUX.2 dev next to Gemma 4 26B and a 32 GB store on disk: 126 GB for 124, the GPU's weights
-        # evicted and read in again, a step's block 735 s with the GPU idle)
-        if (defined $avail && $o{store} && grep { $_->{m} } values %M) {
-            my ($store) = eval { store_usage($o{store}) };
-            $avail -= $store // 0;
-        }
+        my $avail = mem_room();
         my $fits = !defined $avail || $avail - $o{'models-margin'} * 2**30 >= $need;
         my $count_ok = !$o{'models-max'} || (grep { $_->{m} } values %M, values %AUX) < $o{'models-max'};
         last if $fits && $count_ok;
@@ -920,9 +922,11 @@ sub held_back {
     my ($r) = @_;
     return 0 if $r->{m} || $r->{ahead};
     my @hold = grep { $_ != $r && ($_->{busy} || $_->{pending}) } values %AUX or return 0;
+    # MemAvailable leaves out the loaded models' locked weights (weights_pin.h); the idle ones make_room would unload count as room,
+    # a load under way as taken (its weights are not all locked yet)
     my $avail = mem_available() // return 0;
-    for my $x (grep { $_->{m} && !idle($_) } values %M, values %AUX) { $avail -= $x->{info}{bytes} + ($x->{tower_bytes} // 0) }
-    $avail -= $_->{info}{bytes} for grep { !$_->{m} && $_->{pending} } @hold;  # (a load under way: its files are not all read)
+    $avail += $_->{info}{bytes} + ($_->{tower_bytes} // 0) for grep { $_->{m} && idle($_) && $_->{dir} && $_ != $r } values %M, values %AUX;
+    $avail -= $_->{info}{bytes} for grep { !$_->{m} && $_->{pending} } @hold;
     if ($o{store} && grep { $_->{m} && !idle($_) } values %M) {
         my ($store) = eval { store_usage($o{store}) };
         $avail -= $store // 0;
@@ -1064,8 +1068,19 @@ sub load {
     # (the memory available is logged at each load: a load that fails on hipHostRegister is not a memory shortage)
     $LOG->info('model', model => $r->{id}, event => 'load-start', msg => 'MemAvailable ' . mem_gb());
     # (read in steps: the load finishes on the mapping that read it)
-    my $m = eval { $ahead && $ahead->{load} ? $ahead->{load}->finish : load_model($r->{path}, { stage => $o{stage} }) };
-    $m or die "cannot load $r->{path}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r || last_error()) . "\n";
+    # A load whose weights cannot be locked in memory fails with "registration" in its message (weights_pin.h): the least recently
+    # used idle model is unloaded and the load tries again, until none is left to unload
+    my $m;
+    while (1) {
+        $m = eval { $ahead && $ahead->{load} ? $ahead->{load}->finish : load_model($r->{path}, { stage => $o{stage} }) };
+        last if $m;
+        my $why = ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) || last_error();
+        my $victim = $why =~ /regist/ ? lru_idle_model($r) : undef;
+        die "cannot load $r->{path}: $why\n" unless $victim;
+        $LOG->info('model', model => $r->{id}, event => 'unload', msg => "$victim->{id}: memory for this model ($why)");
+        unload($victim);
+        $ahead = undef;  # (the read-in load is spent: the next try loads the file itself)
+    }
     my $pages = stage_info($m);
     my $mem = $pages =~ /(\d+) of (\d+) MB on 2 MB pages/ ? "$1 of $2 MB on 2 MB pages" : '';
     $r->{resident} = $pages =~ /(\d+) of (\d+) MB/ ? $2 * 2**20 : undef;  # (what is pinned: resident)

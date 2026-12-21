@@ -39,7 +39,8 @@ struct Options {
     int double_blocks = 0;
     int single_blocks = 0;
     std::vector<RefLatent> refs;
-    /* windowed residency (dev, for a file larger than the process's registration limit): the caller registers nothing; dev_dit
+    /* windowed residency (dev, when the file is not registered whole; it was for the old per-process
+     * registration limit, before amdgpu.no_system_mem_limit=1): the caller registers nothing; dev_dit
      * registers the tensors of each block just before it runs, and releases them after the device is idle */
     bool window = false;
     /* a LoRA on dev (flux2_lora.h): the file's tensors must be registered for the device (SafeTensors::register_device) before the
@@ -47,8 +48,8 @@ struct Options {
     const zimage::SafeTensors* lora = nullptr;
 };
 
-/* the tensors a run reads (the names of the blocks it runs), for SafeTensors::register_tensors: the file is larger than the process's
- * registration limit for dev, so only these are registered. */
+/* the tensors a run reads (the names of the blocks it runs), for SafeTensors::register_tensors: a run that does not register the file
+ * whole (windows) registers only these. */
 std::vector<std::string> dit_tensor_names(const zimage::SafeTensors& st, const Options& opt = Options());
 
 /* text [T][CTX] (the prompt's conditioning: the text stage's stack, host memory), packed latent [128][h][w] (host memory), t: the

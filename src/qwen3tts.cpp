@@ -4,6 +4,7 @@
 // 16 positions per frame). The rotary is the standard one: the talker's M-RoPE with its three position axes equal (text
 // only, no padding) is the same rotation.
 #include "qwen3tts.h"
+#include "weights_pin.h"
 #include "hip_note.h"
 #include "hip_check.h"
 
@@ -148,8 +149,8 @@ bool ready() {
 // the rows of one matvec). Returns 1 when registered.
 int map(const void* base, size_t size) {
     if (!ready() || !base) return 0;
-    if (HIP_NOTE_V(hipHostRegister(const_cast<void*>(base), size, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained)) != hipSuccess)
-        return 0;
+    if (weights_pin(const_cast<void*>(base), size, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained) != hipSuccess)
+        return 0;  // (locked and registered: weights_pin.h)
     std::lock_guard<std::mutex> lk(mu);
     mapped.emplace_back(base, size);
     return 1;
@@ -160,7 +161,7 @@ void unmap(const void* base) {
     std::lock_guard<std::mutex> lk(mu);
     for (size_t i = 0; i < mapped.size(); ++i)
         if (mapped[i].first == base) {
-            HIP_NOTE(hipHostUnregister(const_cast<void*>(base)));
+            weights_unpin(const_cast<void*>(base), mapped[i].second);
             mapped.erase(mapped.begin() + (long)i);
             return;
         }

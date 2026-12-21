@@ -71,10 +71,20 @@ processes loading a model at the same moment could map one file, each writing it
 The goal: on the 128 GB box, any model that fits in memory by itself works, through the aicli harness, next to whatever else
 is loaded, with no manual unloads. The server decides what stays, what goes and what waits:
 
+- **Locked weights** (`src/weights_pin.h`). Every registration of file-backed weights locks the range (`mlock`) and then registers
+  it (`hipHostRegister`); its release unregisters and unlocks it. A registered page is still page cache: until 2026-12-21 the
+  kernel could reclaim it (or compaction move it), and each time the amdgpu driver stopped the GPU's queues, validated the range
+  again on the CPU and started them again. Before `amdgpu.no_system_mem_limit=1` (2026-12-20) the driver refused registrations
+  past about 29 GB, which kept memory from filling; without the limit, everything registered, memory filled, and the GPU sat
+  idle while one or two cores restored pages (FLUX.2 dev next to a chat model; FLUX.2 klein 9B with 59 GB free but fragmented).
+  Locked, the pages stay; MemAvailable leaves them out, so the memory check sees the real room; and a lock that does not fit
+  fails the load with "registration" in its message, which makes the server unload its least recently used idle model and try
+  again (`load`, `aux_load`, `flux2_dev_load`). The host keeps `vm.compact_unevictable_allowed=0`, so compaction does not move
+  locked pages. `INFERENCE_WEIGHTS_MLOCK=0` registers without the lock. The `/dev/shm` buffers are shmem: with no swap they
+  cannot be reclaimed and need no lock.
 - **`make_room`** (before a load): unloads idle models, least recently used first, until the new one fits in MemAvailable less
-  `--models-margin`. MemAvailable counts page cache as free, so the files of the loaded models are taken off it (their pages are
-  registered but still page cache), and so is the KV store while a chat model that reads and writes it stays (on disk it is
-  page cache too, 32 GB here). A model's size is its files and KV caches; FLUX.2 dev's also counts its largest LoRA, which is
+  `--models-margin` (`mem_room`). The loaded models' locked weights are not in MemAvailable; the KV store is taken off it while
+  a chat model that reads and writes it stays (on disk it is page cache that MemAvailable counts as free, 32 GB here). A model's size is its files and KV caches; FLUX.2 dev's also counts its largest LoRA, which is
   registered whole next to the transformer (about 74 GB in all). Measured 2026-12-21: without the store counted, FLUX.2 dev was
   loaded next to Gemma 4 26B and a 32 GB store, 126 GB for 124: the kernel evicted the weights the GPU reads and read them in
   again (two cores busy, the GPU idle, the text stage 434 s against 21 s, one block of a step 735 s).
@@ -86,8 +96,9 @@ is loaded, with no manual unloads. The server decides what stays, what goes and 
 - **Read in before registration.** A cold file registered as it is faults its pages in one at a time inside `hipHostRegister`
   (which holds the process's memory map meanwhile): FLUX.2 dev's 35 GB transformer took over 5 minutes that way. GGUF models are
   read ahead in steps (`inference_load_begin`, io_uring); safetensors files are read in by `SafeTensors::register_device` and
-  `register_tensors` (the text encoders' layer windows) in 16 MB pieces, `MADV_POPULATE_READ`, on 8 threads, then registered
-  (FLUX.2 klein 9B, 18 GB: 4.2 s read, 0.4 s registered).
+  `register_tensors` (the text encoders' layer windows) in 16 MB pieces, `MADV_POPULATE_READ`, on 8 threads, then locked and
+  registered (FLUX.2 klein 9B, 18 GB: 1.1 s read from the page cache, 2.6 s with the lock and the registration). Not with
+  `MADV_HUGEPAGE`: on a fragmented memory every fault then asks for a 2 MB folio and the kernel reclaims and compacts for it.
 - **Kept in memory, read at load.** FLUX.2 dev registers its transformer (35.5 GB), its text encoder (35.6 GB: the 30 layers of
   Mistral Small 3.1 it uses, BF16) and its VAE whole at load, each read in first, and a request's LoRA (2.8 GB) whole once:
   registered pages stay resident, so the text stage reads the encoder in place (5 to 10 s) instead of reading and registering

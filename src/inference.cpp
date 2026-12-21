@@ -3,6 +3,7 @@
 
 #include "inference_log.h"
 #include "hip_note.h"
+#include "weights_pin.h"
 #include "inference.h"
 #include "inference_internal.h"
 #include "gguf_mmap.h"
@@ -161,17 +162,16 @@ static bool pin_gguf(gguf_model_t* gguf, std::vector<const QuantWeight*> cpu_onl
         const char* cur = base;
         auto pin = [&](const char* end) {
             if (end <= cur) return true;
-            if (pager) (void)mlock(cur, (size_t)(end - cur));  // (as the pager's units: expert_pager.cpp)
-            // the range in pieces of pin_chunk_bytes() (one piece when that is 0)
+            // the range in pieces of pin_chunk_bytes() (one piece when that is 0), each locked and registered (weights_pin.h:
+            // a registered page the kernel reclaims stops the GPU until it is read back)
             const size_t chunk = pin_chunk_bytes();
             for (const char* p = cur; p < end;) {
                 const char* q = chunk && (size_t)(end - p) > chunk ? p + chunk : end;
-                const hipError_t e = hipHostRegister((void*)p, (size_t)(q - p), hipHostRegisterReadOnly);
+                char why[256];
+                const hipError_t e = weights_pin((void*)p, (size_t)(q - p), hipHostRegisterReadOnly, why, sizeof why);
                 if (e != hipSuccess) {
-                    snprintf(g_pin_error, sizeof g_pin_error, "hipHostRegister of %zu bytes (a GGUF map, piece of %zu) failed: %s",
-                             (size_t)(q - p), (size_t)(end - cur), hipGetErrorString(e));
-                    INFER_LOG("[pin_model] hipHostRegister(GGUF map %d, %zu bytes, ReadOnly) failed: %s\n", i,
-                              (size_t)(q - p), hipGetErrorString(e));
+                    snprintf(g_pin_error, sizeof g_pin_error, "%s (a GGUF map, piece of %zu bytes)", why, (size_t)(end - cur));
+                    INFER_LOG("[pin_model] GGUF map %d: %s\n", i, why);
                     return false;
                 }
                 pinned.push_back({(void*)p, (size_t)(q - p)});
@@ -200,7 +200,7 @@ static bool pin_gguf(gguf_model_t* gguf, std::vector<const QuantWeight*> cpu_onl
 }
 
 static void unpin(std::vector<std::pair<void*, size_t>>& pinned) {
-    for (const auto& r : pinned) HIP_NOTE(hipHostUnregister(r.first));
+    for (const auto& r : pinned) weights_unpin(r.first, r.second);
     pinned.clear();
 }
 
@@ -220,10 +220,10 @@ static bool pin_tensors(gguf_model_t* g, int il, std::vector<std::pair<void*, si
     for (size_t i = 0; i < r.size();) {  // merged: a page may hold the ends of two tensors
         uintptr_t b = r[i].first, e = r[i].second;
         for (++i; i < r.size() && r[i].first <= e; ++i) e = std::max(e, r[i].second);
-        const hipError_t er = hipHostRegister((void*)b, (size_t)(e - b), hipHostRegisterReadOnly);
+        char why[256];
+        const hipError_t er = weights_pin((void*)b, (size_t)(e - b), hipHostRegisterReadOnly, why, sizeof why);
         if (er != hipSuccess) {
-            snprintf(g_pin_error, sizeof g_pin_error, "hipHostRegister of %zu bytes (a tensor range) failed: %s",
-                     (size_t)(e - b), hipGetErrorString(er));
+            snprintf(g_pin_error, sizeof g_pin_error, "%s (a tensor range)", why);
             unpin(pinned);
             return false;
         }
@@ -277,11 +277,11 @@ static void make_expert_pager(inference_model* m) {
 
 static bool pin_model_memory(inference_model* m) {
     if (m->stage.base) {  // every tensor the GPU reads is in the stage: pin it, leave the GGUF mapping to the CPU
-        const hipError_t e = hipHostRegister(m->stage.base, m->stage.bytes, hipHostRegisterReadOnly);
+        char why[256];
+        const hipError_t e = weights_pin(m->stage.base, m->stage.bytes, hipHostRegisterReadOnly, why, sizeof why);
         if (e != hipSuccess) {
-            snprintf(g_pin_error, sizeof g_pin_error, "hipHostRegister of %zu bytes (the stage) failed: %s", m->stage.bytes,
-                     hipGetErrorString(e));
-            INFER_LOG("[pin_model] hipHostRegister(stage, %zu bytes) failed: %s\n", m->stage.bytes, hipGetErrorString(e));
+            snprintf(g_pin_error, sizeof g_pin_error, "%s (the stage)", why);
+            INFER_LOG("[pin_model] stage: %s\n", why);
             return false;
         }
         m->pinned.push_back({m->stage.base, m->stage.bytes});

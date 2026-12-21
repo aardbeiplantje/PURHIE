@@ -2,6 +2,7 @@
 // (the host reads the activations after it). The GEMM covers the convolutions (weights x im2col), the linear layers and the
 // attention; the attention's score rows are chunked so the scores of a chunk stay within 16 MB.
 #include "sd_device.h"
+#include "weights_pin.h"
 #include "hip_note.h"
 
 #include "kernel_loader.h"
@@ -222,11 +223,12 @@ bool register_weights(const void* base, size_t bytes) {
         fprintf(stderr, "sddev: register_weights(%zu bytes at %p) refused: enabled %d\n", bytes, base, (int)enabled());
         return false;
     }
-    const hipError_t e = HIP_NOTE_V(hipHostRegister(const_cast<void*>(base), bytes, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained));
+    /* locked, then registered (weights_pin.h): a registered page that the kernel reclaims stops the GPU until it is read back */
+    const hipError_t e = weights_pin(const_cast<void*>(base), bytes, hipHostRegisterReadOnly | hipExtHostRegisterCoarseGrained);
     std::lock_guard<std::mutex> lk(g_regs_mu);
     if (e != hipSuccess) {
         const uintptr_t a = reinterpret_cast<uintptr_t>(base), b = a + bytes;
-        fprintf(stderr, "sddev: hipHostRegister of %zu bytes at %p failed: %s (hipError_t %d); %zu ranges registered\n", bytes, base,
+        fprintf(stderr, "sddev: registering %zu bytes at %p (locked, then hipHostRegister) failed: %s (hipError_t %d); %zu ranges registered\n", bytes, base,
                 hipGetErrorString(e), (int)e, g_regs.size());
         size_t total = 0;
         for (const auto& kv : g_regs) {
@@ -249,11 +251,14 @@ void wait_device() {
 }
 
 void unregister_weights(const void* base) {
-    if (base && g_state == 1) HIP_NOTE(hipHostUnregister(const_cast<void*>(base)));
     if (!base) return;
     std::lock_guard<std::mutex> lk(g_regs_mu);
     auto it = g_regs.find(reinterpret_cast<uintptr_t>(base));
-    if (it == g_regs.end()) return;
+    if (it == g_regs.end()) {  // (not registered here: unregistered as asked, nothing to unlock)
+        if (g_state == 1) HIP_NOTE(hipHostUnregister(const_cast<void*>(base)));
+        return;
+    }
+    if (g_state == 1) weights_unpin(const_cast<void*>(base), it->second);
     g_reg_bytes -= it->second;
     g_regs.erase(it);
 }
