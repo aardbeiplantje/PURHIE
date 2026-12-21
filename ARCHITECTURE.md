@@ -88,6 +88,11 @@ is loaded, with no manual unloads. The server decides what stays, what goes and 
   read ahead in steps (`inference_load_begin`, io_uring); safetensors files are read in by `SafeTensors::register_device` and
   `register_tensors` (the text encoders' layer windows) in 16 MB pieces, `MADV_POPULATE_READ`, on 8 threads, then registered
   (FLUX.2 klein 9B, 18 GB: 4.2 s read, 0.4 s registered).
+- **Kept in memory, read at load.** FLUX.2 dev registers its transformer (35.5 GB), its text encoder (35.6 GB: the 30 layers of
+  Mistral Small 3.1 it uses, BF16) and its VAE whole at load, each read in first, and a request's LoRA (2.8 GB) whole once:
+  registered pages stay resident, so the text stage reads the encoder in place (5 to 10 s) instead of reading and registering
+  it a layer at a time per prompt (138 s cold, 2026-12-21). The text stage's rows of the last 4 prompts are kept (31.5 MB
+  each): the same prompt again, with another seed, size or step count, skips the encoder.
 - Right after a server that held a large registration stops, the driver releases it, and a new load may be slow for a while
   (a 1.6 GB model read at 0.1 GB/s 20 s after such a restart, 3 GB/s a minute later).
 

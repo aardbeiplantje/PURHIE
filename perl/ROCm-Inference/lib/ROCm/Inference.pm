@@ -1877,13 +1877,14 @@ sub new {
 
 # ROCm::Inference::Flux2::Dev->begin(%o): the same as new, but the load runs on a thread of its own, so the caller goes on meanwhile.
 # ready is true once the files are loaded; finish then gives the model (it dies when the load failed). progress is 0 to 1: the
-# device's registered bytes that the load has added, against the transformer's and the VAE's files (the two it registers whole).
+# device's registered bytes that the load has added, against the transformer's, the text encoder's and the VAE's files (the three it
+# registers whole).
 sub begin {
     my ($class, %o) = @_;
     my %loras = _check(%o);
     my $task = ROCm::Inference::_f2dev_open_begin(@o{qw(transformer vae text tokenizer)});
     my $bytes = 0;
-    $bytes += -s $o{$_} for qw(transformer vae);
+    $bytes += -s $o{$_} for qw(transformer text vae);
     return bless { task => $task, base => ROCm::Inference::_f2dev_registered_bytes(), bytes => $bytes, transformer => $o{transformer},
                    loras => \%loras, loaded => undef }, $class;
 }
@@ -1903,7 +1904,7 @@ sub progress {
     my ($img) = @_;
     return 1 if $img->{h} || !$img->{bytes};
     my $n = ROCm::Inference::_f2dev_registered_bytes() - $img->{base};
-    my $f = $n <= 0 ? 0 : $n / $img->{bytes};  # (the last 1% is the text encoder's and the tokenizer's: 99 until it is loaded)
+    my $f = $n <= 0 ? 0 : $n / $img->{bytes};  # (the last 1% is the tokenizer's: 99 until it is loaded)
     return $f > 0.99 ? 0.99 : $f;
 }
 

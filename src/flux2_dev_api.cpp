@@ -17,6 +17,8 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <deque>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <string>
@@ -49,6 +51,12 @@ struct f2dev {
     std::unique_ptr<zimage::SafeTensors> lora;  /* f2dev_lora_load: the Turbo LoRA, registered for the device (null: none loaded) */
     tokenizer_t* tok = nullptr;
     int text_dim = 0;  /* the text stage's row width (its three taps) = the transformer's text input */
+    /* the text stage's rows of the last prompts (newest first): a prompt again (another seed, size or step count) skips the encoder.
+     * 512 x text_dim floats each (31.5 MB at 15360) */
+    struct TextRows { std::string prompt; int n_real; std::vector<float> rows; };
+    std::deque<TextRows> text_cache;
+    std::mutex text_mu;
+    static constexpr size_t kTextCache = 4;
     f2dev(const std::string& d, const std::string& v, const std::string& t) : dit(d), vae(v), text(t) {}
     ~f2dev() {
         if (tok) tokenizer_free(tok);
@@ -122,8 +130,12 @@ f2dev_t* f2dev_open(const char* dit_path, const char* vae_path, const char* text
         g_error = "flux2 dev: the transformer's registration failed";
         return nullptr;
     }
-    /* the text encoder is not registered whole: its layers are registered as the stack runs (flux2_text's windows, the text stage
-     * once per prompt), so the registration stays under the process's limit with the transformer whole */
+    /* the text encoder registered whole too (read in first: register_device), so it stays in memory between prompts and the text
+     * stage reads it in place: 35.6 GB, the stage 5 to 10 s from memory against 138 s when its layers were registered (and read
+     * in) one window at a time per prompt. A registration that fails (the old per-process limit, amdgpu without
+     * no_system_mem_limit=1) leaves the windows: the layers registered as the stack runs (flux2_text's Window) */
+    if (!d->text.register_device())
+        fprintf(stderr, "flux2 dev: the text encoder %s is not registered whole; its layers are registered per prompt\n", text_path);
     if (!d->vae.register_device()) {
         g_error = "flux2 dev: the VAE's registration failed";
         return nullptr;
@@ -189,6 +201,41 @@ f2dev_t* f2dev_open_take(f2dev_open_task_t* task) {
 
 namespace {
 
+/* the text stage: the prompt's 512 tokens (padded) through the text encoder, its rows into out (T x text_dim); a prompt of the last few
+ * is taken from the cache. Throws on an error */
+void text_rows(f2dev* dev, const char* prompt, std::vector<float>& out) {
+    const int T = flux2::kDevMaxTokens;
+    const size_t n = (size_t)T * dev->text_dim;
+    {
+        std::lock_guard<std::mutex> lock(dev->text_mu);
+        for (auto it = dev->text_cache.begin(); it != dev->text_cache.end(); ++it)
+            if (it->prompt == prompt && it->rows.size() == n) {
+                out = it->rows;
+                fprintf(stderr, "flux2: text stage, %d tokens, from the cache (the prompt of a run before)\n", it->n_real);
+                if (it != dev->text_cache.begin()) {
+                    f2dev::TextRows hit = std::move(*it);
+                    dev->text_cache.erase(it);
+                    dev->text_cache.push_front(std::move(hit));
+                }
+                return;
+            }
+    }
+    std::vector<int> ids(T);
+    const int n_real = flux2::dev_prompt_ids(dev->tok, prompt, T, ids.data());
+    if (n_real < 0) throw std::runtime_error("the prompt does not tokenize");
+    out.resize(n);
+    const auto t_text = std::chrono::steady_clock::now();
+    const bool windowed = !dev->text.device_registered();
+    if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, out.data(), windowed))
+        throw std::runtime_error("the text encoder failed");
+    fprintf(stderr, "flux2: text stage, %d tokens, %.1f s%s\n", n_real,
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count(),
+            windowed ? " (its layers registered one at a time)" : "");
+    std::lock_guard<std::mutex> lock(dev->text_mu);
+    dev->text_cache.push_front({prompt, n_real, out});
+    while (dev->text_cache.size() > f2dev::kTextCache) dev->text_cache.pop_back();
+}
+
 /* the pipeline with the noise given: the text stage (512 tokens, padded), the sampler, the decode, the 8-bit pixels (rgb: height x
  * width x 3) */
 int run(f2dev_t* dev, const char* prompt, int height, int width, int steps, float guidance, const float* noise, unsigned char* rgb,
@@ -199,15 +246,8 @@ int run(f2dev_t* dev, const char* prompt, int height, int width, int steps, floa
             throw std::runtime_error("the size must be multiples of 16 from 64 to 2048, and the steps at least 1");
         if (!std::isfinite(guidance)) throw std::runtime_error("the guidance must be a finite number");
         const int T = flux2::kDevMaxTokens;
-        std::vector<int> ids(T);
-        const int n_real = flux2::dev_prompt_ids(dev->tok, prompt, T, ids.data());
-        if (n_real < 0) throw std::runtime_error("the prompt does not tokenize");
-        std::vector<float> text((size_t)T * dev->text_dim);
-        const auto t_text = std::chrono::steady_clock::now();
-        if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, text.data(), true))
-            throw std::runtime_error("the text encoder failed");
-        fprintf(stderr, "flux2: text stage, %d tokens, %.1f s\n", n_real,
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count());
+        std::vector<float> text;
+        text_rows(dev, prompt, text);
         const int gh = height / 16, gw = width / 16;
         std::vector<float> pix((size_t)3 * height * width);
         if (!flux2::dev_generate(dev->dit, dev->vae, text.data(), T, noise, gh, gw, steps, nullptr, pix.data(), false, guidance, nullptr,
@@ -223,17 +263,7 @@ int run(f2dev_t* dev, const char* prompt, int height, int width, int steps, floa
 
 /* a job's text stage: the prompt's 512 tokens (padded) through the text encoder, the rows into job->text */
 void stage_text(f2dev_job* job, const char* prompt) {
-    f2dev* dev = job->dev;
-    const int T = flux2::kDevMaxTokens;
-    std::vector<int> ids(T);
-    const int n_real = flux2::dev_prompt_ids(dev->tok, prompt, T, ids.data());
-    if (n_real < 0) throw std::runtime_error("the prompt does not tokenize");
-    job->text.resize((size_t)T * dev->text_dim);
-    const auto t_text = std::chrono::steady_clock::now();
-    if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, job->text.data(), true))
-        throw std::runtime_error("the text encoder failed");
-    fprintf(stderr, "flux2: text stage, %d tokens, %.1f s\n", n_real,
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count());
+    text_rows(job->dev, prompt, job->text);
 }
 
 /* an edit's reference: the encoder's stages run (about ms milliseconds of them, or all of them when whole), and once the reference's
