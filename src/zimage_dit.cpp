@@ -4,11 +4,14 @@
 #include "sd_device.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <thread>
 #include <utility>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -209,8 +212,42 @@ bool SafeTensors::get(const std::string& name, std::vector<float>& out, std::vec
     return true;
 }
 
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+
+/* reads a mapping in before its registration: 16 MB pieces, MADV_POPULATE_READ, on several threads at once (the disk's queue kept
+ * full). A cold file registered as it is faults its pages in one at a time inside hipHostRegister, which holds the process's memory
+ * map meanwhile: FLUX.2 dev's 35 GB transformer took over 5 minutes that way on two busy cores, against the disk's 2 to 3. A page
+ * the populate cannot read (a kernel before 5.14) is read by a byte a page. Logged when it takes more than a second. */
+static void read_in(const uint8_t* base, size_t size) {
+    const size_t piece = (size_t)16 << 20;
+    const size_t pieces = (size + piece - 1) / piece;
+    const auto t0 = std::chrono::steady_clock::now();
+    madvise((void*)base, size, MADV_HUGEPAGE);  /* (2 MB folios where the file system has them: inference.cpp's measure) */
+    std::atomic<size_t> next{0};
+    auto work = [&]() {
+        for (size_t k; (k = next.fetch_add(1)) < pieces;) {
+            const uint8_t* p = base + k * piece;
+            const size_t n = std::min(piece, size - k * piece);
+            if (madvise((void*)p, n, MADV_POPULATE_READ) == 0) continue;
+            volatile uint8_t sink = 0;
+            for (size_t o = 0; o < n; o += 4096) sink ^= p[o];
+            (void)sink;
+        }
+    };
+    const unsigned nt = (unsigned)std::min<size_t>(8, std::max<size_t>(1, pieces));
+    std::vector<std::thread> th;
+    for (unsigned i = 1; i < nt; ++i) th.emplace_back(work);
+    work();
+    for (auto& t : th) t.join();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (s > 1.0) fprintf(stderr, "safetensors: read in %.1f GB in %.1f s (%.0f MB/s)\n", size / 1e9, s, size / 1e6 / s);
+}
+
 bool SafeTensors::register_device() const {
     if (maps_.empty()) return false;
+    for (size_t i = 0; i < maps_.size(); ++i) read_in(maps_[i].base, maps_[i].size);
     for (size_t i = 0; i < maps_.size(); ++i)
         if (!sddev::register_weights(maps_[i].base, maps_[i].size)) {
             for (size_t k = 0; k < i; ++k) sddev::unregister_weights(maps_[k].base);
