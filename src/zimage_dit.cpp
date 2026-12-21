@@ -220,7 +220,7 @@ bool SafeTensors::get(const std::string& name, std::vector<float>& out, std::vec
  * full). A cold file registered as it is faults its pages in one at a time inside hipHostRegister, which holds the process's memory
  * map meanwhile: FLUX.2 dev's 35 GB transformer took over 5 minutes that way on two busy cores, against the disk's 2 to 3. A page
  * the populate cannot read (a kernel before 5.14) is read by a byte a page. Logged when it takes more than a second. */
-static void read_in(const uint8_t* base, size_t size) {
+static void read_in(const uint8_t* base, size_t size, bool log = true) {
     const size_t piece = (size_t)16 << 20;
     const size_t pieces = (size + piece - 1) / piece;
     const auto t0 = std::chrono::steady_clock::now();
@@ -242,7 +242,7 @@ static void read_in(const uint8_t* base, size_t size) {
     work();
     for (auto& t : th) t.join();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (s > 1.0) fprintf(stderr, "safetensors: read in %.1f GB in %.1f s (%.0f MB/s)\n", size / 1e9, s, size / 1e6 / s);
+    if (log && s > 1.0) fprintf(stderr, "safetensors: read in %.1f GB in %.1f s (%.0f MB/s)\n", size / 1e9, s, size / 1e6 / s);
 }
 
 bool SafeTensors::register_device() const {
@@ -282,6 +282,9 @@ bool SafeTensors::register_tensors(const std::vector<std::string>& names) const 
         if (!runs.empty() && s.first <= runs.back().second) runs.back().second = std::max(runs.back().second, s.second);
         else runs.push_back(s);
     }
+    /* read in first (as register_device): a layer's window of a cold text encoder would otherwise fault in page by page inside the
+     * registration. Not logged: a window is a layer, many a prompt (flux2_text's text stage logs its time) */
+    for (const auto& r : runs) read_in(reinterpret_cast<const uint8_t*>(r.first), r.second - r.first, false);
     std::vector<const void*> done;
     for (const auto& r : runs) {
         const void* start = reinterpret_cast<const void*>(r.first);
