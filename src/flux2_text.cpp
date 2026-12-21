@@ -170,22 +170,15 @@ bool dev_mistral_stack(const zimage::SafeTensors& st, const int* ids, int T, int
         sddev::swiglu(g.get(), u.get(), g.get(), (size_t)T * MLP);
         sddev::linear_bf16(g.get(), T, wd, MLP, D, zeros.get(), dn.get());
         sddev::add(X.get(), dn.get(), (size_t)T * D);
-        /* the taps: the stream after layer 10 and after layer 20 (before any norm) */
-        if (l + 1 == 10 || l + 1 == 20) {
+        /* the taps: the stream after layers 10, 20 and 30, raw (before any norm). FLUX.2 dev's text encoder has 40 layers, so
+         * diffusers' hidden_states[30] is not the last entry and is not normed; ComfyUI's 30-layer file reads its last layer raw too
+         * (llama.py: "explicit layer taps read the raw last layer output", final_layer_norm_intermediate False). The final norm
+         * (model.norm) is not used. */
+        if (l + 1 == 10 || l + 1 == 20 || l + 1 == 30) {
             const int j = (l + 1) / 10 - 1;
             for (int t = 0; t < T; ++t) std::memcpy(out + ((size_t)t * 3 + j) * D, X.get() + (size_t)t * D, sizeof(float) * D);
         }
     }
-    /* the tap after layer 30 is the final RMSNorm's output */
-    const uint16_t* wn = nullptr;
-    if (!bf16(st, "model.norm.weight", {D}, wn)) return false;
-    if (!window.open({"model.norm.weight"})) {
-        fprintf(stderr, "flux2 text: the final norm does not register\n");
-        return false;
-    }
-    DevBuf N((size_t)T * D);
-    sddev::rms_norm(X.get(), T, D, wn, EPS, N.get());
-    for (int t = 0; t < T; ++t) std::memcpy(out + ((size_t)t * 3 + 2) * D, N.get() + (size_t)t * D, sizeof(float) * D);
     return true;
 }
 

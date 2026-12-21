@@ -2,8 +2,9 @@
 """FLUX.2 dev's text conditioning for the engine's stage check (tests/flux2_mistral_verify.cpp): the prompt's chat-formatted
 token ids in BFL's format (the pipeline's system message, then the prompt as the user turn), padded on the right to 512 tokens
 as the pipeline pads, and the Mistral-Small-3.1 text stack of diffusers' Flux2Pipeline: the hidden states after layers 10 and 20
-(HF's hidden_states[10] and [20]: the output of those layers, before any norm) and after layer 30 through the final RMSNorm
-(HF's hidden_states[30]: transformers 5.5.1 norms the last entry), stacked per token: [T][3][5120], the pipeline's order.
+(HF's hidden_states[10] and [20]: the output of those layers, before any norm) and after layer 30, raw too (FLUX.2 dev's
+encoder has 40 layers, so hidden_states[30] is not the last entry and is not normed; ComfyUI reads its 30-layer file's last
+layer raw as well), stacked per token: [T][3][5120], the pipeline's order.
 
 The weights are the 30 text layers of ComfyUI's mistral_3_small_flux2_bf16 (BF16), read one layer at a time and computed in
 float32 on the CPU. The attention is causal and keeps only the real (non-pad) keys, the pipeline's attention mask; the pad rows
@@ -115,11 +116,9 @@ def main():
             u = F.linear(h2i, get("mlp.up_proj.weight"))
             m = F.silu(g) * u
             x = x + F.linear(lin_in(m), get("mlp.down_proj.weight"))
-            if l + 1 in (10, 20):
+            if l + 1 in TAPS:
                 taps[l + 1] = x[0].clone()
             print(f"layer {l} done", flush=True)
-        normed = rms(x, f.get_tensor("model.norm.weight").to(DT))
-        taps[30] = normed[0].clone()
 
     stack = torch.stack([taps[k] for k in TAPS], dim=1).contiguous()  # [T][3][D]
     arr = stack.numpy().astype(np.float32)

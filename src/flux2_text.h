@@ -12,7 +12,7 @@ namespace flux2 {
 
 /* ids [T] (the chat-formatted prompt, padded on the right to T tokens with the pad token; the first n_real are the real ones: the
  * pipeline's attention mask keeps only the real keys, so a pad row attends the real keys) -> out [T][3][5120] (host memory): token t's
- * [3][5120] is the hidden state after layer 10 and after layer 20 (before their norms), then after layer 30 through the final RMSNorm
+ * [3][5120] is the hidden state after layer 10 and after layer 20 (before their norms), then after layer 30 (raw too: no final RMSNorm; the encoder has 40 layers, so hidden_states[30] is not the last entry)
  * (HF's hidden_states[10], [20] and [30] of transformers 5.5.1), stacked as the pipeline stacks them. windowed: each layer's tensors are
  * registered as the layer runs (the file not registered whole); else the whole file must be registered already
  * (SafeTensors::register_device), and a file that is not is refused. Returns false on an error. */

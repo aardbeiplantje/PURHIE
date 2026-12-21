@@ -1,5 +1,5 @@
 // FLUX.2 dev's text conditioning on the engine (flux2::dev_mistral_stack: the Mistral-Small-3.1 stack of the 30 text layers, the taps after
-// layers 10 and 20 and after layer 30 through the final norm, per token) against diffusers' Flux2Pipeline in transformers
+// layers 10 and 20 and after layer 30, all raw (no final norm), per token) against diffusers' Flux2Pipeline in transformers
 // (tools/flux2_dev_text_oracle.py, the same weights). The reference is the oracle with --bf16-linear-inputs (the engine's products take
 // BF16 activations); the ids are the oracle's (the chat template and the tokenizer are checked there, not here).
 // The tolerance is the reference's own floating-point noise, measured: the same oracle in float64 (REF64, --float64) differs from the
