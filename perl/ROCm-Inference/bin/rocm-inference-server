@@ -912,6 +912,27 @@ sub make_room {
     }
 }
 
+# A model that is not loaded waits (its request deferred) while an image or audio model that is loading or running a job holds
+# the memory it would need: loaded anyway, it would push out the pages the job's GPU reads (FLUX.2 dev's 74 GB with Gemma 4 26B
+# reloaded by a chat during the picture: blocks of 5 to 9 s, the GPU idle). The idle models count as gone (make_room unloads
+# them); the KV store as in use if a chat model that stays is busy. It loads once the job is done.
+sub held_back {
+    my ($r) = @_;
+    return 0 if $r->{m} || $r->{ahead};
+    my @hold = grep { $_ != $r && ($_->{busy} || $_->{pending}) } values %AUX or return 0;
+    my $avail = mem_available() // return 0;
+    for my $x (grep { $_->{m} && !idle($_) } values %M, values %AUX) { $avail -= $x->{info}{bytes} + ($x->{tower_bytes} // 0) }
+    $avail -= $_->{info}{bytes} for grep { !$_->{m} && $_->{pending} } @hold;  # (a load under way: its files are not all read)
+    if ($o{store} && grep { $_->{m} && !idle($_) } values %M) {
+        my ($store) = eval { store_usage($o{store}) };
+        $avail -= $store // 0;
+    }
+    return 0 if $avail - $o{'models-margin'} * 2**30 >= footprint($r);
+    $LOG->info('model', model => $r->{id}, event => 'wait', msg => 'waits for ' . join(', ', map { $_->{id} } @hold)
+               . ' to finish: no room next to it') unless $r->{held_logged}++;
+    return 1;
+}
+
 # A model's load in steps. A cold load is nearly all its disk read (Qwen3.8-27B, 14.5 GB: 3.3 s cold, 0.36 s with the file in
 # the page cache; Gemma 4 26B: 5.0 s and 0.49 s), and a load runs on the server's thread, so every other request waited for it.
 # A request for a model that is not loaded therefore starts the engine's load in steps (load_begin: the GGUF opened and mapped)
@@ -1206,6 +1227,8 @@ sub pick {
         error(400, "$r->{id} is an embedding model: use /v1/embeddings") if $kind eq 'chat';
         error(400, "$r->{id} is not an embedding model (start the server with --embedding-model)");
     }
+    return undef if held_back($r);
+    delete $r->{held_logged};
     my $ready;  # (the read ahead too: it reads the model's settings, whose errors are the load's)
     if (!eval { $ready = read_ahead($r); load($r) if $ready; 1 }) {
         my $why = $@ =~ s/\n\z//r;
