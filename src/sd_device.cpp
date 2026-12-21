@@ -2407,6 +2407,11 @@ void attention_split(const float* q, int Tq, const float* k, const float* v, int
     if (Tq <= 0 || Tk <= 0) return;
     if (C / heads != 128) throw std::runtime_error("sd device: attention_split takes the head width 128");
     if (!f_flash_split || !f_fp4_split || !f_tp16) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+            fprintf(stderr, "sddev: attention_split: the kernel%s%s%s not loaded: the one-part flash attention runs instead (the BF16 models' "
+                    "results differ)\n", f_flash_split ? "" : " sd_flash_attn_split", f_fp4_split ? "" : " fp4_split_bf16",
+                    f_tp16 ? "" : " zimage_transpose_pad_bf16_in");
         attention_flash(q, Tq, k, v, Tk, C, heads, out);
         return;
     }
