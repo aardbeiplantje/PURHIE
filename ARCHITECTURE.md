@@ -66,6 +66,31 @@ The `/dev/shm` files of the scratch, the recurrent state and the GLM-5.3 state a
 processes loading a model at the same moment could map one file, each writing its activations into the other's (garbage text in both;
 `t/12-scratch-private.t`).
 
+### The memory policy: every model that fits on its own works next to the others
+
+The goal: on the 128 GB box, any model that fits in memory by itself works, through the aicli harness, next to whatever else
+is loaded, with no manual unloads. The server decides what stays, what goes and what waits:
+
+- **`make_room`** (before a load): unloads idle models, least recently used first, until the new one fits in MemAvailable less
+  `--models-margin`. MemAvailable counts page cache as free, so the files of the loaded models are taken off it (their pages are
+  registered but still page cache), and so is the KV store while a chat model that reads and writes it stays (on disk it is
+  page cache too, 32 GB here). A model's size is its files and KV caches; FLUX.2 dev's also counts its largest LoRA, which is
+  registered whole next to the transformer (about 74 GB in all). Measured 2026-12-21: without the store counted, FLUX.2 dev was
+  loaded next to Gemma 4 26B and a 32 GB store, 126 GB for 124: the kernel evicted the weights the GPU reads and read them in
+  again (two cores busy, the GPU idle, the text stage 434 s against 21 s, one block of a step 735 s).
+- **`held_back`** (a request for a model that is not loaded): while an image or audio model is loading or running a job, a model
+  that does not fit next to it waits (its request deferred, `waits for X to finish: no room next to it` in the log), and loads
+  once the job is done. `make_room` cannot unload a busy model, and a load anyway would push out the job's weights. A model
+  that fits loads at once. The aicli flow with a large chat model and FLUX.2 dev: the image load unloads the idle chat model, a
+  chat request during the picture waits, the chat model loads again after it (Gemma 4 26B: about 7 s).
+- **Read in before registration.** A cold file registered as it is faults its pages in one at a time inside `hipHostRegister`
+  (which holds the process's memory map meanwhile): FLUX.2 dev's 35 GB transformer took over 5 minutes that way. GGUF models are
+  read ahead in steps (`inference_load_begin`, io_uring); safetensors files are read in by `SafeTensors::register_device` and
+  `register_tensors` (the text encoders' layer windows) in 16 MB pieces, `MADV_POPULATE_READ`, on 8 threads, then registered
+  (FLUX.2 klein 9B, 18 GB: 4.2 s read, 0.4 s registered).
+- Right after a server that held a large registration stops, the driver releases it, and a new load may be slow for a while
+  (a 1.6 GB model read at 0.1 GB/s 20 s after such a restart, 3 GB/s a minute later).
+
 ### Registration limit (amdgpu SVM) and upstream references
 
 `hipHostRegister` of a whole weight mapping can fail with `hipErrorInvalidValue` (1), and the kernel log then shows

@@ -55,6 +55,31 @@ All binaries use the same zero-copy approach:
 - **One service:** the server (`perl/ROCm-Inference/bin/rocm-inference-server`) serves every model kind (chat, embeddings, speech, images)
   from one process, with per-model settings (`NAME.json`, host rules) and least-recently-used eviction under the memory
   check (`make_room`). New model kinds join that policy; they do not get their own process.
+- **Any model that fits on its own just works, through aicli.** The user tests end to end with the aicli harness (a chat
+  model calling tools), not with curl. On the 128 GB UMA box, every model that fits in memory by itself must work next to
+  the others without manual steps: the server unloads, holds back and reloads models itself, and aicli's tools take a small
+  model's sloppy arguments. Fix the policy or the tool, not the user's workflow. How it is done (ARCHITECTURE.md section 3,
+  "The memory policy"):
+  - `make_room` unloads idle models before a load. It counts the KV store as in use while a chat model stays (its files
+    are page cache that MemAvailable calls free), and a FLUX.2 dev load counts its LoRA.
+  - `held_back`: a request for a model that does not fit next to a running image or audio job waits (deferred) until
+    the job is done, instead of loading anyway and pushing out the pages the GPU reads.
+  - A file is read into memory before its registration (`SafeTensors::register_device` / `register_tensors`, the
+    GGUF read-ahead): a cold file registered as it is faults in page by page inside `hipHostRegister`.
+  - aicli's tools (for example `generate_image`) drop what does not apply, treat `none` or `/` as empty, and look a
+    LoRA up by a loose name; when a call cannot be repaired, the error names the valid choices.
+
+## Error checking
+
+- **Every HIP call's result is checked**, and a failure is logged with the call, its file and line, and HIP's message:
+  `HIP_CHECK` / `HIP_WARN` (`src/hip_check.h`), `HIP_NOTE` / `HIP_NOTE_V` (`src/hip_note.h`), `HIPBLAS_NOTE_V`
+  (`src/sd_device.cpp`) for hipBLASLt. No HIP call's result is ignored or cast to `(void)`; the exceptions are optional
+  kernel lookups (a missing kernel is normal there) and launches that return their code to a caller that checks it.
+- **Every OS call's result is checked too**: `open`, `mmap`, `munmap`, `madvise`, `ftruncate`, `read`, `write`,
+  `fstat`, `linkat`, `fopen`, `fread`, `fwrite`, thread and io_uring calls, and so on. A failure is logged with the call,
+  the path or size it was given, and `strerror(errno)`, and is either handled (a fallback that says so) or returned as an
+  error. In Perl the same holds for `open`, `close`, `print` to a file, `rename`, `unlink`, `mkdir` and `system`.
+- A silent failure costs hours later (a stall with the GPU idle, a garbage picture): log first, then decide.
 
 ## GPU use
 
