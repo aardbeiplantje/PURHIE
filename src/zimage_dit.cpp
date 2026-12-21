@@ -224,7 +224,10 @@ static void read_in(const uint8_t* base, size_t size, bool log = true) {
     const size_t piece = (size_t)16 << 20;
     const size_t pieces = (size + piece - 1) / piece;
     const auto t0 = std::chrono::steady_clock::now();
-    madvise((void*)base, size, MADV_HUGEPAGE);  /* (2 MB folios where the file system has them: inference.cpp's measure) */
+    /* no MADV_HUGEPAGE: with it, every fault of the mapping asks for a 2 MB folio, and when memory is fragmented the kernel
+     * reclaims and compacts for it even with tens of GB free (kswapd evicting about 23,000 pages a second with 59 GB free,
+     * the GPU's registered weights among them, read back in 4 KB faults: FLUX.2 klein 9B's blocks 4 to 42 s, the GPU idle,
+     * 2026-12-21). A 9.4 GB file read in at 4.4 GB/s without it against 3.0 GB/s with it, 35 compaction stalls against 4262 */
     std::atomic<size_t> next{0};
     auto work = [&]() {
         for (size_t k; (k = next.fetch_add(1)) < pieces;) {
