@@ -2912,8 +2912,9 @@ sub no_edit_expand {
         if defined $e && (ref $e ? $$e : $e =~ /\A(?:1|true)\z/);
 }
 
-# The expansions of this process, by prompt (the expander samples: a repeat of a prompt would give another caption, and the text
-# cache of the encoder, keyed on the caption, would miss): the same prompt gets the same caption, so the same seed the same picture
+# The expansions of this process, by prompt: a repeat skips the expander (3 to 8 s). The expander samples with the sampler's seed 0,
+# so the same prompt gives the same caption without the cache too, also after a restart (checked 2026-12-22 through aicli: flux2-dev,
+# the same prompt, seed and expand, the same picture before and after a restart)
 my (%EXP_CACHE, @EXP_ORDER);
 my $EXP_KEEP = 64;
 
