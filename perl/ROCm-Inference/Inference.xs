@@ -1427,17 +1427,28 @@ _g4v_text_hidden(h)
   OUTPUT:
     RETVAL
 
+int
+_g4v_max_soft(h)
+    IV h
+  CODE:
+    RETVAL = g4v_max_soft(INT2PTR(gemma4_vision_t*, h));
+  OUTPUT:
+    RETVAL
+
 void
-_g4v_pixels(bytes)
+_g4v_pixels(bytes, max_soft = 280)
     SV* bytes
+    int max_soft
   PPCODE:
-    /* an image file's bytes -> (packed float pixel rows [max][768], packed int32 positions [max][2], soft tokens, max) */
+    /* an image file's bytes and the tower's soft-token budget -> (packed float pixel rows [max][768], packed int32
+     * positions [max][2], soft tokens, max) */
+    if (max_soft <= 0 || max_soft > 65536) croak("ROCm::Inference: g4v_pixels: max_soft %d out of range", max_soft);
     STRLEN len;
     const unsigned char* data = (const unsigned char*)SvPV(bytes, len);
     unsigned char* rgb = NULL;
     int w = 0, h = 0;
     if (image_decode_rgb(data, len, &rgb, &w, &h) != 0) croak("ROCm::Inference: cannot decode the image");
-    const int patch = 16, pool = 3, max_soft = 280;
+    const int patch = 16, pool = 3;
     const size_t maxp = (size_t)max_soft * pool * pool;
     const size_t pix = (size_t)3 * patch * patch;
     unsigned char* chw = (unsigned char*)malloc((size_t)3 * w * h);

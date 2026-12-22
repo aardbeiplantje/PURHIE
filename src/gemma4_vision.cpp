@@ -9,8 +9,10 @@
 #include "sd_device.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -64,6 +66,7 @@ struct gemma4_vision {
     const void* map_base = nullptr;  /* the mmproj's mapping, registered with the device for the device path */
     bool dev_map = false;
     int hidden = 0, layers = 0, heads = 0, head_dim = 0, inter = 0, text_hidden = 0, pos_size = 0;
+    int max_soft = 280;              /* the processor's soft-token budget a picture (the model's: MedGemma 2 takes 1120) */
     std::vector<float> patch_w;      /* [hidden][768] */
     std::vector<float> pos_table;    /* [2][pos_size][hidden] */
     std::vector<float> std_bias, std_scale;
@@ -248,6 +251,39 @@ gemma4_vision_t* g4v_open(const char* dir) {
     m->std_bias = load(m, P + "std_bias");
     m->std_scale = load(m, P + "std_scale");
     m->emb_w = load(m, kEmbed);
+    /* the soft-token budget: the mmproj's gemma4_vision.max_soft_tokens, or the checkpoint config's
+     * vision_soft_tokens_per_image; the processor's 280 when neither says */
+    if (m->g) {
+        for (int64_t i = 0; i < gguf_n_kv(m->g); i++) {
+            if (std::strcmp(gguf_kv_key(m->g, i), "gemma4_vision.max_soft_tokens") != 0) continue;
+            uint32_t v = 0;
+            if (gguf_kv_get_u32(m->g, i, &v) == 0 && v > 0) m->max_soft = (int)v;
+            else fprintf(stderr, "gemma4 vision: %s: gemma4_vision.max_soft_tokens is not a positive u32; 280 is used\n", dir);
+        }
+    } else {
+        const std::string cfg = path + "/config.json";
+        if (FILE* f = std::fopen(cfg.c_str(), "rb")) {
+            std::string text;
+            char buf[4096];
+            size_t n;
+            while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+            if (std::ferror(f)) fprintf(stderr, "gemma4 vision: reading %s: %s\n", cfg.c_str(), std::strerror(errno));
+            std::fclose(f);
+            const size_t at = text.find("\"vision_soft_tokens_per_image\"");
+            if (at != std::string::npos) {
+                const size_t colon = text.find(':', at);
+                const int v = colon == std::string::npos ? 0 : std::atoi(text.c_str() + colon + 1);
+                if (v > 0) m->max_soft = v;
+            }
+        } else {
+            fprintf(stderr, "gemma4 vision: cannot open %s (%s); the soft-token budget is 280\n", cfg.c_str(), std::strerror(errno));
+        }
+    }
+    if ((int64_t)m->max_soft * kPool * kPool > (int64_t)m->pos_size * m->pos_size) {
+        g_err = "the soft-token budget " + std::to_string(m->max_soft) + " does not fit the position table";
+        g4v_close(m);
+        return nullptr;
+    }
     m->L.resize(m->layers);
     for (int i = 0; i < m->layers; i++) {
         std::string b = P + "encoder.layers." + std::to_string(i) + ".";
@@ -289,6 +325,7 @@ const char* g4v_last_error(void) { return g_err.c_str(); }
 int g4v_hidden(const gemma4_vision_t* m) { return m->hidden; }
 int g4v_layers(const gemma4_vision_t* m) { return m->layers; }
 int g4v_text_hidden(const gemma4_vision_t* m) { return m->text_hidden; }
+int g4v_max_soft(const gemma4_vision_t* m) { return m->max_soft; }
 
 static void emit(g4v_stage_fn stage, void* ud, const char* name, const float* d, int64_t rows, int64_t cols) {
     if (stage) stage(name, d, rows, cols, ud);

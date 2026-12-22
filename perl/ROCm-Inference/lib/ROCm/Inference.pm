@@ -745,7 +745,7 @@ sub new {
 }
 
 # Gemma 4: the picture's pixel rows and positions (the processor), and the soft tokens (the device tower)
-sub gemma_pixels { my ($v, $bytes) = @_; return ROCm::Inference::_g4v_pixels($bytes) }
+sub gemma_pixels { my ($v, $bytes) = @_; return ROCm::Inference::_g4v_pixels($bytes, ROCm::Inference::_g4v_max_soft($v->{p})) }
 sub gemma_encode { my ($v, $rows, $pos, $n_soft) = @_; return ROCm::Inference::_g4v_encode($v->{p}, $rows, $pos, $n_soft) }
 
 sub info { @{ $_[0]{info} } }

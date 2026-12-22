@@ -1839,6 +1839,9 @@ sub convert_mmproj {
         ['gemma4_vision.pooling_kernel_size', ROCm::Inference::Convert::U32, $tc->{pooling_kernel_size}],
         ['gemma4_vision.position_embedding_size', ROCm::Inference::Convert::U32, $tc->{position_embedding_size}],
         ['gemma4_vision.projection_dim', ROCm::Inference::Convert::U32, $self->{config}{text_config}{hidden_size} // 2816],
+        # the processor's soft-token budget a picture (280 by default; MedGemma 2 takes 1120): the engine reads it, 280 without it
+        (defined $self->{config}{vision_soft_tokens_per_image}
+            ? (['gemma4_vision.max_soft_tokens', ROCm::Inference::Convert::U32, $self->{config}{vision_soft_tokens_per_image}]) : ()),
         ['gemma4_vision.hidden_act', ROCm::Inference::Convert::STR, $tc->{hidden_activation} // 'gelu_pytorch_tanh'],
         ['gemma4_vision.layer_norm_epsilon', ROCm::Inference::Convert::F32, $tc->{rms_norm_eps} // 1e-6],
         ['gemma4_vision.rope_theta', ROCm::Inference::Convert::F32, 100.0],

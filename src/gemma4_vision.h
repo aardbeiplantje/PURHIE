@@ -23,6 +23,7 @@ const char*      g4v_last_error(void);
 int g4v_hidden(const gemma4_vision_t* m);
 int g4v_layers(const gemma4_vision_t* m);
 int g4v_text_hidden(const gemma4_vision_t* m);
+int g4v_max_soft(const gemma4_vision_t* m);  /* the soft-token budget a picture (280, or the model's: see g4v_open) */
 
 /* A stage's values for checks, called in order: "patch_embed" [n_patches][hidden], "layer_NN" [n_patches][hidden] after each
  * layer, "pooled" [n_soft][hidden] (the pooler and the standardization), "soft_tokens" [n_soft][text_hidden]. */

@@ -777,6 +777,19 @@ preprocessing matches the processor to one level of 255. The image block is atte
 expands `<|image|>` into the image block and calls `set_mm` (no M-RoPE). Gemma's processor scales every picture to its soft-token
 budget, so the upload path does not shrink pictures (`upload_pictures`, 20 MB cap).
 
+The budget is the model's: 280 soft tokens for Gemma 4 26B-A4B, 1120 for MedGemma 2 26B-A4B (up to 10,080 patches, a 33 x 33 grid of
+1089 tokens for a square picture). `rocm-convert --mmproj` writes it as `gemma4_vision.max_soft_tokens` (from the config's
+`vision_soft_tokens_per_image`); `g4v_open` reads it from the mmproj or the checkpoint's `config.json`, 280 when neither has it
+(`g4v_max_soft`, passed to the preprocessing by `gemma_pixels`).
+
+**MedGemma 2 26B-A4B** (`google/medgemma-2-26B-A4B-it`, the Health AI Developer Foundations terms) is a fine-tune of Gemma 4 26B-A4B:
+the same 1013 tensors and shapes, the same tokenizer, Google's later Gemma 4 chat template (the tool-call and turn fixes), and the
+1120 budget. It runs on the gemma4 path unchanged. Converted with `rocm-convert ... q4_0_rocmfp4` (14.6 GB; Q8_0 token embeddings,
+the strix recipe) and `rocm-convert --mmproj` (2.3 GB, F32). Checked (2026-12-22): its tower on the device against transformers at
+the 1120 budget, all 30 stages (`build/gemma4_vision_verify`, `GEMMA4_VERIFY_DEVICE=1`, the soft tokens 3.4e-5 relative L2, the vase
+picture, `/data/medgemma/ref-vase`); its template rendered by our Minijinja path equals transformers' `apply_chat_template` on five
+cases (plain, system, thinking, multi-turn, tools) except a `null` tool argument (below); text and picture answers through the server.
+
 ## 17. Chat request details and tools
 
 - **Seeds.** A chat request with no `seed` (or -1) samples with a new random seed, logged on its start line; the library's default is 0
