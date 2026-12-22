@@ -204,7 +204,11 @@ Refreshed 2026-12-22. Each item names its open part only.
     - Both files are in `/models` (copied 2026-12-22 17:18, byte-checked); the server's rescan finds it, and lists it with the
       capability `medical` (by its name). aicli (14168ee): the `ask_medical` tool sends a medical question (and a picture) to it from
       any chat model, and aicli's model list is asked again after 60 s, so a model copied in later is offered without a restart.
-      Not yet tried through aicli (a question to Qwen that should go to ask_medical; `/model` to MedGemma; a picture).
+      Tried through aicli (2026-12-22, the user: "perfect"): Qwen3.5-4B called ask_medical for a glucose question (30 s with the
+      load) instead of a web search, and switched the chat to MedGemma itself on request (its models and model tools); MedGemma
+      then answered from the history (10,978 tokens prefilled at 246 tok/s, Gemma's fp32 prefill: 45 s to the first token).
+    - Not tried yet: a picture through ask_medical. Small aicli options, not asked for: ask_medical with thinking off (about 20 s
+      a call now), and no ask_medical when the chat model is itself medical.
     - No greedy text check against transformers (the BF16 model on the CPU needs about 52 GB, more than was free beside the server);
       the engine's gemma4 path is the one checked for Gemma 4 26B.
     - A `null` tool-call argument renders as `[]` (transformers: `null`): a Perl undef reaches Minijinja as undefined, not none. A fix
