@@ -201,8 +201,10 @@ Refreshed 2026-12-22. Each item names its open part only.
     `/data/medgemma/medgemma-2-26B-A4B-it-Q4_0_ROCMFP4.gguf` (14.6 GB) and its `.mmproj.gguf` (2.3 GB, the 1120 soft-token budget).
     Checked: the tower against transformers at 1120 (30 of 30 stages on the device), the template against transformers (5 cases),
     a text and a picture answer through a local server (1089 soft tokens, the picture described correctly). Open:
-    - Both files are in `/models` (copied 2026-12-22 17:18, byte-checked); the server's rescan finds it. Not yet tried through aicli
-      (a text question and a picture); aicli's vision choice (item 25).
+    - Both files are in `/models` (copied 2026-12-22 17:18, byte-checked); the server's rescan finds it, and lists it with the
+      capability `medical` (by its name). aicli (14168ee): the `ask_medical` tool sends a medical question (and a picture) to it from
+      any chat model, and aicli's model list is asked again after 60 s, so a model copied in later is offered without a restart.
+      Not yet tried through aicli (a question to Qwen that should go to ask_medical; `/model` to MedGemma; a picture).
     - No greedy text check against transformers (the BF16 model on the CPU needs about 52 GB, more than was free beside the server);
       the engine's gemma4 path is the one checked for Gemma 4 26B.
     - A `null` tool-call argument renders as `[]` (transformers: `null`): a Perl undef reaches Minijinja as undefined, not none. A fix

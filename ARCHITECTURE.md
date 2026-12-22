@@ -788,7 +788,8 @@ the same 1013 tensors and shapes, the same tokenizer, Google's later Gemma 4 cha
 the strix recipe) and `rocm-convert --mmproj` (2.3 GB, F32). Checked (2026-12-22): its tower on the device against transformers at
 the 1120 budget, all 30 stages (`build/gemma4_vision_verify`, `GEMMA4_VERIFY_DEVICE=1`, the soft tokens 3.4e-5 relative L2, the vase
 picture, `/data/medgemma/ref-vase`); its template rendered by our Minijinja path equals transformers' `apply_chat_template` on five
-cases (plain, system, thinking, multi-turn, tools) except a `null` tool argument (below); text and picture answers through the server.
+cases (plain, system, thinking, multi-turn, tools) except a `null` tool argument (below); text and picture answers through the server. The model list gives it the capability `medical` (`capabilities`, by the model's name), and aicli's `ask_medical` tool
+asks the first model with it, so the chat model keeps the conversation and MedGemma answers the medical question.
 
 ## 17. Chat request details and tools
 

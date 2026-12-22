@@ -1310,12 +1310,13 @@ sub model_entry {
              bytes => $r->{info}{bytes} };
 }
 # What a model can do, as GET /v1/models lists it (the client picks a model by these): a chat model has completion and
-# tools, and vision when it has a vision tower (loaded, or its sidecar file in --models-dir / the --mmproj of --model)
+# tools, and vision when it has a vision tower (loaded, or its sidecar file in --models-dir / the --mmproj of --model); medical
+# for a model trained for medicine (MedGemma, by its name), which aicli's ask_medical tool asks
 sub capabilities {
     my ($r) = @_;
     return ['embedding'] if $r->{info}{kind} eq 'embedding';
     my $vision = $r->{m} ? $r->{vision} : mmproj_of($r);
-    return ['completion', 'tools', ($vision ? ('vision') : ())];
+    return ['completion', 'tools', ($vision ? ('vision') : ()), ($r->{id} =~ /medgemma/i ? ('medical') : ())];
 }
 # a speech or image model (--whisper, --tts, --sd, or in --models-dir) and MiniMax-H3-Image, as GET /v1/models lists them
 sub aux_entry {
