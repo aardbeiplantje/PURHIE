@@ -197,16 +197,16 @@ Refreshed 2026-12-22. Each item names its open part only.
     priority): on the BF16 vase picture the greedy text diverges from transformers after "motifs"; the processor's rows differ by 6e-4
     and one-level pixel flips move the soft tokens by up to 1.8, so the pixel rounding decides it, not the tower.
 
-27. **MedGemma 2 26B-A4B (converted 2026-12-22; not served yet).** A fine-tune of Gemma 4 26B-A4B (ARCHITECTURE.md section 16):
+27. **MedGemma 2 26B-A4B (served from 2026-12-22 as `medgemma-2-26B-A4B-it-Q4_0_ROCMFP4`; the user accepted its terms).** A fine-tune of Gemma 4 26B-A4B (ARCHITECTURE.md section 16):
     `/data/medgemma/medgemma-2-26B-A4B-it-Q4_0_ROCMFP4.gguf` (14.6 GB) and its `.mmproj.gguf` (2.3 GB, the 1120 soft-token budget).
     Checked: the tower against transformers at 1120 (30 of 30 stages on the device), the template against transformers (5 cases),
     a text and a picture answer through a local server (1089 soft tokens, the picture described correctly). Open:
-    - Serving: the two files into `/models` (the user's approval), then it is found like any model; aicli's vision choice (item 25).
+    - Both files are in `/models` (copied 2026-12-22 17:18, byte-checked); the server's rescan finds it. Not yet tried through aicli
+      (a text question and a picture); aicli's vision choice (item 25).
     - No greedy text check against transformers (the BF16 model on the CPU needs about 52 GB, more than was free beside the server);
       the engine's gemma4 path is the one checked for Gemma 4 26B.
     - A `null` tool-call argument renders as `[]` (transformers: `null`): a Perl undef reaches Minijinja as undefined, not none. A fix
       in perl-minijinja-xs (undef inside lists and hashes as none) changes every model's templates, so it needs its own check.
-    - The licence (Health AI Developer Foundations terms) is the user's to accept for serving.
 
 ## Audio, vision and image: what is open per feature
 
