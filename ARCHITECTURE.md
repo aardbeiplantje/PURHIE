@@ -808,7 +808,21 @@ its registers. Converted with `... q4_0_rocmfp4` (15.9 GB, 301 s); checked again
 (`build/gemma4_verify`: each layer on the reference's input 0.999999, the logits 0.9995 with the same top token). Its chat template
 takes one user item `{type: text, source_lang_code, target_lang_code, text}` per turn (the server's `messages` keeps such items, and the
 model list gives the capability `translation`); a conversation in plain messages renders as Gemma's own turns instead (`plain_turns`,
-`chat_render`'s `template`), so a chat client that picks the model works too. Text only so far (its SigLIP tower is left out).
+`chat_render`'s `template`), so a chat client that picks the model works too.
+
+Its pictures (the template's `{type: image, source_lang_code, target_lang_code}` item: "translate the text in the provided image")
+go through the SigLIP tower and Gemma 3's projector, `NAME.mmproj.gguf` beside the model (`rocm-convert --mmproj`, arch
+`gemma3_vision`, F32: the soft-token norm written as 1 + w, the projection as a linear's [out][in]). The processor
+(`g3p_preprocess`, `src/gemma4_preprocess.cpp`) resizes to 896 x 896 with Pillow's antialiased bilinear filter (the aspect ratio
+is not kept) and normalizes to [-1, 1]; the tower (`src/gemma3_vision.cpp`, device only) is 4096 patches of 14 x 14 through 27
+LayerNorm blocks (the attention is `g4v_attn72` with the queries scaled by 1 / sqrt(72) first), then the 4 x 4 average
+(`g3v_avg_pool`), the RMS norm and the projection: 256 soft tokens 5376 wide, about 1 s a picture. `image_prompt_gemma3`
+expands each `<start_of_image>` as the processor does (a blank line, the begin token, 256 `<image_soft_token>`, the end token, a
+blank line: the text is retokenized with that, so the newlines join as the processor's); the rows go in through `set_mm` and
+attend to each other both ways (the gemma path's image blocks). Checked against transformers (`tools/gemma3_vision_ref.py`,
+`build/gemma3_vision_verify`: every stage below 2e-5 relative, the soft tokens 1e-5; the processor's pixels at most one level
+apart, in 0.06 % of them). The server takes the picture as that item (its data: URL in `url`, `image` or `image_url`) or as a
+plain `image_url` part with an instruction (rendered as Gemma turns, the picture as `<start_of_image>`).
 
 ## 17. Chat request details and tools
 

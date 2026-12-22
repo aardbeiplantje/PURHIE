@@ -29,11 +29,17 @@ struct Axis {
     int max_count = 0;
 };
 
-Axis make_axis(int in_n, int out_n) {
+double bilinear(double x) {
+    x = std::fabs(x);
+    return x < 1.0 ? 1.0 - x : 0.0;
+}
+
+/* filter: bicubic (support 2) or bilinear (support 1), as Pillow's */
+Axis make_axis(int in_n, int out_n, double (*filter)(double) = bicubic, double fsupport = 2.0) {
     Axis ax;
     double scale = (double)in_n / (double)out_n;
     double filterscale = std::max(scale, 1.0);
-    double support = 2.0 * filterscale;
+    double support = fsupport * filterscale;
     ax.max_count = (int)std::ceil(support * 2.0) + 2;
     ax.xmin.resize(out_n);
     ax.count.resize(out_n);
@@ -48,7 +54,7 @@ Axis make_axis(int in_n, int out_n) {
         std::vector<double> w(xmax > 0 ? xmax : 0);
         double total = 0.0;
         for (int j = 0; j < xmax; j++) {
-            w[j] = bicubic((j + xmin - center + 0.5) / filterscale);
+            w[j] = filter((j + xmin - center + 0.5) / filterscale);
             total += w[j];
         }
         ax.xmin[i] = xmin;
@@ -178,5 +184,27 @@ int g4p_preprocess(const uint8_t* chw, int channels, int height, int width, int 
         pos[2 * t + 1] = -1;
     }
     *n_soft = (int)(real / (pool * pool));
+    return 0;
+}
+
+int g3p_preprocess(const uint8_t* chw, int channels, int height, int width, int size, float* out) {
+    if (!chw || !out || channels != 3 || height <= 0 || width <= 0 || size <= 0) {
+        g_err = "g3p_preprocess: a NULL argument, or not 3 channels";
+        return -1;
+    }
+    /* the bilinear antialiased resize to size x size (the aspect ratio is not kept), then rescale by 1 / 255 (the
+     * processor's float32 factor) and normalize with mean 0.5 and std 0.5 */
+    const float rf = (float)0.00392156862745098;
+    const size_t plane = (size_t)size * size;
+    for (int c = 0; c < channels; c++) {
+        std::vector<uint8_t> p(chw + (size_t)c * height * width, chw + (size_t)(c + 1) * height * width);
+        if (size != height || size != width) {
+            Axis hx = make_axis(width, size, bilinear, 1.0);
+            p = pass_h(p, height, width, hx, size);
+            Axis vx = make_axis(height, size, bilinear, 1.0);
+            p = pass_v(p, size, vx, size);
+        }
+        for (size_t i = 0; i < plane; i++) out[(size_t)c * plane + i] = (p[i] * rf - 0.5f) / 0.5f;
+    }
     return 0;
 }

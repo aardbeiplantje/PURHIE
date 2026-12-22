@@ -4709,6 +4709,20 @@ extern "C" __global__ void __launch_bounds__(SD_THREADS) g4v_cell_add(const floa
     atomicAdd(&cells[cell * H + d], x[i] / 9.0f);
 }
 
+// Gemma 3's projector pooling: x [side * side][H] (patch rows, row-major over the grid) averaged over k x k squares ->
+// out [(side / k)^2][H], in the order AvgPool2d gives (row-major over the pooled grid); each sum in the patches' row order
+extern "C" __global__ void __launch_bounds__(SD_THREADS) g3v_avg_pool(const float* x, int side, int k, int H, float* out) {
+    const int ps = side / k;
+    const long i = (long)blockIdx.x * SD_THREADS + threadIdx.x;
+    if (i >= (long)ps * ps * H) return;
+    const int o = (int)(i / H), d = (int)(i % H);
+    const int cy = o / ps, cx = o % ps;
+    float s = 0.0f;
+    for (int dy = 0; dy < k; ++dy)
+        for (int dx = 0; dx < k; ++dx) s += x[((long)(cy * k + dy) * side + cx * k + dx) * H + d];
+    out[i] = s / (float)(k * k);
+}
+
 // pooled[k][d] = (cells[kept[k]][d] * sqrt(H) - bias[d]) * scale[d]
 extern "C" __global__ void __launch_bounds__(SD_THREADS) g4v_pool_out(const float* cells, const int* kept, int nkept, int H,
                                                                       float root, const float* bias, const float* scale,

@@ -610,6 +610,7 @@ sub chat {
         croak 'ROCm::Inference::chat: images need a vision model (vision => vision_load($mmproj))' unless $vision;
         # (the reset first: it takes the sequence's image rows and RoPE offset away, and the prompt's set after it)
         ROCm::Inference::reset($m);
+        $prompt = tokenize($m, image_text($vision, $text)) if $vision->{kind} eq 'gemma3';
         $prompt = image_prompt($m, $vision, $prompt, $images);
         $g{reuse_prefix} = 0;
     }
@@ -670,6 +671,7 @@ sub vision_load {
 sub image_prompt {
     my ($m, $v, $ids, $images) = @_;
     return image_prompt_gemma(@_) if $v->{kind} eq 'gemma4';
+    return image_prompt_gemma3(@_) if $v->{kind} eq 'gemma3';
     my $pad = tokenize($m, '<|image_pad|>');
     croak 'ROCm::Inference::image_prompt: the tokenizer has no <|image_pad|>' unless @$pad == 1;
     $pad = $pad->[0];
@@ -731,11 +733,51 @@ sub image_prompt_gemma {
     return \@out;
 }
 
+# image_prompt_gemma3($m, $vision, \@ids, \@images): Gemma 3's placeholders, as its processor writes them: each
+# <start_of_image> is "\n\n<start_of_image>", one <image_soft_token> per soft token (256; the tower's rows, set_mm),
+# "<end_of_image>\n\n". The ids are those of the text with that done (chat tokenizes it so: gemma3_text), so the
+# blank lines join the text's newlines as the processor's do; here the begin token is followed by its end token, and the
+# soft tokens go between them.
+sub image_text { my ($v, $text) = @_; return $v->{kind} eq 'gemma3' ? gemma3_text($text) : $text }
+sub gemma3_text { my ($text) = @_; $text =~ s/<start_of_image>/\n\n<start_of_image><end_of_image>\n\n/g; return $text }
+sub image_prompt_gemma3 {
+    my ($m, $v, $ids, $images) = @_;
+    my ($pad, $boi, $eoi) = map { _text_ids($m, $_) } '<image_soft_token>', '<start_of_image>', '<end_of_image>';
+    croak 'ROCm::Inference::image_prompt: the tokenizer has no single <image_soft_token>, <start_of_image>, <end_of_image>'
+        unless @$pad == 1 && @$boi == 1 && @$eoi == 1;
+    ($pad, $boi, $eoi) = ($pad->[0], $boi->[0], $eoi->[0]);
+    my @at = grep { $ids->[$_] == $boi && ($ids->[$_ + 1] // -1) == $eoi } 0 .. $#$ids;
+    croak sprintf('ROCm::Inference::image_prompt: %d images in the prompt, %d given', scalar @at, scalar @$images)
+        unless @at == @$images;
+    my $E = hidden_size($m);
+    croak sprintf("ROCm::Inference::image_prompt: the vision tower's output (%d) is not the model's width (%d)", $v->n_out, $E)
+        unless $v->n_out == $E;
+    my $n = $v->gemma3_n_soft;
+    my (@out, @emb, @use);
+    my $last = 0;
+    for my $i (0 .. $#at) {
+        my $feat = $v->gemma3_encode($images->[$i]);
+        push @out, @$ids[$last .. $at[$i]], ($pad) x $n;
+        push @use, (0) x ($at[$i] - $last + 1), (1) x $n;
+        push @emb, pack('f<*', (0) x ($E * ($at[$i] - $last + 1))), $feat;
+        $last = $at[$i] + 1;
+    }
+    push @out, @$ids[$last .. $#$ids];
+    push @use, (0) x (@$ids - $last);
+    push @emb, pack('f<*', (0) x ($E * (@$ids - $last)));
+    set_mm($m, 0, scalar @out, join('', @emb), pack('C*', @use), undef);
+    return \@out;
+}
+
 package ROCm::Inference::Vision;
 
 sub new {
     my ($class, $path) = @_;
     my ($arch) = ROCm::Inference::_vision_arch($path);
+    if ($arch eq 'gemma3_vision') {
+        my $p = ROCm::Inference::_g3v_open($path);
+        return bless { kind => 'gemma3', p => $p, path => $path, info => [ ROCm::Inference::_g3v_info($p) ] }, $class;
+    }
     if ($arch eq 'gemma4_vision') {
         my $p = ROCm::Inference::_g4v_open($path);
         return bless { kind => 'gemma4', p => $p, path => $path, info => [] }, $class;
@@ -751,6 +793,9 @@ sub gemma_encode { my ($v, $rows, $pos, $n_soft) = @_; return ROCm::Inference::_
 
 sub info { @{ $_[0]{info} } }
 sub n_out { $_[0]{kind} eq 'gemma4' ? ROCm::Inference::_g4v_text_hidden($_[0]{p}) : $_[0]{info}[0] }
+# Gemma 3: a picture's soft tokens (the processor and the device tower), and how many a picture gives
+sub gemma3_encode { my ($v, $bytes) = @_; return ROCm::Inference::_g3v_encode($v->{p}, $bytes) }
+sub gemma3_n_soft { $_[0]{info}[1] }
 
 # the image processor: ($rows, $grid_h, $grid_w) for an image file's bytes. The pixel bounds: at least 65536 pixels (a smaller
 # picture is enlarged); no maximum unless max_pixels is given, so a bigger picture keeps its size (the processor's 16 MP
@@ -770,6 +815,7 @@ sub encode {
 sub DESTROY {
     my ($v) = @_;
     ROCm::Inference::_g4v_close($v->{p}) if $v->{p} && $v->{kind} eq 'gemma4';
+    ROCm::Inference::_g3v_close($v->{p}) if $v->{p} && $v->{kind} eq 'gemma3';
     ROCm::Inference::_vision_close($v->{p}) if $v->{p} && $v->{kind} eq 'qwen';
     $v->{p} = 0;
 }
@@ -1099,6 +1145,7 @@ sub chat_start {
         # images' features and M-RoPE positions as the sequence's overrides (they go with the sequence)
         croak 'ROCm::Inference::chat_start: images need a vision model (vision => vision_load($mmproj))' unless $vision;
         ROCm::Inference::reset($m);  # (the builtin reset is not this one)
+        $ids = tokenize($m, image_text($vision, $text)) if $vision->{kind} eq 'gemma3';
         $ids = image_prompt($m, $vision, $ids, $images);
         $g{reuse_prefix} = 0;
     }

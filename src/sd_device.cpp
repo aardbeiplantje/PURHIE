@@ -53,7 +53,7 @@ std::vector<Block> g_free;  // the released blocks, reused by alloc (best fit)
 int g_state = -1;  // -1: not tried, 0: host only, 1: device
 hipModule_t g_mod = nullptr;
 hipFunction_t f_g4v_pos_add = nullptr, f_g4v_rms = nullptr, f_g4v_rope = nullptr, f_g4v_attn72 = nullptr,
-              f_g4v_cell_add = nullptr, f_g4v_pool_out = nullptr;  // Gemma 4's vision tower (sd_gpu.hip)
+              f_g4v_cell_add = nullptr, f_g4v_pool_out = nullptr, f_g3v_avg_pool = nullptr;  // Gemma 4's and Gemma 3's vision towers (sd_gpu.hip)
 hipFunction_t f_audio_gemm = nullptr, f_audio_ln = nullptr, f_audio_attn = nullptr, f_audio_attn_g = nullptr, f_audio_gelu_erf = nullptr, f_audio_rms = nullptr, f_audio_gelu_mul = nullptr, f_audio_add_channel = nullptr, f_audio_copy = nullptr, f_audio_conv1d = nullptr, f_audio_convt1d = nullptr, f_audio_leaky = nullptr, f_audio_scale = nullptr, f_audio_tanh = nullptr, f_audio_upnear = nullptr;
 hipFunction_t f_gemm_ah = nullptr, f_gemm_af = nullptr, f_im2col = nullptr, f_gn_sum = nullptr, f_gn_sq = nullptr,
               f_gn_apply = nullptr, f_silu = nullptr, f_add = nullptr, f_upsample2 = nullptr, f_pad_br = nullptr, f_softmax = nullptr,
@@ -166,7 +166,8 @@ bool init() {
         if (HIP_NOTE_V(hipModuleGetFunction(e.f, g_mod, e.name)) != hipSuccess) return false;
     for (const Entry& e : entries) g_names.push_back({*e.f, e.name});
     const Entry g4v[] = {{&f_g4v_pos_add, "g4v_pos_add"}, {&f_g4v_rms, "g4v_rms"}, {&f_g4v_rope, "g4v_rope"},
-                         {&f_g4v_attn72, "g4v_attn72"}, {&f_g4v_cell_add, "g4v_cell_add"}, {&f_g4v_pool_out, "g4v_pool_out"}};
+                         {&f_g4v_attn72, "g4v_attn72"}, {&f_g4v_cell_add, "g4v_cell_add"}, {&f_g4v_pool_out, "g4v_pool_out"},
+                         {&f_g3v_avg_pool, "g3v_avg_pool"}};
     for (const Entry& e : g4v)
         if (HIP_NOTE_V(hipModuleGetFunction(e.f, g_mod, e.name)) != hipSuccess) return false;
     if (const char* t = std::getenv("SD_TIME"); t && std::atoi(t) != 0) {
@@ -791,6 +792,11 @@ void g4v_pool_out(const float* cells, const int* kept, int nkept, int H, float r
                   float* out) {
     void* a[] = {(void*)&cells, (void*)&kept, &nkept, &H, &root, (void*)&bias, (void*)&scale, &out};
     launch(f_g4v_pool_out, dim3(blocks((size_t)nkept * H), 1, 1), a);
+    sync();
+}
+void g3v_avg_pool(const float* x, int side, int k, int H, float* out) {
+    void* a[] = {(void*)&x, &side, &k, &H, &out};
+    launch(f_g3v_avg_pool, dim3(blocks((size_t)(side / k) * (side / k) * H), 1, 1), a);
     sync();
 }
 

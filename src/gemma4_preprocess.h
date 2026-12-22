@@ -18,6 +18,10 @@ extern "C" {
  * from g4p_last_error). */
 int g4p_preprocess(const uint8_t* chw, int channels, int height, int width, int patch, int pool, int max_soft,
                    float* pixels, int32_t* pos, int* n_soft);
+/* Gemma 3's processor (Gemma3ImageProcessor, no pan and scan): chw uint8 [3][height][width] -> out [3][size][size] float:
+ * the bilinear antialiased resize (Pillow's fixed-point form) to size x size, rescaled by 1 / 255, normalized with mean
+ * 0.5 and std 0.5. Returns 0, or -1 (g4p_last_error). */
+int g3p_preprocess(const uint8_t* chw, int channels, int height, int width, int size, float* out);
 const char* g4p_last_error(void);
 
 #ifdef __cplusplus

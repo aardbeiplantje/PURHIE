@@ -1349,8 +1349,9 @@ sub plain_turns {
     return unless defined $tpl && $tpl =~ /source_lang_code/;
     my $structured = sub { my ($c) = @_; ref $c eq 'ARRAY' && @$c == 1 && ref $c->[0] eq 'HASH' && defined $c->[0]{target_lang_code} };
     return if !grep { $_->{role} eq 'system' || $_->{role} eq 'tool' || ($_->{role} eq 'user' && !$structured->($_->{content})) } @$messages;
-    for my $m (@$messages) {  # (the structured items as their text)
-        $m->{content} = join '', map { $_->{text} // '' } @{ $m->{content} } if ref $m->{content} eq 'ARRAY';
+    for my $m (@$messages) {  # (the structured items as their text, a picture as Gemma's image token)
+        $m->{content} = join '', map { ($_->{type} // '') eq 'image' ? "\n\n<start_of_image>" : $_->{text} // '' } @{ $m->{content} }
+            if ref $m->{content} eq 'ARRAY';
     }
     $opts->{vars}{template} = $GEMMA_TURNS;
 }
@@ -1700,18 +1701,31 @@ sub messages {
         my %m = %$msg;
         $m{role} = 'system' if $m{role} eq 'developer';
         if (ref $m{content} eq 'ARRAY') {
+            my $tg = grep { defined $_->{source_lang_code} || defined $_->{target_lang_code} } @{ $m{content} };
             for (@{ $m{content} }) {
                 my $t = $_->{type} // '';
-                error(400, "content parts of type '$t' are not supported") unless $t eq 'text' || $t eq 'image_url';
+                error(400, "content parts of type '$t' are not supported")
+                    unless $t eq 'text' || $t eq 'image_url' || ($tg && $t eq 'image');
             }
-            if (grep { $_->{type} eq 'image_url' } @{ $m{content} }) {
+            if ($tg) {
+                # TranslateGemma's items: the language codes kept. A picture item (type image or image_url, its data: URL in
+                # image_url, url or image) becomes {type => 'image', the codes}, its bytes go to $images
+                $m{content} = [ map {
+                    my %i = %$_;
+                    if ($i{type} eq 'image' || $i{type} eq 'image_url') {
+                        error(400, 'images: the model has no vision tower') unless $images;
+                        push @$images, image_bytes({ image_url => $i{image_url} // $i{url} // $i{image} });
+                        delete @i{qw(image_url url image)};
+                        $i{type} = 'image';
+                    }
+                    \%i;
+                } @{ $m{content} } ];
+            } elsif (grep { $_->{type} eq 'image_url' } @{ $m{content} }) {
                 error(400, 'images: the server needs --mmproj (the vision tower of the model)') unless $images;
                 $m{content} = [ map {
                     if ($_->{type} eq 'image_url') { push @$images, image_bytes($_); { type => 'image' } }
                     else { { type => 'text', text => $_->{text} // '' } }
                 } @{ $m{content} } ];
-            } elsif (grep { defined $_->{source_lang_code} || defined $_->{target_lang_code} } @{ $m{content} }) {
-                $m{content} = [ map { {%$_} } @{ $m{content} } ];  # (TranslateGemma's items: the language codes kept)
             } else {
                 $m{content} = join '', map { $_->{text} // '' } @{ $m{content} };
             }

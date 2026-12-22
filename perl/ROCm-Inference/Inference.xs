@@ -19,6 +19,7 @@
 #include "inference.h"
 #include "vision.h"
 #include "gemma4_vision.h"
+#include "gemma3_vision.h"
 #include "gemma4_preprocess.h"
 #include "image.h"
 #include "mrope.h"
@@ -1500,6 +1501,76 @@ _g4v_encode(h, pixels, pos, n_soft)
         croak("ROCm::Inference: g4v_encode_device: %s", g4v_last_error());
     }
     SvCUR_set(out, (size_t)n_soft * TH * sizeof(float));
+    RETVAL = out;
+  OUTPUT:
+    RETVAL
+
+IV
+_g3v_open(path)
+    const char* path
+  CODE:
+    gemma3_vision_t* m = g3v_open(path);
+    if (!m) croak("ROCm::Inference: g3v_open: %s", g3v_last_error());
+    RETVAL = PTR2IV(m);
+  OUTPUT:
+    RETVAL
+
+void
+_g3v_close(h)
+    IV h
+  CODE:
+    g3v_close(INT2PTR(gemma3_vision_t*, h));
+
+void
+_g3v_info(h)
+    IV h
+  PPCODE:
+    /* (text hidden, soft tokens a picture, the picture's side) */
+    gemma3_vision_t* m = INT2PTR(gemma3_vision_t*, h);
+    EXTEND(SP, 3);
+    PUSHs(sv_2mortal(newSViv(g3v_text_hidden(m))));
+    PUSHs(sv_2mortal(newSViv(g3v_n_soft(m))));
+    PUSHs(sv_2mortal(newSViv(g3v_image_size(m))));
+
+SV*
+_g3v_encode(h, bytes)
+    IV h
+    SV* bytes
+  CODE:
+    /* an image file's bytes -> the soft tokens, packed floats [n_soft][text hidden] (the processor, then the device tower) */
+    gemma3_vision_t* m = INT2PTR(gemma3_vision_t*, h);
+    STRLEN len;
+    const unsigned char* data = (const unsigned char*)SvPV(bytes, len);
+    unsigned char* rgb = NULL;
+    int w = 0, hh = 0;
+    if (image_decode_rgb(data, len, &rgb, &w, &hh) != 0) croak("ROCm::Inference: cannot decode the image");
+    const int S = g3v_image_size(m), NS = g3v_n_soft(m), TH = g3v_text_hidden(m);
+    unsigned char* chw = (unsigned char*)malloc((size_t)3 * w * hh);
+    float* px = (float*)malloc((size_t)3 * S * S * sizeof(float));
+    if (!chw || !px) {
+        free(chw);
+        free(px);
+        image_free(rgb);
+        croak("ROCm::Inference: g3v_encode: out of memory");
+    }
+    for (int c = 0; c < 3; c++)
+        for (size_t i = 0; i < (size_t)w * hh; i++) chw[(size_t)c * w * hh + i] = rgb[i * 3 + c];
+    image_free(rgb);
+    const int rc = g3p_preprocess(chw, 3, hh, w, S, px);
+    free(chw);
+    if (rc != 0) {
+        free(px);
+        croak("ROCm::Inference: g3v_encode: %s", g4p_last_error());
+    }
+    SV* out = newSV((size_t)NS * TH * sizeof(float) + 1);
+    SvPOK_on(out);
+    if (g3v_encode_device(m, px, (float*)SvPVX(out), NULL, NULL) != 0) {
+        free(px);
+        SvREFCNT_dec(out);
+        croak("ROCm::Inference: g3v_encode_device: %s", g3v_last_error());
+    }
+    free(px);
+    SvCUR_set(out, (size_t)NS * TH * sizeof(float));
     RETVAL = out;
   OUTPUT:
     RETVAL

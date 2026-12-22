@@ -1978,6 +1978,82 @@ sub params {
     $self->f32('rope.freq_base_swa', $self->{rope}{sliding_attention}{rope_theta} // $hp->{rope_local_base_freq} // 10000);
 }
 
+# The Gemma 3 vision tower (SigLIP) and its projector as an mmproj GGUF (rocm-convert --mmproj, arch gemma3_vision): every
+# tensor F32 (BF16 widened, exact) under v.* names: v.patch_embd.weight ([1152, 3, 14, 14]) and .bias, v.position_embd.weight
+# ([4096, 1152]), v.blk.N.{ln1,ln2,attn_q,attn_k,attn_v,attn_out,ffn_up,ffn_down}.{weight,bias}, v.post_ln.{weight,bias};
+# mm.soft_emb_norm.weight written as 1 + w (Gemma3RMSNorm), and mm.input_projection.weight as a linear layer's [out][in]
+# ([text width][1152]: the checkpoint holds it [1152][text width] for x @ W). The hyperparameters under gemma3_vision.*.
+sub vision_gname {
+    my ($n) = @_;
+    $n =~ s/^model\.//;
+    my %top = (
+        'vision_tower.vision_model.embeddings.patch_embedding.weight' => 'v.patch_embd.weight',
+        'vision_tower.vision_model.embeddings.patch_embedding.bias' => 'v.patch_embd.bias',
+        'vision_tower.vision_model.embeddings.position_embedding.weight' => 'v.position_embd.weight',
+        'vision_tower.vision_model.post_layernorm.weight' => 'v.post_ln.weight',
+        'vision_tower.vision_model.post_layernorm.bias' => 'v.post_ln.bias',
+        'multi_modal_projector.mm_input_projection_weight' => 'mm.input_projection.weight',
+        'multi_modal_projector.mm_soft_emb_norm.weight' => 'mm.soft_emb_norm.weight',
+    );
+    return $top{$n} if exists $top{$n};
+    my %blk = (layer_norm1 => 'ln1', layer_norm2 => 'ln2', 'self_attn.q_proj' => 'attn_q', 'self_attn.k_proj' => 'attn_k',
+               'self_attn.v_proj' => 'attn_v', 'self_attn.out_proj' => 'attn_out', 'mlp.fc1' => 'ffn_up', 'mlp.fc2' => 'ffn_down');
+    if ($n =~ /^vision_tower\.vision_model\.encoder\.layers\.(\d+)\.(.+)\.(weight|bias)$/ and exists $blk{$2}) {
+        return "v.blk.$1.$blk{$2}.$3";
+    }
+    return;
+}
+
+sub convert_mmproj {
+    my ($self, $out, %a) = @_;
+    my $vc = $self->{config}{vision_config} // croak "$self->{dir}: no vision_config";
+    croak "$self->{dir}: vision_use_head is not supported" if $vc->{vision_use_head};
+    my $order = $self->st->{order};
+    my @vis = grep { /^(?:model\.)?(?:vision_tower|multi_modal_projector)\./ } @$order;
+    croak "$self->{dir}: no Gemma 3 vision tower" unless @vis;
+    my $th = $self->{config}{text_config}{hidden_size} // croak "$self->{dir}: no text_config.hidden_size";
+    my @kv = (
+        ['general.architecture', ROCm::Inference::Convert::STR, 'gemma3_vision'],
+        ['general.type', ROCm::Inference::Convert::STR, 'mmproj'],
+        ['general.file_type', ROCm::Inference::Convert::U32, 0],
+        ['gemma3_vision.block_count', ROCm::Inference::Convert::U32, $vc->{num_hidden_layers}],
+        ['gemma3_vision.embedding_length', ROCm::Inference::Convert::U32, $vc->{hidden_size}],
+        ['gemma3_vision.feed_forward_length', ROCm::Inference::Convert::U32, $vc->{intermediate_size}],
+        ['gemma3_vision.attention.head_count', ROCm::Inference::Convert::U32, $vc->{num_attention_heads}],
+        ['gemma3_vision.image_size', ROCm::Inference::Convert::U32, $vc->{image_size}],
+        ['gemma3_vision.patch_size', ROCm::Inference::Convert::U32, $vc->{patch_size}],
+        ['gemma3_vision.mm_tokens_per_image', ROCm::Inference::Convert::U32, $self->{config}{mm_tokens_per_image} // 256],
+        ['gemma3_vision.projection_dim', ROCm::Inference::Convert::U32, $th],
+        ['gemma3_vision.hidden_act', ROCm::Inference::Convert::STR, $vc->{hidden_act} // 'gelu_pytorch_tanh'],
+        ['gemma3_vision.layer_norm_epsilon', ROCm::Inference::Convert::F32, $vc->{layer_norm_eps} // 1e-6],
+        ['gemma3_vision.image_token_id', ROCm::Inference::Convert::U32, $self->{config}{image_token_index} // 262144],
+        ['gemma3_vision.boi_token_id', ROCm::Inference::Convert::U32, $self->{config}{boi_token_index} // 255999],
+        ['gemma3_vision.eoi_token_id', ROCm::Inference::Convert::U32, $self->{config}{eoi_token_index} // 256000],
+    );
+    my @specs;
+    for my $name (@vis) {
+        my $g = vision_gname($name) // croak "$name: no mmproj tensor name (a vision tensor the engine does not know)";
+        my $t = $self->t($name);
+        my @ne = reverse @{$t->{shape}};
+        my $data = sub { pack 'f<*', $self->floats($t) };
+        if ($g eq 'mm.soft_emb_norm.weight') {
+            $data = sub { pack 'f<*', map { 1 + $_ } $self->floats($t) };
+        } elsif ($g eq 'mm.input_projection.weight') {  # [in][out] -> [out][in]
+            my ($in, $o) = @{$t->{shape}};
+            @ne = ($in, $o);
+            $data = sub {
+                my @f = $self->floats($t);
+                my $s = '';
+                for my $j (0 .. $o - 1) { $s .= pack 'f<*', map { $f[$_ * $o + $j] } 0 .. $in - 1 }
+                $s;
+            };
+        }
+        push @specs, {name => $g, ne => \@ne, f32 => 1, type => ROCm::Inference::Convert::gguf_type_id('f32'),
+                      from => lc $t->{dtype}, in_bytes => $t->{bytes}, uses => [$t], data => $data};
+    }
+    return ROCm::Inference::Convert::write_file($out, \@kv, \@specs, 32, %a, reader => $self);
+}
+
 package ROCm::Inference::Convert::Qwen3Moe;
 our @ISA = ('ROCm::Inference::Convert::Decoder');
 __PACKAGE__->register(qw(Qwen3MoeForCausalLM));

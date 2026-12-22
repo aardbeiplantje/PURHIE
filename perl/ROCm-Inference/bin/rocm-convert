@@ -195,6 +195,8 @@ The checkpoint architectures supported.
 
 The vision tower of a checkpoint with one (Qwen3.5: C<model.visual.*>) as an mmproj GGUF, F32 and not quantized:
 the tensors under C<v.*>, the vision hyperparameters under C<qwen3_5_vision.*>. The text model is not written.
+Gemma 4 (C<model.vision_tower.*>, C<gemma4_vision.*>) and Gemma 3 (TranslateGemma: the SigLIP tower and its projector,
+C<gemma3_vision.*>) the same way.
 
 =back
 

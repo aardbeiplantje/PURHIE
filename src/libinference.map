@@ -9,6 +9,8 @@ LIBINFERENCE_1 {
         vision_*;
         g4v_*;
         g4p_*;
+        g3v_*;
+        g3p_*;
         image_*;
         mrope_*;
         whisper_*;

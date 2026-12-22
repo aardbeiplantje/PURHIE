@@ -135,6 +135,8 @@ void g4v_rms(const float* x, int ld, int D, int nseg, const float* w, float eps,
 void g4v_rope(float* x, int N, int NH, int D, const int* pos, float base);
 void g4v_attn72(const float* q, const float* k, const float* v, const int* pos, int N, int NH, float* out);
 void g4v_cell_add(const float* x, int N, int H, const int* pos, int max_x, float* cells);
+// Gemma 3's projector pooling (sd_gpu.hip g3v_avg_pool): x [side * side][H] averaged over k x k squares -> out [(side / k)^2][H]
+void g3v_avg_pool(const float* x, int side, int k, int H, float* out);
 void g4v_pool_out(const float* cells, const int* kept, int nkept, int H, float root, const float* bias, const float* scale,
                   float* out);
 // conv2d with F32 weights [cout][cin][k][k] (read in place) and F32 bias; the same im2col + GEMM as conv2d
