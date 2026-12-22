@@ -4,7 +4,7 @@ How the inference engine in this repository is built: a standalone, zero-copy LL
 (gfx1151, RDNA3.5 APU, 128 GB unified memory)**, a C library (`libinference.so`) with a Perl XS binding
 (`ROCm::Inference`). This file describes the design as it is; [PLAN.md](PLAN.md) holds what is open (next steps,
 planned work, leads). The measurements behind each decision and the history are in the git history (PLAN.md as of
-commit 7d4ed63 has them all).
+commit 7d4ed63 has them all up to 2026-11; as of 31df996 those up to 2026-12-22).
 
 ## 1. Principles
 
@@ -618,11 +618,64 @@ velocity is the noise rows' alone. The reference latent is `zimage::VaeEncode` (
 centre-cropped). An edit job (`f2_job_begin_edit`, `Flux2->edit_job`) encodes the reference in pieces before the sampler's
 steps, so the server shares the device with other models as it does for text to image. The output keeps the picture's
 shape at the `size`'s pixel count (`f2_edit_size_within`), or is the picture's own edit size without one. The klein 9B NVFP4
-model edits the same way (its DiT is the NVFP4 file, its text stack Qwen3-8B's). The klein 9B BF16 and dev edits are not
-checked and are refused. Checks: `tests/flux2_edit_verify.cpp` (the encoder's stages, the pass with the reference, the
+model edits the same way (its DiT is the NVFP4 file, its text stack Qwen3-8B's), and so does the klein 9B BF16 model (since
+2026-12-17, with the two-part products of section 12c). Dev's edit path is in the engine but refused by the server (section 12c).
+Checks: `tests/flux2_edit_verify.cpp` (the encoder's stages, the pass with the reference, the
 sampler and the image, against `tools/flux2_edit_oracle.py`; `--variant` picks the klein 4B, the 9B BF16 or the 9B NVFP4),
 `tests/flux2_edit_api_verify.cpp` (the C API and its pieces), `t/78-flux2.t` (`edit_job`), `t/79-flux2-edit-server.t` (the
-routes, the 4B) and `t/80-flux2-9b-edit-server.t` (the routes, the 9B NVFP4).
+routes, the 4B), `t/80-flux2-9b-edit-server.t` (the routes, the 9B NVFP4) and `t/83-flux2-9b-bf16-edit-server.t` (the 9B BF16).
+
+## 12c. FLUX.2 klein 9B and dev: precision, LoRA, residency
+
+**The models.** Klein 9B comes as NVFP4 (`FLUX.2-klein-9b-nvfp4/`) and BF16 (`FLUX.2-klein-9b/`, run windowed); both take
+Qwen3-8B's text stack (`Qwen3-8B/`) and ComfyUI's FLUX.2 VAE. Dev is the FP8 transformer (`flux2_dev_fp8mixed.safetensors`, 35.5 GB),
+the Mistral-Small-3.1 text encoder (35.6 GB, BF16) on the engine (`flux2::dev_mistral_stack`), guidance 4 and 50 steps by default.
+Each is an aux record found in `--models-dir` and loaded by its first request. The C API is `f2_*` (klein, `src/flux2_api.h`) and
+`f2dev_*` (dev, `src/flux2_dev_api.h`).
+
+**NVFP4 weights** (the klein 9B file and the unserved dev conversion `tools/flux2_nvfp4_convert.cpp`): E2M1 values with the high nibble
+first, E4M3 block scales in blocked 128 x 4 tiles, and a per-tensor `weight_scale_2` (diffusers' own dequantize is wrong for this
+layout). `qi_linear_fp4_wmma` decodes each block scale once per tile and the E2M1 magnitude from a nibble table, and splits the
+activations into two BF16 parts (hi and lo) for two products.
+
+**Two-part BF16 products.** The all-BF16 models (klein 4B, klein 9B BF16) run each BF16 linear's input as two BF16 parts and two
+products (`sddev::linear_bf16_split`), and the attention as `sddev::attention_split` (`sd_flash_attn_split`: K, V and P in two parts;
+S = Qh Kh + Qh Kl, O = Ph Vh + Ph Vl + Pl Vh; Q one part). It is the default since 2026-12-17 (about 2x a step: 23.8 s against 12.0 s
+a 1024 px pass on the 9B), chosen for the edit's accuracy against f32: the BF16 input roundings were the whole error. The flag is set
+per model at load (`src/flux2_dit.cpp`): a model with any FP8 or NVFP4 linear keeps the one-part products, so dev and the NVFP4 file
+keep their results. `FLUX2_BF16_SPLIT=0` gives the one-part products for comparison.
+
+**Dev's text conditioning.** The text rows stack the encoder's hidden states after layers 10, 20 and 30, all raw: the encoder has
+40 layers, so hidden_states[30] is not the last entry and no final norm is applied (diffusers; ComfyUI's llama.py takes explicit taps
+raw). The prompt is FLUX.2's chat template and system message, right padded to 512 tokens; guidance is scaled by 1000; the scheduler
+is klein's (dynamic shifting, exponential, the empirical mu). Checked against the public `diffusers/FLUX.2-dev-bnb-4bit` configs and
+by `tests/flux2_mistral_verify` (`tools/flux2_dev_text_oracle.py`).
+
+**Dev's results are the original's.** FP8 is the served default and speed work on dev must be bit-identical (the user's decision,
+2026-12-16). The NVFP4 conversion runs (28 s a step at 1024 px against FP8's 21.65) but changes the picture's composition.
+
+**The LoRA** (`--flux2-dev-lora`, default the `--zimage` tree's `loras/`; a request's `"lora": NAME`; `GET /v1/models?kind=image` lists each model's LoRAs with their recipes).
+`src/flux2_lora.{h,cpp}` maps each module to a dev tensor (whole weights, and q/k/v row slices into the fused qkv tensors);
+`flux2::lora_delta` adds the low-rank product after each linear (`apply`). A LoRA's recipe is `turbo` (8 steps, guidance 2.5, fal's
+sigma list; the Turbo LoRA) or `plain` (the model's defaults). Its tensors are windowed per block. Checks: `tests/flux2_lora_plan_verify`,
+`tests/flux2_lora_delta_verify` (against float64), and `tests/flux2_dit_verify` with the LoRA merged into a float32 reference
+(`tools/flux2_bfl_transformer_oracle.py --lora`).
+
+**Dev's residency.** The transformer is registered whole for the model's life. The text encoder is registered for the text stage and
+released after it (`SafeTensors::release_device`: unregister, munlock, then a `MAP_FIXED` remap of the file, since an unregistered
+range stays resident in the driver), so it is not locked while the sampler runs. A dev job starts on a thread (`f2dev_job_start`,
+`f2dev_start_poll`, `f2dev_start_take`: the LoRA's load and the text stage, holding `sddev::run_mutex()`); the job's stage is
+`preparing` meanwhile and the server answers. The memory check counts dev as its files plus the largest LoRA (74 GB), and when a busy
+model is in the way, dev's load waits up to 300 s for it to be idle rather than load short of memory (`flux2_dev_load`).
+
+**Dev's edit** is in the engine (`f2dev_generate_edit`, `f2dev_job_begin_edit`; `tests/flux2_dev_edit_api_verify` checks its
+plumbing) but the server refuses it (`%FLUX2_EDIT` excludes dev) until an accuracy check against f32 exists; a full-depth float32
+oracle does not fit in memory.
+
+**The edit gates** (`tests/flux2_edit_verify`, four steps, against pure float32 references; the user's choice of f32 over the
+attention-matched references, 2026-12-16): the first step's velocity 1%, the latents 10%, the image 10%. Four-step latents and images
+cannot be gated tighter: a 1e-6 change of the start noise moves them by several percent in the BF16 paths; the per-step velocity is the
+stable check.
 
 ## 13. Jobs and the device
 
@@ -677,3 +730,61 @@ so the next round does not wait its idle second; MiniMax's step only polls its t
 `t/74-audioldm2-job.t` (AudioLDM 2, env-gated), `t/73-qwenimage21.t` and `t/75-qwenimage21-cancel.t` (qwen-image-2.1),
 `t/77-qwenimage1.t` (qwen-image-1), `t/78-flux2.t` (klein 4B), `t/68-zimage.t` (Z-Image, env-gated), `t/68-minimax-image.t`
 (MiniMax, env-gated), `t/76-ocr-jobs.t` (the OCR job routes, ungated) and `t/76-ocr.t` (OCR, env-gated; its job checks need the checkpoint).
+
+**Queue limit.** A job still queued after `--image-queue-wait` seconds (1800 by default) ends failed; a running job is not limited
+(`t/85-image-queue-wait.t`). Jobs are in memory: a restart drops them (persistence is planned, PLAN.md item 23).
+
+## 14. Live speech recognition (Nemotron streaming)
+
+Words appear as they are spoken, and a revision tier corrects the words already shown. Served with `--nemotron FILE.gguf`
+(`run.sh`: `NEMOTRON_FILE`) at `POST /v1/audio/streams`: the client pushes PCM pieces and reads SSE events (`word`,
+`word_removed`, tentative and final). The aicli web mic streams into its message box. The transport is our own HTTP stream with SSE,
+not LiveKit (the user's choice).
+
+- **Models.** `nvidia/nemotron-speech-streaming-en-0.6b` (English) and the 40-locale successor
+  `nvidia/nemotron-3.5-asr-streaming-0.6b`, both the converter arch `nemotron_asr`. The successor's language prompt is in its GGUF
+  (`prompt_projector.*`, `prompt_locales`, `default_prompt`); the host reads the vocabulary, the left context and the prompt table from
+  the GGUF. A stream's `language` is a locale the model takes (`auto` by default; refused with 400 and the list otherwise);
+  `nemotron_session_set_prompt` sets it. The NVIDIA Open Model License is accepted.
+- **Layers.** L1 the converter and the host model; L2 the session in the C API, the Perl stream class and the route; L3 the device
+  encoder (the default with a GPU; no launch over 50 ms), on its own non-blocking stream at the highest priority
+  (`sddev::StreamScope`, `priority_stream_create`), so it does not wait behind a chat's prefill; L4 the revision tier (every 2 s of
+  audio, the device's offline pass over the trailing window; `revise` 0 or 2 to 60 s, the web mic uses 8 s); L5 the word events.
+- **Settings.** The right context is R=1 (160 ms look-ahead) for English and R=3 for the successor (its checkpoint's). While a live
+  stream is open a chat's prompt is prefilled in chunks of 128 tokens (`--prefill-chunk-live`; 256 otherwise), so the loop takes the
+  stream's pushes between short rounds; aicli pushes all pending audio in one request (up to 10 s).
+- **Checks.** `tests/nemotron_stream_verify` (each streamed chunk's mel and encoder against the oracle at R=0, 3, 6, 13), the ten
+  LibriSpeech clips of the reference (`tools/`; WER 5.3% offline and at R=3, 152 words), `t/78-nemotron-stream.t` and
+  `t/79-nemotron-server.t`.
+
+## 15. OCR (Nanonets-OCR2-3B)
+
+Nanonets-OCR2-3B (Qwen2.5-VL, 3B) runs whole on the engine: the processor, the vision tower, the language model with M-RoPE (temporal
+positions as transformers 5.5.1), the C job (`ocr_start`, `ocr_poll`, `ocr_take`, `ocr_cancel`), the Perl binding and the routes
+`POST /v1/ocr` and `/v1/ocr/jobs` (`--ocr DIR`; section 13). Pictures are rotated by their EXIF orientation and capped at 8192 patches
+(about 2048 merged tokens; the cache holds 2560 rows, prompt and answer together). JPEG decodes with libjpeg-turbo, as PIL does. The
+checkpoint's tensors are 8-byte aligned, so most decoder rows miss the 16-byte GEMV: `qi21_gemv1_bf16u` reads them 16 bytes a lane with
+2-byte head and tail reads (`tests/ocr_gemv_skew_verify`). Decode is 55 ms a token. Checked against transformers 5.5.1
+(`tools/ocr_qwen25vl_oracle.py`) on six pictures and a 382-token answer through the server (`t/76-ocr.t`).
+
+## 16. Gemma 4 vision
+
+`gemma-4-26B-A4B-it-Q4_0_ROCMFP4` takes pictures through `NAME.mmproj.gguf` (`rocm-convert --mmproj` from the official checkpoint,
+arch `gemma4_vision`, all 356 tensors bit for bit: `build/gemma4_mmproj_check`). The tower runs on the device (about 0.8 s a picture)
+and passes the 30 stages of the host reference against transformers (`build/gemma4_vision_verify`, `GEMMA4_VERIFY_DEVICE=1`); the
+preprocessing matches the processor to one level of 255. The image block is attended whole (`attention_opts.img_span`), and
+`build/gemma4_image_verify` matches the transformers text reference (16 of 16 greedy tokens). The Perl route `image_prompt_gemma`
+expands `<|image|>` into the image block and calls `set_mm` (no M-RoPE). Gemma's processor scales every picture to its soft-token
+budget, so the upload path does not shrink pictures (`upload_pictures`, 20 MB cap).
+
+## 17. Chat request details and tools
+
+- **Seeds.** A chat request with no `seed` (or -1) samples with a new random seed, logged on its start line; the library's default is 0
+  (an internal chat such as the prompt expansion passes its own seed).
+- **Thinking levels.** `reasoning_effort` reaches the template as one of the template's own levels (`thinking_levels` in
+  ROCm::Inference, cached per template; the start line's `template_effort`): qwen4 takes low, high and xhigh (medium goes to high, max
+  to xhigh), Qwen3.8 low, medium and xhigh, DeepSeek V4 high and max; Qwen3, Qwen3.5, Qwen3.6 and Gemma 4 read only `enable_thinking`.
+- **`tools/models/rebuild-models.pl`** rebuilds what the server serves under `MODELS_DIR` from a manifest, under `--stage` (never
+  `/models`): `list`, `fetch` (resumable curl, sizes and the hub's SHA-256 checked, gated repositories reported), `build`
+  (`rocm-convert`, `--mmproj` for a tower; the tower source reads the visual tensors by byte range) and `compare` (size, `--sha`,
+  `tests/mmproj_verify.py`). The Qwen towers rebuild byte-identical to `/models`.
