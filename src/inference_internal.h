@@ -360,6 +360,11 @@ struct inference_model {
     // output-normed rows pooled into the embedding instead of an LM head. pooling_type: 1 mean, 2 first (CLS),
     // 3 last; -1: not an embedding model
     int embed_pooling = -1;
+    // Gemma 3 as a chat model (gemma3; gemma4 above set too): no V norm, the scores scaled by attn_scale
+    // (1 / sqrt(query_pre_attn_scalar)), and the global layers' RoPE frequencies divided by rope_linear (0: not scaled)
+    bool gemma3 = false;
+    float attn_scale = 0.0f;
+    float rope_linear = 0.0f;
     // GLM-5.3-Flash (glm5-next): its own stream mixer (hcs_* in LayerWeights; n_hc stays 0, which is qwen4exp's),
     // KDA, MLA and the DSA indexer widths
     bool glm5 = false;

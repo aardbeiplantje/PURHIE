@@ -1917,6 +1917,67 @@ sub tensors {
     return @s;
 }
 
+# Gemma 3 as a chat model (convert_hf_to_gguf.py's Gemma3Model; TranslateGemma 27B's layout,
+# Gemma3ForConditionalGeneration): EmbeddingGemma's blocks, causal, with the LM head tied to the token embeddings;
+# every 6th layer global (RoPE base rope_theta, positions scaled down by the linear factor of
+# rope_parameters.full_attention, written as rope.scaling.*), the rest sliding (rope_local_base_freq), and the scores
+# scaled by 1 / sqrt(query_pre_attn_scalar) (written as attention.query_pre_attn_scalar; 168 for the 27B, not its head
+# size 128). The vision tower and its projector are left out (an mmproj's).
+package ROCm::Inference::Convert::Gemma3;
+use Carp qw(croak);
+our @ISA = ('ROCm::Inference::Convert::GemmaEmbedding');
+__PACKAGE__->register(qw(Gemma3ForConditionalGeneration Gemma3ForCausalLM));
+sub arch { 'gemma3' }
+sub skipped { qr/^(?:vision_tower|multi_modal_projector|model\.vision_tower|model\.multi_modal_projector)\./ }
+
+sub init {
+    my ($self) = @_;
+    my $T = $self->st->{tensors};
+    ($self->{P}) = grep { exists $T->{"$_.embed_tokens.weight"} } qw(language_model.model model.language_model model);
+    croak 'gemma3: no embed_tokens.weight' unless defined $self->{P};
+}
+
+sub vocab {
+    my ($self) = @_;
+    $self->SUPER::vocab;
+    $self->kv('tokenizer.ggml.add_bos_token', ROCm::Inference::Convert::BOOL, 1);
+}
+
+sub params {
+    my ($self) = @_;
+    my $hp = $self->hp;
+    $self->u32('context_length', $hp->{max_position_embeddings} // 131072);
+    $self->u32('attention.head_count', $hp->{num_attention_heads} // croak 'num_attention_heads is needed');
+    $self->u32('attention.head_count_kv', $hp->{num_key_value_heads} // croak 'num_key_value_heads is needed');
+    $self->f32('attention.layer_norm_rms_epsilon', $hp->{rms_norm_eps} // 1e-6);
+    $self->u32('attention.key_length', $hp->{head_dim} // 256);
+    $self->u32('attention.value_length', $hp->{head_dim} // 256);
+    croak 'attn_logit_softcapping is not supported' if defined $hp->{attn_logit_softcapping};
+    $self->f32('final_logit_softcapping', $hp->{final_logit_softcapping}) if $hp->{final_logit_softcapping};
+    $self->u32('attention.sliding_window', $hp->{sliding_window} // croak 'sliding_window is needed');
+    my @lt = @{ $hp->{layer_types} // [] };
+    my $period = $hp->{sliding_window_pattern} // $hp->{_sliding_window_pattern} // 6;
+    for my $i (0 .. $#lt) {  # (the engine places the global layers by period: every period-th)
+        my $want = ($i % $period == $period - 1) ? 'full_attention' : 'sliding_attention';
+        croak "gemma3: layer $i is $lt[$i], not $want (a sliding window pattern of $period)" if $lt[$i] ne $want;
+    }
+    $self->u32('attention.sliding_window_pattern', $period);
+    $self->f32('attention.query_pre_attn_scalar', $hp->{query_pre_attn_scalar} // $hp->{head_dim} // 256);
+    my $rf = $self->{rope}{full_attention} // {};
+    my $type = $rf->{rope_type} // 'default';
+    if ($type eq 'linear') {
+        $self->str('rope.scaling.type', 'linear');
+        $self->f32('rope.scaling.factor', $rf->{factor} // croak 'rope linear: factor is needed');
+    } elsif ($type ne 'default') {
+        croak "gemma3: full attention RoPE $type is not supported (default, linear)";
+    }
+    my $sw = $self->{rope}{sliding_attention}{rope_type} // 'default';
+    croak "gemma3: sliding attention RoPE $sw is not supported (default)" if $sw ne 'default';
+    # the bases (rope_parameters by layer type carries none: the config's rope_theta and rope_local_base_freq)
+    $self->f32('rope.freq_base', $rf->{rope_theta} // $hp->{rope_theta} // 1000000);
+    $self->f32('rope.freq_base_swa', $self->{rope}{sliding_attention}{rope_theta} // $hp->{rope_local_base_freq} // 10000);
+}
+
 package ROCm::Inference::Convert::Qwen3Moe;
 our @ISA = ('ROCm::Inference::Convert::Decoder');
 __PACKAGE__->register(qw(Qwen3MoeForCausalLM));

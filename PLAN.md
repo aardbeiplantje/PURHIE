@@ -215,6 +215,13 @@ Refreshed 2026-12-22. Each item names its open part only.
     - A `null` tool-call argument renders as `[]` (transformers: `null`): a Perl undef reaches Minijinja as undefined, not none. A fix
       in perl-minijinja-xs (undef inside lists and hashes as none) changes every model's templates, so it needs its own check.
 
+28. **TranslateGemma 27B (arch `gemma3`; started 2026-12-22; ARCHITECTURE.md section 16).** Converted to
+    `/data/translategemma/translategemma-27b-it-Q4_0_ROCMFP4.gguf` (15.9 GB) from the user's download in `/data4/translategemma-27b-it`;
+    the text path passes against llama.cpp (21 tokens) and translates (en->nl, cs->de, nl->en, en->ja, 2 to 5 s each). Open: the
+    file into `/models` (the user's approval), the server and aicli (its template wants `source_lang_code` / `target_lang_code`, so a
+    plain chat message needs a fallback; a translate tool as ask_medical), a long-prompt check (past the 1024 window and the global
+    layers' factor 8 at long positions), and the SigLIP tower (pictures of text).
+
 ## Audio, vision and image: what is open per feature
 
 | Feature | Open |

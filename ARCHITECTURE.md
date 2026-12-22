@@ -797,6 +797,18 @@ picture, `/data/medgemma/ref-vase`); its template rendered by our Minijinja path
 cases (plain, system, thinking, multi-turn, tools) except a `null` tool argument (below); text and picture answers through the server. The model list gives it the capability `medical` (`capabilities`, by the model's name), and aicli's `ask_medical` tool
 asks the first model with it, so the chat model keeps the conversation and MedGemma answers the medical question.
 
+**Gemma 3 as a chat model (arch `gemma3`): TranslateGemma 27B** (`google/translategemma-27b-it`, a Gemma 3 27B fine-tune for
+translation across 55 languages; Gemma3ForConditionalGeneration). `rocm-convert` (`Convert::Gemma3`, after `GemmaEmbedding`) writes
+the text model: 62 layers 5376 wide, 32 query and 16 KV heads of 128, every 6th layer global (RoPE base 1e6, positions scaled
+down by the linear factor 8: `rope.scaling.*`), the rest sliding over 1024 (base 1e4), norms as 1 + w, the LM head tied to the
+token embeddings, and `attention.query_pre_attn_scalar` 168 (the scores scaled by 1 / sqrt(168), not by the head size). The
+engine runs it on the gemma path (`load_gemma3`: no V norm, `attn_scale`, the global layers' RoPE through `freq_factors` of the
+factor, causal); `add_normed` has a 32-values-a-thread variant (`add_normed_wide`) for its 5376-wide rows, so Gemma 4's kernel keeps
+its registers. Converted with `... q4_0_rocmfp4` (15.9 GB, 301 s); checked against llama.cpp's gemma3 on a 21-token prompt
+(`build/gemma4_verify`: each layer on the reference's input 0.999999, the logits 0.9995 with the same top token). Its chat template
+takes one user item `{type: text, source_lang_code, target_lang_code, text}` per turn; text only so far (its SigLIP tower is left
+out).
+
 ## 17. Chat request details and tools
 
 - **Seeds.** A chat request with no `seed` (or -1) samples with a new random seed, logged on its start line; the library's default is 0

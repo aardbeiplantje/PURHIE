@@ -837,6 +837,44 @@ static bool load_gemma_embedding(inference_model* m, Gemma4Shape& g) {
     return true;
 }
 
+// Gemma 3 as a chat model (gemma3; llama.cpp gemma3.cpp; TranslateGemma 27B): EmbeddingGemma's blocks, causal, the LM
+// head the token embeddings; the global layers (every attention.sliding_window_pattern-th) at RoPE base rope.freq_base
+// with rope.scaling.factor dividing every pair's frequency (linear scaling: 8 for the 27B), the sliding ones at
+// rope.freq_base_swa with a causal window; the scores scaled by 1 / sqrt(attention.query_pre_attn_scalar), no V norm
+static bool load_gemma3(inference_model* m, Gemma4Shape& g) {
+    const int period = (int)gguf_arch_int(m->gguf, "attention.sliding_window_pattern", 6);
+    g.hd = g.hd_swa = (int)gguf_arch_int(m->gguf, "attention.key_length", m->head_dim);
+    g.rot = g.rot_swa = (int)gguf_arch_int(m->gguf, "rope.dimension_count", g.hd);
+    g.rot_pairs = g.rot / 2;
+    g.window = (int)gguf_arch_int(m->gguf, "attention.sliding_window", 0);
+    g.base = gguf_arch_float(m->gguf, "rope.freq_base", 1000000.0f);
+    g.base_swa = gguf_arch_float(m->gguf, "rope.freq_base_swa", 10000.0f);
+    if (gguf_arch_int(m->gguf, "attention.value_length", g.hd) != g.hd || g.hd <= 0 || period <= 0 ||
+        m->n_head_kv <= 0 || g.window <= 0) {
+        set_error("gemma3: needs key_length == value_length (%d), a sliding window and its pattern", g.hd);
+        return false;
+    }
+    const float qpas = gguf_arch_float(m->gguf, "attention.query_pre_attn_scalar", (float)g.hd);
+    const float factor = gguf_arch_float(m->gguf, "rope.scaling.factor", 1.0f);
+    if (!(qpas > 0.0f) || !(factor > 0.0f)) {
+        set_error("gemma3: query_pre_attn_scalar %g and rope.scaling.factor %g must be positive", qpas, factor);
+        return false;
+    }
+    g.swa.resize(m->n_layer);
+    g.n_kv.assign(m->n_layer, m->n_head_kv);
+    for (int i = 0; i < m->n_layer; ++i) g.swa[i] = i % period < period - 1;
+    m->gemma4 = true;
+    m->gemma3 = true;
+    m->attn_scale = 1.0f / sqrtf(qpas);
+    m->rope_linear = factor == 1.0f ? 0.0f : factor;
+    m->embd_scale = sqrtf((float)m->n_embd);
+    m->head_dim = m->kv_head_dim = g.hd;
+    m->attn_gated = false;
+    m->n_rot = g.rot;
+    m->rope_freq_base = g.base;
+    return true;
+}
+
 // Gemma-4 block i: attention (sliding or global) with q / k norms, post-attention norm, then the dense GeGLU MLP and
 // (if ffn_gate_inp is there) the experts, each with its own norms, their sum normed, and the layer output scale
 static bool load_layer_gemma4(inference_model* m, int i, LayerWeights& L, const Gemma4Shape& g) {
@@ -1198,6 +1236,7 @@ static bool load_model_weights(inference_model* m, const std::vector<int>& ple_l
     GlmShape gg;
     if (m->model_name == "gemma4" && !load_gemma4(m, g4)) return false;
     if (m->model_name == "gemma-embedding" && !load_gemma_embedding(m, g4)) return false;
+    if (m->model_name == "gemma3" && !load_gemma3(m, g4)) return false;
     if (m->model_name == "nemotron_h_moe" && !load_nemotron(m, gn)) return false;
     if (m->model_name == "glm5-next" && !load_glm5next(m, gg)) return false;
     for (int i = 0; i < m->n_layer; ++i)
@@ -1264,7 +1303,7 @@ int inference_model_info(const char* path, inference_model_info_t* out) {
     // the architectures the loader runs (ARCHITECTURE.md, models)
     static const char* const archs[] = {"qwen2",    "qwen3",  "qwen3moe", "qwen35",         "qwen35moe",
                                         "qwen4exp", "gemma4", "llama",    "nemotron_h_moe", "gemma-embedding",
-                                        "glm5-next"};
+                                        "glm5-next", "gemma3"};
     bool known = false;
     for (const char* a : archs) known = known || (arch && !strcmp(arch, a));
     const int64_t ty = gguf_find_kv(g, "general.type");

@@ -518,18 +518,19 @@ ple_conv(const float* normed, const float* gated, float* res, float* state, cons
 //             up + r * us, so the experts' fused gate|up rows ([gate h | up h]) need no copy; quantized into q8
 //             as swiglu when set.
 // softcap     x = cap * tanh(x / cap) (the final logits).
-extern "C" __global__ void __launch_bounds__(256)
-add_normed(const float* base, const float* a, const float* w, const float* scale, float* out, int n, float eps) {
+template <int MAXV>
+__device__ __forceinline__ void add_normed_rows(const float* base, const float* a, const float* w, const float* scale, float* out,
+                                                int n, float eps) {
     __shared__ float part[8];
     const long long row = (long long)blockIdx.x * n;
     base += row;
     a += row;
     out += row;
     const int t = threadIdx.x, nb = n / 256;
-    float x[NORM_MAXV];
+    float x[MAXV];
     float ss = 0.0f;
 #pragma unroll
-    for (int j = 0; j < NORM_MAXV; ++j)
+    for (int j = 0; j < MAXV; ++j)
         if (j < nb) {
             x[j] = a[t + 256 * j];
             ss += x[j] * x[j];
@@ -542,11 +543,23 @@ add_normed(const float* base, const float* a, const float* w, const float* scale
     for (int k = 0; k < 8; ++k) tot += part[k];
     const float inv = rsqrtf(tot / n + eps), s = scale ? *scale : 1.0f;
 #pragma unroll
-    for (int j = 0; j < NORM_MAXV; ++j)
+    for (int j = 0; j < MAXV; ++j)
         if (j < nb) {
             const int k = t + 256 * j;
             out[k] = (base[k] + x[j] * inv * w[k]) * s;
         }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+add_normed(const float* base, const float* a, const float* w, const float* scale, float* out, int n, float eps) {
+    add_normed_rows<NORM_MAXV>(base, a, w, scale, out, n, eps);
+}
+
+// add_normed_wide: the same for rows of up to 256 * 32 values (Gemma 3 27B: 5376), its own kernel so that add_normed's
+// registers stay those of 16 values a thread
+extern "C" __global__ void __launch_bounds__(256)
+add_normed_wide(const float* base, const float* a, const float* w, const float* scale, float* out, int n, float eps) {
+    add_normed_rows<32>(base, a, w, scale, out, n, eps);
 }
 
 // Gemma-4's norm chains around the FFN, one workgroup per row (grid T, block 256), each step summed as the

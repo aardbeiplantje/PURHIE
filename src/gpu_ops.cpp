@@ -12,6 +12,7 @@ static hipFunction_t g_norm_rows = nullptr;
 static hipFunction_t g_norm = nullptr, g_swiglu = nullptr, g_router = nullptr, g_combine = nullptr, g_group = nullptr;
 static hipFunction_t g_hc_norm = nullptr, g_hc_lowrank = nullptr, g_hc_mix = nullptr, g_ple_gate = nullptr,
                      g_ple_conv = nullptr, g_mtp_concat = nullptr;
+static hipFunction_t g_add_normed_wide = nullptr;
 static hipFunction_t g_add_normed = nullptr, g_geglu = nullptr, g_softcap = nullptr;
 static hipFunction_t g_attn_post = nullptr, g_ffn_post = nullptr;
 static hipFunction_t g_mconv = nullptr, g_mconv_state = nullptr, g_mscan = nullptr, g_mgnorm = nullptr,
@@ -37,6 +38,7 @@ int gpu_ops_init(const char* co_path) {
         HIP_NOTE_V(hipModuleGetFunction(&g_ple_conv, g_mod, "ple_conv")) != hipSuccess ||
         HIP_NOTE_V(hipModuleGetFunction(&g_mtp_concat, g_mod, "mtp_concat")) != hipSuccess ||
         HIP_NOTE_V(hipModuleGetFunction(&g_add_normed, g_mod, "add_normed")) != hipSuccess ||
+        HIP_NOTE_V(hipModuleGetFunction(&g_add_normed_wide, g_mod, "add_normed_wide")) != hipSuccess ||
         HIP_NOTE_V(hipModuleGetFunction(&g_attn_post, g_mod, "gemma_attn_post")) != hipSuccess ||
         HIP_NOTE_V(hipModuleGetFunction(&g_ffn_post, g_mod, "gemma_ffn_post")) != hipSuccess ||
         HIP_NOTE_V(hipModuleGetFunction(&g_mconv, g_mod, "mamba_conv")) != hipSuccess ||
@@ -60,6 +62,7 @@ void gpu_ops_free(void) {
     g_norm = g_norm_rows = g_swiglu = g_router = g_combine = g_group = nullptr;
     g_hc_norm = g_hc_lowrank = g_hc_mix = g_ple_gate = g_ple_conv = g_mtp_concat = nullptr;
     g_add_normed = g_geglu = g_softcap = nullptr;
+    g_add_normed_wide = nullptr;
     g_attn_post = g_ffn_post = nullptr;
     g_mconv = g_mconv_state = g_mscan = g_mgnorm = g_router_sig = g_relu2 = nullptr;
 }
@@ -186,10 +189,12 @@ hipError_t gpu_mtp_concat(const float* e, const float* h, float* out, int n, int
 
 hipError_t gpu_add_normed(const float* base, const float* a, const float* w, const float* scale, float* out, int n,
                           int T, float eps, hipStream_t stream) {
-    if (!g_add_normed) return hipErrorInvalidDeviceFunction;
-    if (T <= 0 || n % 256 != 0 || n > 256 * 16 || a == out) return hipErrorInvalidValue;  // 16 = NORM_MAXV
+    if (!g_add_normed || !g_add_normed_wide) return hipErrorInvalidDeviceFunction;
+    // (16 = NORM_MAXV values a thread; wider rows, up to 32 a thread, take add_normed_wide)
+    if (T <= 0 || n % 256 != 0 || n > 256 * 32 || a == out) return hipErrorInvalidValue;
     void* args[] = {(void*)&base, (void*)&a, (void*)&w, (void*)&scale, &out, &n, &eps};
-    return hipModuleLaunchKernel(g_add_normed, (unsigned)T, 1, 1, 256, 1, 1, 0, stream, args, nullptr);
+    return hipModuleLaunchKernel(n > 256 * 16 ? g_add_normed_wide : g_add_normed, (unsigned)T, 1, 1, 256, 1, 1, 0, stream,
+                                 args, nullptr);
 }
 
 hipError_t gpu_gemma_attn_post(const float* x, const float* a, const float* w_a, float* x_out, const float* w1,

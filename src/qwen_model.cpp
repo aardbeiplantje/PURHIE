@@ -1712,15 +1712,21 @@ struct QwenModel {
 
     ShmRegion gemma_mem;                 // the router inputs' gammas (ffn_gate_inp.scale / sqrt(E)), per layer
     std::vector<const float*> router_w;  // [n_layer]: into gemma_mem, NULL without experts
+    const float* rope_linear = nullptr;  // Gemma 3: [n_rot / 2] of rope_linear (the global layers' freq_factors), into gemma_mem
 
     bool gemma_setup() {
         const int E = eng->n_embd, NL = eng->n_layer;
-        size_t floats = (size_t)NL * E;
-        float* base = nullptr;
-        float** const pp[] = {&base};
-        if (!gemma_mem.alloc("/dev/shm/qwen_gemma_router.bin", &floats, pp, 1, hipExtHostRegisterCoarseGrained)) {
+        const size_t floats[] = {(size_t)NL * E, (size_t)std::max(1, eng->n_rot / 2)};
+        float *base = nullptr, *lin = nullptr;
+        float** const pp[] = {&base, &lin};
+        if (!gemma_mem.alloc("/dev/shm/qwen_gemma_router.bin", floats, pp, 2, hipExtHostRegisterCoarseGrained)) {
             qwen_set_error("Gemma-4 router gammas: allocation failed");
             return false;
+        }
+        rope_linear = nullptr;
+        if (eng->rope_linear > 0.0f) {  // (Gemma 3's linear RoPE scaling: every pair's frequency divided by the factor)
+            for (size_t i = 0; i < floats[1]; ++i) lin[i] = eng->rope_linear;
+            rope_linear = lin;
         }
         router_w.assign(NL, nullptr);
         const float inv = 1.0f / sqrtf((float)E);
@@ -1754,10 +1760,12 @@ struct QwenModel {
                 o.kv_quant = kv_cache_type(kvc);
                 o.rot_pairs = L.rot_pairs;
                 const bool emb = eng->embed_pooling >= 0;  // EmbeddingGemma: no V norm, 1 / sqrt(D), bidirectional
-                o.v_norm = emb ? 0 : 1;
+                // (Gemma 3: no V norm, 1 / sqrt(query_pre_attn_scalar), the global layers' RoPE linearly scaled)
+                o.v_norm = emb || eng->gemma3 ? 0 : 1;
                 o.window = L.window;
-                o.scale = emb ? 0.0f : 1.0f;
+                o.scale = emb ? 0.0f : eng->gemma3 ? eng->attn_scale : 1.0f;
                 o.bidir = emb ? 1 : 0;
+                if (eng->gemma3 && L.window == 0) o.freq_factors = rope_linear;
                 if (kv_cache_reserve(kvc, pos + Tr) != 0) {
                     qwen_set_error("KV cache: registering the blocks failed");
                     return false;
