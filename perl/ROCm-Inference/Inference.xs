@@ -3291,6 +3291,46 @@ _f2dev_job_begin(h, prompt, seed, width, height, steps, guidance)
   OUTPUT:
     RETVAL
 
+IV
+_f2dev_job_start(h, recipe, lora, prompt, seed, width, height, steps, guidance)
+    IV h
+    int recipe
+    SV* lora
+    SV* prompt
+    UV seed
+    int width
+    int height
+    int steps
+    NV guidance
+  CODE:
+    /* a FLUX.2 dev job started on a thread (f2dev_job_start): the LoRA's load (recipe 1 or 2) and the text stage there; poll it,
+     * then take the job. lora: the LoRA's file, or undef for recipe 0 */
+    f2dev_start_t* t = f2dev_job_start(INT2PTR(f2dev_t*, h), recipe, SvOK(lora) ? SvPV_nolen(lora) : NULL, SvPV_nolen(prompt),
+                                       height, width, steps, (float)guidance, (unsigned long long)seed);
+    if (!t) croak("ROCm::Inference: f2dev_job_start: %s", f2dev_last_error());
+    RETVAL = PTR2IV(t);
+  OUTPUT:
+    RETVAL
+
+int
+_f2dev_start_poll(task, wait_ms)
+    IV task
+    int wait_ms
+  CODE:
+    RETVAL = f2dev_start_poll(INT2PTR(f2dev_start_t*, task), wait_ms);
+  OUTPUT:
+    RETVAL
+
+IV
+_f2dev_start_take(task)
+    IV task
+  CODE:
+    f2dev_job_t* j = f2dev_start_take(INT2PTR(f2dev_start_t*, task));
+    if (!j) croak("ROCm::Inference: %s", f2dev_last_error());
+    RETVAL = PTR2IV(j);
+  OUTPUT:
+    RETVAL
+
 int
 _f2dev_job_steps(j)
     IV j

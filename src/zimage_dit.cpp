@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -129,7 +130,7 @@ bool SafeTensors::map_file(const std::string& path, std::map<std::string, Entry>
         j.eat(',');
     }
     if (!j.ok) { munmap(m, size); error_ = path + ": bad header"; return false; }
-    maps_.push_back({base, size, data});
+    maps_.push_back({base, size, data, path});
     for (const auto& kv : entries) into[kv.first] = kv.second;
     return true;
 }
@@ -258,6 +259,37 @@ bool SafeTensors::register_device() const {
         }
     registered_ = true;
     return true;
+}
+
+bool SafeTensors::release_device() const {
+    if (!registered_) return true;
+    bool ok = true;
+    for (const Map& m : maps_) {
+        sddev::unregister_weights(m.base);  /* hipHostUnregister, then munlock (weights_unpin), each checked and logged */
+        const int fd = open(m.path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            fprintf(stderr, "safetensors: release_device: open %s: %s (its pages stay with the driver)\n", m.path.c_str(), strerror(errno));
+            ok = false;
+            continue;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || (size_t)st.st_size != m.size) {
+            fprintf(stderr, "safetensors: release_device: %s: %s (its pages stay with the driver)\n", m.path.c_str(),
+                    fstat(fd, &st) != 0 ? strerror(errno) : "the file's size changed since it was mapped");
+            close(fd);
+            ok = false;
+            continue;
+        }
+        void* r = mmap(const_cast<uint8_t*>(m.base), m.size, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
+        if (r == MAP_FAILED) {
+            fprintf(stderr, "safetensors: release_device: mmap MAP_FIXED %s (%zu bytes at %p): %s (its pages stay with the driver)\n",
+                    m.path.c_str(), m.size, (const void*)m.base, strerror(errno));
+            ok = false;
+        }
+        if (close(fd) != 0) fprintf(stderr, "safetensors: release_device: close %s: %s\n", m.path.c_str(), strerror(errno));
+    }
+    registered_ = false;
+    return ok;
 }
 
 bool SafeTensors::register_tensors(const std::vector<std::string>& names) const {

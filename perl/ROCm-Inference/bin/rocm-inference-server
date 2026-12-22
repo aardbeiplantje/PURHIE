@@ -3579,7 +3579,10 @@ sub stage_start {
     my $run = eval { $j->{kind} =~ /\Aflux2-/ && defined $j->{image}  # (FLUX.2's edit: the picture's bytes, decoded by the job)
         ? $F->edit_job($j->{prompt}, picture => $j->{image}, %g) : $F->job($j->{prompt}, %g) }
         or return img_fail($j, "$j->{model}: " . (($@ // 'no run') =~ s/ at \S+ line \d+\.?\n?\z//r));
-    @$j{qw(status t0 run step steps_total stage percent)} = ('in_progress', Time::HiRes::time(), $run, 0, $run->steps, 'sampling', $run->percent);
+    # (FLUX.2 dev's run starts on a thread, its LoRA's load and text stage there: stage preparing until it is done)
+    my $prep = $run->can('starting') && $run->{start};
+    @$j{qw(status t0 run step steps_total stage percent)} = ('in_progress', Time::HiRes::time(), $run, 0, $run->steps,
+                                                             $prep ? 'preparing' : 'sampling', $run->percent);
     delete $j->{image};
     %QI21 = (running => 1, t0 => $j->{t0}, job => $j->{id}, model => $j->{model}, aux => $j->{kind});
     if (my $a = $AUX{ $j->{kind} }) {  # (the Z-Image run has no aux record: nothing to mark)
@@ -3594,8 +3597,11 @@ sub stage_start {
 # (the answer). Returns 1 while it runs, 0 when it has ended.
 sub stage_drive {
     my ($j) = @_;
-    return stage_end($j, undef, undef) if $j->{cancel};
     my $run = $j->{run};
+    if ($j->{cancel}) {  # (a run still starting on its thread ends once the thread is done: its end would wait for it here)
+        return 1 if $run && $run->can('starting') && eval { $run->starting(20) };
+        return stage_end($j, undef, undef);
+    }
     if ($run->can('logs')) {  # (MiniMax-H3-Image: the lines its thread wrote since the last round: its phases and steps, as they come)
         $LOG->info('model', model => $j->{model}, event => $_->[0], msg => $_->[1]) for $run->logs;
     }
@@ -3605,7 +3611,8 @@ sub stage_drive {
                               # Z-Image-Turbo, 2.9 s on qwen-image-2.1, whose edit's encoders took 11.7 s in one call)
         my $ready = eval { $run->part($SHARE->target_ms) };
         return stage_end($j, undef, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) unless defined $ready;
-        @$j{qw(step percent stage)} = ($run->done, $run->percent, $run->done < $run->steps ? 'sampling' : 'decode');
+        @$j{qw(step percent stage)} = ($run->done, $run->percent,
+                                       $run->{start} ? 'preparing' : $run->done < $run->steps ? 'sampling' : 'decode');
         return 1 unless $ready;
     }
     elsif ($run->done < $run->steps) {

@@ -89,6 +89,18 @@ int f2dev_job_part(f2dev_job_t* job, double ms);
 double f2dev_job_progress(const f2dev_job_t* job);
 void f2dev_job_free(f2dev_job_t* job);
 
+/* a job started on a thread of its own, so the caller (the server's loop) goes on meanwhile: the LoRA's load when recipe is 1 or 2
+ * (lora_path; f2dev_lora_load, a no-op when that file is loaded), then the job's begin (its text stage): recipe 0 f2dev_job_begin, 1
+ * f2dev_job_begin_lora, 2 f2dev_job_begin_turbo (steps and guidance unused), the noise drawn from seed. The thread holds the device's
+ * run mutex. f2dev_start_poll gives 0 while it starts, 1 when the job is ready, -1 when it failed; it waits up to wait_ms for the
+ * change (0: no wait). f2dev_start_take waits for the thread, frees the task and gives the job (NULL with f2dev_last_error when it
+ * failed). Take every task before the pipeline is closed. f2dev_job_start returns NULL (f2dev_last_error) when no thread starts. */
+typedef struct f2dev_start f2dev_start_t;
+f2dev_start_t* f2dev_job_start(f2dev_t* dev, int recipe, const char* lora_path, const char* prompt, int height, int width, int steps,
+                               float guidance, unsigned long long seed);
+int f2dev_start_poll(f2dev_start_t* task, int wait_ms);
+f2dev_job_t* f2dev_start_take(f2dev_start_t* task);
+
 #ifdef __cplusplus
 }
 #endif

@@ -99,11 +99,18 @@ is loaded, with no manual unloads. The server decides what stays, what goes and 
   `register_tensors` (the text encoders' layer windows) in 16 MB pieces, `MADV_POPULATE_READ`, on 8 threads, then locked and
   registered (FLUX.2 klein 9B, 18 GB: 1.1 s read from the page cache, 2.6 s with the lock and the registration). Not with
   `MADV_HUGEPAGE`: on a fragmented memory every fault then asks for a 2 MB folio and the kernel reclaims and compacts for it.
-- **Kept in memory, read at load.** FLUX.2 dev registers its transformer (35.5 GB), its text encoder (35.6 GB: the 30 layers of
-  Mistral Small 3.1 it uses, BF16) and its VAE whole at load, each read in first, and a request's LoRA (2.8 GB) whole once:
-  registered pages stay resident, so the text stage reads the encoder in place (5 to 10 s) instead of reading and registering
-  it a layer at a time per prompt (138 s cold, 2026-12-21). The text stage's rows of the last 4 prompts are kept (31.5 MB
-  each): the same prompt again, with another seed, size or step count, skips the encoder.
+- **Kept in memory, read at load.** FLUX.2 dev registers its transformer (35.5 GB) and its VAE whole at load, each read in first,
+  and a request's LoRA (2.8 GB) whole once. Its text encoder (35.6 GB: the 30 layers of Mistral Small 3.1 it uses, BF16) is
+  registered whole by the text stage of a new prompt and released after it (`SafeTensors::release_device`: unregistered,
+  unlocked, and the file mapped again over the same range, since `hipHostUnregister` alone leaves the driver's SVM range
+  resident). Its pages stay in the page cache, movable and evictable, so the next prompt reads them in quickly. Kept locked
+  for good (2026-12-21), it left 100 GB locked with the transformer, the LoRA and the other models: no free block over 64 kB,
+  compaction failing 420 times a second (locked pages are not moved: `compact_unevictable_allowed=0`), the page cache
+  reclaimed and read back in a loop, and a text stage of 494 s (2026-12-22). The text stage's rows of the last 4 prompts are
+  kept (31.5 MB each): the same prompt again, with another seed, size or step count, skips the encoder.
+- **A dev job starts on a thread** (`f2dev_job_start`): its LoRA's load and its text stage run there, holding the device's run
+  mutex, and the server's loop polls it (`Flux2::Job::starting`, the job's stage `preparing`) and goes on answering chats and
+  other requests. Before (until 2026-12-22) both ran inside the job's request, so a slow text stage held every request.
 - Right after a server that held a large registration stops, the driver releases it, and a new load may be slow for a while
   (a 1.6 GB model read at 0.1 GB/s 20 s after such a restart, 3 GB/s a minute later).
 

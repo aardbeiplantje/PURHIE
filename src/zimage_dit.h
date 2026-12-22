@@ -50,6 +50,13 @@ public:
      * driver until the process ends). The file is read in first and locked in memory (sddev::register_weights, weights_pin.h): a
      * registration fails when there is not enough memory to lock it */
     bool register_device() const;
+    /* the whole registration's release (register_device's), so the kernel may evict and move the pages again: each file is
+     * unregistered and unlocked (sddev::unregister_weights), then mapped again over the same range (mmap MAP_FIXED). The remap is
+     * needed here: hipHostRegister makes a driver SVM range that keeps its pages resident, and hipHostUnregister alone does not
+     * release it (measured 2026-11-11). The pages stay in the page cache, so a register_device after this reads little from disk.
+     * The device must be idle (sddev::wait_device) first, and no pointer into the file may be read by a kernel until it is
+     * registered again. True when nothing is registered after it; false (logged) when a remap failed (the old mapping stays). */
+    bool release_device() const;
     /* the registration of the named tensors only: the page-aligned runs of the mapping that hold them, merged (a window: for a file
      * that is not registered whole, as the text encoders' layers when the whole file does not fit). Released with the object, as register_device. False if a tensor is
      * absent or a registration fails (the runs this call registered are released again). Call it once per object. */
@@ -73,7 +80,7 @@ public:
 
 private:
     /* one mapped file: its base and size, and the offset of its data (after the header) */
-    struct Map { const uint8_t* base; size_t size; size_t data; };
+    struct Map { const uint8_t* base; size_t size; size_t data; std::string path; };  /* path: for release_device's remap */
     struct Entry { std::string dtype; std::vector<size_t> shape; size_t begin, end; size_t file; };  /* file: the index into maps_ */
     bool map_file(const std::string& path, std::map<std::string, Entry>& into);
     /* the tensor's first byte in its mapping */

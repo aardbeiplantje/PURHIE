@@ -1884,7 +1884,7 @@ sub begin {
     my %loras = _check(%o);
     my $task = ROCm::Inference::_f2dev_open_begin(@o{qw(transformer vae text tokenizer)});
     my $bytes = 0;
-    $bytes += -s $o{$_} for qw(transformer text vae);
+    $bytes += -s $o{$_} for qw(transformer vae);  # (the text encoder is registered by the text stage, not by the load)
     return bless { task => $task, base => ROCm::Inference::_f2dev_registered_bytes(), bytes => $bytes, transformer => $o{transformer},
                    loras => \%loras, loaded => undef }, $class;
 }
@@ -1927,30 +1927,23 @@ sub job {
     if ($lora && $lora->{recipe} eq 'turbo') {
         die "lora '$o{lora}' (Turbo) takes 8 steps and guidance 2.5; leave steps and guidance out\n"
             if defined $o{steps} || defined $o{guidance};
-        $img->_load_lora($lora->{file});
-        my $handle = ROCm::Inference::_f2dev_job_begin_turbo($img->{h}, $prompt, $o{seed} // 0, $w, $h);
-        return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 1, width => $w, height => $h);
+        return $img->_start(2, $lora->{file}, $prompt, $o{seed} // 0, $w, $h, 8, 2.5);
     }
     my $steps = $o{steps} // 50;
     die "steps: 1 to 50, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
     my $guidance = $o{guidance} // 4;
     die "guidance: a number from 0 to 20, not '$guidance'\n" unless $guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20;
-    if ($lora) {
-        $img->_load_lora($lora->{file});
-        my $handle = ROCm::Inference::_f2dev_job_begin_lora($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps, $guidance + 0);
-        return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 1, width => $w, height => $h);
-    }
-    my $handle = ROCm::Inference::_f2dev_job_begin($img->{h}, $prompt, $o{seed} // 0, $w, $h, $steps, $guidance + 0);
-    return ROCm::Inference::Flux2::Job->new(pipe => $img, handle => $handle, dev => 1, width => $w, height => $h);
+    return $img->_start($lora ? 1 : 0, $lora ? $lora->{file} : undef, $prompt, $o{seed} // 0, $w, $h, $steps, $guidance + 0);
 }
 
-# _load_lora($file): the LoRA in the pipeline is this file (loaded when it is not)
-sub _load_lora {
-    my ($img, $file) = @_;
-    return if defined $img->{loaded} && $img->{loaded} eq $file;
-    ROCm::Inference::_f2dev_lora_load($img->{h}, $file);
-    $img->{loaded} = $file;
-    return;
+# _start($recipe, $lora_file, $prompt, $seed, $w, $h, $steps, $guidance): the job, started on a thread (f2dev_job_start: the LoRA's load,
+# a no-op when that file is loaded, then the text stage), so the server's loop answers other requests meanwhile. The Job is pending
+# until the thread is done (Flux2::Job's starting); its first part, step or done takes it
+sub _start {
+    my ($img, $recipe, $file, $prompt, $seed, $w, $h, $steps, $guidance) = @_;
+    my $task = ROCm::Inference::_f2dev_job_start($img->{h}, $recipe, $file, $prompt, $seed, $w, $h, $steps, $guidance);
+    $img->{loaded} = $file if defined $file;  # (the LoRA the pipeline holds once the start has run; the engine skips a reload)
+    return ROCm::Inference::Flux2::Job->new(pipe => $img, start => $task, nsteps => $steps, dev => 1, width => $w, height => $h);
 }
 
 # $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X, lora => NAME): PNG bytes (1024 x 1024, 50 steps and
@@ -1980,19 +1973,39 @@ sub new {
     return bless { finished => 0, %o }, $class;
 }
 
+# a dev job started on a thread (Flux2::Dev's _start): true while its LoRA load and text stage run. $wait_ms: how long to wait for the
+# thread here (0: no wait). Once the thread is done the job is taken (dies with the start's error when it failed)
+sub starting {
+    my ($job, $wait_ms) = @_;
+    return 0 unless $job->{start};
+    return 1 unless ROCm::Inference::_f2dev_start_poll($job->{start}, $wait_ms // 0);
+    $job->{handle} = ROCm::Inference::_f2dev_start_take(delete $job->{start});  # (dies with the start's error)
+    return 0;
+}
+
+# waits for a pending start (a caller that steps the job whole: generate)
+sub _started {
+    my ($job) = @_;
+    return unless $job->{start};
+    $job->{handle} = ROCm::Inference::_f2dev_start_take(delete $job->{start});
+}
+
 sub steps {
     my ($job) = @_;
+    return $job->{nsteps} if $job->{start};
     return $job->{dev} ? ROCm::Inference::_f2dev_job_steps($job->{handle}) : ROCm::Inference::_f2_job_steps($job->{handle});
 }
 
 sub done {
     my ($job) = @_;
+    return 0 if $job->{start};
     return $job->{dev} ? ROCm::Inference::_f2dev_job_done($job->{handle}) : ROCm::Inference::_f2_job_done($job->{handle});
 }
 
 # runs the next sampler step; returns the steps run so far
 sub step {
     my ($job) = @_;
+    $job->_started;
     die "flux2 job: every step has run\n" if $job->done >= $job->steps;
     if ($job->{dev}) { ROCm::Inference::_f2dev_job_step($job->{handle}) } else { ROCm::Inference::_f2_job_step($job->{handle}) }
     return $job->done;
@@ -2004,18 +2017,21 @@ sub step {
 sub part {
     my ($job, $ms) = @_;
     die "flux2 job: the image is taken already\n" if $job->{finished};
+    return 0 if $job->starting($ms > 20 ? 20 : $ms);  # (the start's thread: waited for briefly, so the loop does not spin)
     return $job->{dev} ? ROCm::Inference::_f2dev_job_part($job->{handle}, $ms) : ROCm::Inference::_f2_job_part($job->{handle}, $ms);
 }
 
 # the steps done, with the part of the one begun, then the decode's part: from 0 to steps + 1
 sub progress {
     my ($job) = @_;
+    return 0 if $job->{start};
     return $job->{dev} ? ROCm::Inference::_f2dev_job_progress($job->{handle}) : ROCm::Inference::_f2_job_progress($job->{handle});
 }
 
 # the image as PNG bytes, once every step has run (the decode runs here, or its rest when part began it)
 sub png {
     my ($job) = @_;
+    $job->_started;
     die "flux2 job: the steps have not all run\n" if $job->done < $job->steps;
     die "flux2 job: the image is taken already\n" if $job->{finished};
     my $png = $job->{dev}
@@ -2030,12 +2046,15 @@ sub png {
 sub percent {
     my ($job) = @_;
     return 100 if $job->{finished};
+    return 0 if $job->{start};  # (the LoRA's load and the text stage: the first 5)
     my ($at, $n) = ($job->progress, $job->steps);
     return $at <= $n ? 5 + 90 * $at / $n : 95 + 5 * ($at - $n);
 }
 
 sub DESTROY {
     my ($job) = @_;
+    # a start still running (a cancelled job): its thread is waited for here, then its job freed (the pipeline must outlive it)
+    $job->{handle} = eval { ROCm::Inference::_f2dev_start_take(delete $job->{start}) } || 0 if $job->{start};
     return unless $job->{handle};
     if ($job->{dev}) { ROCm::Inference::_f2dev_job_free($job->{handle}) } else { ROCm::Inference::_f2_job_free($job->{handle}) }
     $job->{handle} = 0;

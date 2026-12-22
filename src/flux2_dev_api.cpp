@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <stdexcept>
@@ -49,6 +50,7 @@ void to_rgb(const float* pix, int height, int width, unsigned char* rgb) {
 struct f2dev {
     zimage::SafeTensors dit, vae, text;
     std::unique_ptr<zimage::SafeTensors> lora;  /* f2dev_lora_load: the Turbo LoRA, registered for the device (null: none loaded) */
+    std::string lora_path;                      /* its file (a load of the same file again is a no-op) */
     tokenizer_t* tok = nullptr;
     int text_dim = 0;  /* the text stage's row width (its three taps) = the transformer's text input */
     /* the text stage's rows of the last prompts (newest first): a prompt again (another seed, size or step count) skips the encoder.
@@ -130,12 +132,11 @@ f2dev_t* f2dev_open(const char* dit_path, const char* vae_path, const char* text
         g_error = "flux2 dev: the transformer's registration failed";
         return nullptr;
     }
-    /* the text encoder registered whole too (read in first: register_device), so it stays in memory between prompts and the text
-     * stage reads it in place: 35.6 GB, the stage 5 to 10 s from memory against 138 s when its layers were registered (and read
-     * in) one window at a time per prompt. A registration that fails (the old per-process limit, amdgpu without
-     * no_system_mem_limit=1) leaves the windows: the layers registered as the stack runs (flux2_text's Window) */
-    if (!d->text.register_device())
-        fprintf(stderr, "flux2 dev: the text encoder %s is not registered whole; its layers are registered per prompt\n", text_path);
+    /* the text encoder is not registered here: the text stage registers it whole for a new prompt and releases it after
+     * (text_rows), so its 35.6 GB are not locked while the sampler runs. Locked whole for good (2026-12-21), it left 100 GB locked
+     * with the transformer, the LoRA and the other models: the free memory in pieces of 64 kB at most, which locked pages cannot be
+     * compacted out of, and the kernel reclaimed the page cache in a loop for 2 MB pages (the server stalled in a LoRA load,
+     * 2026-12-22). Released, its pages stay in the page cache (movable, evictable): the next prompt reads them in again quickly */
     if (!d->vae.register_device()) {
         g_error = "flux2 dev: the VAE's registration failed";
         return nullptr;
@@ -225,12 +226,19 @@ void text_rows(f2dev* dev, const char* prompt, std::vector<float>& out) {
     if (n_real < 0) throw std::runtime_error("the prompt does not tokenize");
     out.resize(n);
     const auto t_text = std::chrono::steady_clock::now();
-    const bool windowed = !dev->text.device_registered();
-    if (!flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, out.data(), windowed))
-        throw std::runtime_error("the text encoder failed");
+    /* the encoder registered whole for this prompt (read in first), and released after it (see f2dev_open); a registration that
+     * fails (not enough memory to lock it) leaves the windows: the layers registered one at a time as the stack runs */
+    const bool whole = dev->text.register_device();
+    if (!whole) fprintf(stderr, "flux2 dev: the text encoder is not registered whole; its layers are registered one at a time\n");
+    const bool ok = flux2::dev_mistral_stack(dev->text, ids.data(), T, n_real, out.data(), !whole);
+    if (whole) {
+        sddev::wait_device();  /* (no kernel may read it when it goes) */
+        if (!dev->text.release_device()) fprintf(stderr, "flux2 dev: the text encoder's release failed (see above)\n");
+    }
+    if (!ok) throw std::runtime_error("the text encoder failed");
     fprintf(stderr, "flux2: text stage, %d tokens, %.1f s%s\n", n_real,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text).count(),
-            windowed ? " (its layers registered one at a time)" : "");
+            whole ? " (the encoder registered for it, then released)" : " (its layers registered one at a time)");
     std::lock_guard<std::mutex> lock(dev->text_mu);
     dev->text_cache.push_front({prompt, n_real, out});
     while (dev->text_cache.size() > f2dev::kTextCache) dev->text_cache.pop_back();
@@ -334,6 +342,7 @@ const std::vector<float> kTurboSigmas = {1.0f, 0.6509f, 0.4374f, 0.2932f, 0.1893
 int f2dev_lora_load(f2dev_t* dev, const char* path) {
     try {
         if (!dev || !path) throw std::runtime_error("a pipeline and a LoRA file are needed");
+        if (dev->lora && dev->lora_path == path) return 0;  /* loaded already */
         std::unique_ptr<zimage::SafeTensors> l(new zimage::SafeTensors(path));
         if (!l->ok()) throw std::runtime_error("the LoRA file: " + l->error());
         /* registered whole, once (2.8 GB for the Turbo LoRA): the blocks then read it in place, with no registration per block. A
@@ -342,6 +351,7 @@ int f2dev_lora_load(f2dev_t* dev, const char* path) {
             fprintf(stderr, "flux2 dev: the LoRA %s is not registered whole; its tensors are registered per block\n", path);
         sddev::wait_device();  /* (the LoRA it replaces: no kernel may still read it when it goes) */
         dev->lora = std::move(l);
+        dev->lora_path = path;
     } catch (const std::exception& e) {
         g_error = std::string("flux2 dev: ") + e.what();
         return -1;
@@ -571,5 +581,69 @@ double f2dev_job_progress(const f2dev_job_t* job) {
 }
 
 void f2dev_job_free(f2dev_job_t* job) { delete job; }
+
+struct f2dev_start {
+    std::thread th;
+    std::mutex mu;
+    std::condition_variable cv;
+    int state = 0;  /* 0 starting, 1 started, -1 failed (under mu) */
+    f2dev_job_t* job = nullptr;
+    std::string error;
+};
+
+f2dev_start_t* f2dev_job_start(f2dev_t* dev, int recipe, const char* lora_path, const char* prompt, int height, int width, int steps,
+                               float guidance, unsigned long long seed) {
+    g_error.clear();
+    if (!dev || !prompt || recipe < 0 || recipe > 2 || (recipe > 0 && !lora_path)) {
+        g_error = "flux2 dev: a start needs a pipeline, a prompt, a recipe 0 to 2, and a LoRA file for recipes 1 and 2";
+        return nullptr;
+    }
+    std::unique_ptr<f2dev_start> t(new f2dev_start);
+    f2dev_start* raw = t.get();
+    const std::string p(prompt), lp(lora_path ? lora_path : "");
+    try {
+        t->th = std::thread([raw, dev, recipe, lp, p, height, width, steps, guidance, seed] {
+            f2dev_job_t* job = nullptr;
+            std::string err;
+            {
+                /* the device's other staged users wait while the LoRA loads and the text stage runs (image_job.h's rule) */
+                std::lock_guard<std::recursive_mutex> lock(sddev::run_mutex());
+                if (recipe > 0 && f2dev_lora_load(dev, lp.c_str()) != 0) {
+                    err = f2dev_last_error();
+                } else {
+                    job = recipe == 2 ? f2dev_job_begin_turbo(dev, p.c_str(), height, width, seed, nullptr)
+                        : recipe == 1 ? f2dev_job_begin_lora(dev, p.c_str(), height, width, steps, guidance, seed, nullptr)
+                                      : f2dev_job_begin(dev, p.c_str(), height, width, steps, guidance, seed, nullptr);
+                    if (!job) err = f2dev_last_error();
+                }
+            }
+            std::lock_guard<std::mutex> lk(raw->mu);
+            raw->job = job;
+            raw->error = err;
+            raw->state = job ? 1 : -1;
+            raw->cv.notify_all();
+        });
+    } catch (const std::exception& e) {
+        g_error = std::string("flux2 dev: cannot start the job's thread: ") + e.what();
+        return nullptr;
+    }
+    return t.release();
+}
+
+int f2dev_start_poll(f2dev_start_t* task, int wait_ms) {
+    if (!task) return -1;
+    std::unique_lock<std::mutex> lk(task->mu);
+    if (task->state == 0 && wait_ms > 0)
+        task->cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [task] { return task->state != 0; });
+    return task->state;
+}
+
+f2dev_job_t* f2dev_start_take(f2dev_start_t* task) {
+    if (!task) return nullptr;
+    std::unique_ptr<f2dev_start> t(task);
+    if (t->th.joinable()) t->th.join();
+    if (!t->job) g_error = t->error.empty() ? "flux2 dev: the job did not start" : t->error;
+    return t->job;
+}
 
 }  // extern "C"
