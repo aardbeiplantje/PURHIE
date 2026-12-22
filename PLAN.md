@@ -47,7 +47,8 @@ Refreshed 2026-12-22. Each item names its open part only.
 - **Tests:** the rocm-hip suite (`prove -I lib -I blib/arch`, 44 files, 1571 tests) passed on 2026-12-07; later runs are per area and
   named in the commits. `make regress` (quick tier) last passed 2026-11-16. aicli: `t/142`, `t/146`, `t/162` pass (2026-12-22); the
   full aicli suite has failures that fail the same at HEAD (t/60, 90, 95, 117, 124, 127, 134, 160, 186, 192, 194, 198, 201), and t/100,
-  t/166 and t/102 do not run in this container.
+  t/166 and t/102 do not run in this container. `t/13-load-steps.t` check 17 (io_uring with 20 ms pieces: progress 0.000 after the
+  step that takes the piece) fails the same without the huge-page watch (2026-12-22, Qwen3-0.6B); `t/65-readahead.t` passes.
 
 ## Open items
 
@@ -207,10 +208,6 @@ Refreshed 2026-12-22. Each item names its open part only.
       Tried through aicli (2026-12-22, the user: "perfect"): Qwen3.5-4B called ask_medical for a glucose question (30 s with the
       load) instead of a web search, and switched the chat to MedGemma itself on request (its models and model tools); MedGemma
       then answered from the history (10,978 tokens prefilled at 246 tok/s, Gemma's fp32 prefill: 45 s to the first token).
-    - **Bug (2026-12-22 18:14):** Gemma 4 26B's read-ahead ran at 0.1 GB/s (20.6 GB in 373 s; 101 s at 18:02) and its load
-      then took 17.1 s, with the files in the page cache (a dd of both read them at 6 GB/s at 18:15, and the disk reads 6.4 GB/s
-      direct); MedGemma's read-ahead of 16.9 GB right after took 8.7 s. Only 1548 of Gemma 4's 17452 MB were on 2 MB pages
-      (MedGemma 9156 of 13940). Look at why that file reads slowly in steps (its 2 MB page re-read, the ring's pieces).
     - ask_medical asks with thinking off (AI_MEDICAL_THINKING) and is not offered when the chat model is itself medical (aicli
       a later commit, 2026-12-22). Not tried yet: a picture through ask_medical.
     - No greedy text check against transformers (the BF16 model on the CPU needs about 52 GB, more than was free beside the server);

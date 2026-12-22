@@ -1600,10 +1600,62 @@ struct inference_load {
     bool ring_off = false;     // a piece the ring could not read: no more are sent to it, and it closes once empty
     std::string failed;        // a piece that could not be read at all: every later step says so
     __kernel_timespec delay{};  // INFERENCE_LOAD_SLOW_MS's pause, before each piece sent to the ring
+    bool huge = false;          // the mapping is advised MADV_HUGEPAGE (huge_watch: until the kernel cannot give 2 MB pages)
+    size_t watch_read = 0;      // huge_watch's last look: the bytes read then, and /proc/vmstat's compact_fail
+    long long watch_fails = 0;
+    size_t small = 0;           // the bytes advised MADV_NOHUGEPAGE by huge_watch (0: the advice kept)
 };
 
 static const size_t LOAD_PIECE = (size_t)16 << 20;
 static const unsigned LOAD_INFLIGHT = 4;
+static const size_t HUGE_WINDOW = (size_t)128 << 20;  // huge_watch looks again after this much is read
+
+// /proc/vmstat's compact_fail (the direct compactions that failed since boot), or -1 where it cannot be read
+static long long compact_fails() {
+    FILE* f = fopen("/proc/vmstat", "r");
+    if (!f) {
+        INFER_LOG("[LOAD] fopen /proc/vmstat: %s\n", strerror(errno));
+        return -1;
+    }
+    char k[64];
+    long long v = 0, r = -1;
+    while (fscanf(f, "%63s %lld", k, &v) == 2)
+        if (!strcmp(k, "compact_fail")) { r = v; break; }
+    if (fclose(f) != 0) INFER_LOG("[LOAD] fclose /proc/vmstat: %s\n", strerror(errno));
+    return r;
+}
+
+// A mapping advised MADV_HUGEPAGE asks for a 2 MB folio at each fault, and where memory is fragmented (the locked weights
+// of other models are not moved: vm.compact_unevictable_allowed=0) each ask is a direct compaction that fails and a
+// reclaim that evicts cached pages, the file's own just read among them: Gemma 4 26B's 20.6 GB read in 373 s at 0.1 GB/s
+// (2026-12-22, 1548 of its 17452 MB got 2 MB pages); its 2.3 GB tower cold at 1.49 GB/s with the advice (1092 of 1092
+// compactions failed, 133,621 pages reclaimed, no 2 MB page) and 2.26 GB/s without (none). So every 128 MB read the
+// compactions that failed meanwhile are counted: more than one for every two 2 MB folios read, and the pieces not yet
+// sent are advised MADV_NOHUGEPAGE (4 KB and the file's smaller folios, read without compaction). Where memory has 2 MB
+// blocks free, nothing fails and the file keeps its 2 MB pages (the GPU's TLB: gguf_mmap's map_file).
+static void huge_watch(inference_load* l) {
+    if (!l->huge || l->read < l->watch_read + HUGE_WINDOW) return;
+    const long long f = compact_fails();
+    if (f < 0) { l->huge = false; return; }
+    const long long failed = f - l->watch_fails;
+    const size_t mb = (l->read - l->watch_read) >> 20;
+    l->watch_read = l->read;
+    l->watch_fails = f;
+    if (failed * 2 <= (long long)(mb / 2)) return;
+    l->huge = false;
+    size_t rest = 0;
+    for (size_t i = l->next; i < l->pieces.size(); ++i) {
+        rest += l->pieces[i].second;
+        if (madvise(l->pieces[i].first, l->pieces[i].second, MADV_NOHUGEPAGE) != 0) {
+            INFER_LOG("[LOAD] %s: madvise(%p, %zu, MADV_NOHUGEPAGE): %s: the rest read as advised before\n", l->path.c_str(),
+                      (void*)l->pieces[i].first, l->pieces[i].second, strerror(errno));
+            return;
+        }
+    }
+    l->small = rest;
+    INFER_LOG("[LOAD] %s: no 2 MB pages to be had (%lld compactions failed over the last %zu MB read): the rest, %zu MB, "
+              "read in small pages\n", l->path.c_str(), failed, mb, rest >> 20);
+}
 
 // The pieces to read: all of the ranges, unless they come to more than 3/4 of the memory (make_expert_pager's line),
 // which is not read in whole; and the ring, unless INFERENCE_LOAD_URING=0
@@ -1623,6 +1675,7 @@ static void plan_reading(inference_load* l, const std::vector<std::pair<char*, s
     l->total = total;
     for (const auto& r : ranges)
         for (size_t o = 0; o < r.second; o += LOAD_PIECE) l->pieces.push_back({r.first + o, std::min(LOAD_PIECE, r.second - o)});
+    if (l->huge && !l->pieces.empty() && (l->watch_fails = compact_fails()) < 0) l->huge = false;
     const char* u = getenv("INFERENCE_LOAD_URING");
     if (!l->pieces.empty() && !(u && !strcmp(u, "0")) && !l->ring.open(16))
         INFER_LOG("[LOAD] %s: no io_uring (%s): read on the caller's thread\n", l->path.c_str(), strerror(errno));
@@ -1670,6 +1723,8 @@ inference_load_t* inference_load_begin(const char* gguf_path, const inference_lo
         }
         if (end > at) ranges.push_back({(char*)at, end - at});
     }
+    const char* huge = getenv("GGUF_HUGE");  // (gguf_mmap's map_file advised it MADV_HUGEPAGE, unless GGUF_HUGE=0)
+    l->huge = !(huge && huge[0] == '0');
     plan_reading(l, ranges);
     return l;
 }
@@ -1698,6 +1753,7 @@ inference_load_t* inference_prefetch_begin(const char* path) {
     inference_load* l = load_new(path);
     l->map = r;
     l->map_len = size + A;
+    l->huge = true;
     plan_reading(l, {{(char*)m, size}});
     return l;
 }
@@ -1757,6 +1813,7 @@ int inference_load_step(inference_load_t* l, double budget_ms) {
     const double slow_ms = slow ? atof(slow) : 0;
     if (l->ring.fd >= 0) {
         if (!ring_reap(l)) return -1;
+        huge_watch(l);
         if (!l->ring_off) {
             // the next pieces sent (one at a time, each after a pause, for INFERENCE_LOAD_SLOW_MS)
             const unsigned depth = slow_ms > 0 ? 1 : LOAD_INFLIGHT;
@@ -1794,6 +1851,7 @@ int inference_load_step(inference_load_t* l, double budget_ms) {
     // on the caller's thread: pieces until budget_ms has gone (each at least INFERENCE_LOAD_SLOW_MS)
     const auto t0 = std::chrono::steady_clock::now();
     while (l->next < l->pieces.size()) {
+        huge_watch(l);
         const auto& pc = l->pieces[l->next];
         const auto tp = std::chrono::steady_clock::now();
         if (!read_piece(l, pc.first, pc.second)) return -1;
@@ -1816,6 +1874,8 @@ double inference_load_progress(const inference_load_t* l) {
 }
 
 size_t inference_load_bytes(const inference_load_t* l) { return l ? l->total : 0; }
+
+size_t inference_load_small_pages(const inference_load_t* l) { return l ? l->small : 0; }
 
 inference_model_t* inference_load_finish(inference_load_t* l) {
     clear_error();

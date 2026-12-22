@@ -56,6 +56,9 @@ for my $way ($uring ? ('io_uring') : (), 'this thread') {
         is($l->progress, 1, "$way: all read: progress 1");
         is($l->step(5), 1, "$way: a step after the end: all read");
         is($l->fd, -1, "$way: and no descriptor after it");
+        # (the part read in small pages: 0, or less than all of it once 128 MB was read with 2 MB pages refused)
+        my $small = $l->small_pages;
+        ok($small >= 0 && $small < $l->bytes, "$way: read in small pages: $small of " . $l->bytes . ' bytes');
         my $m = $l->finish;
         isa_ok($m, 'ROCm::Inference::Model');
         is(reply($m), $want, "$way: the same reply as load_model's: $want");

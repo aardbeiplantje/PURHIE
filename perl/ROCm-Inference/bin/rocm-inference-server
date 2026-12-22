@@ -1049,8 +1049,12 @@ sub ahead_drive {
         next if $ah->{ji} < @$jobs;
         $ah->{done} = Time::HiRes::time();
         my $s = $ah->{done} - $ah->{t0};
+        # (the part read in small pages: the kernel had no 2 MB pages to give, the engine stopped asking: inference.h)
+        my $small = 0;
+        $small += $_->[0]->small_pages for @$jobs;
         $LOG->info('model', model => $r->{id}, event => 'read-ahead',
-                   msg => sprintf('read in %.1f s (%.1f GB/s); the load follows', $s, $ah->{bytes} / 1e9 / ($s || 1e-3)));
+                   msg => sprintf('read in %.1f s (%.1f GB/s); %sthe load follows', $s, $ah->{bytes} / 1e9 / ($s || 1e-3),
+                                  $small ? sprintf('no 2 MB pages to be had: %.1f GB of it read in small pages; ', $small / 1e9) : ''));
         $ah->{jobs} = [];  # (the tower's pages stay cached for its load; the model's load is kept for the finish)
     }
     return scalar grep { my $j = ahead_job($_); $j && $j->fd < 0 } values %M;

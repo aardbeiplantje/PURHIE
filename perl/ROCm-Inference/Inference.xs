@@ -1747,6 +1747,15 @@ bytes(h)
   OUTPUT:
     RETVAL
 
+double
+small_pages(h)
+    SV* h
+  CODE:
+    /* the bytes read in small pages: no 2 MB pages to be had (direct compactions failing), the rest advised so (0: none) */
+    RETVAL = (double)inference_load_small_pages(load_ptr(aTHX_ h, 0));
+  OUTPUT:
+    RETVAL
+
 int
 fd(h)
     SV* h

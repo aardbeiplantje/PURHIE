@@ -78,6 +78,10 @@ int inference_load_step(inference_load_t* load, double budget_ms);
 int inference_load_fd(const inference_load_t* load);  // readable when pieces are done; -1: none (read in the steps)
 double inference_load_progress(const inference_load_t* load);  // the part read in, 0 to 1
 size_t inference_load_bytes(const inference_load_t* load);     // the bytes it reads in (0: it reads none ahead)
+// The bytes read in small pages: the kernel could not give 2 MB pages (direct compactions failing as the file was read,
+// memory fragmented by the locked weights of other models), so the rest of the file was advised MADV_NOHUGEPAGE rather
+// than wait for a compaction and a reclaim at each 2 MB (0: the file read as advised, MADV_HUGEPAGE)
+size_t inference_load_small_pages(const inference_load_t* load);
 inference_model_t* inference_load_finish(inference_load_t* load);
 void inference_load_free(inference_load_t* load);
 
