@@ -222,8 +222,9 @@ Refreshed 2026-12-22. Each item names its open part only.
     plain messages render as Gemma turns (`plain_turns`: it then answers more chattily, with options). aicli's `translate` tool
     (fbf20e7, deployed 2026-12-22 20:37) sends a text in that form (languages as codes or English names; no source: the template's
     instruction in a plain turn), offered beside a chat model that is not one itself. Its pictures of text go through the SigLIP tower (NAME.mmproj.gguf,
-    2026-12-22; every stage against transformers, a sign translated into Dutch, German and French). Open: trying it through aicli
-    (the `translate` tool sends text only; a picture goes as a chat with the model picked). The long-prompt check passes
+    2026-12-22; every stage against transformers, a sign translated into Dutch, German and French). aicli's `translate` also takes a picture
+    (`image`) or a document (`file`, in parts), and `read_document` reads Word, OpenDocument, PowerPoint, Excel, RTF and PDF (0aeebab,
+    deployed 2026-12-22 22:03). Open: trying them through aicli (a real .doc: catdoc is in the aicli image, untested here). The long-prompt check passes
     (2026-12-22): 2492 tokens against llama.cpp's logits (`REF_DUMP_ONLY=result_output`, `gemma4_verify`'s logits-only mode), cos
     0.9965, the same top token, the reference's top 5 all in ours.
 
