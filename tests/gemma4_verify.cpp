@@ -12,6 +12,7 @@
 #include "inference.h"
 #include "qwen_model.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -94,6 +95,34 @@ int main(int argc, char** argv) {
     if (inference_kv_cache_init(m, 4096) != 0) { fprintf(stderr, "kv init: %s\n", inference_get_last_error()); return 1; }
     qwen_model_t* q = inference_get_qwen_model(m);
     const int V = inference_vocab_size(m);
+
+    // A long prompt's reference holds only the logits (ref_dump acts with REF_DUMP_ONLY=result_output: every layer of every
+    // token would be tens of GB): the engine's logits of the last token against them, and the reference's top 5 among ours
+    if (!g_files.count(g_out + "0") && g_files.count("result_output")) {
+        if (tokens.size() + 64 > 4096 && inference_kv_cache_init(m, (int)tokens.size() + 64) != 0) {
+            fprintf(stderr, "kv init: %s\n", inference_get_last_error());
+            return 1;
+        }
+        std::vector<float> logits(V), ref;
+        if (qwen_model_prefill(q, tokens.data(), (int)tokens.size(), 0, logits.data()) != 0) {
+            fprintf(stderr, "prefill failed: %s\n", qwen_model_last_error());
+            return 1;
+        }
+        if (!load_ref("result_output", ref) || (int)ref.size() < V) { fprintf(stderr, "result_output: too short\n"); return 2; }
+        const float* rl = ref.data() + ref.size() - V;
+        std::vector<int> ours(V), theirs(V);
+        for (int i = 0; i < V; ++i) ours[i] = theirs[i] = i;
+        std::partial_sort(ours.begin(), ours.begin() + 5, ours.end(), [&](int x, int y) { return logits[x] > logits[y]; });
+        std::partial_sort(theirs.begin(), theirs.begin() + 5, theirs.end(), [&](int x, int y) { return rl[x] > rl[y]; });
+        int shared = 0;
+        for (int i = 0; i < 5; ++i) shared += std::count(ours.begin(), ours.begin() + 5, theirs[i]) > 0;
+        const double lc = cosine(logits.data(), rl, V);
+        const bool ok = lc >= 0.99 && ours[0] == theirs[0];
+        printf("  [%s] %zu tokens, logits only: cos %.6f, top token %d (reference %d), %d of the reference's top 5 in ours\n",
+               ok ? "PASS" : "FAIL", tokens.size(), lc, ours[0], theirs[0], shared);
+        printf(ok ? "PASS\n" : "FAIL\n");
+        return ok ? 0 : 1;
+    }
 
     Capture cap;
     std::vector<float> ref0;

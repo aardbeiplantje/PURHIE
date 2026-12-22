@@ -221,8 +221,9 @@ Refreshed 2026-12-22. Each item names its open part only.
     capability `translation`; a request with TranslateGemma's own items (`source_lang_code`, `target_lang_code`) uses its template,
     plain messages render as Gemma turns (`plain_turns`: it then answers more chattily, with options). aicli's `translate` tool
     (fbf20e7, deployed 2026-12-22 20:37) sends a text in that form (languages as codes or English names; no source: the template's
-    instruction in a plain turn), offered beside a chat model that is not one itself. Open: trying it through aicli, a long-prompt check against llama.cpp (past the 1024 window,
-    the global layers' factor 8 at long positions), and the SigLIP tower (pictures of text).
+    instruction in a plain turn), offered beside a chat model that is not one itself. Open: trying it through aicli, and the SigLIP tower (pictures of text). The long-prompt check passes
+    (2026-12-22): 2492 tokens against llama.cpp's logits (`REF_DUMP_ONLY=result_output`, `gemma4_verify`'s logits-only mode), cos
+    0.9965, the same top token, the reference's top 5 all in ours.
 
 ## Audio, vision and image: what is open per feature
 
