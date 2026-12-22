@@ -207,6 +207,10 @@ Refreshed 2026-12-22. Each item names its open part only.
       Tried through aicli (2026-12-22, the user: "perfect"): Qwen3.5-4B called ask_medical for a glucose question (30 s with the
       load) instead of a web search, and switched the chat to MedGemma itself on request (its models and model tools); MedGemma
       then answered from the history (10,978 tokens prefilled at 246 tok/s, Gemma's fp32 prefill: 45 s to the first token).
+    - **Bug (2026-12-22 18:14):** Gemma 4 26B's read-ahead ran at 0.1 GB/s (20.6 GB in 373 s; 101 s at 18:02) and its load
+      then took 17.1 s, with the files in the page cache (a dd of both read them at 6 GB/s at 18:15, and the disk reads 6.4 GB/s
+      direct); MedGemma's read-ahead of 16.9 GB right after took 8.7 s. Only 1548 of Gemma 4's 17452 MB were on 2 MB pages
+      (MedGemma 9156 of 13940). Look at why that file reads slowly in steps (its 2 MB page re-read, the ring's pieces).
     - ask_medical asks with thinking off (AI_MEDICAL_THINKING) and is not offered when the chat model is itself medical (aicli
       a later commit, 2026-12-22). Not tried yet: a picture through ask_medical.
     - No greedy text check against transformers (the BF16 model on the CPU needs about 52 GB, more than was free beside the server);
