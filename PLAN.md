@@ -207,8 +207,8 @@ Refreshed 2026-12-22. Each item names its open part only.
       Tried through aicli (2026-12-22, the user: "perfect"): Qwen3.5-4B called ask_medical for a glucose question (30 s with the
       load) instead of a web search, and switched the chat to MedGemma itself on request (its models and model tools); MedGemma
       then answered from the history (10,978 tokens prefilled at 246 tok/s, Gemma's fp32 prefill: 45 s to the first token).
-    - Not tried yet: a picture through ask_medical. Small aicli options, not asked for: ask_medical with thinking off (about 20 s
-      a call now), and no ask_medical when the chat model is itself medical.
+    - ask_medical asks with thinking off (AI_MEDICAL_THINKING) and is not offered when the chat model is itself medical (aicli
+      a later commit, 2026-12-22). Not tried yet: a picture through ask_medical.
     - No greedy text check against transformers (the BF16 model on the CPU needs about 52 GB, more than was free beside the server);
       the engine's gemma4 path is the one checked for Gemma 4 26B.
     - A `null` tool-call argument renders as `[]` (transformers: `null`): a Perl undef reaches Minijinja as undefined, not none. A fix
