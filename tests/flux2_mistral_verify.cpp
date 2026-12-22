@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
     /* each tap against the oracle's: the largest difference relative to the oracle's largest value, and the RMS relative error; the real
      * rows and the pad rows apart, for a diagnosis */
     int fails = 0;
-    const char* names[NL] = {"after layer 10", "after layer 20", "after layer 30 (normed)"};
+    const char* names[NL] = {"after layer 10", "after layer 20", "after layer 30"};
     for (int j = 0; j < NL; ++j) {
         double worst = 0, scale = 0, sq_diff = 0, sq_ref = 0;
         double sq_real = 0, ref_real = 0, sq_pad = 0, ref_pad = 0;
