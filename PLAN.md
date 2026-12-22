@@ -219,8 +219,9 @@ Refreshed 2026-12-22. Each item names its open part only.
     section 16).** Converted from the user's download in `/data4/translategemma-27b-it` (15.9 GB, in `/models`); the text path passes
     against llama.cpp (21 tokens) and translates (en->nl, cs->de, nl->en, en->ja, 2 to 5 s a sentence). The model list gives it the
     capability `translation`; a request with TranslateGemma's own items (`source_lang_code`, `target_lang_code`) uses its template,
-    plain messages render as Gemma turns (`plain_turns`: it then answers more chattily, with options). Open: an aicli translate tool
-    as ask_medical (waits for the user's approval of the aicli change), a long-prompt check against llama.cpp (past the 1024 window,
+    plain messages render as Gemma turns (`plain_turns`: it then answers more chattily, with options). aicli's `translate` tool
+    (fbf20e7, deployed 2026-12-22 20:37) sends a text in that form (languages as codes or English names; no source: the template's
+    instruction in a plain turn), offered beside a chat model that is not one itself. Open: trying it through aicli, a long-prompt check against llama.cpp (past the 1024 window,
     the global layers' factor 8 at long positions), and the SigLIP tower (pictures of text).
 
 ## Audio, vision and image: what is open per feature
