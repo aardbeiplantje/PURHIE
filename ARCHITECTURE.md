@@ -806,8 +806,9 @@ engine runs it on the gemma path (`load_gemma3`: no V norm, `attn_scale`, the gl
 factor, causal); `add_normed` has a 32-values-a-thread variant (`add_normed_wide`) for its 5376-wide rows, so Gemma 4's kernel keeps
 its registers. Converted with `... q4_0_rocmfp4` (15.9 GB, 301 s); checked against llama.cpp's gemma3 on a 21-token prompt
 (`build/gemma4_verify`: each layer on the reference's input 0.999999, the logits 0.9995 with the same top token). Its chat template
-takes one user item `{type: text, source_lang_code, target_lang_code, text}` per turn; text only so far (its SigLIP tower is left
-out).
+takes one user item `{type: text, source_lang_code, target_lang_code, text}` per turn (the server's `messages` keeps such items, and the
+model list gives the capability `translation`); a conversation in plain messages renders as Gemma's own turns instead (`plain_turns`,
+`chat_render`'s `template`), so a chat client that picks the model works too. Text only so far (its SigLIP tower is left out).
 
 ## 17. Chat request details and tools
 

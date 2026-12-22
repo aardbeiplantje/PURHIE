@@ -288,13 +288,14 @@ sub _require_minijinja { eval { require Minijinja; Minijinja->VERSION($MINIJINJA
 # chat_render($model, \@messages, %vars): the conversation as prompt text, rendered with the model's own chat
 # template (the GGUF's tokenizer.chat_template) by Minijinja. Template variables: messages, bos_token,
 # eos_token, add_generation_prompt (default 1), and any %vars (e.g. enable_thinking => 0, tools => [...]);
-# template_name => 'name' picks tokenizer.chat_template.<name>. When tokenize adds a BOS (Gemma), the text
+# template_name => 'name' picks tokenizer.chat_template.<name>, template => $text renders with $text instead. When tokenize adds a BOS (Gemma), the text
 # goes without the template's leading one, so that tokenize($m, $text) has it once.
 sub chat_render {
     my ($m, $messages, %vars) = @_;
     _require_minijinja() or croak "ROCm::Inference::chat_render needs the Minijinja module $MINIJINJA_VERSION: $@";
     my $name = delete $vars{template_name};
-    my $tmpl = defined $name ? chat_template($m, $name) : chat_template($m);
+    my $own = delete $vars{template};  # (a template of the caller's instead of the model's)
+    my $tmpl = defined $own ? $own : defined $name ? chat_template($m, $name) : chat_template($m);
     croak "ROCm::Inference::chat_render: the model has no chat template" . ($name ? " '$name'" : '')
         unless defined $tmpl;
     my ($bos, $eos) = (bos_id($m), eos_id($m));

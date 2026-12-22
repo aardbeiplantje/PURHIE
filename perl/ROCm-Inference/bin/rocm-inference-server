@@ -1320,7 +1320,39 @@ sub capabilities {
     my ($r) = @_;
     return ['embedding'] if $r->{info}{kind} eq 'embedding';
     my $vision = $r->{m} ? $r->{vision} : mmproj_of($r);
-    return ['completion', 'tools', ($vision ? ('vision') : ()), ($r->{id} =~ /medgemma/i ? ('medical') : ())];
+    return ['completion', 'tools', ($vision ? ('vision') : ()), ($r->{id} =~ /medgemma/i ? ('medical') : ()),
+            ($r->{id} =~ /translategemma/i ? ('translation') : ())];
+}
+
+# TranslateGemma's template takes a user turn only as one item {type => 'text', source_lang_code, target_lang_code, text}
+# and raises on anything else. A conversation in plain messages (a chat client that picked the model, an instruction such
+# as "translate this into Dutch: ...") is rendered in Gemma's own turns instead, which the model follows; the system
+# messages go before the first user turn's text, tool results as user turns. Templates without source_lang_code: as they are.
+our $GEMMA_TURNS = <<'EOT';
+{{- bos_token -}}
+{%- set ns = namespace(sys='') -%}
+{%- for m in messages -%}
+{%- if m.role == 'system' -%}
+{%- set ns.sys = ns.sys + m.content + '\n\n' -%}
+{%- else -%}
+{{- '<start_of_turn>' + ('model' if m.role == 'assistant' else 'user') + '\n' -}}
+{%- if m.role != 'assistant' and ns.sys -%}{{- ns.sys -}}{%- set ns.sys = '' -%}{%- endif -%}
+{{- m.content | trim -}}
+{{- '<end_of_turn>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<start_of_turn>model\n' -}}{%- endif -%}
+EOT
+sub plain_turns {
+    my ($r, $messages, $opts) = @_;
+    my $tpl = $r->{m} ? ROCm::Inference::chat_template($r->{m}) : undef;
+    return unless defined $tpl && $tpl =~ /source_lang_code/;
+    my $structured = sub { my ($c) = @_; ref $c eq 'ARRAY' && @$c == 1 && ref $c->[0] eq 'HASH' && defined $c->[0]{target_lang_code} };
+    return if !grep { $_->{role} eq 'system' || $_->{role} eq 'tool' || ($_->{role} eq 'user' && !$structured->($_->{content})) } @$messages;
+    for my $m (@$messages) {  # (the structured items as their text)
+        $m->{content} = join '', map { $_->{text} // '' } @{ $m->{content} } if ref $m->{content} eq 'ARRAY';
+    }
+    $opts->{vars}{template} = $GEMMA_TURNS;
 }
 # a speech or image model (--whisper, --tts, --sd, or in --models-dir) and MiniMax-H3-Image, as GET /v1/models lists them
 sub aux_entry {
@@ -1678,6 +1710,8 @@ sub messages {
                     if ($_->{type} eq 'image_url') { push @$images, image_bytes($_); { type => 'image' } }
                     else { { type => 'text', text => $_->{text} // '' } }
                 } @{ $m{content} } ];
+            } elsif (grep { defined $_->{source_lang_code} || defined $_->{target_lang_code} } @{ $m{content} }) {
+                $m{content} = [ map { {%$_} } @{ $m{content} } ];  # (TranslateGemma's items: the language codes kept)
             } else {
                 $m{content} = join '', map { $_->{text} // '' } @{ $m{content} };
             }
@@ -4478,6 +4512,7 @@ route::post '/v1/chat/completions' => sub {
     my $id = $q->{req};
     my @images;
     my ($messages, $opts) = (messages($p->{messages}, \@images), options($p, $r));
+    plain_turns($r, $messages, $opts);
     if (@images) {
         # the images go to chat with the model's vision tower: its own prefill (no prefix reuse, no store); with
         # --parallel the job's prefill takes the images the same way (chat_start, from a reset of its sequence)
