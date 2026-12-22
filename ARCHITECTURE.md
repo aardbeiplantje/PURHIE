@@ -111,6 +111,11 @@ is loaded, with no manual unloads. The server decides what stays, what goes and 
 - **A dev job starts on a thread** (`f2dev_job_start`): its LoRA's load and its text stage run there, holding the device's run
   mutex, and the server's loop polls it (`Flux2::Job::starting`, the job's stage `preparing`) and goes on answering chats and
   other requests. Before (until 2026-12-22) both ran inside the job's request, so a slow text stage held every request.
+- **An image job's prompt expansion is queued, not run in its request** (`expand_begin`, `exp_drive`): the job waits (stage
+  `expanding`) while the expander is loaded in steps if needed and its chat runs as an `alone` job of the expander's queue (it
+  starts when nothing else runs on that model, and nothing starts beside it, so the caption is a single run's, the one
+  `chat()` gives). `expand_seed` (default 0; a number or `random`) seeds it, and the job's options report it. The synchronous
+  image routes, and an expander with `--parallel 1`, still expand inside the request.
 - Right after a server that held a large registration stops, the driver releases it, and a new load may be slow for a while
   (a 1.6 GB model read at 0.1 GB/s 20 s after such a restart, 3 GB/s a minute later).
 

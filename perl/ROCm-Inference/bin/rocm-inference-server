@@ -2889,20 +2889,36 @@ my $EXP_CHARS = 2000;
 sub image_expand {
     my ($p, $prompt, $model) = @_;
     my $mm = defined $model && $model eq 'minimax-h3-image';
+    my $seed = expand_wanted($p, $model) // return ($prompt);
+    my $x = expand_prompt($model // 'image', $prompt, $seed) or return ($prompt);
+    my $caption = caption_fit($model, $x->{caption});
+    return ($caption, $caption, $mm ? $x->{ratio} : undef);
+}
+# expand_wanted($p, $model): the expansion's seed when the request is to be expanded (expand, expand_seed: see image_expand), else
+# undef. expand_seed: a whole number, or "random" (a seed drawn here); 0 without it, the seed every expansion had before it was
+# a request's option, so a prompt's caption is the one it always was. 400 on a bad expand or expand_seed
+sub expand_wanted {
+    my ($p, $model) = @_;
+    my $mm = defined $model && $model eq 'minimax-h3-image';
     my $e = $p->{expand};
     error(400, 'expand: true or false') if defined $e && !(ref $e eq 'JSON::PP::Boolean' || (!ref $e && $e =~ /\A(?:[01]|true|false)\z/));
     $e = $e eq 'false' ? 0 : $e ? 1 : 0 if defined $e;
-    return ($prompt) unless $e // $mm;
+    return undef unless $e // $mm;
     error(400, 'expand: true needs --expander (the chat model that writes the caption)') if $e && !$EXP;
-    return ($prompt) unless $EXP;
-    my $x = expand_prompt($model // 'image', $prompt) or return ($prompt);
-    my $caption = $x->{caption};
-    if (!$mm && length $caption > $EXP_CHARS) {
-        my $cut = substr $caption, 0, $EXP_CHARS;
-        $cut =~ s/(?<=[.!?])\s[^.!?]*\z// or $cut =~ s/\s+\S*\z//;
-        $caption = $cut;
-    }
-    return ($caption, $caption, $mm ? $x->{ratio} : undef);
+    return undef unless $EXP;
+    my $s = $p->{expand_seed};
+    return 0 unless defined $s && (ref $s || length $s);
+    return int(rand(2**31)) if !ref $s && $s =~ /\A\s*random\s*\z/i;
+    error(400, "expand_seed: a whole number, or random") unless !ref $s && $s =~ /\A\d{1,18}\z/;
+    return 0 + $s;
+}
+# a caption for a model other than minimax-h3-image, cut at a sentence end within $EXP_CHARS
+sub caption_fit {
+    my ($model, $caption) = @_;
+    return $caption if (defined $model && $model eq 'minimax-h3-image') || length $caption <= $EXP_CHARS;
+    my $cut = substr $caption, 0, $EXP_CHARS;
+    $cut =~ s/(?<=[.!?])\s[^.!?]*\z// or $cut =~ s/\s+\S*\z//;
+    return $cut;
 }
 # an edit's prompt is the user's instruction, not a caption: no expansion
 sub no_edit_expand {
@@ -2912,17 +2928,20 @@ sub no_edit_expand {
         if defined $e && (ref $e ? $$e : $e =~ /\A(?:1|true)\z/);
 }
 
-# The expansions of this process, by prompt: a repeat skips the expander (3 to 8 s). The expander samples with the sampler's seed 0,
+# The expansions of this process, by prompt and seed: a repeat skips the expander (3 to 8 s). The expander samples with the request's
+# expand_seed (0 by default),
 # so the same prompt gives the same caption without the cache too, also after a restart (checked 2026-12-22 through aicli: flux2-dev,
 # the same prompt, seed and expand, the same picture before and after a restart)
 my (%EXP_CACHE, @EXP_ORDER);
 my $EXP_KEEP = 64;
 
-# expand_prompt($model, $prompt): the prompt as the release expands it (--expander NAME): the chat model answers one caption and
-# one aspect ratio, with its thinking capped at --expander-thinking tokens. Returns { caption, ratio }, or undef when the model
-# fails or its answer is not usable (logged: the prompt is then used as it is). Synchronous: the loop waits for it.
+# expand_prompt($model, $prompt, $seed): the prompt as the release expands it (--expander NAME): the chat model answers one caption
+# and one aspect ratio, with its thinking capped at --expander-thinking tokens, sampled with $seed (0 by default). Returns
+# { caption, ratio }, or undef when the model fails or its answer is not usable (logged: the prompt is then used as it is).
+# Synchronous: the loop waits for it (the synchronous routes; a job's expansion is queued instead: expand_begin)
 sub expand_prompt {
-    my ($model, $prompt) = @_;
+    my ($model, $prompt, $seed) = @_;
+    $seed //= 0;
     scan();
     my $r = $M{ $o{expander} };
     if (!$r) {
@@ -2930,43 +2949,56 @@ sub expand_prompt {
         return undef;
     }
     error(503, "the expander $o{expander} is busy: try again", 'server_error') if $r->{busy};
-    my $budget = $o{'expander-thinking'};  # 0: without thinking
-    my $key = join "\x1f", $o{expander}, $budget, $prompt;
-    if (my $hit = $EXP_CACHE{$key}) {
-        $LOG->info('request', model => $model, event => 'expand', msg => "cached: $hit->{ratio}, the caption of this prompt's earlier expansion");
-        return { %$hit };
-    }
+    if (my $hit = exp_cached($model, $prompt, $seed)) { return $hit }
     my $t0 = Time::HiRes::time();
-    $LOG->info('request', model => $model, event => 'expand', msg => "started: $o{expander}, "
-        . ($budget ? "thinking up to $budget tokens" : 'without thinking'));
+    exp_started($model, $seed);
     local $r->{busy} = 1;
-    my ($content, $msg);
+    my $content;
     my $ok = eval {
         load($r);
-        my $messages = ROCm::Inference::Expand::render_messages($EXP, $prompt);
-        my %copt = (
-            vars => { enable_thinking => $budget ? 1 : 0 },
-            max_new_tokens => ($budget || 0) + 1024,
-            temperature => 1.0, top_p => 0.95, top_k => 20,
-        );
-        $copt{max_thinking_tokens} = $budget if $budget;
-        ($content, undef, $msg) = chat($r->{m}, $messages, \%copt);
+        ($content) = chat($r->{m}, ROCm::Inference::Expand::render_messages($EXP, $prompt), exp_options($seed));
         1;
     };
-    my $secs = Time::HiRes::time() - $t0;
     if (!$ok) {
         my $why = ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) =~ s/\s+\z//r;
-        $LOG->error(model => $model, event => 'expand', msg => sprintf('failed after %.1f s: %s; the prompt is used as it is', $secs, $why));
+        $LOG->error(model => $model, event => 'expand', msg => sprintf('failed after %.1f s: %s; the prompt is used as it is',
+                    Time::HiRes::time() - $t0, $why));
         return undef;
     }
+    return exp_answer($model, $prompt, $seed, $content, Time::HiRes::time() - $t0);
+}
+# the expansion's chat options: the release's sampling, the thinking as --expander-thinking says, the seed
+sub exp_options {
+    my ($seed) = @_;
+    my $budget = $o{'expander-thinking'};  # 0: without thinking
+    return { vars => { enable_thinking => $budget ? 1 : 0 }, max_new_tokens => ($budget || 0) + 1024,
+             temperature => 1.0, top_p => 0.95, top_k => 20, seed => $seed, ($budget ? (max_thinking_tokens => $budget) : ()) };
+}
+sub exp_key { my ($prompt, $seed) = @_; return join "\x1f", $o{expander}, $o{'expander-thinking'}, $seed, $prompt }
+sub exp_cached {  # the prompt's caption at this seed, when an expansion of this process made it (logged)
+    my ($model, $prompt, $seed) = @_;
+    my $hit = $EXP_CACHE{ exp_key($prompt, $seed) } or return undef;
+    $LOG->info('request', model => $model, event => 'expand', msg => "cached: $hit->{ratio}, seed $seed, the caption of this prompt's earlier expansion");
+    return { %$hit };
+}
+sub exp_started {
+    my ($model, $seed) = @_;
+    my $budget = $o{'expander-thinking'};
+    $LOG->info('request', model => $model, event => 'expand', msg => "started: $o{expander}, seed $seed, "
+        . ($budget ? "thinking up to $budget tokens" : 'without thinking'));
+}
+# the expander's answer: its caption and ratio (logged, and kept for the prompt and seed), or undef when it is not usable (logged)
+sub exp_answer {
+    my ($model, $prompt, $seed, $content, $secs) = @_;
     my ($ans, $reason) = ROCm::Inference::Expand::parse_answer($content);
     if (!$ans) {
         $LOG->warn_(model => $model, event => 'expand', msg => sprintf('not used after %.1f s (%s); the prompt is used as it is', $secs, $reason));
         return undef;
     }
     (my $line = $ans->{caption}) =~ s/\s+/ /g;  # the whole caption, on one log line
-    $LOG->info('request', model => $model, event => 'expand', msg => sprintf('done: %s, %.1f s, %d chars: %s', $ans->{ratio}, $secs,
-               length $ans->{caption}, $line));
+    $LOG->info('request', model => $model, event => 'expand', msg => sprintf('done: %s, seed %d, %.1f s, %d chars: %s', $ans->{ratio}, $seed,
+               $secs, length $ans->{caption}, $line));
+    my $key = exp_key($prompt, $seed);
     $EXP_CACHE{$key} = { %$ans };
     push @EXP_ORDER, $key;
     delete $EXP_CACHE{ shift @EXP_ORDER } while @EXP_ORDER > $EXP_KEEP;
@@ -3307,6 +3339,86 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
 # (GET .../content then goes through nginx as the 3D files do: X-Accel-Redirect), else kept in memory. Jobs are in memory: a
 # restart drops them. The job is driven by tick (one poll a round) and when one is queued.
 my (%IMG_JOB, @IMG_ORDER, $IMG_SEQ);
+# A job's expansion, out of its request (POST /v1/images/jobs answers at once). expand_begin($j, $p, $prompt, $model): for a job
+# whose request asks for the expansion (expand_wanted), the cached caption at once, else the job waits (queued, stage expanding)
+# while exp_drive runs it: the expander loaded in steps when it is not (read_ahead, as a chat request's), then its chat as a job
+# of the model's queue (alone: it starts once nothing else runs on the model, and nothing else starts while it runs, so the
+# caption is the one a single run gives, the one the synchronous path gave), its caption the job's prompt when it is done. The
+# seed is the job's options' expand_seed. An expander with one sequence (--parallel 1: its chats run inside their requests, on
+# that sequence) is run as before, in the request
+sub expand_begin {
+    my ($j, $p, $prompt, $model) = @_;
+    my $seed = expand_wanted($p, $model);
+    return unless defined $seed;
+    $j->{options}{expand_seed} = $seed;
+    my $mm = $model eq 'minimax-h3-image';
+    my $x = { prompt => $prompt, seed => $seed, model => $model, ratio_size => $mm && !defined $p->{size} };
+    if (my $hit = exp_cached($model, $prompt, $seed)) { return expand_apply($j, $x, $hit) }
+    scan();
+    my $r = $M{ $o{expander} };
+    if (!$r) {
+        $LOG->warn_(model => $model, event => 'expand', msg => "no model '$o{expander}' (--expander): the prompt is used as it is");
+        return;
+    }
+    if (cfg_of($r)->{parallel} <= 1) {
+        my $ans = expand_prompt($model, $prompt, $seed) or return;
+        return expand_apply($j, $x, $ans);
+    }
+    $x->{t0} = Time::HiRes::time();
+    $j->{expanding} = $x;
+}
+# the caption is the job's prompt (and, for minimax-h3-image without a size of the request's, its ratio the size)
+sub expand_apply {
+    my ($j, $x, $ans) = @_;
+    my $caption = caption_fit($x->{model}, $ans->{caption});
+    @$j{qw(prompt revised)} = ($caption, $caption);
+    $j->{options}{size} = ROCm::Inference::Expand::ratio_size($ans->{ratio}) if $x->{ratio_size};
+    delete $j->{expanding};
+}
+# Each round: the expansion of the first job that waits for one (see expand_begin). Returns 1 when it has just queued the
+# expander's chat (the round's start_queued starts it), else 0: the model's steps and the read-ahead count as work themselves
+sub exp_drive {
+    for my $j (grep { $_ && $_->{expanding} && $_->{status} ne 'queued' } map { $IMG_JOB{$_} } @IMG_ORDER) {  # cancelled, or expired
+        my $cj = delete($j->{expanding})->{job};
+        cancel($cj) if $cj && !$cj->{done};
+    }
+    my ($j) = grep { $_ && $_->{expanding} } map { $IMG_JOB{$_} } @IMG_ORDER or return 0;
+    my $x = $j->{expanding};
+    my $give_up = sub {
+        my ($why) = @_;
+        $LOG->error(model => $x->{model}, event => 'expand', msg => sprintf('%s: failed after %.1f s: %s; the prompt is used as it is',
+                    $j->{id}, Time::HiRes::time() - $x->{t0}, $why));
+        delete $j->{expanding};
+        return 0;
+    };
+    my $r = $M{ $o{expander} } or return $give_up->("no model '$o{expander}' (--expander)");
+    if (!$r->{m}) {
+        return 0 if held_back($r);  # (it waits for a running job to end: no room next to it; the loop's own wait is enough)
+        my $ready;
+        eval { $ready = read_ahead($r); load($r) if $ready; 1 } or return $give_up->("its load: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r =~ s/\s+\z//r));
+        return 0 unless $r->{m};  # (its files are being read: ahead_drive's work)
+    }
+    if (!$x->{job}) {
+        my $messages = ROCm::Inference::Expand::render_messages($EXP, $x->{prompt});
+        my $opts = { %{ exp_options($x->{seed}) }, prefill_chunk => prefill_chunk() };
+        my $text = eval { chat_render($r->{m}, $messages, %{ $opts->{vars} }) };
+        return $give_up->("its prompt: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) unless defined $text;
+        $x->{job} = { r => $r, id => "expand-$j->{id}", opts => $opts, stream => 0, out => [], q => undef, completion => 0,
+                      queued => Time::HiRes::time(), alone => 1, messages => $messages, prompt => tokenize($r->{m}, $text) };
+        push @{ $r->{queue} }, $x->{job};
+        $x->{t0} = Time::HiRes::time();
+        exp_started($x->{model}, $x->{seed});
+        return 1;
+    }
+    my $cj = $x->{job};
+    return 0 unless $cj->{done};  # (the model's queue and steps are the work)
+    return $give_up->(join('', @{ $cj->{out} }) || 'no answer') unless $cj->{finished};
+    my $ans = exp_answer($x->{model}, $x->{prompt}, $x->{seed}, $cj->{finished}[0], Time::HiRes::time() - $x->{t0});
+    if ($ans) { expand_apply($j, $x, $ans) } else { delete $j->{expanding} }
+    $LOG->info('request', event => 'image', msg => "$j->{id}: expanded; " . ($ans ? 'its caption is the prompt' : 'the prompt as it is'));
+    return 0;
+}
+
 my $IMG_OPEN_MAX = 8;  # queued and running at once
 my $IMG_QUEUE_WAIT = $o{'image-queue-wait'} // 1800;  # seconds a job may stay queued (it never ran); a running job is not limited
 my $IMG_KEEP = 32;     # finished jobs kept (their answers with them)
@@ -3335,10 +3447,12 @@ sub img_entry {
     return { id => $j->{id}, object => img_audio($j) ? 'audio.job' : 'image.job', model => $j->{model}, created => $j->{created},
              status => $j->{status}, options => $j->{options}, seconds => 0 + sprintf('%.1f', $secs),
              ($j->{status} eq 'queued' && defined $at ? (position => $at + 1) : ()),
+             ($j->{status} eq 'queued' && $j->{expanding} ? (progress => { stage => 'expanding' }) : ()),
              ($j->{status} eq 'queued' && $j->{loading} ? (progress => { stage => 'loading', percent => 0 + sprintf('%.1f', img_load_percent($j)) }) : ()),
              ($j->{status} eq 'in_progress' ? (progress => { step => $j->{step}, steps => $j->{steps_total},
                  ($j->{staged} ? (stage => $j->{stage}, percent => 0 + sprintf('%.1f', $j->{percent})) : ()) }) : ()),
              ($j->{status} eq 'completed' ? (bytes => $j->{bytes}, content => "$base/$j->{id}/content") : ()),
+             ($j->{status} eq 'completed' && defined $j->{revised} ? (revised_prompt => $j->{revised}) : ()),  # (the expansion's caption)
              ($j->{status} =~ /\A(?:failed|cancelled)\z/ ? (error => $j->{error}) : ()) };
 }
 sub img_fail {  # the job ends with $why (its picture goes)
@@ -3464,7 +3578,7 @@ sub img_drive {
     }
     while (1) {
         return if $QI21{running} || defined $JOB3D_RUN || $OCR{running};
-        my ($next) = grep { $IMG_JOB{$_}{status} eq 'queued' } @IMG_ORDER;
+        my ($next) = grep { $IMG_JOB{$_}{status} eq 'queued' && !$IMG_JOB{$_}{expanding} } @IMG_ORDER;  # (expanding: exp_drive first)
         return unless defined $next;
         my $j = $IMG_JOB{$next};
         return if img_start($j) || $j->{status} eq 'queued';  # running now, or waits for the model
@@ -3694,18 +3808,19 @@ sub stage_job {
     my $open = grep { $IMG_JOB{$_}{status} =~ /\A(?:queued|in_progress)\z/ } @IMG_ORDER;
     error(429, "$open image jobs are queued or running (at most $IMG_OPEN_MAX): try again when one is done", 'rate_limit_error')
         if $open >= $IMG_OPEN_MAX;
-    my ($revised, $ratio);
-    ($prompt, $revised, $ratio) = image_expand($p, $prompt, $f->{id}) unless defined $image;
-    my $options = stage_options($p, $f, $ratio, defined $image ? 1 : 0);
+    # (the expansion's ratio sizes a minimax-h3-image without a size once it is done: expand_apply)
+    my $options = stage_options($p, $f, undef, defined $image ? 1 : 0);
     $options->{edit} = JSON::PP::true if defined $image;
     my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
-    my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $f->{id}, kind => $f->{aux},
-                              staged => 1, prompt => $prompt, options => $options };
-    $j->{revised} = $revised if defined $revised;
+    my $j = { id => $id, user => img_user($req), status => 'queued', created => time, model => $f->{id}, kind => $f->{aux},
+              staged => 1, prompt => $prompt, options => $options };
+    expand_begin($j, $p, $prompt, $f->{id}) unless defined $image;  # (400 on a bad expand: before the job is kept)
+    $IMG_JOB{$id} = $j;
     $j->{image} = $image if defined $image;  # (an edit: its picture's bytes, taken by stage_start)
     push @IMG_ORDER, $id;
     $LOG->info('request', event => 'image', msg => "$id: $f->{id} queued (" . ($options->{size} // "the picture's size")
-        . (defined $options->{steps} ? ", $options->{steps} steps" : '') . ($image ? ', an edit' : '') . ')');
+        . (defined $options->{steps} ? ", $options->{steps} steps" : '') . ($image ? ', an edit' : '')
+        . ($j->{expanding} ? ', its prompt to be expanded first' : '') . ')');
     img_drive();
     img_prune();
     return json(img_entry($j), 202);
@@ -3749,12 +3864,11 @@ route::post '/v1/images/jobs' => sub {
         $options{negative_prompt} = $x{negative} if defined $x{negative};
     }
     my $id = sprintf 'img_%x_%d', time, ++$IMG_SEQ;
-    my $revised;
-    ($prompt, $revised) = image_expand($p, $prompt, $model) unless defined $image;
-    my $j = $IMG_JOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $model, kind => $kind,
-                              prompt => $prompt, image => $image, options => \%options,
-                              ($kind eq 'qwenimage21' ? (staged => 1) : ()) };  # (qwen-image-2.1: a staged run, stage_start)
-    $j->{revised} = $revised if defined $revised;
+    my $j = { id => $id, user => img_user($req), status => 'queued', created => time, model => $model, kind => $kind,
+              prompt => $prompt, image => $image, options => \%options,
+              ($kind eq 'qwenimage21' ? (staged => 1) : ()) };  # (qwen-image-2.1: a staged run, stage_start)
+    expand_begin($j, $p, $prompt, $model) unless defined $image;  # (400 on a bad expand: before the job is kept)
+    $IMG_JOB{$id} = $j;
     push @IMG_ORDER, $id;
     img_drive();
     img_prune();
@@ -4860,6 +4974,9 @@ sub start_queued {
     my ($r) = @_;
     my $m = $r->{m};
     while (@{ $r->{queue} }) {
+        # an alone job (an image prompt's expansion: exp_drive) runs with no other job on the model, so its reply is a single run's
+        last if grep { $_->{alone} } @{ $r->{running} };
+        last if $r->{queue}[0]{alone} && @{ $r->{running} };
         my @free = grep { !$_->{job} } @{ $r->{pool} } or last;
         my $job = shift @{ $r->{queue} };
         my ($slot) = sort { common_prefix($b->{prompt}, $job->{prompt}) <=> common_prefix($a->{prompt}, $job->{prompt}) } @free;
@@ -4884,6 +5001,7 @@ sub start_queued {
                                        $job->{prompt_tokens}, @{ $job->{prefill} }, $job->{opts}{prefill_chunk}, $slot->{seq}));
         }
         push @{ $r->{running} }, $job;
+        last if $job->{alone};
     }
 }
 
@@ -4944,6 +5062,7 @@ sub img_staged {
 # large one's time), two models each run at about half their speed, three at a third
 sub tick {
     job3d_reap() if defined $JOB3D_RUN;
+    my $expanding = exp_drive();  # (a job's prompt expansion: its chat queued on the expander, its caption taken when done)
     ocr_job_drive();  # (the OCR jobs: a poll, and the next one when the device is free; before the image jobs, which wait for it)
     my @busy;
     for my $r (grep { $_->{m} } values %M) {
@@ -4964,6 +5083,7 @@ sub tick {
     $n += grep { nemo_pending($_) } values %STREAMS;
     # a staged run is work too, so the loop does not wait for the next round
     $n++ if img_staged();
+    $n += $expanding;
     # a model's files being read in steps: the pieces done taken and the next sent (or, without io_uring, read here: a short
     # step while the round has other work); its request is held, and runs after the round in which the read ends
     $n += ahead_drive($n);
