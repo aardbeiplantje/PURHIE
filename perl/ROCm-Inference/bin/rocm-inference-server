@@ -173,11 +173,32 @@ sub nemotron_summary {
 # makes the room and starts it, and the calls after it wait (undef) until it is loaded; $a->{pending} is the load, whose progress
 # /v1/models and the image jobs show. A load that fails for the registration unloads the least recently used idle model and starts
 # again on the next call; with none left, it fails as before.
+my $DEV_ROOM_WAIT = 300;
 sub flux2_dev_load {
     my ($a) = @_;
     my $p = $a->{pending};
     if (!$p) {
-        make_room($a);
+        # Without the room for its 74 GB (make_room could not unload enough: a model in the way is busy, such as the chat model
+        # answering the next turn while the job's expansion was done), the load waits for that model to be idle, for up to
+        # $DEV_ROOM_WAIT s: loaded short of memory, the text encoder's registration thrashed the page cache (2026-12-22: the text
+        # stage 1182 s, against 15.5 s with the chat model unloaded first). The job meanwhile stays queued (stage loading)
+        # (a wait that no job has asked about for 5 s: its job is gone, a new one waits afresh)
+        delete @$a{qw(room_wait room_logged room_next)} if $a->{room_wait} && Time::HiRes::time() - ($a->{room_next} // 0) > 5;
+        return undef if $a->{room_wait} && Time::HiRes::time() < ($a->{room_next} // 0);  # (looked again twice a second)
+        if (!make_room($a)) {
+            $a->{room_next} = Time::HiRes::time() + 0.5;
+            my @busy = busy_models($a);
+            my $t0 = $a->{room_wait} //= Time::HiRes::time();
+            if (@busy && Time::HiRes::time() - $t0 < $DEV_ROOM_WAIT) {
+                $LOG->info('model', model => $a->{id}, event => 'wait', msg => 'waits for ' . join(', ', @busy)
+                           . ' to be idle: no room for flux2-dev next to it') unless $a->{room_logged}++;
+                return undef;
+            }
+            $LOG->warn_(model => $a->{id}, event => 'load', msg => sprintf('loaded without the room it needs (%.0f GB): %s',
+                        footprint($a) / 2**30, @busy ? 'waited ' . int(Time::HiRes::time() - $t0) . ' s for ' . join(', ', @busy)
+                                                     : 'nothing idle left to unload'));
+        }
+        delete @$a{qw(room_wait room_logged room_next)};
         $a->{pending} = ROCm::Inference::Flux2::Dev->begin(transformer => $a->{path}, %{ $a->{dev} });
         return undef;
     }
@@ -899,6 +920,10 @@ sub mem_room {
     }
     return $avail;
 }
+# the loaded models other than r that make_room may not unload now (busy: a chat, a job), by name
+sub busy_models { my ($r) = @_; map { $_->{id} } grep { $_->{m} && $_->{dir} && $_ != $r && !idle($_) } values %M, values %AUX }
+# make_room(r): the least recently used idle models unloaded until r fits (MemAvailable less the KV store, --models-margin);
+# 1 when it fits, 0 when it does not and nothing idle is left to unload
 sub make_room {
     my ($r) = @_;
     my $need = footprint($r);
@@ -908,10 +933,11 @@ sub make_room {
         my $fits = !defined $avail || $avail - $o{'models-margin'} * 2**30 >= $need;
         my $count_ok = !$o{'models-max'} || (grep { $_->{m} } values %M, values %AUX) < $o{'models-max'};
         last if $fits && $count_ok;
-        my ($victim) = grep { idle($_) } @lru or last;
+        my ($victim) = grep { idle($_) } @lru or return 0;
         @lru = grep { $_ != $victim } @lru;
         unload($victim);
     }
+    return 1;
 }
 
 # A model that is not loaded waits (its request deferred) while an image or audio model that is loading or running a job holds
@@ -3436,6 +3462,7 @@ sub img_of {  # the job of the request's id when it is the request's user's (an 
 sub img_load_percent {
     my ($j) = @_;
     my $a = $AUX{ $j->{kind} };
+    return 0 if $a && $a->{room_wait};  # (it waits for the room: flux2_dev_load)
     return 100 * ($a && $a->{pending} ? $a->{pending}->progress : 1);
 }
 sub img_entry {
@@ -3681,7 +3708,8 @@ sub stage_start {
     my ($j) = @_;
     my $F = eval { stage_model($j->{kind}) };
     my $ld = $AUX{ $j->{kind} };
-    if (!$F && !$@ && $ld && $ld->{pending}) {  # its model is loading (on its thread): the job waits, its progress is the load's
+    if (!$F && !$@ && $ld && ($ld->{pending} || $ld->{room_wait})) {  # its model is loading (on its thread), or waits for the room
+                                                                       # (flux2_dev_load): the job waits, its progress is the load's
         $j->{loading} = 1;
         return 0;
     }
