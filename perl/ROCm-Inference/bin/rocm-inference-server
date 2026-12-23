@@ -779,7 +779,7 @@ sub mem_gb {
 }
 
 sub mem_available {
-    open my $fh, '<', '/proc/meminfo' or return;
+    open my $fh, '<', $ENV{ROCM_INFERENCE_MEMINFO} // '/proc/meminfo' or return;  # (a test gives its own file)
     while (<$fh>) { return $1 * 1024 if /^MemAvailable:\s+(\d+)/ }
     return;
 }
@@ -970,6 +970,57 @@ sub held_back {
     $LOG->info('model', model => $r->{id}, event => 'wait', msg => 'waits for ' . join(', ', map { $_->{id} } @hold)
                . ' to finish: no room next to it') unless $r->{held_logged}++;
     return 1;
+}
+
+# What a load of r locks of its file: less than the file for a model with tables the CPU reads rows of (Qwen3.8-Flash-Next:
+# 63 of 114 GB). The engine says it (the file mapped, nothing read: 0.02 s); kept with the file's info
+sub lock_bytes {
+    my ($r) = @_;
+    return $r->{info}{lock_bytes} //= do {
+        local $ENV{GGUF_RECACHE};
+        delete $ENV{GGUF_RECACHE};
+        my $l = eval { load_begin($r->{path}, {}) };
+        $LOG->warn_(model => $r->{id}, event => 'load', msg => 'what it locks is not known, its file size counts: '
+                    . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r)) unless $l;
+        $l ? $l->bytes : $r->{info}{bytes};
+    };
+}
+
+# room_for(r): before a chat or embedding model is read and loaded, whether the memory is there: 1 when it is (idle models
+# unloaded for it when needed, least recently used first), 0 when it will be once a model that is busy is done (the request
+# waits, deferred), and it dies, with the figures, when r cannot fit even then (nothing is unloaded for it,
+# unless the estimate said it would fit and the memory measured after the unloads says no).
+# (Such a load used to run anyway: a 9B with 13.7 GB available, 7 minutes on the server's thread with no request answered,
+# 2026-12-23.) The KV store is not counted here: its pages can be dropped, make_room makes room for them where it can
+sub room_for {
+    my ($r) = @_;
+    return 1 if $r->{m} || $r->{ahead};
+    my $avail = mem_available() // return 1;
+    my $margin = $o{'models-margin'} * 2**30;
+    my $need = footprint($r) - $r->{info}{bytes} + lock_bytes($r) + $margin;
+    return 1 if $avail >= $need;
+    my @loaded = grep { $_->{m} && $_ != $r } values %M, values %AUX;
+    # (what an unload gives back, at most: its KV caches count whole, so a model that may fit is tried)
+    my $gives = sub { my $n = 0; $n += ($_->{resident} // $_->{info}{bytes} // 0) + ($_->{tower_bytes} // 0) + ($_->{aux} ? 0 : kv_bytes($_)) for @_; $n };
+    my $refuse = sub {
+        my ($had) = @_;
+        die sprintf("not enough memory for %s: it needs %.1f GB (%.1f GB of weights, the rest its KV caches and a margin of %.0f GB), and "
+                    . "%.1f GB can be made available\n", $r->{id}, $need / 2**30, lock_bytes($r) / 2**30, $margin / 2**30, $had / 2**30);
+    };
+    my $most = $avail + $gives->(@loaded);
+    $refuse->($most) if $most < $need;
+    my @busy = grep { !idle($_) } @loaded;
+    if ($avail + $gives->(grep { idle($_) } @loaded) >= $need) {
+        while (my $victim = lru_idle_model($r)) {
+            unload($victim);
+            $avail = mem_available() // return 1;
+            return 1 if $avail >= $need;
+        }
+        $refuse->($avail) unless @busy;
+    }
+    $LOG->info('model', model => $r->{id}, event => 'wait', msg => 'waits for ' . join(', ', map { $_->{id} } @busy)
+               . ' to be idle: no room next to it') unless $r->{room_logged}++;
+    return 0;
 }
 
 # A model's load in steps. A cold load is nearly all its disk read (Qwen3.8-27B, 14.5 GB: 3.3 s cold, 0.36 s with the file in
@@ -1283,6 +1334,14 @@ sub pick {
     }
     return undef if held_back($r);
     delete $r->{held_logged};
+    my $room = eval { room_for($r) };
+    if (!defined $room) {
+        my $why = $@ =~ s/\n\z//r;
+        $LOG->error(model => $r->{id}, event => 'load', msg => "refused: $why");
+        error(503, $why, 'server_error');
+    }
+    return undef unless $room;
+    delete $r->{room_logged};
     my $ready;  # (the read ahead too: it reads the model's settings, whose errors are the load's)
     if (!eval { $ready = read_ahead($r); load($r) if $ready; 1 }) {
         my $why = $@ =~ s/\n\z//r;
@@ -3483,7 +3542,7 @@ sub exp_drive {
     if (!$r->{m}) {
         return 0 if held_back($r);  # (it waits for a running job to end: no room next to it; the loop's own wait is enough)
         my $ready;
-        eval { $ready = read_ahead($r); load($r) if $ready; 1 } or return $give_up->("its load: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r =~ s/\s+\z//r));
+        eval { room_for($r) or return 1; $ready = read_ahead($r); load($r) if $ready; 1 } or return $give_up->("its load: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r =~ s/\s+\z//r));
         return 0 unless $r->{m};  # (its files are being read: ahead_drive's work)
     }
     if (!$x->{job}) {
@@ -5288,8 +5347,8 @@ With C<--models-dir>: at most N models loaded at once (default: as many as fit).
 =item --models-margin GB
 
 With C<--models-dir>: memory to leave free (default 4). A model is loaded when its files and KV cache fit in
-MemAvailable less this margin (and less the files of the models loaded already, whose pinned pages the kernel
-counts as reclaimable); before that, idle models are unloaded. Programs next to the server (llama-server) count
+MemAvailable less this margin; before that, idle models are unloaded. A request for a model that fits only once a
+busy model is done waits for it; one for a model that cannot fit is refused (503, with the figures). Programs next to the server (llama-server) count
 with what they hold.
 
 =item --embedding-model F<file.gguf>, --embedding-name NAME

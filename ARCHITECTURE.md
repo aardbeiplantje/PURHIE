@@ -93,6 +93,10 @@ is loaded, with no manual unloads. The server decides what stays, what goes and 
   once the job is done. `make_room` cannot unload a busy model, and a load anyway would push out the job's weights. A model
   that fits loads at once. The aicli flow with a large chat model and FLUX.2 dev: the image load unloads the idle chat model, a
   chat request during the picture waits, the chat model loads again after it (Gemma 4 26B: about 7 s).
+- **`room_for`** (a chat or embedding model, before it is read): what it needs is what the engine will lock (`load_begin`'s bytes, not
+  the file's size: Qwen3.8-Flash-Next locks 63 of 114 GB), its KV caches whole and the margin. It loads when that is there or idle
+  models can go for it, waits (deferred, `waits for X to be idle` in the log) while a busy model holds it, and is refused (503, with
+  the figures) when it cannot fit even then. Such a load used to run anyway and held the server's thread for 7 minutes (2026-12-23).
 - **Read in before registration.** A cold file registered as it is faults its pages in one at a time inside `hipHostRegister`
   (which holds the process's memory map meanwhile): FLUX.2 dev's 35 GB transformer took over 5 minutes that way. GGUF models are
   read ahead in steps (`inference_load_begin`, io_uring); safetensors files are read in by `SafeTensors::register_device` and

@@ -240,12 +240,8 @@ Refreshed 2026-12-22. Each item names its open part only.
     mid-height. Qwen3.6-35B called a tool `think` that is not there and was stopped. So: qwen4 for simple parts; no model here does
     threads or mating parts unaided. Open: a library for them in the aicli image (BOSL2: threads, joints), a fit check of two parts.
 
-30. **A chat load that does not fit is refused, not run.** 2026-12-23: the 9B's load with 13.7 GB free blocked the server's thread
-    for 7 min (14:34 to 14:41: no request answered), Mlocked growing about 12 MB/s. The memory was short because unloaded chat models
-    kept theirs with `--parallel` above 1 (fixed 2026-12-23: a finished chat referred to itself, and so held its model;
-    `t/65-models-dir.t` checks the mapped files, and `unload` logs a warning when something still holds the model). Still to do: the
-    refusal. Also: `t/65-readahead.t` fails 5 of 42 in the agent's container (its io_uring reads run at 0.1 GB/s there; the live
-    server reads at 1 to 31 GB/s): not looked into.
+30. **`t/65-readahead.t` fails 5 of 42 in the agent's container** (seen 2026-12-23, the same without that day's changes): its io_uring
+    reads run at 0.1 GB/s there; the live server reads at 1 to 31 GB/s. Not looked into.
 
 ## Audio, vision and image: what is open per feature
 

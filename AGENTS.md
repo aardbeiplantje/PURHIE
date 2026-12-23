@@ -71,7 +71,8 @@ All binaries use the same zero-copy approach:
     store as in use while a chat model stays (its files are page cache that MemAvailable calls free), and a FLUX.2 dev load
     counts its LoRA.
   - `held_back`: a request for a model that does not fit next to a running image or audio job waits (deferred) until
-    the job is done, instead of loading anyway and pushing out the pages the GPU reads.
+    the job is done, instead of loading anyway and pushing out the pages the GPU reads. `room_for` does the same for a busy chat
+    model, and refuses (503, with the figures) a chat model that cannot fit.
   - A file is read into memory before its registration (`SafeTensors::register_device` / `register_tensors`, the
     GGUF read-ahead): a cold file registered as it is faults in page by page inside `hipHostRegister`.
   - aicli's tools (for example `generate_image`) drop what does not apply, treat `none` or `/` as empty, and look a
