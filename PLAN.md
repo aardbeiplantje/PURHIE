@@ -234,8 +234,8 @@ Refreshed 2026-12-22. Each item names its open part only.
     `OpenSCAD-Code-Qwen3.5-9B-Q4_0_ROCMFP4`); not checked against a reference. Comparison (a box with a lid, a screw-cap jar, a maze
     puzzle; `/data/openscad-test/bench`): the 27B with thinking unlimited wrote no file in 20 min (box, jar: 15-16k tokens thinking);
     the 9B at `low` made one STL with both parts for the box and looped in its answer on the jar and the maze (10 min each, no file).
-    At `low`, after a restart (15 min a job): qwen4 made the box and lid right in 57 s, Qwen3.6-35B in 407 s, the 27B rendered both but
-    ran out of time while laying the lid flat. The jar and the maze: only qwen4 wrote STLs, and neither works: the jar's thread is a
+    At `low`, after a restart (15 min a job): qwen4 made the box and lid right in 57 s; the 27B rendered both right in shape
+    but ran out of time while laying the lid flat; Qwen3.6-35B's lid (407 s) has its lip 2.2 mm off centre and pointing down. The jar and the maze: only qwen4 wrote STLs, and neither works: the jar's thread is a
     sliver (a profile in r and z twisted by `linear_extrude`), the sleeve has 2.3 mm of clearance (0.3 asked) and its nub at
     mid-height. Qwen3.6-35B called a tool `think` that is not there and was stopped. So: qwen4 for simple parts; no model here does
     threads or mating parts unaided. Open: a library for them in the aicli image (BOSL2: threads, joints), a fit check of two parts.
