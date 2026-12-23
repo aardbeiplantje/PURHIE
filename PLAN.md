@@ -42,8 +42,8 @@ Refreshed 2026-12-22. Each item names its open part only.
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference, `rocm-inference-server` (OpenAI-compatible; one
   process for every model kind, LRU eviction under the memory check), `bin/rocm-convert`, and the AI harness (`./aicli.git`) with a
   tool per generator.
-- **Deployment:** the image is built from GitHub `main` (`.build-trigger`, `build-watch.log`). Last build 2026-12-22 12:31 (exit 0)
-  from `2d2e22e`; aicli last deployed 2026-12-22 11:40 (`c716b84`).
+- **Deployment:** the image is built from GitHub `main` (`.build-trigger`, `build-watch.log`). Last build 2026-12-22 21:12 (exit 0)
+  from `845257e`; aicli last deployed 2026-12-23 10:33 (`5722ebb`).
 - **Tests:** the rocm-hip suite (`prove -I lib -I blib/arch`, 44 files, 1571 tests) passed on 2026-12-07; later runs are per area and
   named in the commits. `make regress` (quick tier) last passed 2026-11-16. aicli: `t/142`, `t/146`, `t/162` pass (2026-12-22); the
   full aicli suite has failures that fail the same at HEAD (t/60, 90, 95, 117, 124, 127, 134, 160, 186, 192, 194, 198, 201), and t/100,
@@ -229,7 +229,9 @@ Refreshed 2026-12-22. Each item names its open part only.
     0.9965, the same top token, the reference's top 5 all in ours.
     TranslateGemma 4B (2026-12-23): converted from `/data4/translategemma-4b-it` with its tower, passes the same checks (llama.cpp
     46 and 2492 tokens, the tower against transformers, the sign), 68 tok/s against the 27B's 13; aicli's `translate` takes the
-    smallest translation model by default (c9e228d).
+    smallest translation model by default (c9e228d). Both 4B files are in `/models` (2026-12-23 09:32, byte-checked); tried through
+    aicli's `translate` by the user (2026-12-23): works. The page's model list is asked again on a page load when older than
+    `AI_MODELS_MAX_AGE` (aicli 5722ebb), so a model copied in later shows without a restart. Still open: a real .doc through aicli.
 
 ## Audio, vision and image: what is open per feature
 
