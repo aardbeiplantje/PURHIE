@@ -810,6 +810,11 @@ takes one user item `{type: text, source_lang_code, target_lang_code, text}` per
 model list gives the capability `translation`); a conversation in plain messages renders as Gemma's own turns instead (`plain_turns`,
 `chat_render`'s `template`), so a chat client that picks the model works too.
 
+TranslateGemma 4B (`google/translategemma-4b-it`) is the same architecture and goes the same way (34 layers 2560 wide, 8 query and 4
+KV heads of 256, `query_pre_attn_scalar` 256; 2.5 GB, its tower 1.7 GB): against llama.cpp each layer 0.999996, the logits 0.99989 on
+46 tokens and 0.9989 on 2492 (the same top token); its tower against transformers 1e-5. It decodes at 68 tok/s, the 27B at 13 (the
+27B reads its 15.9 GB a token, near the memory's bandwidth).
+
 Its pictures (the template's `{type: image, source_lang_code, target_lang_code}` item: "translate the text in the provided image")
 go through the SigLIP tower and Gemma 3's projector, `NAME.mmproj.gguf` beside the model (`rocm-convert --mmproj`, arch
 `gemma3_vision`, F32: the soft-token norm written as 1 + w, the projection as a linear's [out][in]). The processor

@@ -227,6 +227,9 @@ Refreshed 2026-12-22. Each item names its open part only.
     deployed 2026-12-22 22:03). Open: trying them through aicli (a real .doc: catdoc is in the aicli image, untested here). The long-prompt check passes
     (2026-12-22): 2492 tokens against llama.cpp's logits (`REF_DUMP_ONLY=result_output`, `gemma4_verify`'s logits-only mode), cos
     0.9965, the same top token, the reference's top 5 all in ours.
+    TranslateGemma 4B (2026-12-23): converted from `/data4/translategemma-4b-it` with its tower, passes the same checks (llama.cpp
+    46 and 2492 tokens, the tower against transformers, the sign), 68 tok/s against the 27B's 13; aicli's `translate` takes the
+    smallest translation model by default (c9e228d).
 
 ## Audio, vision and image: what is open per feature
 
