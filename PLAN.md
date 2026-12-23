@@ -228,6 +228,21 @@ Refreshed 2026-12-22. Each item names its open part only.
     aicli's `translate` by the user (2026-12-23): works. The page's model list is asked again on a page load when older than
     `AI_MODELS_MAX_AGE` (aicli 5722ebb), so a model copied in later shows without a restart. Still open: a real .doc through aicli.
 
+29. **OpenSCAD through aicli (2026-12-23; the general part of item 19 (a)).** aicli's `openscad` tool (e539ba2, deployed 13:41) renders a
+    `.scad` to an STL, checks it (errors with lines, size, volume, bodies, cavities) and makes a four-view picture. The fine-tune
+    `prithivMLmods/OpenSCAD-Code-Qwen3.5-Preview` is converted (source in `/data4`, GGUF and mmproj in `/models` as
+    `OpenSCAD-Code-Qwen3.5-9B-Q4_0_ROCMFP4`); not checked against a reference. Comparison (a box with a lid, a screw-cap jar, a maze
+    puzzle; `/data/openscad-test/bench`): the 27B with thinking unlimited wrote no file in 20 min (box, jar: 15-16k tokens thinking);
+    the 9B at `low` made one STL with both parts for the box and looped in its answer on the jar and the maze (10 min each, no file).
+    Open: qwen4, Qwen3.6-35B and the 27B at thinking `low`, after a restart of the server (item 30).
+
+30. **Memory not given back when a chat model is unloaded (seen 2026-12-23, cause not found).** MemAvailable after unloads, same server
+    process: 59.9, 40.7, 39.7, 37.9, 37.0, 34.6, 34.5, 32.6, 31.7, 29.3, 13.7 GB; it was 86.5 at 10:35. Over the 27B's load and
+    unload 15.8 GB went, about its files' size; Mlocked was 82 GB after. An image model's share is not told apart. The next load (the
+    9B, 13.7 GB free) then blocked the server's thread for 7 min (14:34 to 14:41: no request answered), Mlocked growing about 12 MB/s.
+    To do: repeat load and unload on a local server with Mlocked read each time (`weights_unpin`, what still holds the model after
+    `undef $r->{m}`), and a load that is refused rather than run when it does not fit.
+
 ## Audio, vision and image: what is open per feature
 
 | Feature | Open |
