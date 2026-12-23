@@ -240,13 +240,12 @@ Refreshed 2026-12-22. Each item names its open part only.
     mid-height. Qwen3.6-35B called a tool `think` that is not there and was stopped. So: qwen4 for simple parts; no model here does
     threads or mating parts unaided. Open: a library for them in the aicli image (BOSL2: threads, joints), a fit check of two parts.
 
-30. **Memory not given back when a chat model is unloaded (seen 2026-12-23, cause not found).** MemAvailable after unloads, same server
-    process: 59.9, 40.7, 39.7, 37.9, 37.0, 34.6, 34.5, 32.6, 31.7, 29.3, 13.7 GB; it was 86.5 at 10:35. Over the 27B's load and
-    unload 15.8 GB went, about its files' size; Mlocked was 82 GB after. An image model's share is not told apart. The next load (the
-    9B, 13.7 GB free) then blocked the server's thread for 7 min (14:34 to 14:41: no request answered), Mlocked growing about 12 MB/s.
-    Seen again after a restart (16:44): 86.8 GB before Qwen3.6-35B, 67.0 after its unload, 44.6 after qwen4's: about a model a cycle.
-    To do: repeat load and unload on a local server with Mlocked read each time (`weights_unpin`, what still holds the model after
-    `undef $r->{m}`), and a load that is refused rather than run when it does not fit.
+30. **A chat load that does not fit is refused, not run.** 2026-12-23: the 9B's load with 13.7 GB free blocked the server's thread
+    for 7 min (14:34 to 14:41: no request answered), Mlocked growing about 12 MB/s. The memory was short because unloaded chat models
+    kept theirs with `--parallel` above 1 (fixed 2026-12-23: a finished chat referred to itself, and so held its model;
+    `t/65-models-dir.t` checks the mapped files, and `unload` logs a warning when something still holds the model). Still to do: the
+    refusal. Also: `t/65-readahead.t` fails 5 of 42 in the agent's container (its io_uring reads run at 0.1 GB/s there; the live
+    server reads at 1 to 31 GB/s): not looked into.
 
 ## Audio, vision and image: what is open per feature
 

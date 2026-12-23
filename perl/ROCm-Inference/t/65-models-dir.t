@@ -59,6 +59,17 @@ sub chat {
     return ($st, $st == 200 ? $J->decode($body) : $body);
 }
 
+# the model files the server maps, by name (an unloaded model's file must not be there: its pages are locked, so a model that
+# something still refers to keeps all of its memory)
+sub mapped {
+    my ($pid) = @_;
+    open my $fh, '<', "/proc/$pid/maps" or die "/proc/$pid/maps: $!";
+    my %f;
+    while (<$fh>) { $f{$1} = 1 if m{\s(/\S.*\.gguf)$} }
+    close $fh or die "/proc/$pid/maps: $!";
+    return [ sort keys %f ];
+}
+
 for my $parallel (1, 2) {
     note("--parallel $parallel");
     unlink $sock;
@@ -87,6 +98,13 @@ for my $parallel (1, 2) {
     $m = models();
     is($m->{beta}{status}{value}, 'loaded', 'beta loaded');
     is($m->{alpha}{status}{value}, 'unloaded', '--models-max 1: alpha unloaded for it');
+    is(scalar @{ mapped($pid) }, 1, 'one model file mapped');
+
+    # a streamed chat, with its prefill's progress (the request's record and its job refer to each other's parts)
+    ($st, $r) = http(POST => '/v1/chat/completions', { model => 'beta', max_tokens => 8, stream => JSON::PP::true,
+        return_progress => JSON::PP::true, messages => [ { role => 'user', content => 'Name a primary color.' } ] });
+    is($st, 200, 'a streamed chat with progress');
+    like($r, qr/\[DONE\]/, 'to its end');
 
     ($st, $r) = chat(undef);
     is($st, 200, 'a chat that names no model');
@@ -98,6 +116,7 @@ for my $parallel (1, 2) {
     ($st, $r) = http(POST => '/models/unload', { model => 'beta' });
     is($st, 200, 'POST /models/unload');
     is(models()->{beta}{status}{value}, 'unloaded', 'beta unloaded');
+    is_deeply(mapped($pid), [], 'no model file mapped: the memory is given back');
     ($st, $r) = http(POST => '/models/load', { model => 'alpha' });
     is($st, 200, 'POST /models/load');
     is(models()->{alpha}{status}{value}, 'loaded', 'alpha loaded');

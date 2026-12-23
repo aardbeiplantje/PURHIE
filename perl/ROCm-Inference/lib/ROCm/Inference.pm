@@ -1133,11 +1133,13 @@ sub chat_start {
     my ($open, $close, $closing) = @{ $tags->{reasoning} };
     my $history = eval { chat_render($m, $messages, %vars, add_generation_prompt => 0) } // '';
     my $gen = index($text, $history) == 0 ? substr($text, length $history) : $text;
+    my $deltas = [];
     my $c = bless { m => $m, seq => seq_current($m), max => $o{max_new_tokens} // 256, budget => $budget,
-                    closing => $closing // $close, thinking => 0, n => 0, deltas => [], opts => { %o } },
+                    closing => $closing // $close, thinking => 0, n => 0, deltas => $deltas, opts => { %o } },
                   'ROCm::Inference::ChatStream';
+    # (the closure holds the list, not $c: a cycle through $c would keep the chat, and its model, for good)
     $c->{split} = _reply_splitter(rindex($gen, $open) > rindex($gen, $close) ? 'reasoning' : 'content',
-                                  sub { push @{ $c->{deltas} }, [@_]; 0 }, $tags);
+                                  sub { push @$deltas, [@_]; 0 }, $tags);
     my $ids = tokenize($m, $text);
     my %g = (reuse_prefix => 1, %o);
     if ($images && @$images) {

@@ -889,12 +889,16 @@ sub kv_bytes {
 
 sub idle { my ($r) = @_; !@{ $r->{queue} } && !@{ $r->{running} } && !$r->{busy} }
 
+# Unloads a model: its record's reference is the only one there is to be, so its weights are unpinned and unmapped now. Something
+# else that still holds it keeps all of its memory: that is logged
 sub unload {
     my ($r) = @_;
     return unless $r->{m};
+    Scalar::Util::weaken(my $held = $r->{m});
     if ($r->{aux}) {  # a speech or image model: its record stays (loaded again by its next request)
         undef $r->{m};
         $LOG->info('audio', event => 'unload', msg => "$r->{aux}: $r->{id}, memory for another model");
+        still_held($r) if $held;
         return;
     }
     @$r{qw(pool queue running)} = ([], [], []);
@@ -903,6 +907,11 @@ sub unload {
     delete $r->{vision};
     delete $r->{tower_bytes};
     $LOG->info('model', model => $r->{id}, event => 'unload', msg => "unloaded, MemAvailable " . mem_gb());
+    still_held($r) if $held;
+}
+sub still_held {
+    my ($r) = @_;
+    $LOG->warn_(model => $r->{id}, event => 'unload', msg => 'still referenced after its unload: its memory is not given back');
 }
 
 # Before loading r: unload idle models (least recently used first, never --model / --embedding-model) until r fits
@@ -4887,7 +4896,8 @@ sub start_job {
     }
     if (my $frame = progress_frame($p, $id, $r->{id}, $what{messages} ? 'chat.completion.chunk' : 'text_completion')) {
         $q->{progress_frame} = $frame;
-        $q->{progress_out} = sub { push @{ $job->{out} }, $_[0]; 1 } if $job->{stream};
+        my $out = $job->{out};  # (not $job, which holds $q: a cycle would keep the request, and its model, for good)
+        $q->{progress_out} = sub { push @$out, $_[0]; 1 } if $job->{stream};
     }
     push @{ $r->{queue} }, $job;
     if ($job->{stream} && !$job->{raw}) {
