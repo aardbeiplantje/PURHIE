@@ -20,12 +20,9 @@ Refreshed 2026-12-22. Each item names its open part only.
 3. **FLUX.2 dev's edit** (item 18): the edit's accuracy check against f32 for the FP8 file (and the NVFP4 file), then open the server's
    gate (`%FLUX2_EDIT`) so dev edits as the klein models do. The full-depth float32 oracle does not fit (the user's decision of
    2026-12-16 stands); the check has to be a reduced-depth or per-step one. Needs the GPU alone.
-4. **Klein 9B BF16 edit's latents gate** (item 18): measured again 2026-12-21 at 0.80% / 11% / 7.8% (velocity / latents / image) with
-   both splits on, so the latents fail the 10% bar; the 0.40 / 7.3 / 6.0 of 2026-12-17 is not reproduced. Find what changed or reset the
-   bar from a measured floor.
-5. **Vision** (items 25, 26): compare the picture readers on our pictures (qwen4, Qwen3.8-27B, Qwen3.6-35B-A3B, Gemma 4 26B, the 4B) and
+4. **Vision** (items 25, 26): compare the picture readers on our pictures (qwen4, Qwen3.8-27B, Qwen3.6-35B-A3B, Gemma 4 26B, the 4B) and
    set the wrapper's `AI_VISION_MODEL`; Gemma 4's greedy text divergence on the vase picture (low priority).
-6. **Live speech** (item 22): the browser checks (`tools/ui-check/live-mic.js`, the per-recording socket, the "N s behind" line) and the
+5. **Live speech** (item 22): the browser checks (`tools/ui-check/live-mic.js`, the per-recording socket, the "N s behind" line) and the
    `/voice` fallback against a live FLM. Both need the user's browser or host.
 
 ## Status in brief
@@ -142,8 +139,6 @@ Refreshed 2026-12-22. Each item names its open part only.
     - **Dev after the 2026-12-22 fixes** (text encoder released after the text stage, the job started on a thread, the expansion out
       of the request, the load waiting for a busy model): verified through aicli for a plain 50-step run (1141.8 s, the same picture
       for the same seeds) and Turbo (215.9 s), both with cached text rows. A fresh text stage is still to be seen (▶ Next 2).
-    - **Klein 9B BF16 edit's latents:** 11% against the 10% bar on 2026-12-21 (▶ Next 4). Pure f32 attention with the linears split
-      gives 0.30% (a bound). The split costs about 2x a step (23.8 s against 12.0 s a pass at 1024 px).
     - Dev's NVFP4 file (`/data/flux2-dev-nvfp4/`, not served; 28 s a step): the server's memory figure counts the FP8 set (74 GB with
       the largest LoRA; the NVFP4 set is about 58.7 GB with the text encoder).
     - The klein 9B's stage bar for the BF16 file should be the measured floor, not 1e-2 (the first double block's image attention is

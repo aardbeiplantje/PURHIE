@@ -6,7 +6,8 @@
 //   REF      the oracle's directory (ref_pix.f32, ref_packed.f32, meta.txt; default /data/flux2-edit-ref/a)
 //   WEIGHTS  flux2-vae.safetensors (default /comfyui/vae/flux2-vae.safetensors)
 //   DIT      the transformer the oracle used (default /data/flux2-klein-4b/transformer.safetensors; the 9B's: the BFL file or
-//            the NVFP4 one, with the 9B oracle's REF, e.g. /data/flux2-edit-ref/klein9b-nvfp4)
+//            the NVFP4 one, with the 9B oracle's REF: /data/flux2-edit-ref/klein9b-nvfp4 for the NVFP4 file, klein9b-f32 for the
+//            BF16 file; not klein9b, the oracle's BF16-rounded default run, which is no gate reference: ARCHITECTURE.md section 12c)
 //   TEXT     the text stack's directory (stack.f32, meta.txt; default /data/flux2-klein-ref/text-b; the 9B's: /data/flux2-klein9b-ref/text-a)
 // Run from build/co (the kernels), as the other device checks.
 #include "flux2_dit.h"

@@ -681,7 +681,10 @@ oracle does not fit in memory.
 **The edit gates** (`tests/flux2_edit_verify`, four steps, against pure float32 references; the user's choice of f32 over the
 attention-matched references, 2026-12-16): the first step's velocity 1%, the latents 10%, the image 10%. Four-step latents and images
 cannot be gated tighter: a 1e-6 change of the start noise moves them by several percent in the BF16 paths; the per-step velocity is the
-stable check.
+stable check. The references: the klein 4B `/data/flux2-edit-ref/a`, the 9B NVFP4 `klein9b-nvfp4`, the 9B BF16 `klein9b-f32`
+(0.40% / 7.34% / 5.96% with both two-part splits, 2026-12-17 and again 2026-12-23, bit for bit). `klein9b` is the oracle's default run,
+which rounds the linear inputs to BF16: it is not a gate reference (the 9B BF16 file measures 0.80% / 11% / 7.8% against it, the
+"failure" of 2026-12-21).
 
 ## 13. Jobs and the device
 
