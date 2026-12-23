@@ -238,7 +238,9 @@ Refreshed 2026-12-22. Each item names its open part only.
     but ran out of time while laying the lid flat; Qwen3.6-35B's lid (407 s) has its lip 2.2 mm off centre and pointing down. The jar and the maze: only qwen4 wrote STLs, and neither works: the jar's thread is a
     sliver (a profile in r and z twisted by `linear_extrude`), the sleeve has 2.3 mm of clearance (0.3 asked) and its nub at
     mid-height. Qwen3.6-35B called a tool `think` that is not there and was stopped. So: qwen4 for simple parts; no model here does
-    threads or mating parts unaided. Open: a library for them in the aicli image (BOSL2: threads, joints), a fit check of two parts.
+    threads or mating parts unaided. With BOSL2 in the aicli image and the tool `openscad_fit` (the same day), qwen4 at `low` made the box and
+    lid (250 s) and the jar with its screw cap (227 s; the thread holds, but the neck's wall is 1 mm, which it did not say). Open: the maze
+    with these tools, the other models with them, a print.
 
 30. **`t/65-readahead.t` fails 5 of 42 in the agent's container** (seen 2026-12-23, the same without that day's changes): its io_uring
     reads run at 0.1 GB/s there; the live server reads at 1 to 31 GB/s. Not looked into.
