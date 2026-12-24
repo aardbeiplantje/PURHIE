@@ -70,7 +70,7 @@ serve_nginx() {
     set -x
     /usr/sbin/nginx -c /nginx.conf -g "daemon off;" &
     { set +x; } 2>/dev/null
-    local nginx=$! rc=0 who= name stopping=
+    local nginx=$! rc=0 who= name how stopping=
     trap 'stopping=1; kill -TERM $nginx $ROCM_PID 2>/dev/null' TERM INT
     while [ -z "$who" ]; do  # (a signal ends a wait early, with no process in who)
         wait -n -p who "$nginx" "$ROCM_PID"; rc=$?
@@ -79,8 +79,13 @@ serve_nginx() {
     if [ -z "$stopping" ]; then
         name=nginx
         [ "$who" = "$ROCM_PID" ] && name=rocm-inference-server
-        [ "$rc" -eq 137 ] && name="$name (SIGKILL: out of memory? see dmesg)"
-        echo "app.sh: $(date '+%F %T') $name ended by itself, exit $rc: the container stops, for docker to start it again" >&2
+        if [ "$rc" -gt 128 ] && how=$(kill -l $((rc - 128)) 2>/dev/null); then  # (128 + N: ended by signal N)
+            how="exit code $rc, signal $((rc - 128)) (SIG$how)"
+            [ "$rc" -eq 137 ] && how="$how, out of memory? see dmesg"
+        else
+            how="exit code $rc, no signal"
+        fi
+        echo "app.sh: $(date '+%F %T') $name (pid $who) ended by itself: $how; the container stops, for docker to start it again" >&2
         [ "$rc" -eq 0 ] && rc=1
     fi
     kill -TERM "$nginx" "$ROCM_PID" 2>/dev/null
