@@ -247,8 +247,6 @@ Refreshed 2026-12-24. Each item names its open part only.
     Since then `openscad_fit` also says how far part 2 can turn (a missing nub shows), and the description says that what sticks into
     a hole is added after the hole is cut. Open: the maze again with those, the other models with the tools, a print.
 
-30. **`t/65-readahead.t` fails 5 of 42 in the agent's container** (seen 2026-12-23, the same without that day's changes): its io_uring
-    reads run at 0.1 GB/s there; the live server reads at 1 to 31 GB/s. Not looked into.
 
 ## Audio, vision and image: what is open per feature
 
