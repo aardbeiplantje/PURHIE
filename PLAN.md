@@ -14,10 +14,9 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 Refreshed 2026-12-24. Each item names its open part only.
 
 1. **Decisions: none open.** The standing ones are under Decisions by the user.
-2. **The GGUF read-ahead without compaction.** The safetensors reader now takes single pages (`read_in`, `src/zimage_dit.cpp`: each 2 MB
-   step `MADV_WILLNEED`, then populated, and locked as it comes in). The GGUF read-ahead (`src/inference.cpp`) still populates with
-   `MADV_HUGEPAGE` and locks after the read: with no 2 MB pages to be had, qwen4-35b-a3b read at 2.0 to 3.4 GB/s from a disk that gives
-   7 (2026-12-24). Use the single-page read when the first pieces get no 2 MB pages, and lock ahead; time it on a fragmented memory.
+2. **The GGUF lock window.** The read-ahead now falls back to single pages (`go_small`, 2026-12-24: qwen4-35b-a3b back after a FLUX.2 dev
+   picture in 5 s against 12), but it still locks its pages only after the read, unlike the safetensors reader
+   (`weights_lock_ahead`). Not seen to cost anything yet; watch for a load that takes far longer than its read-ahead.
 3. **FLUX.2 dev's edit** (item 18): the edit's accuracy check against f32 for the FP8 file (and the NVFP4 file), then open the server's
    gate (`%FLUX2_EDIT`) so dev edits as the klein models do. The full-depth float32 oracle does not fit (the user's decision of
    2026-12-16 stands); the check has to be a reduced-depth or per-step one. Needs the GPU alone.
