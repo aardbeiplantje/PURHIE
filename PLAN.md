@@ -242,8 +242,8 @@ Refreshed 2026-12-22. Each item names its open part only.
     lid (250 s) and the jar with its screw cap (227 s; the thread holds, but the neck's wall is 1 mm, which it did not say). The maze
     (2026-12-24, stopped at 40 tool turns after 889 s): the maze is right (72 of 72 cells reached) but its grooves lack the corners, so
     the nub is stopped in 47 of 72 cells; the sleeve has no nub (drawn before the bore, which cuts it off) and lost its lowest 5 mm.
-    Ideas: `openscad_fit` also says how far part 2 can turn (a missing nub would show), and the description says that what sticks into
-    a hole is added after the hole is cut. Open: those, the other models with the tools, a print.
+    Since then `openscad_fit` also says how far part 2 can turn (a missing nub shows), and the description says that what sticks into
+    a hole is added after the hole is cut. Open: the maze again with those, the other models with the tools, a print.
 
 30. **`t/65-readahead.t` fails 5 of 42 in the agent's container** (seen 2026-12-23, the same without that day's changes): its io_uring
     reads run at 0.1 GB/s there; the live server reads at 1 to 31 GB/s. Not looked into.
