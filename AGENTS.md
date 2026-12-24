@@ -173,6 +173,9 @@ shell, and their state does not matter here. Touch the trigger, then watch `buil
 that; nothing else. Once the build is done, the running server takes the new image almost immediately, so there is no
 serve step to check or report on. The image runs nothing by itself.
 
+Inside the container `app.sh` is PID 1. When the inference server or nginx ends by itself, it stops the other and exits with an
+error, so docker restarts the container (`--restart=always` in `run.sh`); the log has a line starting with `app.sh:`.
+
 ## Auto build and deploy
 
 When a change is ready (committed and pushed), trigger the builds and deploys it needs without asking first:

@@ -60,19 +60,31 @@ start_rocm_inference() {
     ROCM_PID=$!
 }
 
-# nginx in the foreground of this shell, which stays PID 1: docker stop's SIGTERM reaches only PID 1, and the
-# processes left when it exits are SIGKILLed. So the signal goes on to nginx and the servers next to it
-# (rocm-inference-server writes the KV store snapshots it holds in memory on SIGTERM), and this waits for them
+# nginx and the server, both children of this shell, which stays PID 1: docker stop's SIGTERM reaches only PID 1, and the
+# processes left when it exits are SIGKILLed. So the signal goes on to both (rocm-inference-server writes the KV store
+# snapshots it holds in memory on SIGTERM), and this waits for them.
+# When either ends by itself (the server killed by the kernel for lack of memory, a crash), the other is stopped and the
+# container exits with an error: docker sees it and starts it again (run.sh: --restart=always), as systemd or compose would.
+# With nginx left running, a dead server went unseen: 502 for half an hour (2026-12-24)
 serve_nginx() {
     set -x
     /usr/sbin/nginx -c /nginx.conf -g "daemon off;" &
     { set +x; } 2>/dev/null
-    local nginx=$! rc
-    trap 'kill -TERM $nginx ${ROCM_PID:-} 2>/dev/null' TERM INT
-    wait $nginx; rc=$?
-    while kill -0 $nginx 2>/dev/null; do wait $nginx; rc=$?; done  # (a signal ends a wait early)
-    kill -TERM ${ROCM_PID:-} 2>/dev/null  # nginx is gone: the servers too
-    wait
+    local nginx=$! rc=0 who= name stopping=
+    trap 'stopping=1; kill -TERM $nginx $ROCM_PID 2>/dev/null' TERM INT
+    while [ -z "$who" ]; do  # (a signal ends a wait early, with no process in who)
+        wait -n -p who "$nginx" "$ROCM_PID"; rc=$?
+        [ "$rc" -eq 127 ] && break  # (neither is left)
+    done
+    if [ -z "$stopping" ]; then
+        name=nginx
+        [ "$who" = "$ROCM_PID" ] && name=rocm-inference-server
+        [ "$rc" -eq 137 ] && name="$name (SIGKILL: out of memory? see dmesg)"
+        echo "app.sh: $(date '+%F %T') $name ended by itself, exit $rc: the container stops, for docker to start it again" >&2
+        [ "$rc" -eq 0 ] && rc=1
+    fi
+    kill -TERM "$nginx" "$ROCM_PID" 2>/dev/null
+    while [ -n "$(jobs -pr)" ]; do wait; done
     exit $rc
 }
 
