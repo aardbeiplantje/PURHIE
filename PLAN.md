@@ -24,6 +24,11 @@ Refreshed 2026-12-24. Each item names its open part only.
    set the wrapper's `AI_VISION_MODEL`; Gemma 4's greedy text divergence on the vase picture (low priority).
 4. **Live speech** (item 22): the browser checks (`tools/ui-check/live-mic.js`, the per-recording socket, the "N s behind" line) and the
    `/voice` fallback against a live FLM. Both need the user's browser or host.
+5. **A chat with a picture reuses nothing** (measured 2026-12-24, not started): once a picture is in the history, each turn prefills the
+   whole prompt (`reused 0`) and runs the vision tower on every picture again. The maze run of item 29: 17 such turns, 344 s of prefill
+   and up to 85 s before it, of 1200 s; answers of 25 to 60 tokens took 22 to 30 s. To do: key an image's soft tokens by the picture's
+   hash, so the sequence kept in memory (and then the store) matches its prefix; keep the tower's output per picture; check that the
+   logits equal a full prefill's.
 
 ## Status in brief
 
@@ -141,6 +146,9 @@ Refreshed 2026-12-24. Each item names its open part only.
       failed compaction for each fault).
     - Dev's NVFP4 file (`/data/flux2-dev-nvfp4/`, not served; 28 s a step): the server's memory figure counts the FP8 set (74 GB with
       the largest LoRA; the NVFP4 set is about 58.7 GB with the text encoder).
+    - The klein 9B BF16 edit runs through aicli (2026-12-24, 512 x 512 from one picture: 76.2 s, 17 to 23 s a step; dev 11 s). The
+      two-part products are about 2x of it; its blocks are also registered anew on each step, which is not measured: with room for the
+      whole file it could stay registered, as dev's does.
     - The klein 9B's stage bar for the BF16 file should be the measured floor, not 1e-2 (the first double block's image attention is
       6.3e-4 from float64). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's).
     - The default memory margin with a chat model beside the three klein models: not measured.
@@ -243,7 +251,12 @@ Refreshed 2026-12-24. Each item names its open part only.
     (2026-12-24, stopped at 40 tool turns after 889 s): the maze is right (72 of 72 cells reached) but its grooves lack the corners, so
     the nub is stopped in 47 of 72 cells; the sleeve has no nub (drawn before the bore, which cuts it off) and lost its lowest 5 mm.
     Since then `openscad_fit` also says how far part 2 can turn (a missing nub shows), and the description says that what sticks into
-    a hole is added after the hole is cut. Open: the maze again with those, the other models with the tools, a print.
+    a hole is added after the hole is cut. The maze again with those (2026-12-24, qwen4 at `low`, stopped at 1200 s, unfinished; more than a
+    third of it item 5 of Next, 4 min a loop in its own program): the nub is there and runs through all 71 passages, corners too (only
+    skins under 0.1 mm in the way, from facets that do not match), but the entrance stops 1.75 mm below the top, so it cannot get in;
+    the horizontal grooves are 4 mm deep (2 asked). It read `openscad_fit`'s overlap (the sleeve's bore is 3 mm shorter than the core)
+    as the nub's. It also asked `ask_medical` for PLA's bed temperature (23 s and a model swap): that description is too loose.
+    Open: the other models with the tools, a print.
 
 
 ## Audio, vision and image: what is open per feature
