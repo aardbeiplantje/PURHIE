@@ -11,12 +11,15 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 
 ## ▶ Next
 
-Refreshed 2026-12-22. Each item names its open part only.
+Refreshed 2026-12-24. Each item names its open part only.
 
 1. **Decisions: none open.** The standing ones are under Decisions by the user.
-2. **FLUX.2 dev: a fresh text stage through aicli** (item 18). Since the fixes of 2026-12-22 the dev runs took their text rows from
-   the cache. One run with a new prompt should show the text stage at about 15 s (the encoder registered, then released) and, if the
-   chat model is busy at the job's start, the log line "waits for ... to be idle".
+2. **The GGUF read-ahead without compaction.** The safetensors reader now takes single pages (`read_in`, `src/zimage_dit.cpp`: each 2 MB
+   step `MADV_WILLNEED`, then populated, and locked as it comes in). The GGUF read-ahead (`src/inference.cpp`) still populates with
+   `MADV_HUGEPAGE` and locks after the read: with no 2 MB pages to be had, qwen4-35b-a3b read at 2.0 to 3.4 GB/s from a disk that gives
+   7 (2026-12-24). Use the single-page read when the first pieces get no 2 MB pages, and lock ahead; time it on a fragmented memory.
+   Also aicli's one-shot mode (`ai.pl -p`): it exits after the model's answer and cancels a picture job that is still queued or
+   running. It should wait for its jobs.
 3. **FLUX.2 dev's edit** (item 18): the edit's accuracy check against f32 for the FP8 file (and the NVFP4 file), then open the server's
    gate (`%FLUX2_EDIT`) so dev edits as the klein models do. The full-depth float32 oracle does not fit (the user's decision of
    2026-12-16 stands); the check has to be a reduced-depth or per-step one. Needs the GPU alone.
@@ -138,7 +141,9 @@ Refreshed 2026-12-22. Each item names its open part only.
       accuracy check of the edit against f32 for both dev files; then the server's gate (`%FLUX2_EDIT` excludes dev: 400).
     - **Dev after the 2026-12-22 fixes** (text encoder released after the text stage, the job started on a thread, the expansion out
       of the request, the load waiting for a busy model): verified through aicli for a plain 50-step run (1141.8 s, the same picture
-      for the same seeds) and Turbo (215.9 s), both with cached text rows. A fresh text stage is still to be seen (▶ Next 2).
+      for the same seeds) and Turbo (215.9 s), both with cached text rows. A fresh
+      text stage through aicli: 12.5 s (2026-12-24, after 132 s that morning: the encoder's pages reclaimed before their lock, then a
+      failed compaction for each fault).
     - Dev's NVFP4 file (`/data/flux2-dev-nvfp4/`, not served; 28 s a step): the server's memory figure counts the FP8 set (74 GB with
       the largest LoRA; the NVFP4 set is about 58.7 GB with the text encoder).
     - The klein 9B's stage bar for the BF16 file should be the measured floor, not 1e-2 (the first double block's image attention is
@@ -459,6 +464,12 @@ served.
   `MADV_HUGEPAGE` then `MADV_POPULATE_READ` in 16 MB pieces on io_uring (2.07 s, 2 MB folios, load 0.3 s).
 - A child `dd` reading the files into `/dev/null` as the read-ahead (2026-12-14, bacef18), and the read on the server's thread: replaced
   by io_uring (a chat stream beside a cold 27B read: 170 and 28 to 58 tok/s against 198).
+- One pool of locked, registered regions for all weights and KV caches, files read into it with `O_DIRECT` (the user's idea, investigated
+  2026-12-24, not built): 35.5 GB read at 7.1 GB/s, the same as the mapped file's single-page read, so what it saves is the lock,
+  registration and release (about 3.7 s of a 35.5 GB load). Its 2 MB pages have to be reserved at boot: on the running machine they were
+  not there after 90 s (and that test cost the live server an out-of-memory kill: never run it beside the server). A small-page pool
+  takes 7.2 s per 35.5 GB to allocate. It would have to keep unloaded models itself (the page cache does it now), and every loader has to
+  change. Worth another look if fragmentation comes back, or if 2 MB pages prove to speed up the GPU (not measured).
 - FLUX.2 dev's text encoder kept registered and locked for the server's life (`ca4fb54`, reverted 2026-12-22): 100 GB locked with the
   transformer and the LoRA, compaction failing about 420 times a second, a text stage of 494 s. It is registered for the text stage and
   released after it.
