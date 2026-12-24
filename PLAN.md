@@ -20,11 +20,9 @@ Refreshed 2026-12-24. Each item names its open part only.
    four since `go_small` reads without compaction are 0.6 to 2.1 s. Its cost: `make_room` runs again after the read and would count the
    model twice (locked pages leave MemAvailable), so it would unload other models for nothing unless the server learns what is locked.
    Take it up if a `load` line shows many seconds after a `read-ahead` line again with enough memory available.
-3. **FLUX.2 dev's edit in aicli** (item 18): the server edits with dev (2026-12-24, both files checked at full depth against f32); aicli's
-   `generate_image` still refuses `flux2-dev` and `flux2-klein-9b` with a picture. Ask the user before the aicli change.
-4. **Vision** (items 25, 26): compare the picture readers on our pictures (qwen4, Qwen3.8-27B, Qwen3.6-35B-A3B, Gemma 4 26B, the 4B) and
+3. **Vision** (items 25, 26): compare the picture readers on our pictures (qwen4, Qwen3.8-27B, Qwen3.6-35B-A3B, Gemma 4 26B, the 4B) and
    set the wrapper's `AI_VISION_MODEL`; Gemma 4's greedy text divergence on the vase picture (low priority).
-5. **Live speech** (item 22): the browser checks (`tools/ui-check/live-mic.js`, the per-recording socket, the "N s behind" line) and the
+4. **Live speech** (item 22): the browser checks (`tools/ui-check/live-mic.js`, the per-recording socket, the "N s behind" line) and the
    `/voice` fallback against a live FLM. Both need the user's browser or host.
 
 ## Status in brief
