@@ -222,6 +222,7 @@ static std::atomic<size_t> g_reg_bytes{0};
 bool register_weights(const void* base, size_t bytes) {
     if (!enabled() || !base) {
         fprintf(stderr, "sddev: register_weights(%zu bytes at %p) refused: enabled %d\n", bytes, base, (int)enabled());
+        if (base) weights_unlock(base, bytes);  /* (its reader locked it ahead: weights_lock_ahead) */
         return false;
     }
     /* locked, then registered (weights_pin.h): a registered page that the kernel reclaims stops the GPU until it is read back */

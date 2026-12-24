@@ -74,7 +74,8 @@ All binaries use the same zero-copy approach:
     the job is done, instead of loading anyway and pushing out the pages the GPU reads. `room_for` does the same for a busy chat
     model, and refuses (503, with the figures) a chat model that cannot fit.
   - A file is read into memory before its registration (`SafeTensors::register_device` / `register_tensors`, the
-    GGUF read-ahead): a cold file registered as it is faults in page by page inside `hipHostRegister`.
+    GGUF read-ahead): a cold file registered as it is faults in page by page inside `hipHostRegister`. The safetensors path
+    locks each page as it comes in (`weights_lock_ahead`), so none is reclaimed before the registration.
   - aicli's tools (for example `generate_image`) drop what does not apply, treat `none` or `/` as empty, and look a
     LoRA up by a loose name; when a call cannot be repaired, the error names the valid choices.
 

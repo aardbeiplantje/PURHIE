@@ -100,8 +100,9 @@ is loaded, with no manual unloads. The server decides what stays, what goes and 
 - **Read in before registration.** A cold file registered as it is faults its pages in one at a time inside `hipHostRegister`
   (which holds the process's memory map meanwhile): FLUX.2 dev's 35 GB transformer took over 5 minutes that way. GGUF models are
   read ahead in steps (`inference_load_begin`, io_uring); safetensors files are read in by `SafeTensors::register_device` and
-  `register_tensors` (the text encoders' layer windows) in 16 MB pieces, `MADV_POPULATE_READ`, on 8 threads, then locked and
-  registered (FLUX.2 klein 9B, 18 GB: 1.1 s read from the page cache, 2.6 s with the lock and the registration). Not with
+  `register_tensors` (the text encoders' layer windows) in 16 MB pieces, `MADV_POPULATE_READ`, on 8 threads, then
+  registered. Each page is locked as it comes in (`weights_lock_ahead`, `mlock2` with `MLOCK_ONFAULT`): locked only after the read,
+  part of a large file was reclaimed again in between when memory was short, and came back at 0.02 to 0.16 GB/s (FLUX.2 klein 9B, 18 GB: 1.1 s read from the page cache, 2.6 s with the lock and the registration). Not with
   `MADV_HUGEPAGE`: on a fragmented memory every fault then asks for a 2 MB folio and the kernel reclaims and compacts for it.
 - **Kept in memory, read at load.** FLUX.2 dev registers its transformer (35.5 GB) and its VAE whole at load, each read in first,
   and a request's LoRA (2.8 GB) whole once. Its text encoder (35.6 GB: the 30 layers of Mistral Small 3.1 it uses, BF16) is

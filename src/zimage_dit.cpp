@@ -2,6 +2,7 @@
  * (diffusers' ZImageTransformer2DModel, the timestep embedder, the RMS norm, the patchify and the padding). */
 #include "zimage_dit.h"
 #include "sd_device.h"
+#include "weights_pin.h"
 
 #include <algorithm>
 #include <atomic>
@@ -220,11 +221,13 @@ bool SafeTensors::get(const std::string& name, std::vector<float>& out, std::vec
 /* reads a mapping in before its registration: 16 MB pieces, MADV_POPULATE_READ, on several threads at once (the disk's queue kept
  * full). A cold file registered as it is faults its pages in one at a time inside hipHostRegister, which holds the process's memory
  * map meanwhile: FLUX.2 dev's 35 GB transformer took over 5 minutes that way on two busy cores, against the disk's 2 to 3. A page
- * the populate cannot read (a kernel before 5.14) is read by a byte a page. Logged when it takes more than a second. */
+ * the populate cannot read (a kernel before 5.14) is read by a byte a page. Logged when it takes more than a second. The pages are
+ * locked as they come in (weights_lock_ahead): a range that is not registered after it is given back with weights_unlock. */
 static void read_in(const uint8_t* base, size_t size, bool log = true) {
     const size_t piece = (size_t)16 << 20;
     const size_t pieces = (size + piece - 1) / piece;
     const auto t0 = std::chrono::steady_clock::now();
+    weights_lock_ahead(base, size);
     /* no MADV_HUGEPAGE: with it, every fault of the mapping asks for a 2 MB folio, and when memory is fragmented the kernel
      * reclaims and compacts for it even with tens of GB free (kswapd evicting about 23,000 pages a second with 59 GB free,
      * the GPU's registered weights among them, read back in 4 KB faults: FLUX.2 klein 9B's blocks 4 to 42 s, the GPU idle,
@@ -255,6 +258,7 @@ bool SafeTensors::register_device() const {
     for (size_t i = 0; i < maps_.size(); ++i)
         if (!sddev::register_weights(maps_[i].base, maps_[i].size)) {
             for (size_t k = 0; k < i; ++k) sddev::unregister_weights(maps_[k].base);
+            for (size_t k = i + 1; k < maps_.size(); ++k) weights_unlock(maps_[k].base, maps_[k].size);
             return false;
         }
     registered_ = true;
@@ -321,10 +325,12 @@ bool SafeTensors::register_tensors(const std::vector<std::string>& names) const 
      * registration. Not logged: a window is a layer, many a prompt (flux2_text's text stage logs its time) */
     for (const auto& r : runs) read_in(reinterpret_cast<const uint8_t*>(r.first), r.second - r.first, false);
     std::vector<const void*> done;
-    for (const auto& r : runs) {
+    for (size_t i = 0; i < runs.size(); ++i) {
+        const auto& r = runs[i];
         const void* start = reinterpret_cast<const void*>(r.first);
         if (!sddev::register_weights(start, r.second - r.first)) {
             for (const void* d : done) sddev::unregister_weights(d);
+            for (size_t k = i + 1; k < runs.size(); ++k) weights_unlock(reinterpret_cast<const void*>(runs[k].first), runs[k].second - runs[k].first);
             return false;
         }
         done.push_back(start);

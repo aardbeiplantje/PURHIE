@@ -30,6 +30,18 @@ static inline bool weights_mlock_on() {
     return !(e && e[0] == '0');
 }
 
+/* before [p, p + n) is read in: each page is locked as it comes in, so none is reclaimed between the read and weights_pin's lock.
+ * Read first and locked after, FLUX.2 dev's 35.6 GB text encoder lost 7 GB of its pages to the rest of its own read when memory was
+ * short, and mlock faulted them back one by one: the text stage 132 s against 15 (2026-12-24). A failure is logged and harmless (the
+ * pages are then only locked by weights_pin). A range that is not pinned after all must be given back with weights_unlock */
+static inline void weights_lock_ahead(const void* p, size_t n) {
+    if (weights_mlock_on() && mlock2(p, n, MLOCK_ONFAULT) != 0)
+        fprintf(stderr, "weights: mlock2(%zu bytes, on fault) failed: %s (locked after the read instead)\n", n, strerror(errno));
+}
+static inline void weights_unlock(const void* p, size_t n) {
+    if (weights_mlock_on() && munlock(p, n) != 0) fprintf(stderr, "weights: munlock(%zu bytes) failed: %s\n", n, strerror(errno));
+}
+
 /* locks and registers [p, p + n) (flags: hipHostRegister's); on a failure nothing stays locked or registered, and the reason is
  * logged and, when why is given, written there (at most why_n bytes) */
 static inline hipError_t weights_pin(void* p, size_t n, unsigned flags, char* why = nullptr, size_t why_n = 0) {
@@ -41,6 +53,7 @@ static inline hipError_t weights_pin(void* p, size_t n, unsigned flags, char* wh
                  (double)n / 1e9, strerror(err));
         fprintf(stderr, "weights: %s\n", msg);
         if (why && why_n) snprintf(why, why_n, "%s", msg);
+        weights_unlock(p, n);  /* (what it locked before it failed, or weights_lock_ahead did) */
         return hipErrorOutOfMemory;
     }
     const hipError_t e = hipHostRegister(p, n, flags);
@@ -50,7 +63,7 @@ static inline hipError_t weights_pin(void* p, size_t n, unsigned flags, char* wh
                  hipGetErrorString(e), (int)e);
         fprintf(stderr, "weights: %s\n", msg);
         if (why && why_n) snprintf(why, why_n, "%s", msg);
-        if (lock && munlock(p, n) != 0) fprintf(stderr, "weights: munlock(%zu bytes) failed: %s\n", n, strerror(errno));
+        weights_unlock(p, n);
     }
     return e;
 }
@@ -60,7 +73,7 @@ static inline void weights_unpin(void* p, size_t n) {
     const hipError_t e = hipHostUnregister(p);
     if (e != hipSuccess)
         fprintf(stderr, "weights: hipHostUnregister(%p) failed: %s (hipError_t %d)\n", p, hipGetErrorString(e), (int)e);
-    if (weights_mlock_on() && munlock(p, n) != 0) fprintf(stderr, "weights: munlock(%zu bytes) failed: %s\n", n, strerror(errno));
+    weights_unlock(p, n);
 }
 
 #endif
