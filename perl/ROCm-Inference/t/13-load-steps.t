@@ -66,6 +66,28 @@ for my $way ($uring ? ('io_uring') : (), 'this thread') {
         like($@, qr/finished already/, "$way: and says why");
     }
 
+    # 1b. Read in single pages from the start (INFERENCE_LOAD_SMALL=1: what a load falls back to when the memory has no 2 MB
+    # pages): all of it so, the same reply; also with slow pieces (a pause before each), dropped and finished early
+    {
+        local $ENV{INFERENCE_LOAD_SMALL} = 1;
+        my $l = load_begin($path);
+        my ($ok) = read_all($l);
+        ok($ok && $l->progress == 1, "$way: in single pages: all read");
+        is($l->small_pages, $l->bytes, "$way: in single pages: every byte of it");
+        is(reply($l->finish), $want, "$way: in single pages: the same reply");
+        {
+            local $ENV{INFERENCE_LOAD_SLOW_MS} = 2;
+            my $s = load_begin($path);
+            $s->step(5) for 1 .. 3;
+            undef $s;
+            $s = load_begin($path);
+            $s->step(5);
+            local $ENV{INFERENCE_LOAD_SLOW_MS} = 0;
+            $s->step(5);
+            is(reply($s->finish), $want, "$way: in single pages, slowly, finished early: the same reply");
+        }
+    }
+
     # 2. Slow pieces (20 ms each): a step on the ring does not wait for them; one on this thread holds about its budget,
     # 30 ms reading two pieces (and stopping after the one that passed it)
     {

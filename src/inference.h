@@ -70,7 +70,8 @@ inference_model_t* inference_load_model_ex(const char* gguf_path, const inferenc
 // at begin. inference_prefetch_begin reads another file in the same way (a model's vision tower): nothing is loaded,
 // and its pages stay in the page cache after inference_load_free, for the load that maps the file next. Free each with
 // inference_load_free (a finished load too: the model is the caller's; it waits for the pieces in flight).
-// INFERENCE_LOAD_SLOW_MS (tests): each piece takes at least that long (on io_uring, one in flight after a pause).
+// INFERENCE_LOAD_SMALL=1 (tests): single pages from the start, as a load falls back to where memory has no 2 MB pages.
+// INFERENCE_LOAD_SLOW_MS (tests): each 16 MB take at least that long (on io_uring, one in flight after a pause).
 typedef struct inference_load inference_load_t;
 inference_load_t* inference_load_begin(const char* gguf_path, const inference_load_opts* opts);
 inference_load_t* inference_prefetch_begin(const char* path);

@@ -503,11 +503,14 @@ client that leaves ends its request, the read goes on). The engine reads the map
 `MADV_POPULATE_READ` (after `MADV_HUGEPAGE`, so the page cache keeps 2 MB folios), sent to io_uring as `IORING_OP_MADVISE`,
 four in flight: io_uring runs them on its own kernel workers. Every 128 MB it counts the direct compactions that failed
 meanwhile (`/proc/vmstat` `compact_fail`, `huge_watch`): more than one for every two 2 MB folios read, and the memory has no
-2 MB blocks to give (the locked weights of other models are not moved), so the pieces not yet sent are advised
-`MADV_NOHUGEPAGE`, rather than wait at each 2 MB for a compaction that fails and a reclaim that evicts cached pages, the
+2 MB blocks to give (the locked weights of other models are not moved), so the pieces not yet sent are read
+in single pages (`go_small`: 2 MB at a time, `MADV_WILLNEED` then the populate, as the safetensors reader; `MADV_NOHUGEPAGE` alone
+still had the faults ask for the file's larger folios), rather than wait at each 2 MB for a compaction that fails and a reclaim that evicts cached pages, the
 file's own among them (Gemma 4 26B: 20.6 GB in 373 s, 0.1 GB/s, on 2026-12-22; a cold 14.6 GB GGUF 1.30 GB/s with 6948
 failed compactions against 2.59 GB/s and 97). The server's read-ahead line then says how much was read in small pages
-(`Load::small_pages`). It skips the tensors the CPU reads only a few rows of
+(`Load::small_pages`). With 2 MB pages free they are kept: the read is slower (qwen4-35b-a3b 4.6 s against 2.9), the
+registration faster (0.3 s against 2.0), and chat 2 to 6% faster (2026-12-24). `INFERENCE_LOAD_SMALL=1` reads in single pages from
+the start. It skips the tensors the CPU reads only a few rows of
 (the PLE table, and the token embeddings when the LM head is its own tensor; `cpu_rows_only`, which staging skips too):
 Qwen4-35B-A3B reads 19.4 GB of its 41.7 GB file. Each round the tick (`ahead_drive`) takes the pieces done and
 sends the next (`Load::step`, microseconds), and the loop's wait ends when the ring has more done (Web::Route's `wake`: the

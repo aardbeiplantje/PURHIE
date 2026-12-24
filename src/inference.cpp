@@ -1582,12 +1582,13 @@ struct Uring {
         __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
         return e;
     }
-    void madvise_sqe(void* p, size_t n, unsigned long long tag) {
+    void madvise_sqe(void* p, size_t n, unsigned long long tag, int advice = MADV_POPULATE_READ, unsigned char flags = 0) {
         io_uring_sqe* e = next_sqe();
         e->opcode = IORING_OP_MADVISE;
         e->addr = (unsigned long long)(uintptr_t)p;
         e->len = (unsigned)n;
-        e->fadvise_advice = MADV_POPULATE_READ;
+        e->fadvise_advice = advice;
+        e->flags = flags;
         e->user_data = tag;
     }
     // a pause before the next request (linked to it; its expiry does not cancel that one)
@@ -1623,7 +1624,7 @@ struct Uring {
 };
 }  // namespace
 
-static const unsigned long long DELAY_TAG = ~0ULL;
+static const unsigned long long DELAY_TAG = ~0ULL, AHEAD_TAG = ~0ULL - 1;  // (a pause; a small piece's MADV_WILLNEED)
 
 struct inference_load {
     gguf_model_t* gguf = nullptr;  // a model's load: its GGUF, opened (inference_load_finish hands it to the model)
@@ -1642,11 +1643,14 @@ struct inference_load {
     bool huge = false;          // the mapping is advised MADV_HUGEPAGE (huge_watch: until the kernel cannot give 2 MB pages)
     size_t watch_read = 0;      // huge_watch's last look: the bytes read then, and /proc/vmstat's compact_fail
     long long watch_fails = 0;
-    size_t small = 0;           // the bytes advised MADV_NOHUGEPAGE by huge_watch (0: the advice kept)
+    size_t small = 0;           // the bytes read in single pages (go_small; 0: the 2 MB advice kept)
+    bool ahead_failed = false;  // a small piece's MADV_WILLNEED failed: said once (the populate reads it all the same)
 };
 
 static const size_t LOAD_PIECE = (size_t)16 << 20;
 static const unsigned LOAD_INFLIGHT = 4;
+static const size_t SMALL_PIECE = (size_t)2 << 20;  // go_small's pieces: what one MADV_WILLNEED reads (the disk's read-ahead)
+static const unsigned SMALL_INFLIGHT = 32;
 static const size_t HUGE_WINDOW = (size_t)128 << 20;  // huge_watch looks again after this much is read
 
 // /proc/vmstat's compact_fail (the direct compactions that failed since boot), or -1 where it cannot be read
@@ -1670,8 +1674,32 @@ static long long compact_fails() {
 // (2026-12-22, 1548 of its 17452 MB got 2 MB pages); its 2.3 GB tower cold at 1.49 GB/s with the advice (1092 of 1092
 // compactions failed, 133,621 pages reclaimed, no 2 MB page) and 2.26 GB/s without (none). So every 128 MB read the
 // compactions that failed meanwhile are counted: more than one for every two 2 MB folios read, and the pieces not yet
-// sent are advised MADV_NOHUGEPAGE (4 KB and the file's smaller folios, read without compaction). Where memory has 2 MB
-// blocks free, nothing fails and the file keeps its 2 MB pages (the GPU's TLB: gguf_mmap's map_file).
+// sent are read in single pages (go_small). Where memory has 2 MB blocks free, nothing fails and the file keeps its 2 MB
+// pages (the GPU's TLB: gguf_mmap's map_file).
+//
+// go_small: MADV_NOHUGEPAGE alone is not enough: the faults of a populate still ask for the file's larger folios (up to
+// 2 MB), each a failed compaction on a fragmented memory. MADV_WILLNEED reads single pages, about 2 MB a call, without
+// compaction, so the pieces left are cut to 2 MB, each read by it and then populated.
+static bool go_small(inference_load* l) {
+    l->huge = false;
+    size_t rest = 0;
+    std::vector<std::pair<char*, size_t>> cut;
+    for (size_t i = l->next; i < l->pieces.size(); ++i) {
+        const auto& pc = l->pieces[i];
+        if (madvise(pc.first, pc.second, MADV_NOHUGEPAGE) != 0) {
+            INFER_LOG("[LOAD] %s: madvise(%p, %zu, MADV_NOHUGEPAGE): %s: the rest read as advised before\n", l->path.c_str(),
+                      (void*)pc.first, pc.second, strerror(errno));
+            return false;
+        }
+        rest += pc.second;
+        for (size_t o = 0; o < pc.second; o += SMALL_PIECE) cut.push_back({pc.first + o, std::min(SMALL_PIECE, pc.second - o)});
+    }
+    l->pieces.resize(l->next);
+    l->pieces.insert(l->pieces.end(), cut.begin(), cut.end());
+    l->small = rest;
+    return true;
+}
+
 static void huge_watch(inference_load* l) {
     if (!l->huge || l->read < l->watch_read + HUGE_WINDOW) return;
     const long long f = compact_fails();
@@ -1681,19 +1709,9 @@ static void huge_watch(inference_load* l) {
     l->watch_read = l->read;
     l->watch_fails = f;
     if (failed * 2 <= (long long)(mb / 2)) return;
-    l->huge = false;
-    size_t rest = 0;
-    for (size_t i = l->next; i < l->pieces.size(); ++i) {
-        rest += l->pieces[i].second;
-        if (madvise(l->pieces[i].first, l->pieces[i].second, MADV_NOHUGEPAGE) != 0) {
-            INFER_LOG("[LOAD] %s: madvise(%p, %zu, MADV_NOHUGEPAGE): %s: the rest read as advised before\n", l->path.c_str(),
-                      (void*)l->pieces[i].first, l->pieces[i].second, strerror(errno));
-            return;
-        }
-    }
-    l->small = rest;
+    if (!go_small(l)) return;
     INFER_LOG("[LOAD] %s: no 2 MB pages to be had (%lld compactions failed over the last %zu MB read): the rest, %zu MB, "
-              "read in small pages\n", l->path.c_str(), failed, mb, rest >> 20);
+              "read in small pages\n", l->path.c_str(), failed, mb, l->small >> 20);
 }
 
 // The pieces to read: all of the ranges, unless they come to more than 3/4 of the memory (make_expert_pager's line),
@@ -1715,8 +1733,10 @@ static void plan_reading(inference_load* l, const std::vector<std::pair<char*, s
     for (const auto& r : ranges)
         for (size_t o = 0; o < r.second; o += LOAD_PIECE) l->pieces.push_back({r.first + o, std::min(LOAD_PIECE, r.second - o)});
     if (l->huge && !l->pieces.empty() && (l->watch_fails = compact_fails()) < 0) l->huge = false;
+    const char* s = getenv("INFERENCE_LOAD_SMALL");  // 1: single pages from the start (a test, or a measurement)
+    if (s && !strcmp(s, "1") && !l->pieces.empty()) (void)go_small(l);
     const char* u = getenv("INFERENCE_LOAD_URING");
-    if (!l->pieces.empty() && !(u && !strcmp(u, "0")) && !l->ring.open(16))
+    if (!l->pieces.empty() && !(u && !strcmp(u, "0")) && !l->ring.open(2 * SMALL_INFLIGHT))
         INFER_LOG("[LOAD] %s: no io_uring (%s): read on the caller's thread\n", l->path.c_str(), strerror(errno));
 }
 
@@ -1797,8 +1817,16 @@ inference_load_t* inference_prefetch_begin(const char* path) {
     return l;
 }
 
-// One piece read in on the caller's thread: MADV_POPULATE_READ, or a byte a page where the kernel has none
+// a small piece's MADV_WILLNEED failed (errno e): said once, and the populate reads the piece
+static void ahead_error(inference_load* l, int e) {
+    if (!l->ahead_failed) INFER_LOG("[LOAD] %s: madvise(MADV_WILLNEED): %s: read by its faults\n", l->path.c_str(), strerror(e));
+    l->ahead_failed = true;
+}
+
+// One piece read in on the caller's thread: MADV_POPULATE_READ (after MADV_WILLNEED for a small one, see go_small), or a
+// byte a page where the kernel has none
 static bool read_piece(inference_load* l, char* p, size_t n) {
+    if (l->small && madvise(p, n, MADV_WILLNEED) != 0) ahead_error(l, errno);
     while (!l->touch) {
         if (madvise(p, n, MADV_POPULATE_READ) == 0) return true;
         if (errno == EINTR) continue;
@@ -1820,6 +1848,10 @@ static bool ring_reap(inference_load* l) {
     bool ok = true;
     l->ring.reap([&](const io_uring_cqe& c) {
         if (c.user_data == DELAY_TAG) return;
+        if (c.user_data == AHEAD_TAG) {
+            if (c.res < 0) ahead_error(l, -c.res);
+            return;
+        }
         --l->inflight;
         const auto& pc = l->pieces[(size_t)c.user_data];
         if (c.res < 0) {
@@ -1849,19 +1881,26 @@ int inference_load_step(inference_load_t* l, double budget_ms) {
     if (!l) { set_error("NULL load"); return -1; }
     if (!l->failed.empty()) { set_error("%s", l->failed.c_str()); return -1; }
     const char* slow = getenv("INFERENCE_LOAD_SLOW_MS");
-    const double slow_ms = slow ? atof(slow) : 0;
+    const double slow_ms = slow ? atof(slow) : 0;  // the pause for 16 MB; a smaller piece's is its part of it
+    auto pause_ms = [&](size_t n) { return slow_ms * (double)n / (double)LOAD_PIECE; };
     if (l->ring.fd >= 0) {
         if (!ring_reap(l)) return -1;
         huge_watch(l);
         if (!l->ring_off) {
             // the next pieces sent (one at a time, each after a pause, for INFERENCE_LOAD_SLOW_MS)
-            const unsigned depth = slow_ms > 0 ? 1 : LOAD_INFLIGHT;
+            const unsigned depth = slow_ms > 0 ? 1 : l->small ? SMALL_INFLIGHT : LOAD_INFLIGHT;
+            const unsigned per = 1 + (slow_ms > 0) + (l->small > 0);  // the requests of a piece
             unsigned n = 0, batch = 0;  // requests and pieces
             while (l->inflight < depth && l->next < l->pieces.size()) {
                 if (slow_ms > 0) {
-                    l->delay.tv_sec = (long long)(slow_ms / 1000);
-                    l->delay.tv_nsec = (long long)((slow_ms - 1000.0 * l->delay.tv_sec) * 1e6);
+                    const double ms = pause_ms(l->pieces[l->next].second);
+                    l->delay.tv_sec = (long long)(ms / 1000);
+                    l->delay.tv_nsec = (long long)((ms - 1000.0 * l->delay.tv_sec) * 1e6);
                     l->ring.delay_sqe(&l->delay, DELAY_TAG);
+                    ++n;
+                }
+                if (l->small) {  // (a hard link: the populate runs even if this fails)
+                    l->ring.madvise_sqe(l->pieces[l->next].first, l->pieces[l->next].second, AHEAD_TAG, MADV_WILLNEED, IOSQE_IO_HARDLINK);
                     ++n;
                 }
                 l->ring.madvise_sqe(l->pieces[l->next].first, l->pieces[l->next].second, l->next);
@@ -1871,7 +1910,7 @@ int inference_load_step(inference_load_t* l, double budget_ms) {
                 ++batch;
             }
             const long r = n ? l->ring.submit(n, 0) : 0;
-            const unsigned sent = r <= 0 ? 0 : slow_ms > 0 ? (unsigned)r / 2 : (unsigned)r;
+            const unsigned sent = r <= 0 ? 0 : (unsigned)r / per;
             if (sent < batch) {  // (not sent: those pieces are read here instead, once the ring is empty)
                 INFER_LOG("[LOAD] %s: io_uring_enter: %s: read on the caller's thread\n", l->path.c_str(),
                           r < 0 ? strerror((int)-r) : "not all sent");
@@ -1896,7 +1935,7 @@ int inference_load_step(inference_load_t* l, double budget_ms) {
         if (!read_piece(l, pc.first, pc.second)) return -1;
         if (slow_ms > 0) {
             const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tp).count();
-            if (us < slow_ms * 1000) usleep((useconds_t)(slow_ms * 1000 - us));
+            if (us < pause_ms(pc.second) * 1000) usleep((useconds_t)(pause_ms(pc.second) * 1000 - us));
         }
         ++l->next;
         ++l->done;
