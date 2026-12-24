@@ -18,8 +18,6 @@ Refreshed 2026-12-24. Each item names its open part only.
    step `MADV_WILLNEED`, then populated, and locked as it comes in). The GGUF read-ahead (`src/inference.cpp`) still populates with
    `MADV_HUGEPAGE` and locks after the read: with no 2 MB pages to be had, qwen4-35b-a3b read at 2.0 to 3.4 GB/s from a disk that gives
    7 (2026-12-24). Use the single-page read when the first pieces get no 2 MB pages, and lock ahead; time it on a fragmented memory.
-   Also aicli's one-shot mode (`ai.pl -p`): it exits after the model's answer and cancels a picture job that is still queued or
-   running. It should wait for its jobs.
 3. **FLUX.2 dev's edit** (item 18): the edit's accuracy check against f32 for the FP8 file (and the NVFP4 file), then open the server's
    gate (`%FLUX2_EDIT`) so dev edits as the klein models do. The full-depth float32 oracle does not fit (the user's decision of
    2026-12-16 stands); the check has to be a reduced-depth or per-step one. Needs the GPU alone.

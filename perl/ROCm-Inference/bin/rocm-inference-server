@@ -1501,11 +1501,11 @@ my %IMAGE_INFO = (
     },
     'flux2-dev' => {
         description => 'Text to image with FLUX.2 dev (--flux2-dev FILE, or --zimage\'s diffusion_models/flux2_dev_fp8mixed.safetensors). '
-                     . '50 steps and guidance 4 by default, the default size 1024 x 1024. About 71 GB of files together; slow: 27 s a step at 256 x 256 (the FP8 linears).',
-        usage => 'POST /v1/images/generations {"model":"flux2-dev","prompt":"a red fox in the snow, watercolor, soft light","size":"1024x1024","steps":50,"seed":0,"guidance":4}',
+                     . '28 steps and guidance 4 by default, the default size 1024 x 1024. About 71 GB of files together; slow: 27 s a step at 256 x 256 (the FP8 linears).',
+        usage => 'POST /v1/images/generations {"model":"flux2-dev","prompt":"a red fox in the snow, watercolor, soft light","size":"1024x1024","steps":28,"seed":0,"guidance":4}',
         parameters => { %IMAGE_COMMON,
             size => { type => 'string', default => '1024x1024', note => 'WIDTHxHEIGHT, multiples of 16 from 64 to 1024' },
-            steps => { type => 'integer', default => 50, min => 1, max => 50 },
+            steps => { type => 'integer', default => 28, min => 1, max => 50, note => '50 (the pipeline\'s own default) takes nearly twice as long' },
             guidance => { type => 'number', default => 4, min => 0, max => 20, note => 'the guidance scale (one pass with the guidance embedding; 0 is none)' },
             seed => { type => 'integer', default => 0, min => 0, note => 'the same prompt, size, steps, guidance and seed give the same image' },
             lora => { type => 'string', note => 'the name of a LoRA the server has (GET /v1/models lists them with their recipes); a turbo recipe takes no steps or guidance' },
@@ -3789,7 +3789,7 @@ sub flux2_request_lora {
 }
 # stage_options($p, $f, $ratio): the options of a request for the staged model $f: the size (1024 x 1024; 512 x 512 for sd-turbo, as the
 # synchronous route's default; for MiniMax-H3-Image the expanded prompt's aspect ratio when the request gives none), the seed and the
-# response_format; the steps (4 for klein, 9 for Z-Image-Turbo, 50 for dev, one for sd-turbo) and the guidance (dev only) for the others;
+# response_format; the steps (4 for klein, 9 for Z-Image-Turbo, 28 for dev, one for sd-turbo) and the guidance (dev only) for the others;
 # for MiniMax-H3-Image neither (its pipeline has its own), but its fast linears (see minimax_fast). Checked as the answers check them.
 sub stage_options {
     my ($p, $f, $ratio, $edit) = @_;  # ($edit: an edit's options; its size is the output's pixel budget, none by default)
@@ -3808,7 +3808,7 @@ sub stage_options {
     my $lora = flux2_request_lora($f, $p);
     return { size => $size, seed => 0 + $seed, response_format => $fmt, lora => $lora }
         if defined $lora && $f->{dev}{loras}{$lora}{recipe} eq 'turbo';
-    my $steps = $f->{aux} eq 'sd' ? 1 : ($p->{steps} // ($dev ? 50 : $f->{aux} eq 'zimage' ? 9 : 4));  # (sd-turbo: one step)
+    my $steps = $f->{aux} eq 'sd' ? 1 : ($p->{steps} // ($dev ? 28 : $f->{aux} eq 'zimage' ? 9 : 4));  # (sd-turbo: one step)
     error(400, 'steps: a whole number from 1 to 50') unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
     my $guidance = $p->{guidance};
     error(400, 'guidance: a number from 0 to 20') if defined $guidance && !($guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20);
@@ -5580,7 +5580,7 @@ with another name swaps it. C<GET /v1/models> lists the names and recipes.
 
 =item --flux2-dev-tokenizer F<file>
 
-FLUX.2 dev, text to image (50 steps and guidance 4 by default, 1024 x 1024 by default), served as C<flux2-dev>: C<--flux2-dev> is the
+FLUX.2 dev, text to image (28 steps and guidance 4 by default, 1024 x 1024 by default), served as C<flux2-dev>: C<--flux2-dev> is the
 FP8 transformer (C<flux2_dev_fp8mixed.safetensors>), C<--flux2-dev-text> the Mistral-Small-3.1 text encoder
 (C<mistral_3_small_flux2_bf16.safetensors>), C<--flux2-dev-tokenizer> its C<tokenizer.json>, and the VAE is C<--flux2-vae FILE> (or the
 C<--zimage> tree's). Without the flags the transformer and the text encoder are found in the C<--zimage> tree (its C<diffusion_models/> and

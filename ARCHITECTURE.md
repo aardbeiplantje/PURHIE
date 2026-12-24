@@ -641,7 +641,8 @@ routes, the 4B), `t/80-flux2-9b-edit-server.t` (the routes, the 9B NVFP4) and `t
 
 **The models.** Klein 9B comes as NVFP4 (`FLUX.2-klein-9b-nvfp4/`) and BF16 (`FLUX.2-klein-9b/`, run windowed); both take
 Qwen3-8B's text stack (`Qwen3-8B/`) and ComfyUI's FLUX.2 VAE. Dev is the FP8 transformer (`flux2_dev_fp8mixed.safetensors`, 35.5 GB),
-the Mistral-Small-3.1 text encoder (35.6 GB, BF16) on the engine (`flux2::dev_mistral_stack`), guidance 4 and 50 steps by default.
+the Mistral-Small-3.1 text encoder (35.6 GB, BF16) on the engine (`flux2::dev_mistral_stack`), guidance 4 and 28 steps by default (50, the reference pipeline's
+default, looked no better on the one scene compared and took 21.8 minutes against 12.5: the user's choice, 2026-12-24).
 Each is an aux record found in `--models-dir` and loaded by its first request. The C API is `f2_*` (klein, `src/flux2_api.h`) and
 `f2dev_*` (dev, `src/flux2_dev_api.h`).
 

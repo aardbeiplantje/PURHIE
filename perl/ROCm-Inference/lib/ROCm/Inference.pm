@@ -1895,7 +1895,7 @@ sub DESTROY {
     $img->{h} = 0;
 }
 
-# FLUX.2 dev (text to image; FP8 transformer with its guidance embedding; 50 steps and guidance 4 by default): transformer => FILE
+# FLUX.2 dev (text to image; FP8 transformer with its guidance embedding; 28 steps and guidance 4 by default): transformer => FILE
 # (flux2_dev_fp8mixed.safetensors), vae => FILE (flux2-vae.safetensors), text => FILE (Mistral-Small-3.1's safetensors, BF16) and
 # tokenizer => FILE (its tokenizer.json). The three files are registered whole when the pipeline opens (src/flux2_dev_api.h).
 package ROCm::Inference::Flux2::Dev;
@@ -1979,7 +1979,7 @@ sub job {
             if defined $o{steps} || defined $o{guidance};
         return $img->_start(2, $lora->{file}, $prompt, $o{seed} // 0, $w, $h, 8, 2.5);
     }
-    my $steps = $o{steps} // 50;
+    my $steps = $o{steps} // 28;
     die "steps: 1 to 50, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
     my $guidance = $o{guidance} // 4;
     die "guidance: a number from 0 to 20, not '$guidance'\n" unless $guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20;
@@ -1996,7 +1996,7 @@ sub _start {
     return ROCm::Inference::Flux2::Job->new(pipe => $img, start => $task, nsteps => $steps, dev => 1, width => $w, height => $h);
 }
 
-# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X, lora => NAME): PNG bytes (1024 x 1024, 50 steps and
+# $img->generate($prompt, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X, lora => NAME): PNG bytes (1024 x 1024, 28 steps and
 # guidance 4 by default; the sizes are multiples of 16 from 64 to 1024 here, the engine takes up to 2048)
 sub generate {
     my ($img, $prompt, %o) = @_;
