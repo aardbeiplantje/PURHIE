@@ -14,9 +14,12 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 Refreshed 2026-12-24. Each item names its open part only.
 
 1. **Decisions: none open.** The standing ones are under Decisions by the user.
-2. **The GGUF lock window.** The read-ahead now falls back to single pages (`go_small`, 2026-12-24: qwen4-35b-a3b back after a FLUX.2 dev
-   picture in 5 s against 12), but it still locks its pages only after the read, unlike the safetensors reader
-   (`weights_lock_ahead`). Not seen to cost anything yet; watch for a load that takes far longer than its read-ahead.
+2. **The GGUF lock window: not worth building now** (looked at 2026-12-24). A GGUF's pages are locked only after the read-ahead, unlike
+   the safetensors reader's (`weights_lock_ahead`). In the log's 89 loads the part after the read is 2.2 s in the median. The worst, 422 s
+   (a 9B with 13.7 GB available, 2026-12-23), is a load `room_for` now refuses or holds back; the worst since that is 10.0 s, and the
+   four since `go_small` reads without compaction are 0.6 to 2.1 s. Its cost: `make_room` runs again after the read and would count the
+   model twice (locked pages leave MemAvailable), so it would unload other models for nothing unless the server learns what is locked.
+   Take it up if a `load` line shows many seconds after a `read-ahead` line again with enough memory available.
 3. **FLUX.2 dev's edit** (item 18): the edit's accuracy check against f32 for the FP8 file (and the NVFP4 file), then open the server's
    gate (`%FLUX2_EDIT`) so dev edits as the klein models do. The full-depth float32 oracle does not fit (the user's decision of
    2026-12-16 stands); the check has to be a reduced-depth or per-step one. Needs the GPU alone.
