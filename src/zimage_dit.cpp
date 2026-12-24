@@ -218,13 +218,17 @@ bool SafeTensors::get(const std::string& name, std::vector<float>& out, std::vec
 #define MADV_POPULATE_READ 22
 #endif
 
-/* reads a mapping in before its registration: 16 MB pieces, MADV_POPULATE_READ, on several threads at once (the disk's queue kept
- * full). A cold file registered as it is faults its pages in one at a time inside hipHostRegister, which holds the process's memory
+/* reads a mapping in before its registration: 16 MB pieces on several threads at once (the disk's queue kept full), each in 2 MB steps:
+ * MADV_WILLNEED reads the step into single pages, MADV_POPULATE_READ waits for it and maps it. Populated alone, the file's faults ask
+ * for large folios, and on a fragmented memory the kernel compacts for each one and fails, tens of GB free or not (2026-12-24, FLUX.2
+ * dev's 35.6 GB encoder: 5.0 s against over 35, the last GBs at 0.05 GB/s). WILLNEED takes at most the disk's read-ahead size a call (2 MB here); the populate reads any rest.
+ * A cold file registered as it is faults its pages in one at a time inside hipHostRegister, which holds the process's memory
  * map meanwhile: FLUX.2 dev's 35 GB transformer took over 5 minutes that way on two busy cores, against the disk's 2 to 3. A page
  * the populate cannot read (a kernel before 5.14) is read by a byte a page. Logged when it takes more than a second. The pages are
  * locked as they come in (weights_lock_ahead): a range that is not registered after it is given back with weights_unlock. */
 static void read_in(const uint8_t* base, size_t size, bool log = true) {
-    const size_t piece = (size_t)16 << 20;
+    const size_t piece = (size_t)16 << 20, step = (size_t)2 << 20;
+    std::atomic<bool> warned{false};
     const size_t pieces = (size + piece - 1) / piece;
     const auto t0 = std::chrono::steady_clock::now();
     weights_lock_ahead(base, size);
@@ -237,10 +241,16 @@ static void read_in(const uint8_t* base, size_t size, bool log = true) {
         for (size_t k; (k = next.fetch_add(1)) < pieces;) {
             const uint8_t* p = base + k * piece;
             const size_t n = std::min(piece, size - k * piece);
-            if (madvise((void*)p, n, MADV_POPULATE_READ) == 0) continue;
-            volatile uint8_t sink = 0;
-            for (size_t o = 0; o < n; o += 4096) sink ^= p[o];
-            (void)sink;
+            for (size_t s = 0; s < n; s += step) {
+                const uint8_t* q = p + s;
+                const size_t m = std::min(step, n - s);
+                if (madvise((void*)q, m, MADV_WILLNEED) != 0 && !warned.exchange(true))
+                    fprintf(stderr, "safetensors: madvise(WILLNEED, %zu bytes) failed: %s (read by its faults instead)\n", m, strerror(errno));
+                if (madvise((void*)q, m, MADV_POPULATE_READ) == 0) continue;
+                volatile uint8_t sink = 0;
+                for (size_t o = 0; o < m; o += 4096) sink ^= q[o];
+                (void)sink;
+            }
         }
     };
     const unsigned nt = (unsigned)std::min<size_t>(8, std::max<size_t>(1, pieces));
