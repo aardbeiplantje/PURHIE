@@ -8,6 +8,8 @@
 //   DIT      the transformer the oracle used (default /data/flux2-klein-4b/transformer.safetensors; the 9B's: the BFL file or
 //            the NVFP4 one, with the 9B oracle's REF: /data/flux2-edit-ref/klein9b-nvfp4 for the NVFP4 file, klein9b-f32 for the
 //            BF16 file; not klein9b, the oracle's BF16-rounded default run, which is no gate reference: ARCHITECTURE.md section 12c)
+//   (FLUX.2 dev, FP8: /data/flux2-dev-edit-ref/fp8 /comfyui/vae/flux2-vae.safetensors /comfyui/diffusion_models/flux2_dev_fp8mixed.safetensors
+//   /data/flux2-dev-ref/text-a; its NVFP4 file: .../nvfp4 with /data/flux2-dev-nvfp4/flux2_dev_nvfp4.safetensors)
 //   TEXT     the text stack's directory (stack.f32, meta.txt; default /data/flux2-klein-ref/text-b; the 9B's: /data/flux2-klein9b-ref/text-a)
 // Run from build/co (the kernels), as the other device checks.
 #include "flux2_dit.h"
@@ -121,12 +123,14 @@ int main(int argc, char** argv) {
     const std::string dit_path = argc > 3 ? argv[3] : "/data/flux2-klein-4b/transformer.safetensors";
     const std::string text_dir = argc > 4 ? argv[4] : "/data/flux2-klein-ref/text-b";  /* stack.f32 and meta.txt (tokens) */
     int ph = 0, pw = 0, rh = 0, rw = 0;
+    float guidance = 0.0f;  /* (dev's: its meta.txt has it; 0 for klein, which takes none) */
     {
         std::ifstream meta(ref + "/meta.txt");
         std::string line;
         while (std::getline(meta, line)) {
             int v = 0;
             char key[32] = {0};
+            sscanf(line.c_str(), "guidance %f", &guidance);
             if (sscanf(line.c_str(), "%31s %d", key, &v) == 2) {
                 if (!strcmp(key, "ph")) ph = v;
                 if (!strcmp(key, "pw")) pw = v;
@@ -240,6 +244,7 @@ int main(int argc, char** argv) {
     {
         flux2::Options opt;
         opt.refs = refs;
+        opt.guidance = guidance;
         std::vector<float> vel((size_t)128 * h * w);
         const auto t0 = std::chrono::steady_clock::now();
         /* FLUX2_EDIT_TAPS=DIR: the first step's stages, as tap_NAME.f32 (the same pass; the stage-by-stage sensitivity to the noise) */
@@ -262,6 +267,7 @@ int main(int argc, char** argv) {
         std::vector<float> velocity_noref;
         if (read_all(ref + "/velocity_noref.f32", velocity_noref)) {  /* (the same noise without the reference: the base pass) */
             flux2::Options none;
+            none.guidance = guidance;
             std::vector<float> vn((size_t)128 * h * w);
             if (!flux2::dev_dit(dit, text.data(), T, noise.data(), h, w, timesteps[0] / 1000.0f, vn.data(), nullptr, none)) ++failures;
             check_rms("the transformer's velocity without a reference (the base pass)", vn, velocity_noref, 1e-2, 0);
@@ -278,6 +284,7 @@ int main(int argc, char** argv) {
          * velocity of that step (velocity{k}.f32): one step's error alone, without the drift of the steps before it */
         flux2::Options opt;
         opt.refs = refs;
+        opt.guidance = guidance;
         for (int k = 0; k < 4; ++k) {
             std::vector<float> xk, vk;
             const std::string xk_path = k == 0 ? ref + "/noise.f32" : ref + "/latents" + std::to_string(k) + ".f32";
@@ -293,13 +300,14 @@ int main(int argc, char** argv) {
     }
     {
         const auto t0 = std::chrono::steady_clock::now();
-        std::unique_ptr<flux2::DevGen> g = flux2::DevGen::begin(dit, vae_st, text.data(), T, noise.data(), h, w, 4, false, 0.0f, &refs);
+        std::unique_ptr<flux2::DevGen> g = flux2::DevGen::begin(dit, vae_st, text.data(), T, noise.data(), h, w, 4, false, guidance, &refs);
         bool ok = g != nullptr;
         /* the sampler's own steps against a fresh pass on the same state: before each step, the transformer's velocity on the latents
          * the sampler holds (a fresh pass, dev_dit); after it, the velocity the step applied ((latents after - before) / dt). They agree
          * when the sampler's pass gives what a fresh pass does on the same state. */
         flux2::Options opt_ref;
         opt_ref.refs = refs;
+        opt_ref.guidance = guidance;
         std::vector<float> sigmas_want, x_before(noise.begin(), noise.end());
         read_all(ref + "/sigmas.f32", sigmas_want);
         for (int i = 0; ok && i < 4; ++i) {

@@ -1986,6 +1986,28 @@ sub job {
     return $img->_start($lora ? 1 : 0, $lora ? $lora->{file} : undef, $prompt, $o{seed} // 0, $w, $h, $steps, $guidance + 0);
 }
 
+# $img->edit_job($prompt, picture => BYTES, size => 'WIDTHxHEIGHT', seed => N, steps => N, guidance => X): a Flux2::Job that edits a
+# picture (PNG, JPEG, GIF or WebP bytes), checked against the float32 oracle (tests/flux2_edit_verify). The output's size as klein's
+# edit_job: the picture's own edit size, or its shape at the pixel budget size. 28 steps and guidance 4 by default; no LoRA. It starts
+# on a thread, as job does. The picture's tokens are run at every step with the output's, so a step is slower than a plain one's
+sub edit_job {
+    my ($img, $prompt, %o) = @_;
+    die "edit: no picture\n" unless defined $o{picture} && length $o{picture};
+    die "edit: FLUX.2 dev edits without a LoRA\n" if defined $o{lora};
+    my ($w, $h) = (0, 0);
+    if (defined $o{size}) {
+        ($w, $h) = $o{size} =~ /\A(\d+)x(\d+)\z/ or die "size: WIDTHxHEIGHT, not '$o{size}'\n";
+        die "size: multiples of 16 from 64 to 1024, not ${w}x$h\n"
+            unless $w >= 64 && $h >= 64 && $w <= 1024 && $h <= 1024 && $w % 16 == 0 && $h % 16 == 0;
+    }
+    my $steps = $o{steps} // 28;
+    die "steps: 1 to 50, not '$steps'\n" unless $steps =~ /\A\d+\z/ && $steps >= 1 && $steps <= 50;
+    my $guidance = $o{guidance} // 4;
+    die "guidance: a number from 0 to 20, not '$guidance'\n" unless $guidance =~ /\A(?:\d+\.?\d*|\.\d+)\z/ && $guidance + 0 <= 20;
+    my ($task, $ow, $oh) = ROCm::Inference::_f2dev_job_start_edit($img->{h}, $prompt, $o{picture}, $o{seed} // 0, $w, $h, $steps, $guidance + 0);
+    return ROCm::Inference::Flux2::Job->new(pipe => $img, start => $task, nsteps => $steps, dev => 1, width => $ow, height => $oh);
+}
+
 # _start($recipe, $lora_file, $prompt, $seed, $w, $h, $steps, $guidance): the job, started on a thread (f2dev_job_start: the LoRA's load,
 # a no-op when that file is loaded, then the text stage), so the server's loop answers other requests meanwhile. The Job is pending
 # until the thread is done (Flux2::Job's starting); its first part, step or done takes it

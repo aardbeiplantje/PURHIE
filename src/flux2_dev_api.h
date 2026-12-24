@@ -98,6 +98,9 @@ void f2dev_job_free(f2dev_job_t* job);
 typedef struct f2dev_start f2dev_start_t;
 f2dev_start_t* f2dev_job_start(f2dev_t* dev, int recipe, const char* lora_path, const char* prompt, int height, int width, int steps,
                                float guidance, unsigned long long seed);
+/* an edit started the same way (f2dev_job_begin_edit on the thread; the picture is copied before this returns) */
+f2dev_start_t* f2dev_job_start_edit(f2dev_t* dev, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height,
+                                    int width, int steps, float guidance, unsigned long long seed);
 int f2dev_start_poll(f2dev_start_t* task, int wait_ms);
 f2dev_job_t* f2dev_start_take(f2dev_start_t* task);
 

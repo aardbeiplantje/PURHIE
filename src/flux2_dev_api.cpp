@@ -591,31 +591,22 @@ struct f2dev_start {
     std::string error;
 };
 
-f2dev_start_t* f2dev_job_start(f2dev_t* dev, int recipe, const char* lora_path, const char* prompt, int height, int width, int steps,
-                               float guidance, unsigned long long seed) {
-    g_error.clear();
-    if (!dev || !prompt || recipe < 0 || recipe > 2 || (recipe > 0 && !lora_path)) {
-        g_error = "flux2 dev: a start needs a pipeline, a prompt, a recipe 0 to 2, and a LoRA file for recipes 1 and 2";
-        return nullptr;
-    }
+}  /* extern "C" */
+
+/* the start's thread: begin() gives the job, or null with f2dev_last_error (the thread's own), under the device's run mutex: the
+ * device's other staged users wait while the LoRA loads and the text stage runs (image_job.h's rule) */
+template <typename Begin>
+static f2dev_start_t* start_thread(Begin begin) {
     std::unique_ptr<f2dev_start> t(new f2dev_start);
     f2dev_start* raw = t.get();
-    const std::string p(prompt), lp(lora_path ? lora_path : "");
     try {
-        t->th = std::thread([raw, dev, recipe, lp, p, height, width, steps, guidance, seed] {
+        t->th = std::thread([raw, begin = std::move(begin)] {
             f2dev_job_t* job = nullptr;
             std::string err;
             {
-                /* the device's other staged users wait while the LoRA loads and the text stage runs (image_job.h's rule) */
                 std::lock_guard<std::recursive_mutex> lock(sddev::run_mutex());
-                if (recipe > 0 && f2dev_lora_load(dev, lp.c_str()) != 0) {
-                    err = f2dev_last_error();
-                } else {
-                    job = recipe == 2 ? f2dev_job_begin_turbo(dev, p.c_str(), height, width, seed, nullptr)
-                        : recipe == 1 ? f2dev_job_begin_lora(dev, p.c_str(), height, width, steps, guidance, seed, nullptr)
-                                      : f2dev_job_begin(dev, p.c_str(), height, width, steps, guidance, seed, nullptr);
-                    if (!job) err = f2dev_last_error();
-                }
+                job = begin();
+                if (!job) err = f2dev_last_error();
             }
             std::lock_guard<std::mutex> lk(raw->mu);
             raw->job = job;
@@ -628,6 +619,38 @@ f2dev_start_t* f2dev_job_start(f2dev_t* dev, int recipe, const char* lora_path, 
         return nullptr;
     }
     return t.release();
+}
+
+extern "C" {
+
+f2dev_start_t* f2dev_job_start(f2dev_t* dev, int recipe, const char* lora_path, const char* prompt, int height, int width, int steps,
+                               float guidance, unsigned long long seed) {
+    g_error.clear();
+    if (!dev || !prompt || recipe < 0 || recipe > 2 || (recipe > 0 && !lora_path)) {
+        g_error = "flux2 dev: a start needs a pipeline, a prompt, a recipe 0 to 2, and a LoRA file for recipes 1 and 2";
+        return nullptr;
+    }
+    const std::string p(prompt), lp(lora_path ? lora_path : "");
+    return start_thread([dev, recipe, lp, p, height, width, steps, guidance, seed]() -> f2dev_job_t* {
+        if (recipe > 0 && f2dev_lora_load(dev, lp.c_str()) != 0) return nullptr;
+        return recipe == 2 ? f2dev_job_begin_turbo(dev, p.c_str(), height, width, seed, nullptr)
+             : recipe == 1 ? f2dev_job_begin_lora(dev, p.c_str(), height, width, steps, guidance, seed, nullptr)
+                           : f2dev_job_begin(dev, p.c_str(), height, width, steps, guidance, seed, nullptr);
+    });
+}
+
+f2dev_start_t* f2dev_job_start_edit(f2dev_t* dev, const char* prompt, const unsigned char* ref_rgb, int ref_h, int ref_w, int height,
+                                    int width, int steps, float guidance, unsigned long long seed) {
+    g_error.clear();
+    if (!dev || !prompt || !ref_rgb || ref_h < 1 || ref_w < 1) {
+        g_error = "flux2 dev: an edit's start needs a pipeline, a prompt and a picture";
+        return nullptr;
+    }
+    const std::string p(prompt);
+    std::vector<unsigned char> pic(ref_rgb, ref_rgb + (size_t)3 * ref_h * ref_w);
+    return start_thread([dev, p, pic = std::move(pic), ref_h, ref_w, height, width, steps, guidance, seed]() -> f2dev_job_t* {
+        return f2dev_job_begin_edit(dev, p.c_str(), pic.data(), ref_h, ref_w, height, width, steps, guidance, seed, nullptr);
+    });
 }
 
 int f2dev_start_poll(f2dev_start_t* task, int wait_ms) {

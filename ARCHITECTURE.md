@@ -684,9 +684,11 @@ range stays resident in the driver), so it is not locked while the sampler runs.
 `preparing` meanwhile and the server answers. The memory check counts dev as its files plus the largest LoRA (74 GB), and when a busy
 model is in the way, dev's load waits up to 300 s for it to be idle rather than load short of memory (`flux2_dev_load`).
 
-**Dev's edit** is in the engine (`f2dev_generate_edit`, `f2dev_job_begin_edit`; `tests/flux2_dev_edit_api_verify` checks its
-plumbing) but the server refuses it (`%FLUX2_EDIT` excludes dev) until an accuracy check against f32 exists; a full-depth float32
-oracle does not fit in memory.
+**Dev's edit** (`f2dev_job_start_edit`, `Flux2::Dev::edit_job`; `%FLUX2_EDIT`) is served as klein's is, 28 steps and guidance 4 by
+default, without a LoRA (not checked with one: 400). It is checked at full depth against float32: `tools/flux2_edit_oracle.py --variant
+dev --float-linears` streams the transformer's blocks (each read, dequantised, run and dropped: about 10 GB instead of 128, two minutes
+a step on the CPU), so the reference that "does not fit" does. FP8 (`/data/flux2-dev-edit-ref/fp8`): velocity 0.23%, latents 0.63%,
+image 0.40%; NVFP4 (`nvfp4`, not served): 0.23%, 1.6%, 1.7% (2026-12-24). `tests/flux2_dev_edit_api_verify` checks its plumbing, `t/86-flux2-dev-edit-server.t` the server's.
 
 **The edit gates** (`tests/flux2_edit_verify`, four steps, against pure float32 references; the user's choice of f32 over the
 attention-matched references, 2026-12-16): the first step's velocity 1%, the latents 10%, the image 10%. Four-step latents and images

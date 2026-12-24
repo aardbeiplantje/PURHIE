@@ -20,9 +20,8 @@ Refreshed 2026-12-24. Each item names its open part only.
    four since `go_small` reads without compaction are 0.6 to 2.1 s. Its cost: `make_room` runs again after the read and would count the
    model twice (locked pages leave MemAvailable), so it would unload other models for nothing unless the server learns what is locked.
    Take it up if a `load` line shows many seconds after a `read-ahead` line again with enough memory available.
-3. **FLUX.2 dev's edit** (item 18): the edit's accuracy check against f32 for the FP8 file (and the NVFP4 file), then open the server's
-   gate (`%FLUX2_EDIT`) so dev edits as the klein models do. The full-depth float32 oracle does not fit (the user's decision of
-   2026-12-16 stands); the check has to be a reduced-depth or per-step one. Needs the GPU alone.
+3. **FLUX.2 dev's edit in aicli** (item 18): the server edits with dev (2026-12-24, both files checked at full depth against f32); aicli's
+   `generate_image` still refuses `flux2-dev` and `flux2-klein-9b` with a picture. Ask the user before the aicli change.
 4. **Vision** (items 25, 26): compare the picture readers on our pictures (qwen4, Qwen3.8-27B, Qwen3.6-35B-A3B, Gemma 4 26B, the 4B) and
    set the wrapper's `AI_VISION_MODEL`; Gemma 4's greedy text divergence on the vase picture (low priority).
 5. **Live speech** (item 22): the browser checks (`tools/ui-check/live-mic.js`, the per-recording socket, the "N s behind" line) and the
@@ -136,9 +135,7 @@ Refreshed 2026-12-24. Each item names its open part only.
 
 18. **FLUX.2 klein 4B, klein 9B and dev (served; jobs).** What is served and how is in ARCHITECTURE.md; dev keeps the original's results
     (FP8, bit-identical speed work only). Open:
-    - **Dev's edit:** the engine's path is in (`f2dev_generate_edit`, `f2dev_job_begin_edit`; `tests/flux2_dev_edit_api_verify` passes
-      its plumbing checks, and the transformer with reference tokens passes `tests/flux2_dit_verify` at 1 + 1 blocks). Missing: an
-      accuracy check of the edit against f32 for both dev files; then the server's gate (`%FLUX2_EDIT` excludes dev: 400).
+    - **Dev's edit:** served and checked (ARCHITECTURE.md). Not checked: an edit with a LoRA (the server refuses it).
     - **Dev after the 2026-12-22 fixes** (text encoder released after the text stage, the job started on a thread, the expansion out
       of the request, the load waiting for a busy model): verified through aicli for a plain 50-step run (1141.8 s, the same picture
       for the same seeds) and Turbo (215.9 s), both with cached text rows. A fresh
@@ -342,8 +339,8 @@ ComfyUI's nodes call (encode text, sample, decode). The image models stay BF16 (
 - 2026-12-17: the two-part BF16 products are the default for the all-BF16 FLUX.2 models (klein 4B, klein 9B BF16): about 2x a step;
   option (c) chosen for the 9B BF16 edit's accuracy.
 - 2026-12-16: dev keeps the original's results: FP8 stays the default, the NVFP4 lo product stays, dev speed work must be
-  bit-identical, and dev speed is tabled. The edit checks use f32 references (the attention-matched ones stay a diagnostic). No
-  full-depth float32 dev sampler oracle (it does not fit).
+  bit-identical, and dev speed is tabled. The edit checks use f32 references (the attention-matched ones stay a diagnostic). The
+  full-depth float32 dev reference, then ruled out for its size, runs since 2026-12-24 with its blocks streamed.
 - 2026-12-15: float64 stays on the oracles only; the engine has no float64 path.
 - 2026-12-14: an idle conversation's KV is not offloaded to make room (an idle model is evicted whole).
 - 2026-12-13: qwen4 with thinking off rarely calls tools (1 of 8 against 8 of 8 at `low`): the model's behaviour, accepted; `low` for

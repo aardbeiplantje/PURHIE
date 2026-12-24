@@ -3403,6 +3403,39 @@ _f2dev_job_start(h, recipe, lora, prompt, seed, width, height, steps, guidance)
   OUTPUT:
     RETVAL
 
+void
+_f2dev_job_start_edit(h, prompt, picture, seed, width, height, steps, guidance)
+    IV h
+    SV* prompt
+    SV* picture
+    UV seed
+    int width
+    int height
+    int steps
+    NV guidance
+  PPCODE:
+    /* a FLUX.2 dev edit started on a thread (f2dev_job_start_edit): the picture (PNG, JPEG, GIF or WebP bytes) is decoded here; the
+     * output's size as _f2_job_begin_edit's. Returns the task (as _f2dev_job_start's), the output's width and its height */
+    STRLEN len = 0;
+    const char* bytes = SvPVbyte(picture, len);
+    unsigned char* rgb = NULL;
+    int rw = 0, rh = 0, ow = 0, oh = 0, rc = 0;
+    f2dev_start_t* t = NULL;
+    if (image_decode_rgb((const unsigned char*)bytes, (size_t)len, &rgb, &rw, &rh) != 0) croak("ROCm::Inference: cannot decode the image");
+    if (width > 0 && height > 0) rc = f2_edit_size_within(rh, rw, height, width, &oh, &ow);
+    else rc = f2_edit_size(rh, rw, &oh, &ow);
+    if (rc != 0) {
+        image_free(rgb);
+        croak("ROCm::Inference: f2_edit_size: %s", f2_last_error());
+    }
+    t = f2dev_job_start_edit(INT2PTR(f2dev_t*, h), SvPV_nolen(prompt), rgb, rh, rw, oh, ow, steps, (float)guidance, (unsigned long long)seed);
+    image_free(rgb);
+    if (!t) croak("ROCm::Inference: f2dev_job_start_edit: %s", f2dev_last_error());
+    EXTEND(SP, 3);
+    PUSHs(sv_2mortal(newSViv(PTR2IV(t))));
+    PUSHs(sv_2mortal(newSViv(ow)));
+    PUSHs(sv_2mortal(newSViv(oh)));
+
 int
 _f2dev_start_poll(task, wait_ms)
     IV task

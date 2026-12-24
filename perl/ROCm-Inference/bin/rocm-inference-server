@@ -280,7 +280,8 @@ sub aux_get {
 # (--flux2 DIR, --flux2-9b-nvfp4 FILE, --flux2-9b FILE, --flux2-9b-text DIR, --flux2-vae FILE); they are checked at the start.
 my %FLUX2_NAME = ('flux2-4b' => 'flux2-klein-4b', 'flux2-9b-nvfp4' => 'flux2-klein-9b-nvfp4', 'flux2-9b' => 'flux2-klein-9b');
 my %FLUX2_OPT  = ('flux2-4b' => 'flux2', 'flux2-9b-nvfp4' => 'flux2-9b-nvfp4', 'flux2-9b' => 'flux2-9b');  # the flag of each
-my %FLUX2_EDIT = ('flux2-klein-4b' => 'flux2-4b', 'flux2-klein-9b-nvfp4' => 'flux2-9b-nvfp4', 'flux2-klein-9b' => 'flux2-9b');  # the models
+my %FLUX2_EDIT = ('flux2-klein-4b' => 'flux2-4b', 'flux2-klein-9b-nvfp4' => 'flux2-9b-nvfp4', 'flux2-klein-9b' => 'flux2-9b',
+                  'flux2-dev' => 'flux2-dev');  # the models
                                                                                                 # that edit a picture (their aux kinds)
 my %FLUX2_FLAG;     # the kinds given by a flag: a scan does not drop them
 my %FLUX2_SHARDS;   # a sharded text encoder's index -> its shard files (read once)
@@ -1501,6 +1502,8 @@ my %IMAGE_INFO = (
     },
     'flux2-dev' => {
         description => 'Text to image with FLUX.2 dev (--flux2-dev FILE, or --zimage\'s diffusion_models/flux2_dev_fp8mixed.safetensors). '
+                     . 'It also edits a picture: POST /v1/images/edits with the picture in base64 (image) and the prompt, without a LoRA; the picture\'s '
+                     . 'own tokens make each step slower. '
                      . '28 steps and guidance 4 by default, the default size 1024 x 1024. About 71 GB of files together; slow: 27 s a step at 256 x 256 (the FP8 linears).',
         usage => 'POST /v1/images/generations {"model":"flux2-dev","prompt":"a red fox in the snow, watercolor, soft light","size":"1024x1024","steps":28,"seed":0,"guidance":4}',
         parameters => { %IMAGE_COMMON,
@@ -2887,12 +2890,12 @@ route::post '/v1/images/edits' => sub {
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
     my $model = $p->{model} // 'qwen-image-2.1';
     return flux2_edit($req, $p, $model) if $FLUX2_EDIT{$model};
-    error(400, "edits: the model is qwen-image-2.1, flux2-klein-4b, flux2-klein-9b-nvfp4 or flux2-klein-9b, not '$model'") unless $model eq 'qwen-image-2.1';
+    error(400, "edits: the model is qwen-image-2.1, flux2-klein-4b, flux2-klein-9b-nvfp4, flux2-klein-9b or flux2-dev, not '$model'") unless $model eq 'qwen-image-2.1';
     error(503, 'no image model that edits: start the server with --qwen-image DIR', 'server_error') unless $AUX{qwenimage21};
     my $image = qi21_picture($p);
     return qi21_staged($req, $p, $image);
 };
-# POST /v1/images/edits with flux2-klein-4b, flux2-klein-9b-nvfp4 or flux2-klein-9b: the picture edited by the prompt (four steps by default), a staged run
+# POST /v1/images/edits with a FLUX.2 model (%FLUX2_EDIT): the picture edited by the prompt (four steps by default, 28 for dev), a staged run
 # as the FLUX.2 generations are (stage_request). The size is the output's pixel budget (edit_size_check); with none the picture's own edit size.
 sub flux2_edit {
     my ($req, $p, $model) = @_;
@@ -2905,14 +2908,14 @@ sub flux2_edit {
     my $image = qi21_picture($p);
     no_edit_expand($p);
     my $o = stage_options($p, $f, undef, 1);
-    return stage_request($req, $f, $prompt, $o->{size}, $o->{seed}, $o->{steps}, undef, $o->{response_format}, { image => $image });
+    return stage_request($req, $f, $prompt, $o->{size}, $o->{seed}, $o->{steps}, $o->{guidance}, $o->{response_format}, { image => $image });
 }
-# an edit's picture for a staged model (stage_job, flux2_edit): the klein models edit (%FLUX2_EDIT), the other models take no 'image'. undef when the
+# an edit's picture for a staged model (stage_job, flux2_edit): the FLUX.2 models edit (%FLUX2_EDIT), the other models take no 'image'. undef when the
 # request has none; else the picture's bytes, as qi21_picture checks them
 sub staged_edit_picture {
     my ($p, $f) = @_;
     return undef unless defined $p->{image};
-    error(400, "image: $f->{id} takes no picture (only the klein models edit)")
+    error(400, "image: $f->{id} takes no picture (only the FLUX.2 models and qwen-image-2.1 edit)")
         unless grep { $_ eq $f->{aux} } values %FLUX2_EDIT;
     return qi21_picture($p);
 }
@@ -3806,6 +3809,7 @@ sub stage_options {
     error(400, "response_format: b64_json or png, not '$fmt'") unless $fmt =~ /\A(?:b64_json|png)\z/;
     return { size => $size, seed => 0 + $seed, response_format => $fmt, fast => minimax_fast($p) } if $mm;
     my $lora = flux2_request_lora($f, $p);
+    error(400, 'lora, turbo: an edit takes none (leave them out)') if $edit && defined $lora;
     return { size => $size, seed => 0 + $seed, response_format => $fmt, lora => $lora }
         if defined $lora && $f->{dev}{loras}{$lora}{recipe} eq 'turbo';
     my $steps = $f->{aux} eq 'sd' ? 1 : ($p->{steps} // ($dev ? 28 : $f->{aux} eq 'zimage' ? 9 : 4));  # (sd-turbo: one step)
@@ -3929,13 +3933,18 @@ sub stage_request {
     return pull(200, ['Content-Type' => $fmt eq 'png' ? 'image/png' : 'application/json'], sub {
         return body_send($answer) if $answer;
         return undef if $done;
-        return '' if $j->{status} eq 'in_progress' || $j->{loading};
+        if ($j->{loading}) {  # (its model loads on a thread, FLUX.2 dev: not in img_drive's queue, so it is started here once it is loaded)
+            return '' if $QI21{running} || defined $JOB3D_RUN || $OCR{running};
+            return '' if stage_start($j) || $j->{loading};
+        }
+        return '' if $j->{status} eq 'in_progress';
         $done = 1;
         delete $IMG_JOB{$id};
         $answer = { body => $j->{status} eq 'completed' ? $j->{body} : $J->encode({ error => { message => $j->{error}, type => 'server_error' } }),
                     off => 0 };
         return body_send($answer);
     }, chunked => 1, on_close => sub {  # the client left: the image is cancelled (its job ends at its next round)
+        delete $IMG_JOB{$id} if $j->{loading};  # (not started: only its model's load goes on)
         return unless $j->{status} eq 'in_progress';
         $j->{cancel} = 1;
         $j->{gone} = 1;
@@ -3975,7 +3984,7 @@ sub stage_job {
     return json(img_entry($j), 202);
 }
 
-# POST /v1/images/jobs: the body of /v1/images/generations (or /v1/images/edits with an "image": qwen-image-2.1, flux2-klein-4b, flux2-klein-9b-nvfp4 or flux2-klein-9b): 202 with the
+# POST /v1/images/jobs: the body of /v1/images/generations (or /v1/images/edits with an "image": qwen-image-2.1 or a FLUX.2 model): 202 with the
 # job's state at once; its answer is GET /v1/images/jobs/ID/content when its state is completed. model: qwen-image-2.1 (by default,
 # when it is served, else qwen-image-1), qwen-image-1, or a staged model (z-image-turbo, minimax-h3-image, the sd-turbo file's name, or a
 # FLUX.2 model: a run by stages).
@@ -5580,7 +5589,7 @@ with another name swaps it. C<GET /v1/models> lists the names and recipes.
 
 =item --flux2-dev-tokenizer F<file>
 
-FLUX.2 dev, text to image (28 steps and guidance 4 by default, 1024 x 1024 by default), served as C<flux2-dev>: C<--flux2-dev> is the
+FLUX.2 dev, text to image and the edit of a picture (28 steps and guidance 4 by default, 1024 x 1024 by default), served as C<flux2-dev>: C<--flux2-dev> is the
 FP8 transformer (C<flux2_dev_fp8mixed.safetensors>), C<--flux2-dev-text> the Mistral-Small-3.1 text encoder
 (C<mistral_3_small_flux2_bf16.safetensors>), C<--flux2-dev-tokenizer> its C<tokenizer.json>, and the VAE is C<--flux2-vae FILE> (or the
 C<--zimage> tree's). Without the flags the transformer and the text encoder are found in the C<--zimage> tree (its C<diffusion_models/> and
@@ -5615,7 +5624,7 @@ after the start comes as a JSON error body (the status line was sent).
 
 Asynchronous image jobs (qwen-image-2.1 and qwen-image-1, Z-Image-Turbo, the FLUX.2 models, sd-turbo and MiniMax-H3-Image), for the answers that are big
 or wait long: C<POST /v1/images/jobs> takes the body of C</v1/images/generations> (or of C</v1/images/edits> with an C<image>,
-qwen-image-2.1, flux2-klein-4b, flux2-klein-9b-nvfp4 and flux2-klein-9b) and its C<model> (qwen-image-2.1 by default, when it is served; qwen-image-1 otherwise or when named: its C<cfg>
+qwen-image-2.1, flux2-klein-4b, flux2-klein-9b-nvfp4, flux2-klein-9b and flux2-dev) and its C<model> (qwen-image-2.1 by default, when it is served; qwen-image-1 otherwise or when named: its C<cfg>
 and C<negative_prompt> too; C<z-image-turbo>, the FLUX.2 models and sd-turbo run by stages: the device answers between their steps,
 and the progress carries a C<stage> and a C<percent>; C<minimax-h3-image> is one stage, its image made on its own thread while the
 device answers, and its answer carries the C<revised_prompt> when the expansion ran), and
