@@ -4,7 +4,7 @@
 // The klein 9B BF16 file is an all-BF16 model, so this times the split by default.
 // Then the same passes with the tensors registered block by block (Options::window), and the velocities compared bit for bit: what
 // the windows cost a step, and that they change nothing.
-// Usage: flux2_step_time [H W REPS]   (the latent's rows and columns: 1024 px is 64 64; default 64 64, 3 timed passes)
+// Usage: flux2_step_time [H W REPS [whole]]   (whole: the block-by-block passes left out; the latent's rows and columns: 1024 px is 64 64; default 64 64, 3 timed passes)
 // Run from build/co (the kernels), as the other device checks.
 #include "flux2_dit.h"
 #include "zimage_dit.h"
@@ -25,6 +25,7 @@ int main(int argc, char** argv) {
     const char* weights = "/models/FLUX.2-klein-9b/flux-2-klein-9b.safetensors";
     const char* text_path = "/data/flux2-klein9b-ref/text-a/stack.f32";  /* the text stack: 26 tokens of 3 x 4096 */
     const int tokens = 26;
+    const bool whole_only = argc > 4 && std::strcmp(argv[4], "whole") == 0;
     if (h <= 0 || w <= 0 || reps < 1) {
         std::printf("[FAIL] the size %d x %d, %d passes\n", h, w, reps);
         return 2;
@@ -56,6 +57,7 @@ int main(int argc, char** argv) {
 
     std::vector<float> first;
     for (const bool window : {true, false}) {
+        if (window && whole_only) continue;
         if (!window && !dit.register_device()) {
             std::printf("[FAIL] the registration of %s\n", weights);
             return 1;
@@ -83,6 +85,7 @@ int main(int argc, char** argv) {
                     std::sqrt(sum / (double)vel.size()), (int)std::isfinite(sum));
         if (window) first = vel;
     }
+    if (whole_only) return 0;
     const bool same = std::memcmp(first.data(), vel.data(), vel.size() * sizeof(float)) == 0;
     std::printf("[%s] the two velocities are %s\n", same ? "PASS" : "FAIL", same ? "equal bit for bit" : "different");
     return same ? 0 : 1;

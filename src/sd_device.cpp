@@ -1261,7 +1261,10 @@ bool tune_round(Tuning& tu, Run run, void* out, size_t nbytes, bool skip_slow, b
         HIP_NOTE(hipMemcpy(ref, out, nbytes, hipMemcpyDeviceToDevice));
         have_ref = true;
     }
-    while (tu.next < n && (!spread || tu.ref_i < 0 || ms_since(r0) < kTuneMs)) {
+    /* (at least one candidate a round: the reference alone can take longer than kTuneMs, and a tuning that never moved on ran every
+     * large product twice for good: klein 9B at 1024 x 1024, 46 s a pass instead of 27, 2026-12-25) */
+    const int first = tu.next;
+    while (tu.next < n && (!spread || tu.ref_i < 0 || tu.next == first || ms_since(r0) < kTuneMs)) {
         const int i = tu.next++;
         auto w0 = std::chrono::steady_clock::now();
         if (!run(i)) continue;
@@ -1426,7 +1429,8 @@ Plan* plan_for(int out, int T, int in, bool has_bias, bool out16, const uint16_t
             std::fprintf(stderr, "blt: out %d T %d in %d bias %d out16 %d candidate %d: %.2f ms (workspace %zu)\n", out, T, in,
                          has_bias ? 1 : 0, out16 ? 1 : 0, i, ms, (size_t)p.tu.cands[i].workspaceSize);
     };
-    if (!tune_round(p.tu, run_c, y, (size_t)out * T * (out16 ? 2 : 4), true, false, tune_spread(), report)) {
+    const bool calib = std::getenv("SD_BLT_CALIBRATE") != nullptr;  /* (every candidate timed, whatever its bits: a measurement) */
+    if (!tune_round(p.tu, run_c, y, (size_t)out * T * (out16 ? 2 : 4), true, calib, tune_spread() && !calib, report)) {
         p.failed = true;
         return nullptr;
     }

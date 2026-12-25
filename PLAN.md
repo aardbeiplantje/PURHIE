@@ -13,7 +13,12 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 
 Refreshed 2026-12-24. Each item names its open part only.
 
-1. **Decisions: none open.** The standing ones are under Decisions by the user.
+1. **Decision open: klein 9B's (and 4B's) fast matrix products.** Their linears need FP32 outputs (two-part BF16), where the same-bits rule keeps
+   hipBLASLt's first candidate at about 5.5 TFLOPS: 24 of a 27 s pass at 1024 x 1024 (attention 1.6 s; `build/flux2_step_time 64 64 1 whole` with
+   `SD_TIME=1`). The best candidate per shape gives 11.1 s a pass (`SD_BLT_CALIBRATE=1`), with the same error against float64 (real weights, 4122
+   tokens: 9.6e-6 both for 4096 x 4096, 4.3e-5 and 4.4e-5 for in 16384). It would be chosen by a fixed table (as `src/blt_calib.h`), not by timing, so a
+   seed keeps giving one picture; but that picture differs in rounding from today's. The edit gates (458 tokens) do not reach these products
+   (T >= 1024): a float32 check at 1024 x 1024 is part of the work.
 2. **The GGUF lock window: not worth building now** (looked at 2026-12-24). A GGUF's pages are locked only after the read-ahead, unlike
    the safetensors reader's (`weights_lock_ahead`). In the log's 89 loads the part after the read is 2.2 s in the median. The worst, 422 s
    (a 9B with 13.7 GB available, 2026-12-23), is a load `room_for` now refuses or holds back; the worst since that is 10.0 s, and the
