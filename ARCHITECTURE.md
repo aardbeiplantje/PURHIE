@@ -764,7 +764,7 @@ so the next round does not wait its idle second; MiniMax's step only polls its t
 **Queue limit.** A job still queued after `--image-queue-wait` seconds (1800 by default) ends failed; a running job is not limited
 (`t/85-image-queue-wait.t`). A job that a restart queued again waits this long from the restart.
 
-**Over a restart** (`--jobs DIR`; `serve.sh`: `ROCM_JOBS_DIR`, by default `/mnt/data3/rocm-jobs`; without it the jobs are in memory only). The image and
+**Over a restart** (`--jobs DIR`; `serve.sh`: `ROCM_JOBS_DIR`, by default `/mnt/data3/rocm-jobs`, made by `run.sh`; without it the jobs are in memory only). The image and
 audio jobs are kept in `DIR/images`: a record per job (`img_save`: when it is queued, begins, is expanded, and ends), an edit's picture
 until its end, and the answers of the 32 finished jobs. `img_load` reads them at the start: finished jobs answer as before, the queue goes on
 in its order, and the job that had begun (its model's load counts) starts again from step 1, first, with the same seed: the same picture
