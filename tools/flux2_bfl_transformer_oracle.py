@@ -26,6 +26,11 @@ import argparse
 import os
 import sys
 
+from concurrent.futures import ThreadPoolExecutor
+
+if "--stream" in sys.argv:  # (its linears run on their own threads, one BLAS thread each: far faster than OpenBLAS's inside torch's)
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import numpy as np
 import torch
 from diffusers.loaders.single_file_utils import convert_flux2_transformer_checkpoint_to_diffusers
@@ -154,6 +159,9 @@ def main():
     ap.add_argument("--text", default=None, help="the text conditioning: a float32 [T][ctx] raw file (default: seeded random text)")
     ap.add_argument("--float64", action="store_true",
                     help="the whole check in float64: the conditioning floor (the same weights and inputs, twice the precision)")
+    ap.add_argument("--stream", action="store_true",
+                    help="float32 with the weights left as the file's BF16 (mapped): each linear expands its weight for its own product, "
+                         "so a full klein 9B needs the file's page cache and a few GB instead of 36 GB")
     ap.add_argument("--native-bf16", action="store_true",
                     help="the whole model in BF16 as diffusers' pipeline runs it (the weights, every activation, the timestep cast to "
                          "BF16 by the model): the native precision, to measure against the float64 reference")
@@ -182,7 +190,7 @@ def main():
     model.eval()
 
     keys = needed_keys(double, single, v["guidance"])
-    bfl, quantised = load_bfl(weights, keys, dtype)
+    bfl, quantised = load_bfl(weights, keys, torch.bfloat16 if a.stream else dtype)
     if a.lora:
         merged, skipped = merge_lora(bfl, a.lora, dim, dtype)
         print(f"lora {a.lora}: {merged} modules merged, {skipped} for blocks the run does not take", flush=True)
@@ -195,6 +203,21 @@ def main():
     del diffusers_sd
     if any(p.is_meta for p in model.parameters()):
         raise SystemExit("some parameters were not loaded")
+
+    if a.stream:
+        if quantised or a.float64 or a.native_bf16 or a.lora:
+            raise SystemExit("--stream: an all-BF16 file, in float32, without a LoRA")
+        cores = os.cpu_count() or 1
+        workers = ThreadPoolExecutor(cores)
+        linears = {id(p) for m in model.modules() if isinstance(m, torch.nn.Linear) for p in m.parameters()}
+        for m in model.modules():
+            if isinstance(m, torch.nn.Linear):
+                assert m.bias is None
+                m.forward = lambda x, m=m: torch.cat(list(workers.map(  # (the output's columns in pieces, a thread each: the same values)
+                    lambda w: torch.nn.functional.linear(x, w.float()), m.weight.chunk(cores))), -1)
+        for p in model.parameters():  # the norms: small, in float32
+            if id(p) not in linears:
+                p.data = p.data.float()
 
     if a.bf16_linear_inputs:
         def round_input(module, inputs):

@@ -699,7 +699,7 @@ void linear_tok(const float* x, int T, const uint16_t* W, int in, int out, const
     sync();
 }
 
-bool linear_huge_xb(const uint16_t* xb, int T, const uint16_t* W, int in, int out, const float* b, void* y, bool out16);
+bool linear_huge_xb(const uint16_t* xb, int T, const uint16_t* W, int in, int out, const float* b, void* y, bool out16, bool named = false);
 
 
 void linear_bf16_xb(const uint16_t* xb, int T, const uint16_t* W, int in, int out, const float* b, float* y) {
@@ -736,9 +736,14 @@ void linear_bf16_split(const float* x, int T, const uint16_t* W, int in, int out
     const float* xs = x;
     void* ac[] = {(void*)&xs, (void*)&nb, (void*)&xh, (void*)&xl};
     launch(f_fp4_split, dim3((unsigned)((nb + kThreads - 1) / kThreads)), ac);
-    linear_bf16_xb(xh, T, W, in, out, zeros, y);
+    const bool huge = in % 64 == 0 && out >= 256 && T >= 1024 && f_gemm_wmma256b;  /* (linear_bf16_xb's large products) */
+    auto product = [&](const uint16_t* part, float* to) {
+        if (huge) linear_huge_xb(part, T, W, in, out, zeros, to, false, true);
+        else linear_bf16_xb(part, T, W, in, out, zeros, to);
+    };
+    product(xh, y);
     float* yl = static_cast<float*>(dalloc(sizeof(float) * no));
-    linear_bf16_xb(xl, T, W, in, out, zeros, yl);
+    product(xl, yl);
     add(y, yl, no);
     drelease(yl, sizeof(float) * no);
     drelease(split, sizeof(uint16_t) * 2 * (size_t)nb);
@@ -1357,14 +1362,22 @@ bool run_once(const Plan& p, const hipblasLtMatmulAlgo_t& algo, const uint16_t* 
     return ok;
 }
 
-// the plan for (out, T, in, bias): created and tuned on its first call (with that call's operands)
-Plan* plan_for(int out, int T, int in, bool has_bias, bool out16, const uint16_t* W, const uint16_t* xb, void* y, const float* b) {
+/* the algorithm (hipBLASLt's opaque bytes) the two-part products of FP32 output take (linear_bf16_split), by name instead of the
+ * same-bits rule, whose first candidate runs at about 5.5 TFLOPS there: the fastest or near it at every shape of klein 4B and 9B from
+ * 1050 to 8218 tokens, 3 to 5 times the first one's speed, its error against float64 the same (2026-12-25, SD_BLT_CALIBRATE=1). It is
+ * the one of blt_calib.h's convolutions. The choice does not depend on a timing, so a seed keeps giving one picture. A library that does
+ * not offer it falls back to the tuner; SD_BLT_NOCALIB=1 does too. */
+const uint8_t kSplitAlgo[16] = {0xe6, 0x04};
+
+// the plan for (out, T, in, bias): created and tuned on its first call (with that call's operands); named: kSplitAlgo, when it is offered
+Plan* plan_for(int out, int T, int in, bool has_bias, bool out16, const uint16_t* W, const uint16_t* xb, void* y, const float* b,
+               bool named = false) {
     if (!g_handle && HIPBLAS_NOTE_V(hipblasLtCreate(&g_handle)) != HIPBLAS_STATUS_SUCCESS) {
         g_init_failed = true;
         g_handle = nullptr;
         return nullptr;
     }
-    const std::array<int, 5> key = {out, T, in, has_bias ? 1 : 0, out16 ? 1 : 0};
+    const std::array<int, 5> key = {out, T, in, has_bias ? 1 : 0, (out16 ? 1 : 0) + (named ? 2 : 0)};
     auto it = g_plans.find(key);
     if (it == g_plans.end()) {
         Plan p;
@@ -1407,6 +1420,19 @@ Plan* plan_for(int out, int T, int in, bool has_bias, bool out16, const uint16_t
             p.failed = true;
             return nullptr;
         }
+        if (named && !std::getenv("SD_BLT_CALIBRATE") && !std::getenv("SD_BLT_NOCALIB")) {
+            for (int i = 0; i < n && !p.tuned; ++i)
+                if (std::memcmp(heur[i].algo.data, kSplitAlgo, sizeof kSplitAlgo) == 0) {
+                    p.algo = heur[i].algo;
+                    p.ws = heur[i].workspaceSize;
+                    p.tuned = true;
+                }
+            if (p.tuned) return &p;
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true))
+                std::fprintf(stderr, "sddev: hipBLASLt does not offer the two-part products' algorithm (out %d, T %d, in %d): tuned instead, slower, "
+                             "and the pictures differ in rounding\n", out, T, in);
+        }
         p.tu.cands.assign(heur, heur + n);
         if (std::getenv("SD_BLT_LOG"))
             std::fprintf(stderr, "blt: out %d T %d in %d bias %d out16 %d: %d candidates in %.1f ms\n", out, T, in, has_bias ? 1 : 0,
@@ -1426,8 +1452,9 @@ Plan* plan_for(int out, int T, int in, bool has_bias, bool out16, const uint16_t
             std::fprintf(stderr, "blt: out %d T %d in %d bias %d candidate %d: %.2f ms (warm-up only)\n", out, T, in, has_bias ? 1 : 0,
                          i, -2.0 - ms);
         else
-            std::fprintf(stderr, "blt: out %d T %d in %d bias %d out16 %d candidate %d: %.2f ms (workspace %zu)\n", out, T, in,
-                         has_bias ? 1 : 0, out16 ? 1 : 0, i, ms, (size_t)p.tu.cands[i].workspaceSize);
+            std::fprintf(stderr, "blt: out %d T %d in %d bias %d out16 %d candidate %d: %.2f ms (workspace %zu, algorithm %02x%02x)\n", out, T, in,
+                         has_bias ? 1 : 0, out16 ? 1 : 0, i, ms, (size_t)p.tu.cands[i].workspaceSize, p.tu.cands[i].algo.data[0],
+                         p.tu.cands[i].algo.data[1]);
     };
     const bool calib = std::getenv("SD_BLT_CALIBRATE") != nullptr;  /* (every candidate timed, whatever its bits: a measurement) */
     if (!tune_round(p.tu, run_c, y, (size_t)out * T * (out16 ? 2 : 4), true, calib, tune_spread() && !calib, report)) {
@@ -1594,7 +1621,7 @@ bool gemm_bf16(int M, int N, int K, const uint16_t* A, long lda, const uint16_t*
 
 /* the large linear with its input in BF16 (xb: T x in, row-major): hipBLASLt, or the 256 x 128 WMMA kernel when hipBLASLt is off
  * or has no plan for the shape. The callers check the shape (out >= 256, T >= 1024, in % 64 == 0). */
-bool linear_huge_xb(const uint16_t* xb, int T, const uint16_t* W, int in, int out, const float* b, void* y, bool out16) {
+bool linear_huge_xb(const uint16_t* xb, int T, const uint16_t* W, int in, int out, const float* b, void* y, bool out16, bool named) {
     const float alpha = 1.0f, beta = 0.0f;
     const int M = out, N = T, K = in;
     const long bs0 = 0;
@@ -1609,7 +1636,7 @@ bool linear_huge_xb(const uint16_t* xb, int T, const uint16_t* W, int in, int ou
     bool done = false;
     if (blt::enabled()) {
         // hipBLASLt, with the bias as the epilogue (no bias: the plan without it)
-        blt::Plan* p = blt::plan_for(out, T, in, b != nullptr, out16, W, xb, y, b);
+        blt::Plan* p = blt::plan_for(out, T, in, b != nullptr, out16, W, xb, y, b, named);
         if (p) {
             done = blt::run_once(*p, p->algo, W, xb, y, b, b != nullptr);
             if (!done) p->failed = true;
