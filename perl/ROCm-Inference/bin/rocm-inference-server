@@ -122,7 +122,8 @@ my $LOGPROBS_MAX    = 5;      # a raw completion's logprobs: the most probable a
 my $RAW_PROMPTS_MAX = 20;     # a raw completion's prompt array: its entries (texts, token ids, arrays of ids)
 my $SPEECH_MAX_TEXT = 20000;  # characters of the text a speech request sends
 my $JOBS3D;                      # DIR/3d (undef: the jobs live in memory only)
-my $JOBS3D_CACHE_MAX = 4 << 30;  # the stage files kept (the least recently written go first)
+my $JOBSIMG;                     # DIR/images: the image and audio jobs (undef: in memory only)
+my $JOBS3D_CACHE_MAX = 1 << 30;  # the stage files kept (the least recently written go first)
 my ($AUDIO_DIR_SIG);   # the last signature of --models-dir's GGUF files
 # The capabilities of a Whisper model, as GET /v1/models lists them: transcription, and long_form (a clip of any length is
 # transcribed in windows of 30 s). Only a multilingual model translates: its vocabulary has the <|translate|> marker, and an
@@ -3175,7 +3176,7 @@ sub write_whole {  # bytes into a file, written whole (a temporary name, then re
     my $part = "$path.part";
     my $fh;
     my $ok = open($fh, '>:raw', $part) && print({$fh} $bytes) && close($fh) && rename($part, $path);
-    unlink $part unless $ok;
+    if (!$ok) { local $!; unlink $part }  # (the caller says $!)
     return $ok ? 1 : 0;
 }
 sub job3d_save {  # the job's record (nothing without --jobs)
@@ -3486,9 +3487,123 @@ sub qi21_request {  # an image from the prompt, or with $image (the picture's by
 # edit when the body has an "image": qwen-image-2.1 only) and answers at once with the job's state. The job runs when the device
 # is free (one image at a time, as the synchronous answers: a 3D generation or a transcription waits too), on the model the job
 # names (its kind: qwenimage21 or qwenimage1). Its answer is a file in the files directory
-# (GET .../content then goes through nginx as the 3D files do: X-Accel-Redirect), else kept in memory. Jobs are in memory: a
-# restart drops them. The job is driven by tick (one poll a round) and when one is queued.
+# (GET .../content then goes through nginx as the 3D files do: X-Accel-Redirect), else kept in memory. Jobs are in memory, and with
+# --jobs DIR on disk too (img_save, img_load): a restart goes on with them. The job is driven by tick (one poll a round) and when one is queued.
 my (%IMG_JOB, @IMG_ORDER, $IMG_SEQ);
+# --jobs DIR: the image and audio jobs on disk, in DIR/images: ID.json the record (written when the job is queued, when it begins, when
+# its prompt is expanded and when it ends), ID.image an edit's picture (until the job ends), ID.out the answer. A synchronous request's
+# job is not kept: its client is gone with the server. A file that cannot be written is logged, and the job goes on in memory.
+sub img_keep {  # the bytes of ID.image or ID.out: 1 when they are written
+    my ($j, $ext, $bytes) = @_;
+    return 0 if !$JOBSIMG || $j->{sync};
+    return 1 if write_whole("$JOBSIMG/$j->{id}.$ext", $bytes);
+    $LOG->warn_(event => 'jobs', msg => "$j->{id}: cannot write $JOBSIMG/$j->{id}.$ext: $! (kept in memory only)");
+    return 0;
+}
+sub img_kept {  # the bytes of ID.image or ID.out, undef when they cannot be read
+    my ($j, $ext) = @_;
+    my $path = "$JOBSIMG/$j->{id}.$ext";
+    my $bytes;
+    if (open my $fh, '<:raw', $path) {
+        local $/;
+        $bytes = <$fh>;
+        $bytes = undef unless close $fh;
+    }
+    $LOG->warn_(event => 'jobs', msg => "$j->{id}: cannot read $path: $!") unless defined $bytes;
+    return $bytes;
+}
+sub img_unkeep {  # the job's files of these endings go (one that is not there is no error)
+    my ($id, @ext) = @_;
+    return unless $JOBSIMG;
+    for my $path (map { "$JOBSIMG/$id.$_" } @ext) {
+        unlink $path or $!{ENOENT} or $LOG->warn_(event => 'jobs', msg => "cannot remove $path: $!");
+    }
+}
+sub img_save {  # the job's record; the picture of a job that has ended goes
+    my ($j) = @_;
+    return if !$JOBSIMG || $j->{sync};
+    my %rec = map { $_ => $j->{$_} } grep { defined $j->{$_} }
+        qw(id user created requeued status model kind staged prompt revised options error ctype bytes t0 ended began reruns cancel);
+    if (my $x = $j->{expanding}) { $rec{expand} = { map { $_ => $x->{$_} } qw(prompt seed model ratio_size) } }
+    img_keep($j, 'json', $J->encode(\%rec));
+    img_unkeep($j->{id}, 'image') if $j->{status} !~ /\A(?:queued|in_progress)\z/;
+}
+# The start with --jobs: the last run's jobs come back. A finished one has its answer; a queued one is queued again, in its place;
+# one that had begun (its model's load counts) starts again from its first step, before the others, with the same seed. It does so
+# once: a job that was running at two stops of the server ends as failed, so that one that crashes the server cannot do it forever
+my $IMG_RERUNS = 1;
+sub img_load {
+    return unless $JOBSIMG;
+    opendir(my $dh, $JOBSIMG) or return $LOG->error(event => 'jobs', msg => "cannot read $JOBSIMG: $!: the image jobs kept are not loaded");
+    my (@recs, %has);
+    for my $f (readdir $dh) {
+        my ($id, $ext) = $f =~ /\A((?:img|aud)_[0-9a-f]+_\d+)\.(json|image|out)(?:\.part)?\z/ or next;
+        if ($f =~ /\.part\z/) { img_unkeep($id, "$ext.part"); next }  # (a write the server's end cut off)
+        $has{$id}{$ext} = 1;
+    }
+    closedir $dh;
+    for my $id (keys %has) {
+        my $text = $has{$id}{json} ? img_kept({ id => $id }, 'json') : undef;
+        my $j = defined $text ? eval { $J->decode($text) } : undef;
+        if (ref $j ne 'HASH' || ($j->{id} // '') ne $id || !defined $j->{status} || !defined $j->{user} || ref $j->{options} ne 'HASH') {
+            $LOG->warn_(event => 'jobs', msg => "$id: no usable record in $JOBSIMG: dropped");
+            img_unkeep($id, qw(json image out));
+            next;
+        }
+        push @recs, $j;
+    }
+    my ($again, $queued, $ended) = (0, 0, 0);
+    for my $j (@recs) {
+        if ($j->{status} !~ /\A(?:queued|in_progress)\z/) {
+            $ended++;
+            img_restore_answer($j) if $j->{status} eq 'completed';
+            next;
+        }
+        my $began = delete $j->{began};
+        delete @$j{qw(t0 ended)};
+        my $x = delete $j->{expand};
+        $j->{status} = 'queued';
+        my $kind = $j->{kind} // '';
+        if ($j->{cancel}) {
+            @$j{qw(status error ended)} = ('cancelled', 'cancelled', Time::HiRes::time());
+        } elsif ($began && ($j->{reruns} // 0) >= $IMG_RERUNS) {
+            img_fail($j, 'the server stopped twice while it ran: it is not started again');
+        } elsif (!($kind eq 'zimage' ? $ZIMAGE : $kind eq 'minimax' ? $MINIMAX : $kind eq 'audioldm2' ? $AUDIOLDM2 : $AUX{$kind})) {
+            img_fail($j, "the server restarted without its model, $j->{model}");
+        } elsif ($j->{options}{edit} && !defined($j->{image} = img_kept($j, 'image'))) {
+            img_fail($j, 'the server restarted, and the picture to edit could not be read again');
+        } else {
+            $queued++;
+            if ($began) {
+                $again++;
+                $j->{reruns} = ($j->{reruns} // 0) + 1;
+                $j->{requeued} = time;  # (its wait counts from here: it had its turn)
+                $LOG->info('request', event => 'jobs', msg => "$j->{id}: $j->{model} was running when the server stopped: it starts again");
+            }
+            if ($x) {  # (an expander with one sequence runs in its request only: see expand_begin)
+                my $r = $M{ $o{expander} // '' };
+                if ($r && cfg_of($r)->{parallel} > 1) { $j->{expanding} = { %$x, t0 => Time::HiRes::time() } }
+                else { $LOG->warn_(event => 'expand', msg => "$j->{id}: no expander after the restart: the prompt is used as it is") }
+            }
+        }
+        img_save($j);
+    }
+    my $seq = sub { $_[0]{id} =~ /_(\d+)\z/ ? $1 : 0 };
+    my $rank = sub { my ($j) = @_; return $j->{status} ne 'queued' ? 0 : $j->{requeued} ? 1 : 2 };  # (the ended ones, the one that ran, the queue)
+    for my $j (sort { $rank->($a) <=> $rank->($b) || $a->{created} <=> $b->{created} || $seq->($a) <=> $seq->($b) } @recs) {
+        $IMG_JOB{ $j->{id} } = $j;
+        push @IMG_ORDER, $j->{id};
+    }
+    img_prune();
+    $LOG->info('request', event => 'jobs', msg => sprintf('%d image and audio jobs kept in %s: %d ended, %d queued, %d of them started again',
+        scalar @recs, $JOBSIMG, $ended, $queued, $again));
+}
+sub img_restore_answer {  # a finished job's answer is read from its file when it is asked for (img_content)
+    my ($j) = @_;
+    return $j->{kept} = 1 if -f "$JOBSIMG/$j->{id}.out";
+    @$j{qw(status error)} = ('failed', 'its answer was not kept over the restart of the server');
+    img_save($j);
+}
 # A job's expansion, out of its request (POST /v1/images/jobs answers at once). expand_begin($j, $p, $prompt, $model): for a job
 # whose request asks for the expansion (expand_wanted), the cached caption at once, else the job waits (queued, stage expanding)
 # while exp_drive runs it: the expander loaded in steps when it is not (read_ahead, as a chat request's), then its chat as a job
@@ -3523,7 +3638,8 @@ sub expand_apply {
     my $caption = caption_fit($x->{model}, $ans->{caption});
     @$j{qw(prompt revised)} = ($caption, $caption);
     $j->{options}{size} = ROCm::Inference::Expand::ratio_size($ans->{ratio}) if $x->{ratio_size};
-    delete $j->{expanding};
+    my $waited = delete $j->{expanding};
+    img_save($j) if $waited;  # (the caption found at once: the job is not queued yet)
 }
 # Each round: the expansion of the first job that waits for one (see expand_begin). Returns 1 when it has just queued the
 # expander's chat (the round's start_queued starts it), else 0: the model's steps and the read-ahead count as work themselves
@@ -3611,12 +3727,17 @@ sub img_fail {  # the job ends with $why (its picture goes)
     @$j{qw(status error ended)} = ('failed', $why, Time::HiRes::time());
     delete $j->{image};
     $LOG->error(event => 'image', msg => "$j->{id}: $why");
+    img_save($j);
     return 0;
 }
 # Starts the job on its model (kind: qwenimage21 or qwenimage1): 1 when it runs; 0 when it waits (the model cannot take it yet) or it
 # failed (its status says)
 sub img_start {
     my ($j) = @_;
+    if (!$j->{began}) {  # (on disk before the model's load: a job whose load ends the server has begun too)
+        $j->{began} = 1;
+        img_save($j);
+    }
     return stage_start($j) if $j->{staged};
     my $kind = $j->{kind};
     my $Q = eval { aux_get($kind) };
@@ -3651,6 +3772,12 @@ sub img_finish {
 # request's job keeps them in memory), or its failure (cancelled when it was): $png undef and $why its message
 sub img_store {
     my ($j, $png, $why) = @_;
+    img_answer($j, $png, $why);
+    img_save($j);
+    return;
+}
+sub img_answer {
+    my ($j, $png, $why) = @_;
     @$j{qw(ended)} = (Time::HiRes::time());
     delete $j->{image};
     if (!defined $png) {
@@ -3668,6 +3795,7 @@ sub img_store {
         @$j{qw(ctype bytes)} = ('audio/wav', length $png);
         $j->{file} = $j->{sync} ? undef : file_put($j->{id} . '.wav', $png);
         $j->{body} = $png unless defined $j->{file};
+        img_keep($j, 'out', $png);
         $j->{status} = 'completed';
         $LOG->info('request', event => 'audio', msg => sprintf('%s: done, %.1f s, %d bytes%s', $j->{id}, $j->{ended} - $j->{t0},
             $j->{bytes}, defined $j->{file} ? " in $j->{file}" : ' (in memory)'));
@@ -3681,18 +3809,19 @@ sub img_store {
     @$j{qw(ctype bytes)} = ($as_png ? 'image/png' : 'application/json', length $body);
     $j->{file} = $j->{sync} ? undef : file_put($j->{id} . ($as_png ? '.png' : '.json'), $body);
     $j->{body} = $body unless defined $j->{file};
+    img_keep($j, 'out', $body);
     $j->{status} = 'completed';
     $LOG->info('request', event => 'image', msg => sprintf('%s: %s done, %.1f s, %d bytes%s', $j->{id}, $j->{model},
         $j->{ended} - $j->{t0}, $j->{bytes}, defined $j->{file} ? " in $j->{file}" : ' (in memory)'));
     return;
 }
 # A queued job that has waited longer than $IMG_QUEUE_WAIT ends as failed (it never ran; the device stayed busy). Its wait counts
-# from its submission (created, in whole seconds); a job that has started is not limited.
+# from its submission (created, in whole seconds), or from the restart that queued it again; a job that has started is not limited.
 sub img_expire {
     my $now = time;
     for my $id (@IMG_ORDER) {
         my $j = $IMG_JOB{$id};
-        next unless $j && $j->{status} eq 'queued' && $now - $j->{created} > $IMG_QUEUE_WAIT;
+        next unless $j && $j->{status} eq 'queued' && $now - ($j->{requeued} // $j->{created}) > $IMG_QUEUE_WAIT;
         img_fail($j, sprintf('queued for more than %d s: it did not start', $IMG_QUEUE_WAIT));
     }
 }
@@ -3741,6 +3870,7 @@ sub img_prune {
     while (@done > $IMG_KEEP) {
         my $id = shift @done;
         file_drop($IMG_JOB{$id}{file});
+        img_unkeep($id, qw(json image out)) unless $IMG_JOB{$id}{sync};
         delete $IMG_JOB{$id};
         @IMG_ORDER = grep { $_ ne $id } @IMG_ORDER;
     }
@@ -3976,6 +4106,8 @@ sub stage_job {
     $IMG_JOB{$id} = $j;
     $j->{image} = $image if defined $image;  # (an edit: its picture's bytes, taken by stage_start)
     push @IMG_ORDER, $id;
+    img_keep($j, 'image', $image) if defined $image;
+    img_save($j);
     $LOG->info('request', event => 'image', msg => "$id: $f->{id} queued (" . ($options->{size} // "the picture's size")
         . (defined $options->{steps} ? ", $options->{steps} steps" : '') . ($image ? ', an edit' : '')
         . ($j->{expanding} ? ', its prompt to be expanded first' : '') . ')');
@@ -4028,6 +4160,8 @@ route::post '/v1/images/jobs' => sub {
     expand_begin($j, $p, $prompt, $model) unless defined $image;  # (400 on a bad expand: before the job is kept)
     $IMG_JOB{$id} = $j;
     push @IMG_ORDER, $id;
+    img_keep($j, 'image', $image) if defined $image;
+    img_save($j);
     img_drive();
     img_prune();
     $LOG->info('request', event => 'image', msg => "$id: $model queued ($size, $steps steps" . ($image ? ', an edit' : '') . ')');
@@ -4053,12 +4187,14 @@ sub img_cancel {
     if ($j->{status} eq 'queued') {
         @$j{qw(status error ended)} = ('cancelled', 'cancelled', Time::HiRes::time());
         delete $j->{image};
+        img_save($j);
         $LOG->info('request', event => $ev, msg => "$j->{id}: cancelled (queued)");
         return img_entry($j);
     }
     error(409, "$ev job '$j->{id}' is $j->{status}: only a queued or running one is cancelled", 'invalid_request_error')
         unless $j->{status} eq 'in_progress';
     $j->{cancel} = 1;
+    img_save($j);
     my $a = $AUX{ $j->{kind} };
     my $Q = $a && $a->{m};
     $Q->cancel if $Q && !$j->{staged} && defined $QI21{job} && $QI21{job} eq $j->{id};  # (a staged run ends at its next round)
@@ -4073,7 +4209,9 @@ sub img_content {
           'invalid_request_error') unless $j->{status} eq 'completed';
     my @h = ('Content-Type' => $j->{ctype});
     return file_response($req, $j->{file}, @h) if defined $j->{file};
-    return [200, \@h, $j->{body}];
+    my $body = $j->{body} // ($j->{kept} ? img_kept($j, 'out') : undef);  # (a job of before a restart: its file of --jobs)
+    error(500, "the answer of job '$j->{id}' cannot be read", 'server_error') unless defined $body;
+    return [200, \@h, $body];
 }
 
 # DELETE /v1/images/jobs/ID: see img_cancel. GET /v1/images/jobs/ID/content: see img_content
@@ -4127,6 +4265,7 @@ sub aud_queue {
                               staged => 1, prompt => $o->{prompt},
                               options => { map { $_ => $o->{$_} } qw(seconds steps guidance seed negative) }, ($sync ? (sync => 1) : ()) };
     push @IMG_ORDER, $id;
+    img_save($j);
     $LOG->info('request', event => 'audio', msg => "$id: audioldm2 queued ($o->{seconds} s, $o->{steps} steps)");
     img_drive();
     img_prune();
@@ -5262,21 +5401,27 @@ if ($o{'models-dir'}) {
     $LOG->info('model', event => 'serve', msg => "serving on $o{listen}: no chat model" .
         ($AUX{whisper} ? ", speech model $AUX{whisper}{id}" : '') . ($AUX{tts} ? ", speech synthesis $AUX{tts}{id}" : '') . ($AUX{sd} ? ", images $AUX{sd}{id}" : ''));
 }
-$JOBS3D = $o{jobs} ? "$o{jobs}/3d" : undef;  # the 3D jobs kept on disk (--jobs): the last run's records come back as jobs
+$JOBS3D = $o{jobs} ? "$o{jobs}/3d" : undef;  # the jobs kept on disk (--jobs): the last run's records come back as jobs
+$JOBSIMG = $o{jobs} ? "$o{jobs}/images" : undef;
 if ($JOBS3D) {
     # the directories: --jobs itself must exist (a mount, say); the rest is made here
-    for my $d ($o{jobs}, $JOBS3D, "$JOBS3D/cache") {
+    for my $d ($o{jobs}, $JOBS3D, "$JOBS3D/cache", $JOBSIMG) {
         next if -d $d;
-        mkdir $d or die "--jobs $o{jobs}: cannot make $d: $!\n";
+        next if mkdir $d;
+        # (the server serves without it: the jobs are in memory only)
+        $LOG->error(event => 'jobs', msg => "--jobs $o{jobs}: cannot make $d: $!: the jobs are not kept over a restart");
+        ($JOBS3D, $JOBSIMG) = ();
+        last;
     }
 }
 job3d_load() if $JOBS3D && $AUX{trellis2};
+img_load();
 run(listen => $o{listen}, log => $LOG->enabled('info') ? \&access_line : 0, defined $o{mode} ? (mode => oct $o{mode}) : (),
     (tick => \&tick, wake => \&ahead_handles, max_body => 64 << 20));  # (a tick is a no-op for a model with no queued job; max_body: a chat with pictures)
 # the server stops: a load in steps not finished is dropped (its mapping and its file closed)
 delete $_->{ahead} for values %M;
 # the server stops: an image being made is cancelled (its model closes after its current step, not after the whole image; its
-# image job ends as cancelled, and a queued one stays queued, lost with the process). A staged run (FLUX.2, Z-Image-Turbo,
+# image job and the queued ones are lost with the process, or with --jobs come back at the next start: img_load). A staged run (FLUX.2, Z-Image-Turbo,
 # qwen-image-2.1, sd-turbo) has no thread to cancel: it runs only in the tick, so it ends here with the process
 if ($QI21{running} && $QI21{aux} && $AUX{$QI21{aux}} && $AUX{$QI21{aux}}{m} && $AUX{$QI21{aux}}{m}->can('cancel')) {
     $AUX{$QI21{aux}}{m}->cancel;
@@ -5636,7 +5781,7 @@ jobs (the C<X-Remote-User> header, as the 3D jobs), C<GET /v1/images/jobs/ID> is
 The jobs run one at a time, when the device is free (a synchronous image, a 3D generation and a transcription wait for
 it), and at most 8 are open at once (429). A completed answer is a file in the files directory (C<--files>): through
 nginx it is sent by nginx (C<X-Accel-Redirect>, as the 3D files are), else it is read and sent with its length; without
-C<--files> it is kept in memory. The jobs are in memory: a restart drops them. 32 finished jobs are kept.
+C<--files> it is kept in memory. 32 finished jobs are kept. The jobs are in memory: a restart drops them, unless C<--jobs> keeps them.
 
 =item --ffmpeg F<ffmpeg>
 
@@ -5650,15 +5795,25 @@ and a failing encoder is a 500 with its standard error in the log. The speech's 
 =item --image-queue-wait N
 
 The seconds an image or audio job may stay queued (default 1800). A job still queued after that ends as failed, with an error
-that says it did not start; a job that has started is not limited.
+that says it did not start; a job that has started is not limited. A job that a restart queued again (C<--jobs>) waits this long from
+the restart.
 
 =item --jobs F<dir>
 
-The 3D jobs' state on disk (F<dir>/3d): each job's record and input image, its model (C<3d_ID.glb> or C<.stl>), and the stage
+The jobs' state on disk, so that they survive a restart of the server. A directory the server cannot
+make is logged, and the jobs are then in memory only.
+
+The image and audio jobs (F<dir>/images; not the OCR jobs, and not a synchronous request): each job's record, the picture of an
+edit until it ends, and the answers of the 32 finished jobs kept. After a restart the ids answer as before: a finished job has its
+answer, the queue goes on in its order, and the job that was running starts again from its first step, before the others, with the
+same seed. It starts again once: a job that was running at two stops of the server is C<failed>, so that a job that crashes the
+server does not do it again and again.
+
+The 3D jobs (F<dir>/3d): each job's record and input image, its model (C<3d_ID.glb> or C<.stl>), and the stage
 outputs of the pipeline (F<dir>/3d/cache: the sparse structure and the shape latents, each under a key of the image, the seed
 and the stage). A job survives a restart of the server: one that was running is C<interrupted>, and
 C<POST /v1/3d/generations/ID/resume> continues it from its finished stages. Another job on the same image and seed reuses
-its sparse structure (the resolution does not change it). The stage files are kept up to 4 GB (the least recently written
+its sparse structure (the resolution does not change it). The stage files are kept up to 1 GB (the least recently written
 go first). Without it, the jobs live in memory only, and a restart loses them.
 
 =item --files F<dir>

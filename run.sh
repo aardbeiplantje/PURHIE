@@ -75,8 +75,13 @@ fi
 if [ -n "${MINIMAX_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --minimax "* ]]; then
     ROCM_ARGS="${ROCM_ARGS:-} --minimax /minimax"
 fi
-# ROCM_JOBS_DIR set: the 3D jobs' state (records, input images, models, stage outputs) is kept there, mounted at /jobs, so that
+# ROCM_JOBS_DIR set: the state of the image, audio and 3D jobs (records, input images, answers, stage outputs) is kept there, mounted at /jobs, so that
 # a job survives a restart of the container (the server gets --jobs /jobs unless ROCM_ARGS has one)
+# The directory is made here, as this user: docker would make it as root, and the server (uid 1000) could not write in it
+if [ -n "${ROCM_JOBS_DIR:-}" ] && [ "${DRY_RUN:-0}" != 1 ] && ! mkdir -p "$ROCM_JOBS_DIR"; then
+    echo "run.sh: ROCM_JOBS_DIR=$ROCM_JOBS_DIR cannot be made: the jobs are not kept over a restart" >&2
+    ROCM_JOBS_DIR=
+fi
 if [ -n "${ROCM_JOBS_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --jobs "* ]]; then
     ROCM_ARGS="${ROCM_ARGS:-} --jobs /jobs"
 fi

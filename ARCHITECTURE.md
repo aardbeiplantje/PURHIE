@@ -762,7 +762,15 @@ so the next round does not wait its idle second; MiniMax's step only polls its t
 (MiniMax, env-gated), `t/76-ocr-jobs.t` (the OCR job routes, ungated) and `t/76-ocr.t` (OCR, env-gated; its job checks need the checkpoint).
 
 **Queue limit.** A job still queued after `--image-queue-wait` seconds (1800 by default) ends failed; a running job is not limited
-(`t/85-image-queue-wait.t`). Jobs are in memory: a restart drops them (persistence is planned, PLAN.md item 23).
+(`t/85-image-queue-wait.t`). A job that a restart queued again waits this long from the restart.
+
+**Over a restart** (`--jobs DIR`; `serve.sh`: `ROCM_JOBS_DIR`, by default `/mnt/data3/rocm-jobs`; without it the jobs are in memory only). The image and
+audio jobs are kept in `DIR/images`: a record per job (`img_save`: when it is queued, begins, is expanded, and ends), an edit's picture
+until its end, and the answers of the 32 finished jobs. `img_load` reads them at the start: finished jobs answer as before, the queue goes on
+in its order, and the job that had begun (its model's load counts) starts again from step 1, first, with the same seed: the same picture
+byte for byte. It does so once (`$IMG_RERUNS`): a job that ran at two stops ends failed, so that a job that crashes the server does not
+do it at every start. Synchronous requests and the OCR jobs are not kept. aicli goes on asking for its job while the server is away
+(502, no connection). The 3D jobs are in `DIR/3d` (their stage files up to 1 GB) and resume from their stages. Check: `t/88-image-jobs-restart.t`.
 
 ## 14. Live speech recognition (Nemotron streaming)
 

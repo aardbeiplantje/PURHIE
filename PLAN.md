@@ -124,7 +124,6 @@ Refreshed 2026-12-24. Each item names its open part only.
       JSON is not on disk).
     - 1: the job's poll, take and cancel are still written out in each pipe (the starter is shared, `src/image_job.h`); the synchronous
       route answers 200 and sends a failure as the body. Its speed and its VAE are not pursued (the user's decisions).
-    - Queue persistence across restarts is item 23.
 
 17. **Z-Image-Turbo (served).** 23.6 s warm at 1024 over HTTP; 27.45 dB against diffusers (pass mark 27 dB). Open: the gap to
     diffusers (not traced); flash attention 0.43 s a step and the FP32-to-BF16 conversion of its output; the linear plans calibrated for
@@ -179,12 +178,10 @@ Refreshed 2026-12-24. Each item names its open part only.
     - The successor's other 39 locales are not checked on any clip.
     - Minor: the idle sweep of streams runs only when a stream opens; resampling is linear for rates that are not multiples of 16 kHz.
 
-23. **Job and queue persistence across restarts (planned, not started).** All jobs and the device queue are in memory; a restart drops
-    them. Plan (Perl only): each job record under `--jobs DIR/<kind>/<account>/<id>.json`, reloaded in order on start with its
-    submission time (the 30-minute `--image-queue-wait` keeps counting); a running job becomes `interrupted`; records served only to their
-    account (the JWT `acct` once item 15 i lands, else `X-Remote-User`). aicli's broker keeps each job id with its account (aicli changes
-    need the user's approval). Open decisions: `--jobs` in the deployment, whether audio jobs persist, the account key, the retention of
-    finished jobs (32 today), and whether a restart re-runs a failed job.
+23. **Jobs over a restart: the image and audio jobs are kept** (`--jobs`, 2026-12-25; ARCHITECTURE.md section 13; aicli 14406b6 goes on asking
+    while the server is away). Open: a job starts again from step 1 (a 1024 x 1024 dev picture loses up to 12 minutes): the latents and the
+    step saved every few steps would let it go on, an engine change (`f2dev_job`), if it proves to matter; a restart of aicli itself still
+    ends its jobs; the OCR jobs are in memory only; the account key is `X-Remote-User` until item 15 i lands.
 
 25. **Vision model choice.** qwen4 (`qwen4-35b-a3b`) reads pictures with its own tower, and Gemma 4 26B with its own (item 26); aicli's
     fallback is Qwen3.5-4B. The user asked whether qwen4 is good enough. Open: the same pictures and questions on qwen4, the 27B, the

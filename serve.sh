@@ -18,6 +18,8 @@
 #                   request finishes sooner; the PE expander is a Qwen3.8-27B fine-tune; empty turns it off). On when MODELS_DIR/expander-prompts has the release's
 #                   task_prompt.txt; a request can still say "expand": false
 #   ROCM_STORE_DIR  the KV block store on the host (default /mnt/data3/rocm-kvstore)
+#   ROCM_JOBS_DIR   the jobs kept over a restart, on the host (default /mnt/data3/rocm-jobs; empty turns it off): a picture or sound job that was
+#                   running starts again, and the finished ones keep their answers (run.sh passes it as --jobs)
 #   MODELS_DIR      the models on the host (default /mnt/data3/models)
 #   ZIMAGE_DIR      the ComfyUI models tree on the host, mounted at /zimage and /comfyui (default /mnt/data1/comfyui-data/models;
 #                   empty turns off the ComfyUI models, and TRELLIS.2's links into it)
@@ -37,6 +39,7 @@ main() {
     PULL=${PULL:-0}
     RETRY=${RETRY:-30}
     export ROCM_STORE_DIR=${ROCM_STORE_DIR:-/mnt/data3/rocm-kvstore}
+    export ROCM_JOBS_DIR=${ROCM_JOBS_DIR-/mnt/data3/rocm-jobs}
     export MODELS_DIR=${MODELS_DIR:-/mnt/data3/models}
     export ZIMAGE_DIR=${ZIMAGE_DIR-/mnt/data1/comfyui-data/models}
     export NEMOTRON_FILE=${NEMOTRON_FILE-$MODELS_DIR/nemotron-asr/nemotron-3.5-asr-streaming-0.6b.f32.gguf}
