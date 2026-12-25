@@ -282,7 +282,15 @@ struct inference_model {
     QwenModel* qwen = nullptr;                      // Qwen model handle (set during kv_init)
 
     int n_past = 0;                                     // tokens decoded in the current sequence (next position)
-    std::vector<int32_t> seq;                           // those tokens (seq.size() == n_past)
+    std::vector<int32_t> seq;                           // those tokens (seq.size() == n_past); a picture's rows as keys
+    // Prompts with pictures (inference_prompt_keys): a picture's rows all hold the same token, so the sequence and the
+    // block store's hashes keep the row's key instead (< 0, made from the picture's hash). mm_keys: the current prompt's
+    // tokens and keys by position (empty: no pictures); next_keys: the next prompt's, taken by its sync; mm_plain: the
+    // sequence has image rows without keys (its prefix is not reused below them, nor its blocks stored); mm_base: the
+    // first position inference_set_mm(_rows) gave rows for
+    std::vector<int32_t> mm_keys, next_keys;
+    bool mm_plain = false;
+    int mm_base = 0;
     struct Checkpoint { int pos, slot; uint64_t age; };
     std::vector<Checkpoint> ckpts;                      // saved recurrent states, by position in seq
     uint64_t ckpt_clock = 0;
@@ -390,6 +398,8 @@ struct inference_model::SeqCtx {
     inference_kv_cache_t* kvc_swa = nullptr;
     int n_past = 0;
     std::vector<int32_t> seq;
+    std::vector<int32_t> mm_keys;
+    bool mm_plain = false;
     std::vector<inference_model::Checkpoint> ckpts;
     uint64_t ckpt_clock = 0;
     int last_reused = 0, last_prefilled = 0;

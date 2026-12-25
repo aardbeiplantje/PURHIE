@@ -73,7 +73,7 @@ static int fire_event(inference_model* m, int type, int n0, int n1, double ms) {
     return m->event_cb(m->event_user, &ev);
 }
 
-static void seq_reset(inference_model_t* m);
+static void seq_reset(inference_model_t* m, bool keep_mm = false);
 static int store_flush_held(inference_model_t* m);
 static void free_seqs(inference_model_t* m);
 
@@ -2298,6 +2298,8 @@ static void seq_swap(inference_model_t* m, inference_model::SeqCtx& c) {
     std::swap(m->kvc_swa, c.kvc_swa);
     std::swap(m->n_past, c.n_past);
     std::swap(m->seq, c.seq);
+    std::swap(m->mm_keys, c.mm_keys);
+    std::swap(m->mm_plain, c.mm_plain);
     std::swap(m->ckpts, c.ckpts);
     std::swap(m->ckpt_clock, c.ckpt_clock);
     std::swap(m->last_reused, c.last_reused);
@@ -2389,8 +2391,11 @@ void inference_set_seed(inference_model_t* m, unsigned int seed) {
 }
 
 // A new, empty sequence: position 0, no history, no checkpoints (their states belong to the old sequence)
-static void seq_reset(inference_model_t* m) {
-    if (m->qwen) qwen_model_truncate(m->qwen, 0);
+// keep_mm: a prompt with pictures follows, whose image rows are set already
+static void seq_reset(inference_model_t* m, bool keep_mm) {
+    if (m->qwen && !keep_mm) qwen_model_truncate(m->qwen, 0);
+    m->mm_keys.clear();
+    m->mm_plain = false;
     m->n_past = 0;
     m->seq.clear();
     m->ckpts.clear();
@@ -2411,6 +2416,9 @@ int inference_n_past(const inference_model_t* m) {
 // ---- KV block store helpers (Phase 22b; inference_store_open)
 
 static int kv_B(const inference_model_t* m) { return m->kvc ? kv_cache_block_tokens(m->kvc) : 1; }
+
+// The positions that hold image rows known only by their pad token (inference_set_mm without inference_prompt_keys)
+static int unkeyed_span(const inference_model_t* m) { return m->mm_plain ? qwen_model_image_span(m->qwen) : 0; }
 
 // Chained block hash: SHA-256 of the previous hash and the block's token ids (32-bit little endian)
 static inference_model::Hash block_hash(const inference_model::Hash& prev, const int32_t* tokens, int n) {
@@ -2468,8 +2476,8 @@ static void chain_extend(inference_model_t* m) {
 }
 
 // Rewind the sequence to len tokens; its block hashes and published count follow
-static void seq_truncate(inference_model_t* m, int len) {
-    if (m->qwen) qwen_model_truncate(m->qwen, len);
+static void seq_truncate(inference_model_t* m, int len, bool keep_mm = false) {
+    if (m->qwen && !keep_mm) qwen_model_truncate(m->qwen, len);
     m->n_past = len;
     m->seq.resize((size_t)len);
     const size_t full = (size_t)len / (size_t)kv_B(m);
@@ -2598,7 +2606,8 @@ static bool snapshot_boundary(const inference_model_t* m, int k) {
 
 // After a forward pass: publish the blocks it completed, and snapshot the state at a chosen block boundary
 static int store_after_forward(inference_model_t* m) {
-    if (m->store_dirfd < 0 || qwen_model_image_span(m->qwen) > 0) return 0;
+    // (image rows without keys: a block is keyed by its tokens, and an image's pad tokens are the same for every image)
+    if (m->store_dirfd < 0 || unkeyed_span(m) > 0) return 0;
     chain_extend(m);
     if (m->published < m->chain.size() && qwen_model_sync(m->qwen) != 0) {
         set_error("sync failed: %s", qwen_model_last_error());
@@ -2806,13 +2815,17 @@ int inference_prefill(inference_model_t* m, const int32_t* tokens, int n) {
         // With a hook, the steps are the engine's own micro-batches (qwen_model_max_batch): a split there changes no
         // output; a split inside one does (the WMMA GEMMs group rows differently), so the hook must not split elsewhere
         if (evt && len > step) len = step;
+        if (len < n - done) len = qwen_model_image_cut(m->qwen, m->n_past, len, n - done);
         if (ensure_writable(m, m->n_past, len) != 0) return -1;
         if (qwen_model_prefill(m->qwen, (const int*)tokens + done, len, m->n_past, nullptr) != 0) {
             set_error("prefill failed: %s", qwen_model_last_error());
             return -1;
         }
+        for (int i = 0; i < len; ++i) {  // (a picture's rows as their keys)
+            const size_t p = (size_t)(m->n_past + i);
+            m->seq.push_back(p < m->mm_keys.size() && m->mm_keys[p] < 0 ? m->mm_keys[p] : tokens[done + i]);
+        }
         m->n_past += len;
-        m->seq.insert(m->seq.end(), tokens + done, tokens + done + len);
         done += len;
         if (evt && done < n &&
             fire_event(m, INFERENCE_EVT_PREFILL_PROGRESS, m->evt_base + done, m->evt_total > 0 ? m->evt_total : n,
@@ -2835,6 +2848,28 @@ int inference_set_mm(inference_model_t* m, int base, int n, const float* emb, co
         set_error("image rows: %s", qwen_model_last_error());
         return -1;
     }
+    m->mm_base = base;
+    if (m->next_keys.empty()) m->mm_plain = true;  // (rows with no keys)
+    return 0;
+}
+
+int inference_set_mm_rows(inference_model_t* m, int base, int n, const float* rows, int n_rows, const unsigned char* use,
+                          const int64_t* pos3) {
+    clear_error();
+    if (!m || !m->qwen) { set_error("Invalid state or arguments"); return -1; }
+    if (qwen_model_set_mm_rows(m->qwen, base, n, rows, n_rows, use, pos3) != 0) {
+        set_error("image rows: %s", qwen_model_last_error());
+        return -1;
+    }
+    m->mm_base = base;
+    if (m->next_keys.empty()) m->mm_plain = true;  // (rows with no keys)
+    return 0;
+}
+
+int inference_prompt_keys(inference_model_t* m, const int32_t* keys, int n) {
+    clear_error();
+    if (!m || n < 0 || (n > 0 && !keys)) { set_error("Invalid state or arguments"); return -1; }
+    m->next_keys.assign(keys, keys + n);
     return 0;
 }
 
@@ -3130,8 +3165,9 @@ static int store_attach_glm(inference_model_t* m, const int32_t* p, int j, const
 }
 
 // Make the sequence the store's first j = start / B blocks of prompt p: map the block files (blocks the sequence
-// already holds stay as they are) and load the state snapshot
-static int store_attach(inference_model_t* m, const int32_t* p, int start, const std::vector<inference_model::Hash>& hs) {
+// already holds stay as they are) and load the state snapshot. k: p with the pictures' rows as their keys (p: none)
+static int store_attach(inference_model_t* m, const int32_t* p, const int32_t* k, int start,
+                        const std::vector<inference_model::Hash>& hs) {
     const int j = start / kv_B(m);
     if (qwen_model_sync(m->qwen) != 0) { set_error("sync failed: %s", qwen_model_last_error()); return -1; }
     for (int i = 0; i < j; ++i) {
@@ -3166,7 +3202,7 @@ static int store_attach(inference_model_t* m, const int32_t* p, int start, const
         ++m->st_snap_restored;
     }
     m->n_past = start;
-    m->seq.assign(p, p + start);
+    m->seq.assign(k, k + start);
     m->chain = hs;
     m->published = (size_t)j;
     m->ckpts.clear();  // in-memory checkpoints belong to the old sequence
@@ -3174,65 +3210,100 @@ static int store_attach(inference_model_t* m, const int32_t* p, int start, const
     return 0;
 }
 
-// Make the sequence equal to prompt[0, n), reusing as much as possible: the current sequence when the prompt
-// extends it; else the latest point at or before the divergence (any position for attention-only models, an
-// in-memory checkpoint for recurrent ones); or the block store, when it reaches further; else a new sequence.
-// At least the prompt's last token is always decoded, so the logits are its.
-static int sync_prompt(inference_model_t* m, const int32_t* p, int n, int tail, int* defer_from = nullptr) {
+// What of prompt k[0, n) the current sequence and the store hold
+struct PromptPlan {
+    int start = 0;         // the prompt's first position to prefill
+    int ck = -1;           // the checkpoint to restore (recurrent models; -1: none)
+    bool extend = false;   // the prompt extends the sequence (or equals it)
+    bool store = false;    // start is the store's: its blocks hs
+    std::vector<inference_model::Hash> hs;
+};
+
+// The current sequence when the prompt extends it; else the latest point at or before the divergence (any position for
+// attention-only models, an in-memory checkpoint for recurrent ones); or the block store, when it reaches further; else
+// from the start. k: the prompt's tokens, a picture's rows as their keys (keyed)
+static int plan_prompt(inference_model_t* m, const int32_t* k, int n, bool keyed, PromptPlan& pl) {
     size_t L = 0;
-    while (L < m->seq.size() && L < (size_t)n && m->seq[L] == p[L]) ++L;
-    int start = 0, ck = -1;
-    const bool extend = L == m->seq.size() && (L < (size_t)n || m->n_past > 0);
-    if (extend) {
-        start = (int)L;  // the prompt extends the sequence (or equals it: its logits are current)
+    while (L < m->seq.size() && L < (size_t)n && m->seq[L] == k[L]) ++L;
+    pl.extend = L == m->seq.size() && (L < (size_t)n || m->n_past > 0);
+    if (pl.extend) {
+        pl.start = (int)L;  // the prompt extends the sequence (or equals it: its logits are current)
     } else {
         const int target = std::min((int)L, n - 1);
         if (!qwen_model_is_recurrent(m->qwen)) {
-            start = target;
+            pl.start = target;
             // the sliding-window ring must still hold the window before it; else from the start
-            if (!qwen_model_ring_reuse_ok(m->qwen, start)) start = 0;
+            if (!qwen_model_ring_reuse_ok(m->qwen, pl.start)) pl.start = 0;
             // GLM-5.3's GPU pass keeps a KDA state that is not rewound (no checkpoints): from the start
-            if (qwen_model_glm5(m->qwen) && !qwen_model_glm5_cpu(m->qwen)) start = 0;
+            if (qwen_model_glm5(m->qwen) && !qwen_model_glm5_cpu(m->qwen)) pl.start = 0;
         } else {
             for (size_t i = 0; i < m->ckpts.size(); ++i)
-                if (m->ckpts[i].pos <= target && (ck < 0 || m->ckpts[i].pos > m->ckpts[ck].pos)) ck = (int)i;
-            start = ck >= 0 ? m->ckpts[ck].pos : 0;
+                if (m->ckpts[i].pos <= target && (pl.ck < 0 || m->ckpts[i].pos > m->ckpts[pl.ck].pos)) pl.ck = (int)i;
+            pl.start = pl.ck >= 0 ? m->ckpts[pl.ck].pos : 0;
         }
     }
-    // a sequence with image rows restarts from the start when the prompt diverges inside them: an image row's KV is
-    // the image's, and the RoPE offset of the text after it does not hold below them
-    if (start < qwen_model_image_span(m->qwen)) {
-        start = 0;
-        ck = -1;
+    // a sequence with image rows without keys restarts from the start when the prompt diverges inside them: an image
+    // row's KV is the image's, and the RoPE offset of the text after it does not hold below them. (With keys the common
+    // prefix has the same pictures, and a prompt with pictures brings the positions of what it prefills)
+    if (pl.start < unkeyed_span(m)) {
+        pl.start = 0;
+        pl.ck = -1;
+        pl.extend = false;
     }
     // a held prompt-end snapshot (lazy) the prompt leaves, or does not resume from (an earlier start), goes to the
     // store now, so that the lookup below and later requests find it
     if (m->store_held_k > 0) {
         const size_t hb = (size_t)m->store_held_k * (size_t)kv_B(m);
-        if ((L < hb || (size_t)start < hb) && store_flush_held(m) != 0) return -1;
+        if ((L < hb || (size_t)pl.start < hb) && store_flush_held(m) != 0) return -1;
     }
-    std::vector<inference_model::Hash> hs;
-    // (a sequence with image rows neither reads nor writes the store: a block is keyed by its tokens, and an image's
-    // pad tokens are the same for every image)
-    const int from_store = qwen_model_image_span(m->qwen) > 0 ? 0 : store_lookup(m, p, n, &hs);
-    if (from_store > start) {
-        if (store_attach(m, p, from_store, hs) != 0) return -1;
-        start = from_store;
-    } else if (!extend) {
-        if (ck >= 0 && qwen_model_state_restore(m->qwen, m->ckpts[ck].slot) != 0) {
+    // (a sequence with image rows without keys neither reads nor writes the store: store_after_forward)
+    const int from_store = !keyed && unkeyed_span(m) > 0 ? 0 : store_lookup(m, k, n, &pl.hs);
+    if (from_store > pl.start) pl.start = from_store, pl.store = true;
+    return 0;
+}
+
+// Make the sequence equal to prompt[0, n), reusing as much as possible (plan_prompt). At least the prompt's last token
+// is always decoded, so the logits are its. keys: a prompt with pictures, its tokens with the pictures' rows as their
+// keys (inference_prompt_keys; empty: none)
+static int sync_prompt_keys(inference_model_t* m, const int32_t* p, int n, int tail, std::vector<int32_t> keys,
+                            int* defer_from) {
+    const bool keyed = !keys.empty();
+    if (keyed && keys.size() != (size_t)n) {
+        set_error("the prompt has %d tokens, its keys (inference_prompt_keys) %zu", n, keys.size());
+        return INFERENCE_ERR_INVALID_ARG;
+    }
+    const int32_t* k = keyed ? keys.data() : p;
+    PromptPlan pl;
+    if (plan_prompt(m, k, n, keyed, pl) != 0) return -1;
+    const int start = pl.start;
+    if (keyed)  // (the caller asked inference_prompt_reuse first, and gave the rows from there on)
+        for (int i = start; i < std::min(m->mm_base, n); ++i)
+            if (k[i] < 0) {
+                set_error("the prompt's image row %d is to be prefilled, but the rows were given from %d on", i, m->mm_base);
+                return -1;
+            }
+    if (pl.store) {
+        if (store_attach(m, p, k, start, pl.hs) != 0) return -1;
+        m->mm_plain = false;
+    } else if (!pl.extend) {
+        if (pl.ck >= 0 && qwen_model_state_restore(m->qwen, m->ckpts[pl.ck].slot) != 0) {
             set_error("recurrent state restore failed");
             return -1;
         }
         if (start == 0) {
-            seq_reset(m);
+            seq_reset(m, keyed);
         } else {
-            seq_truncate(m, start);
+            seq_truncate(m, start, keyed);
             std::vector<inference_model::Checkpoint> keep;  // later checkpoints belong to the discarded tokens
             for (const auto& c : m->ckpts)
                 if (c.pos <= start) keep.push_back(c);
             m->ckpts.swap(keep);
         }
     }
+    // a text prompt shares no picture with the sequence: the image rows and the RoPE offset go, also those of a picture
+    // prompt that was cancelled before its first picture
+    if (!keyed && !m->mm_plain) qwen_model_truncate(m->qwen, 0);
+    m->mm_keys = std::move(keys);
     m->last_reused = start;
     m->last_prefilled = n - start;
     if (defer_from) {  // the caller prefills p[start, n) itself (in chunks)
@@ -3240,6 +3311,24 @@ static int sync_prompt(inference_model_t* m, const int32_t* p, int n, int tail, 
         return 0;
     }
     return prefill_with_checkpoint(m, p + start, n - start, tail);
+}
+
+static int sync_prompt(inference_model_t* m, const int32_t* p, int n, int tail, std::vector<int32_t> keys,
+                       int* defer_from = nullptr) {
+    const bool keyed = !keys.empty();
+    const int rc = sync_prompt_keys(m, p, n, tail, std::move(keys), defer_from);
+    // a prompt with pictures that failed: its image rows and RoPE offset are set for tokens the sequence does not have
+    // (a cancelled prefill keeps them, as a text's keeps its tokens: the rows so far are the sequence's)
+    if (rc != 0 && rc != INFERENCE_ERR_CANCELLED && keyed) seq_reset(m);
+    return rc;
+}
+
+int inference_prompt_reuse(inference_model_t* m, const int32_t* keys, int n) {
+    clear_error();
+    if (!m || !m->qwen || !m->kvc || !keys || n <= 0) { set_error("Invalid state or arguments"); return -1; }
+    PromptPlan pl;
+    if (plan_prompt(m, keys, n, true, pl) != 0) return -1;
+    return pl.start;
 }
 
 // ---- Block store API
@@ -3470,6 +3559,8 @@ int inference_generate_stream(inference_model_t* m, const int32_t* prompt_ids, i
         return INFERENCE_ERR_INVALID_ARG;
     }
     const inference_gen_options o = options ? *options : inference_gen_default_options();
+    std::vector<int32_t> keys;  // this prompt's (inference_prompt_keys), and no later one's
+    keys.swap(m->next_keys);
     // Block store: also snapshot at the last block boundary of this prompt (a later request with the same prefix
     // resumes there)
     m->store_snapshot_at = ((o.reuse_prefix ? 0 : m->n_past) + n_prompt) / kv_B(m);
@@ -3482,7 +3573,7 @@ int inference_generate_stream(inference_model_t* m, const int32_t* prompt_ids, i
     const auto tp0 = std::chrono::steady_clock::now();
     if (evt) fire_event(m, INFERENCE_EVT_PREFILL_BEGIN, n_prompt, 0, 0.0);  // n0: prompt tokens offered
     if (o.reuse_prefix && n_prompt > 0) {
-        const int rc = sync_prompt(m, prompt_ids, n_prompt, o.checkpoint_tail);
+        const int rc = sync_prompt(m, prompt_ids, n_prompt, o.checkpoint_tail, std::move(keys));
         if (rc != 0) return rc;
     } else if (n_prompt > 0) {
         m->last_reused = m->n_past;
@@ -3618,6 +3709,7 @@ static int stream_prefill_chunk(inference_stream_t* st) {
     const size_t total = st->pp.size();
     size_t n = std::min(total - st->pp_at, (size_t)std::max(st->o.prefill_chunk, 1));
     if (st->pp_ck > st->pp_at) n = std::min(n, st->pp_ck - st->pp_at);
+    if (st->pp_at + n < total) n = (size_t)qwen_model_image_cut(m->qwen, m->n_past, (int)n, (int)(total - st->pp_at));
     m->store_snapshot_at = st->snap_at;
     m->evt_base = (int)st->pp_at, m->evt_total = (int)total, m->evt_ms = st->pp_ms;
     const auto t0 = std::chrono::steady_clock::now();
@@ -3654,6 +3746,8 @@ inference_stream_t* inference_stream_begin(inference_model_t* m, const int32_t* 
         return nullptr;
     }
     const inference_gen_options o = options ? *options : inference_gen_default_options();
+    std::vector<int32_t> keys;  // this prompt's (inference_prompt_keys), and no later one's
+    keys.swap(m->next_keys);
     // The whole prompt must fit before anything is written: a prompt too long for the context would fail part way through its
     // prefill chunks, with the first chunks already in the sequence. With reuse_prefix the prompt is the whole sequence.
     const int used = o.reuse_prefix ? 0 : m->n_past;
@@ -3670,7 +3764,7 @@ inference_stream_t* inference_stream_begin(inference_model_t* m, const int32_t* 
     const auto tp0 = std::chrono::steady_clock::now();
     if (evt) fire_event(m, INFERENCE_EVT_PREFILL_BEGIN, n_prompt, 0, 0.0);  // as inference_generate
     if (o.reuse_prefix && n_prompt > 0) {
-        rc = sync_prompt(m, prompt_ids, n_prompt, o.checkpoint_tail, chunked ? &from : nullptr);
+        rc = sync_prompt(m, prompt_ids, n_prompt, o.checkpoint_tail, std::move(keys), chunked ? &from : nullptr);
     } else if (n_prompt > 0) {
         m->last_reused = m->n_past;
         m->last_prefilled = n_prompt;

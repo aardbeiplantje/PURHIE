@@ -48,6 +48,13 @@ void qwen_model_set_all_logits(qwen_model_t* model, float* logits);
 // offset becomes max + 1 - (base + n) (transformers' decode offset). emb NULL clears the overrides. 0, or -1.
 int qwen_model_set_mm(qwen_model_t* model, int base, int n, const float* emb, const unsigned char* use,
                       const int64_t* pos3);
+// The same with the image rows alone: rows holds the n_rows rows that use marks, one after the other (0: none, the
+// positions still apply)
+int qwen_model_set_mm_rows(qwen_model_t* model, int base, int n, const float* rows, int n_rows, const unsigned char* use,
+                           const int64_t* pos3);
+// A step of T tokens from pos0 (max_T are left) as one that does not end inside a Gemma image block, whose rows attend
+// to each other both ways and so go in one step: cut before the block, or extended to its end when it starts there
+int qwen_model_image_cut(const qwen_model_t* model, int pos0, int T, int max_T);
 int qwen_model_rope_delta(const qwen_model_t* model);
 // The sequence holds image rows (a set_mm prompt, not yet truncated below its end): their KV is not the token's, so
 // the block store must not share it. truncate(len): the sequence keeps its first len positions; below its image rows

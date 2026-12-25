@@ -229,6 +229,21 @@ int inference_prefill(inference_model_t* model, const int32_t* tokens, int n);
 int inference_set_mm(inference_model_t* m, int base, int n, const float* emb, const unsigned char* use,
                      const int64_t* pos3);
 int inference_mm_rope_delta(const inference_model_t* m);
+// The same with the image rows alone: rows holds the n_rows rows that use marks, one after the other (0: none are left to
+// prefill, the positions still apply).
+int inference_set_mm_rows(inference_model_t* m, int base, int n, const float* rows, int n_rows, const unsigned char* use,
+                          const int64_t* pos3);
+// Reuse of a prompt with pictures. Every row of a picture holds the same pad token, so tokens do not tell two pictures
+// apart. keys are the prompt's n tokens with each image row's replaced by a key < 0 made from the picture (a hash of its
+// bytes and of the vision tower, a few rows' keys together being unique): the sequence and the block store then compare
+// and name the prompt by them, and its common prefix is reused as a text's is, pictures and all.
+// 1. inference_prompt_reuse: the first position that is not held yet (the sequence's or the store's; the current sequence
+//    is not changed), or -1. The pictures before it need no vision tower.
+// 2. inference_prompt_keys, then inference_set_mm(_rows) with a base at or before it (at most n - 1), its rows and
+//    positions to the prompt's end (in this order: rows set with no keys waiting belong to a prompt without them).
+// 3. the generate or stream_begin with reuse_prefix, which takes the keys (they are dropped by one without).
+int inference_prompt_reuse(inference_model_t* m, const int32_t* keys, int n);
+int inference_prompt_keys(inference_model_t* m, const int32_t* keys, int n);
 // The same, and the logits after every one of the n tokens into logits ([n][vocab_size] floats): row i is the
 // distribution of the token after tokens[i] (perplexity; the LM head runs on all rows, one batched matmul per
 // prefill batch, so a smaller inference_set_prefill_batch keeps its scratch down: batch x vocab floats).

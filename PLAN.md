@@ -24,11 +24,6 @@ Refreshed 2026-12-24. Each item names its open part only.
    set the wrapper's `AI_VISION_MODEL`; Gemma 4's greedy text divergence on the vase picture (low priority).
 4. **Live speech** (item 22): the browser checks (`tools/ui-check/live-mic.js`, the per-recording socket, the "N s behind" line) and the
    `/voice` fallback against a live FLM. Both need the user's browser or host.
-5. **A chat with a picture reuses nothing** (measured 2026-12-24, not started): once a picture is in the history, each turn prefills the
-   whole prompt (`reused 0`) and runs the vision tower on every picture again. The maze run of item 29: 17 such turns, 344 s of prefill
-   and up to 85 s before it, of 1200 s; answers of 25 to 60 tokens took 22 to 30 s. To do: key an image's soft tokens by the picture's
-   hash, so the sequence kept in memory (and then the store) matches its prefix; keep the tower's output per picture; check that the
-   logits equal a full prefill's.
 
 ## Status in brief
 
@@ -252,10 +247,10 @@ Refreshed 2026-12-24. Each item names its open part only.
     the nub is stopped in 47 of 72 cells; the sleeve has no nub (drawn before the bore, which cuts it off) and lost its lowest 5 mm.
     Since then `openscad_fit` also says how far part 2 can turn (a missing nub shows), and the description says that what sticks into
     a hole is added after the hole is cut. The maze again with those (2026-12-24, qwen4 at `low`, stopped at 1200 s, unfinished; more than a
-    third of it item 5 of Next, 4 min a loop in its own program): the nub is there and runs through all 71 passages, corners too (only
+    third of it pictures prefilled again on each turn, fixed 2026-12-25, and 4 min a loop in its own program): the nub is there and runs through all 71 passages, corners too (only
     skins under 0.1 mm in the way, from facets that do not match), but the entrance stops 1.75 mm below the top, so it cannot get in;
     the horizontal grooves are 4 mm deep (2 asked). It read `openscad_fit`'s overlap (the sleeve's bore is 3 mm shorter than the core)
-    as the nub's. It also asked `ask_medical` for PLA's bed temperature (23 s and a model swap): that description is too loose.
+    as the nub's. It also asked `ask_medical` for PLA's bed temperature (23 s and a model swap): the description now says medical questions about people alone.
     Open: the other models with the tools, a print.
 
 
@@ -268,7 +263,7 @@ Refreshed 2026-12-24. Each item names its open part only.
 | **Speech input, large-v3-turbo; VibeVoice-ASR; s2-pro** | Not started: conversion, a reference check and the speed for each |
 | **Speech input, live** (Nemotron) | Item 22 |
 | **Text to audio, AudioLDM 2** | One clip at a time (39.9 s for 5 s at 100 steps); only that setting is checked against diffusers; the T5 tokenizer is the engine's own unigram Viterbi |
-| **Vision** (`image_url` in chat) | The 4B's tower is checked only against the host reference, not transformers; the store does not share image sequences; a 12 MP photo at native size takes 81 s (70 s attention, FP32 linears) |
+| **Vision** (`image_url` in chat) | The 4B's tower is checked only against the host reference, not transformers; a 12 MP photo at native size takes 81 s (70 s attention, FP32 linears) |
 | **sd-turbo** | One image at a time; the seeded noise is not torch's; only the one-step sampler |
 | **MiniMax, Z-Image, Qwen-Image, TRELLIS.2, FLUX.2, OCR** | Items 7, 17, 16, 15, 18, 20 |
 

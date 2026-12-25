@@ -69,7 +69,7 @@ my %q = (temperature => 0, max_tokens => 40, chat_template_kwargs => { enable_th
     my $reply = eval { $J->decode($body)->{choices}[0]{message}{content} } // '';
     like($reply, qr/red/i, "the answer names the red shape: $reply");
     like($reply, qr/blue/i, 'and the blue one');
-    # the conversation's next turn: the image stays in the history (its pads prefilled again, with the image)
+    # the conversation's next turn: the image stays in the history (reused with its prefix: t/87-image-reuse.t)
     ($st, $body) = http(POST => '/v1/chat/completions', { %q, messages => [ @image_msg,
         { role => 'assistant', content => $reply }, { role => 'user', content => 'And how many shapes are there?' } ] });
     is($st, 200, 'a second turn with the image in the history') or diag $body;

@@ -4605,8 +4605,8 @@ route::post '/v1/chat/completions' => sub {
     my ($messages, $opts) = (messages($p->{messages}, \@images), options($p, $r));
     plain_turns($r, $messages, $opts);
     if (@images) {
-        # the images go to chat with the model's vision tower: its own prefill (no prefix reuse, no store); with
-        # --parallel the job's prefill takes the images the same way (chat_start, from a reset of its sequence)
+        # the images go to chat with the model's vision tower; the prompt's prefix is reused as a text's, by the images' keys
+        # (image_prompt), and only an image after it goes through the tower. With --parallel the same (chat_start)
         error(400, "$name has no vision tower: NAME.mmproj.gguf beside its model (--models-dir), or --mmproj with --model") unless $r->{vision};
         @$opts{qw(images vision)} = (\@images, $r->{vision});
         # what the client sent: each picture's type, pixel size and bytes, before the processor resizes it
@@ -5157,8 +5157,9 @@ sub start_queued {
             $q->{chunked} = 1;
             $q->{pf_total} = $job->{prefill}[1];
             $LOG->debug('prefill', log_fields($q), event => 'prompt',
-                        msg => sprintf('prompt %d tok: %d reused, %d to prefill in chunks of %d, seq %d',
-                                       $job->{prompt_tokens}, @{ $job->{prefill} }, $job->{opts}{prefill_chunk}, $slot->{seq}));
+                        msg => sprintf('prompt %d tok: %d reused, %d to prefill in chunks of %d, seq %d%s',
+                                       $job->{prompt_tokens}, @{ $job->{prefill} }, $job->{opts}{prefill_chunk}, $slot->{seq},
+                                       $job->{opts}{images} ? sprintf('; %d of %d pictures read', @ROCm::Inference::LAST_IMAGES) : ''));
         }
         push @{ $r->{running} }, $job;
         last if $job->{alone};
@@ -5481,8 +5482,8 @@ For C<--model> only: a model in C<--models-dir> has its vision tower beside it, 
 beside NAME.gguf (looked for at each load, so a sidecar added or removed shows at the model's next load).
 The vision tower (C<rocm-convert --mmproj> of a Qwen3.5 checkpoint) for images in chat requests: a message's content
 parts of type C<image_url> take a C<data:image/...;base64,...> URL (the server does not fetch URLs). Its output must be
-the model's width (else the model answers without images, with a warning). With C<--parallel>, an image chat's
-prefill is its own (taken from a reset of its sequence; the images are encoded when the job starts).
+the model's width (else the model answers without images, with a warning). The prompt's
+prefix is reused as a text's is, its images included; only an image after it is encoded.
 
 =item --whisper F<whisper.gguf>
 

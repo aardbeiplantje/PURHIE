@@ -54,6 +54,7 @@ t/65-share.t
 t/70-stage.t
 t/79-expand.t
 t/80-seq.t
+t/87-image-reuse.t
 t/90-embed.t
 t/95-quantize.t
 xt/pod-coverage.t

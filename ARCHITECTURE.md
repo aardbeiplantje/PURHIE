@@ -384,6 +384,14 @@ less well and 2 is best; the adaptive default is within ~1% of the best fixed co
   stop string, the callback or `max_new_tokens`. Every emitted token is decoded, so calls chain.
 - **Prefix reuse**: KV rows are just overwritten; the recurrent state cannot be rewound, so prompts leave GPU
   checkpoints of it (`checkpoint_tail` tokens before their end) to restart from.
+- **Prompts with pictures** reuse their prefix and use the block store as text does. All rows of a picture hold the same pad token,
+  so the sequence and the chain hashes keep a key (< 0) in its place, eight words of the SHA-256 of the picture's bytes and of the
+  tower's identity (`inference_prompt_keys`; Perl: `image_prompt(..., reuse => 1)`, `Vision::image_key`). `inference_prompt_reuse`
+  first says how far the prompt is held, so the tower runs only on pictures after it, and `inference_set_mm_rows` gives those rows and
+  the M-RoPE positions from there on. Rows set without keys (`inference_set_mm` alone) are never reused or stored. A change to the
+  tower's or the processor's arithmetic must raise `IMAGE_ROWS` in `Inference.pm`, or stored blocks of the old rows are taken. A Gemma
+  picture's rows attend to each other both ways, so no prefill step ends inside one (`qwen_model_image_cut`; until 2026-12-25 a
+  chunk's end could split it, which changed answers). Checked by `t/87-image-reuse.t` (Qwen3.5 0.8B and 4B, qwen4, TranslateGemma 4B).
 - **KV block store** (`inference_store_open`): every full 256-token block of a sequence is published as a file
   named by the SHA-256 chain hash of its tokens (`<hash>.kvb`, the root hash covers the model and the layout),
   with recurrent-state snapshots (`.rst`) every N blocks (sparser with depth: 8 per doubling past 16 N) and at each
@@ -795,7 +803,7 @@ arch `gemma4_vision`, all 356 tensors bit for bit: `build/gemma4_mmproj_check`).
 and passes the 30 stages of the host reference against transformers (`build/gemma4_vision_verify`, `GEMMA4_VERIFY_DEVICE=1`); the
 preprocessing matches the processor to one level of 255. The image block is attended whole (`attention_opts.img_span`), and
 `build/gemma4_image_verify` matches the transformers text reference (16 of 16 greedy tokens). The Perl route `image_prompt_gemma`
-expands `<|image|>` into the image block and calls `set_mm` (no M-RoPE). Gemma's processor scales every picture to its soft-token
+expands `<|image|>` into the image block and calls `set_mm_rows` (no M-RoPE). Gemma's processor scales every picture to its soft-token
 budget, so the upload path does not shrink pictures (`upload_pictures`, 20 MB cap).
 
 The budget is the model's: 280 soft tokens for Gemma 4 26B-A4B, 1120 for MedGemma 2 26B-A4B (up to 10,080 patches, a 33 x 33 grid of

@@ -667,6 +667,7 @@ struct QwenModel {
         const unsigned char* mm_use = nullptr;  // (into mm_use_v)
         std::vector<float> mm_emb_v;
         std::vector<unsigned char> mm_use_v;
+        std::vector<int32_t> mm_at;
         std::vector<int32_t> mm_pos;
         int rope_delta = 0;
         int mm_span = 0;
@@ -684,6 +685,7 @@ struct QwenModel {
         std::swap(mm_use, o.mm_use);
         std::swap(mm_emb_v, o.mm_emb_v);
         std::swap(mm_use_v, o.mm_use_v);
+        std::swap(mm_at, o.mm_at);
         std::swap(mm_pos, o.mm_pos);
         std::swap(rope_delta, o.rope_delta);
         std::swap(mm_span, o.mm_span);
@@ -1398,7 +1400,7 @@ struct QwenModel {
     int setup_mm(int pos0, int T, int64_t& g0) {
         g0 = (int64_t)pos0 - mm_base;
         // (not for a batch of sequences: its rows are decode tokens, each on its own sequence's overrides)
-        const bool mm_on = !bat && mm_emb && mm_n > 0 && g0 >= 0 && g0 + T <= mm_n;
+        const bool mm_on = !bat && mm_n > 0 && g0 >= 0 && g0 + T <= mm_n;
         mpos_active = mm_on && !mm_pos.empty();
         if (mpos_active) {
             if (mpos_cap < 3 * T) {
@@ -1448,7 +1450,7 @@ struct QwenModel {
         for (int t = 0; t < T; ++t) {
             if (tokens[t] < 0 || tokens[t] >= eng->vocab_size) { qwen_set_error("token %d out of range", tokens[t]); return -1; }
             if (mm_on && mm_use[g0 + t]) {  // an image row: the caller's embedding
-                memcpy(s.x + (size_t)t * E, mm_emb + (size_t)(g0 + t) * E, sizeof(float) * E);
+                memcpy(s.x + (size_t)t * E, mm_row(g0 + t), sizeof(float) * E);
                 continue;
             }
             if (qt_to_float(eng->token_embd.type, eng->token_embd.row(tokens[t]), s.x + (size_t)t * E, E) != 0) {
@@ -1550,19 +1552,42 @@ struct QwenModel {
         return true;
     }
 
+    // Gemma's image blocks of the overrides: each maximal run of image rows, [s, e] in positions
+    struct Blk { int s, e; };
+    std::vector<Blk> image_blocks() const {
+        std::vector<Blk> blocks;
+        if (!eng->gemma4) return blocks;
+        for (int i = 0; i < mm_n; ++i) {
+            if (!mm_use[i]) continue;
+            int j = i;
+            while (j + 1 < mm_n && mm_use[j + 1]) ++j;
+            blocks.push_back({mm_base + i, mm_base + j});
+            i = j;
+        }
+        return blocks;
+    }
+
     // qwen_model_set_all_logits: while set, the LM head runs on every row of a forward pass (one batched matmul into
     // seqs_logits) and their logits are copied here, row after row; the pointer advances past them (perplexity)
     float* all_out = nullptr;
 
     // A prompt's overrides (qwen_model_set_mm): the rows [mm_base, mm_base + mm_n) of the positions being prefilled take
-    // mm_emb's row where mm_use says (an image's merged features), and mm_pos ([mm_n][3]) as their M-RoPE positions.
+    // an image's merged feature where mm_use says (mm_emb holds those rows only, one after the other: mm_at is the row's
+    // place among them), and mm_pos ([mm_n][3]) as their M-RoPE positions.
     // rope_delta is added to every RoPE position (a prompt with an image continues its decode at index + delta).
     int mm_base = 0, mm_n = 0;
     const float* mm_emb = nullptr;         // (into mm_emb_v: the caller's buffers are copied)
     const unsigned char* mm_use = nullptr;  // (into mm_use_v)
     std::vector<float> mm_emb_v;
     std::vector<unsigned char> mm_use_v;
+    std::vector<int32_t> mm_at;
     std::vector<int32_t> mm_pos;
+    void mm_clear() {  // (the rows' memory too: a big picture's are tens of MB)
+        mm_emb = nullptr, mm_use = nullptr, mm_n = 0;
+        mm_pos.clear(), mm_at.clear(), mm_use_v.clear();
+        std::vector<float>().swap(mm_emb_v);
+    }
+    const float* mm_row(int64_t g) const { return mm_emb + (size_t)mm_at[(size_t)g] * (size_t)eng->n_embd; }
     int rope_delta = 0;
     int mm_span = 0;  // the positions that hold image rows (the end of the longest image prompt; 0: none)
     int mh_end = 0, mw_end = 0;  // M-RoPE sections as frequency pairs (3 x height, 3 x width), from the GGUF
@@ -1911,8 +1936,8 @@ struct QwenModel {
             }
             // an image row (inference_set_mm): the tower's soft token, as it is (the embedder's output is not scaled)
             const int gi = pos0 + t - mm_base;
-            if (mm_emb && gi >= 0 && gi < mm_n && mm_use[gi]) {
-                memcpy(xt, mm_emb + (size_t)gi * E, sizeof(float) * E);
+            if (mm_n > 0 && gi >= 0 && gi < mm_n && mm_use[gi]) {
+                memcpy(xt, mm_row(gi), sizeof(float) * E);
                 continue;
             }
             if (qt_to_float(eng->token_embd.type, eng->token_embd.row(tokens[t]), xt, E) != 0) {
@@ -2699,7 +2724,7 @@ struct QwenModel {
             if (tokens[t] < 0 || tokens[t] >= eng->vocab_size) { qwen_set_error("token %d out of range", tokens[t]); return -1; }
             float* r = s.res + (size_t)t * HCD;  // every stream starts as the embedding
             if (mm_on && mm_use[g0 + t]) {  // an image row: the caller's embedding
-                memcpy(r, mm_emb + (size_t)(g0 + t) * E, sizeof(float) * E);
+                memcpy(r, mm_row(g0 + t), sizeof(float) * E);
             } else if (qt_to_float(eng->token_embd.type, eng->token_embd.row(tokens[t]), r, E) != 0) {
                 qwen_set_error("cannot decode token_embd type %d", eng->token_embd.type);
                 return -1;
@@ -3053,17 +3078,7 @@ struct QwenModel {
         // Gemma-4 with image rows (inference_set_mm): each maximal run of image rows is one block whose tokens attend to
         // each other both ways (img_span, attention.hip). A batch must hold a whole block, so the batches are cut at its
         // start, and a block must fit in one batch
-        struct Blk { int s, e; };
-        std::vector<Blk> blocks;
-        if (eng->gemma4 && mm_emb && mm_n > 0) {
-            for (int i = 0; i < mm_n; ++i) {
-                if (!mm_use[i]) continue;
-                int j = i;
-                while (j + 1 < mm_n && mm_use[j + 1]) ++j;
-                blocks.push_back({mm_base + i, mm_base + j});
-                i = j;
-            }
-        }
+        const std::vector<Blk> blocks = image_blocks();
         struct Span {
             QwenModel* m;
             ~Span() {
@@ -3377,18 +3392,36 @@ int qwen_model_prefill(qwen_model_t* model, const int* tokens, int n, int pos0, 
 int qwen_model_set_mm(qwen_model_t* model, int base, int n, const float* emb, const unsigned char* use,
                       const int64_t* pos3) {
     if (!model) return -1;
-    QwenModel* m = model;
     if (!emb) {
-        m->mm_emb = nullptr;
-        m->mm_use = nullptr;
-        m->mm_n = 0;
-        m->mm_pos.clear();
+        model->mm_clear();
         return 0;
     }
     if (!use || base < 0 || n <= 0) { qwen_set_error("set_mm: rows, base and the use mask"); return -1; }
+    const size_t E = (size_t)model->eng->n_embd;
+    std::vector<float> rows;  // the image rows alone
+    int k = 0;
+    for (int i = 0; i < n; ++i)
+        if (use[i]) rows.insert(rows.end(), emb + (size_t)i * E, emb + ((size_t)i + 1) * E), ++k;
+    return qwen_model_set_mm_rows(model, base, n, rows.data(), k, use, pos3);
+}
+
+int qwen_model_set_mm_rows(qwen_model_t* model, int base, int n, const float* rows, int n_rows, const unsigned char* use,
+                           const int64_t* pos3) {
+    if (!model) return -1;
+    QwenModel* m = model;
+    if (!use || base < 0 || n <= 0 || n_rows < 0 || (n_rows > 0 && !rows)) {
+        qwen_set_error("set_mm: rows, base and the use mask");
+        return -1;
+    }
+    std::vector<int32_t> at((size_t)n, -1);
+    int k = 0;
+    for (int i = 0; i < n; ++i)
+        if (use[i]) at[(size_t)i] = k++;
+    if (k != n_rows) { qwen_set_error("set_mm: %d image rows marked, %d given", k, n_rows); return -1; }
     m->mm_base = base;
     m->mm_n = n;
-    m->mm_emb_v.assign(emb, emb + (size_t)n * m->eng->n_embd);
+    m->mm_at.swap(at);
+    m->mm_emb_v.assign(rows, rows + (size_t)n_rows * (size_t)m->eng->n_embd);
     m->mm_use_v.assign(use, use + n);
     m->mm_emb = m->mm_emb_v.data();
     m->mm_span = std::max(m->mm_span, base + n);
@@ -3415,11 +3448,16 @@ void qwen_model_truncate(qwen_model_t* model, int len) {
                                           // overrides go (a text prompt prefilled from 0 must not take their rows)
         model->mm_span = 0;
         model->rope_delta = 0;
-        model->mm_emb = nullptr;
-        model->mm_use = nullptr;
-        model->mm_n = 0;
-        model->mm_pos.clear();
+        model->mm_clear();
     }
+}
+
+int qwen_model_image_cut(const qwen_model_t* model, int pos0, int T, int max_T) {
+    if (!model) return T;
+    const int e = pos0 + T;
+    for (const QwenModel::Blk& b : model->image_blocks())
+        if (b.s < e && e <= b.e) return b.s > pos0 ? b.s - pos0 : std::min(b.e + 1 - pos0, max_T);
+    return T;
 }
 
 int qwen_model_run_layers(qwen_model_t* model, const int* tokens, int n, const float* res_in, int l0, int l1) {

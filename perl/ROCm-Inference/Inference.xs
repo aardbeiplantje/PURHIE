@@ -1632,6 +1632,53 @@ set_mm(h, base, n, emb, use, pos3)
     if (inference_set_mm(m, base, n, (const float*)ep, (const unsigned char*)up, pp ? (const int64_t*)pp : NULL) != 0)
         croak_last(aTHX_ "set_mm", -1);
 
+void
+set_mm_rows(h, base, n, rows, use, pos3)
+    SV* h
+    int base
+    int n
+    SV* rows
+    SV* use
+    SV* pos3
+  CODE:
+    /* the same with the image rows alone, one after the other (inference_set_mm_rows): those use marks */
+    inference_model_t* m = handle_ptr(aTHX_ h, 0);
+    STRLEN rl, ul, pl = 0;
+    const char* rp = SvPV(rows, rl);
+    const char* up = SvPV(use, ul);
+    const char* pp = SvOK(pos3) ? SvPV(pos3, pl) : NULL;
+    const STRLEN rb = (STRLEN)inference_hidden_size(m) * sizeof(float);
+    if (n <= 0 || ul != (STRLEN)n || rb == 0 || rl % rb != 0 || (pp && pl != (STRLEN)n * 3 * sizeof(int64_t)))
+        croak("ROCm::Inference: set_mm_rows: %d positions, %lu row bytes, %lu use bytes, %lu position bytes", n,
+              (unsigned long)rl, (unsigned long)ul, (unsigned long)pl);
+    if (inference_set_mm_rows(m, base, n, (const float*)rp, (int)(rl / rb), (const unsigned char*)up,
+                              pp ? (const int64_t*)pp : NULL) != 0)
+        croak_last(aTHX_ "set_mm_rows", -1);
+
+int
+prompt_reuse(h, keys)
+    SV* h
+    SV* keys
+  CODE:
+    /* the first position of the prompt (its keys, packed int32) that neither the sequence nor the store holds */
+    STRLEN kl;
+    const char* kp = SvPV(keys, kl);
+    RETVAL = inference_prompt_reuse(handle_ptr(aTHX_ h, 0), (const int32_t*)kp, (int)(kl / sizeof(int32_t)));
+    if (RETVAL < 0) croak_last(aTHX_ "prompt_reuse", RETVAL);
+  OUTPUT:
+    RETVAL
+
+void
+prompt_keys(h, keys)
+    SV* h
+    SV* keys
+  CODE:
+    /* the next prompt's tokens with its pictures' rows as keys (packed int32; empty: none) */
+    STRLEN kl;
+    const char* kp = SvPV(keys, kl);
+    if (inference_prompt_keys(handle_ptr(aTHX_ h, 0), (const int32_t*)kp, (int)(kl / sizeof(int32_t))) != 0)
+        croak_last(aTHX_ "prompt_keys", -1);
+
 int
 mm_rope_delta(h)
     SV* h

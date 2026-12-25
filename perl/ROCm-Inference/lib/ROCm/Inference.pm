@@ -4,6 +4,7 @@ use strict;
 use warnings;
 
 use Carp qw(croak);
+use Digest::SHA qw(sha256);
 use POSIX ();
 use Exporter 'import';
 
@@ -26,7 +27,7 @@ our @EXPORT_OK = qw(
     generate last_prompt_stats last_error
     store_open store_close store_set_lazy store_stats store_block_names
     chat_render chat reply_tags thinking_levels
-    vision_load image_prompt set_mm mm_rope_delta whisper_load nemotron_load speech_load speech_wav16 speech_flac16 speech_voice speech_voice_write
+    vision_load image_prompt set_mm set_mm_rows prompt_reuse prompt_keys mm_rope_delta whisper_load nemotron_load speech_load speech_wav16 speech_flac16 speech_voice speech_voice_write
     speech_wav_samples sd_load
     STOP_NONE STOP_EOG STOP_MAX_TOKENS STOP_STRING STOP_CALLBACK STOP_CONTEXT_FULL
 );
@@ -605,14 +606,11 @@ sub chat {
     my %g = (reuse_prefix => 1, %o);
     my $prompt = tokenize($m, $text);
     if ($images && @$images) {
-        # an image chat: the prompt is prefilled whole from a reset (its pad tokens must not match a cached prefix of
-        # another image), with the images' features and M-RoPE positions as its overrides
+        # an image chat: the images' features and M-RoPE positions are the prompt's overrides, and its prefix is reused by
+        # the images' keys
         croak 'ROCm::Inference::chat: images need a vision model (vision => vision_load($mmproj))' unless $vision;
-        # (the reset first: it takes the sequence's image rows and RoPE offset away, and the prompt's set after it)
-        ROCm::Inference::reset($m);
         $prompt = tokenize($m, image_text($vision, $text)) if $vision->{kind} eq 'gemma3';
-        $prompt = image_prompt($m, $vision, $prompt, $images);
-        $g{reuse_prefix} = 0;
+        $prompt = image_prompt($m, $vision, $prompt, $images, reuse => $g{reuse_prefix});
     }
     while (1) {
         my ($stopped, $budget_hit) = (0, 0);
@@ -665,11 +663,15 @@ sub vision_load {
     return ROCm::Inference::Vision->new($path);
 }
 
-# image_prompt($m, $vision, \@ids, \@images): the prompt's token ids with each <|image_pad|> expanded to its image's
-# token count, the images (file bytes, in the order of their pads) encoded and registered with set_mm for the next
-# prefill at position 0, with the M-RoPE positions. Returns the expanded ids.
+# image_prompt($m, $vision, \@ids, \@images, %o): the prompt's token ids with each <|image_pad|> expanded to its image's
+# token count, the images (file bytes, in the order of their pads) encoded and registered (set_mm_rows) for the next
+# prefill, with the M-RoPE positions. Returns the expanded ids.
+# reuse => 1: the ids are for a generate or stream_begin with reuse_prefix, the prompt's prefix taken from the sequence or
+# the store by the images' keys, and only an image with rows after it goes through the tower. Without: the prompt is
+# prefilled from position 0 (after a reset). @LAST_IMAGES: the images the tower read, and the prompt's.
+our @LAST_IMAGES = (0, 0);
 sub image_prompt {
-    my ($m, $v, $ids, $images) = @_;
+    my ($m, $v, $ids, $images, %o) = @_;
     return image_prompt_gemma(@_) if $v->{kind} eq 'gemma4';
     return image_prompt_gemma3(@_) if $v->{kind} eq 'gemma3';
     my $pad = tokenize($m, '<|image_pad|>');
@@ -678,34 +680,69 @@ sub image_prompt {
     my @pads = grep { $ids->[$_] == $pad } 0 .. $#$ids;
     croak sprintf('ROCm::Inference::image_prompt: %d image pads in the prompt, %d images', scalar @pads, scalar @$images)
         unless @pads == @$images;
-    my ($n_out, $merge, $patch, $temporal, $mean, $sd) = $v->info;
-    my $E = hidden_size($m);
-    croak "ROCm::Inference::image_prompt: the vision tower's output ($n_out) is not the model's width ($E)" unless $n_out == $E;
-    my (@out, @hw, @emb, @use);
+    my ($n_out, $merge) = $v->info;
+    my (@out, @hw, @runs);
     my $last = 0;
     for my $i (0 .. $#pads) {
-        my ($rows, $gh, $gw) = $v->pixels($images->[$i]);
-        my $feat = $v->encode($rows, $gh, $gw);
-        my $n = ($gh / $merge) * ($gw / $merge);
-        push @out, @$ids[$last .. $pads[$i] - 1], ($pad) x $n;
-        push @use, (0) x ($pads[$i] - $last), (1) x $n;
-        push @emb, pack('f<*', (0) x ($E * ($pads[$i] - $last))), $feat;
+        my $bytes = $images->[$i];
+        my $key = $v->image_key($bytes);
+        my $px;  # [rows, grid h, grid w]: the processor's, run once, and not at all for an image known and reused
+        my $size = $v->{sizes}{$key} //= do { $px = [ $v->pixels($bytes) ]; [ @$px[1, 2] ] };
+        my ($gh, $gw) = @$size;
+        push @out, @$ids[$last .. $pads[$i] - 1];
+        push @runs, [ scalar @out, ($gh / $merge) * ($gw / $merge), $key, sub { $v->encode(@{ $px // [ $v->pixels($bytes) ] }) } ];
+        push @out, ($pad) x $runs[-1][1];
         push @hw, $gh, $gw;
         $last = $pads[$i] + 1;
     }
     push @out, @$ids[$last .. $#$ids];
-    push @use, (0) x (@$ids - $last);
-    push @emb, pack('f<*', (0) x ($E * (@$ids - $last)));
     my ($pos3) = _mrope_positions(\@out, \@hw, $merge, $pad);
-    set_mm($m, 0, scalar @out, join('', @emb), pack('C*', @use), $pos3);
-    return \@out;
+    return _image_rows($m, $v, \@out, \@runs, $pos3, $o{reuse});
 }
 
-# image_prompt_gemma($m, $vision, \@ids, \@images): Gemma 4's placeholders. Each image's <|image|> token becomes what the
-# processor writes: the begin token, one image token per soft token (its features as the rows set_mm gives), the end token.
+# The image rows of an expanded prompt (\@out) registered for its prefill. @$runs: [position, rows, the image's key, a sub
+# that gives its features]. An image's rows are the pad token in the prompt, and in the keys the engine compares, 8 words
+# (< 0) of the image's key over and over: any 8 rows tell two images apart as their hashes do.
+sub _image_rows {
+    my ($m, $v, $out, $runs, $pos3, $reuse) = @_;
+    my ($n, $E, $n_out) = (scalar @$out, hidden_size($m), $v->n_out);
+    croak "ROCm::Inference::image_prompt: the vision tower's output ($n_out) is not the model's width ($E)" unless $n_out == $E;
+    my ($start, $keys, $use) = (0, undef, "\0" x $n);
+    substr($use, $_->[0], $_->[1]) = "\1" x $_->[1] for @$runs;
+    if ($reuse) {
+        $keys = pack 'l<*', @$out;
+        for my $r (@$runs) {
+            my $k = pack 'l<8', map { -1 - ($_ >> 1) } unpack 'L<8', $r->[2];
+            substr($keys, 4 * $r->[0], 4 * $r->[1]) = substr($k x (1 + int($r->[1] / 8)), 0, 4 * $r->[1]);
+        }
+        $start = prompt_reuse($m, $keys);
+        $start = $n - 1 if $start > $n - 1;
+    }
+    my ($rows, $read) = ('', 0);
+    for my $r (@$runs) {
+        my ($at, $len, undef, $encode) = @$r;
+        next if $at + $len <= $start;
+        my $feat = $encode->();
+        croak sprintf('ROCm::Inference::image_prompt: the vision tower gave %d bytes for %d rows of %d', length $feat, $len, $E)
+            unless length $feat == 4 * $E * $len;
+        $rows .= $at < $start ? substr($feat, 4 * $E * ($start - $at)) : $feat;
+        ++$read;
+    }
+    @LAST_IMAGES = ($read, scalar @$runs);
+    prompt_keys($m, $keys // '');
+    eval { set_mm_rows($m, $start, $n - $start, $rows, substr($use, $start), defined $pos3 ? substr($pos3, 24 * $start) : undef); 1 } or do {
+        my $why = $@;
+        prompt_keys($m, '');  # (not the next prompt's)
+        die $why;
+    };
+    return $out;
+}
+
+# image_prompt_gemma($m, $vision, \@ids, \@images, %o): Gemma 4's placeholders. Each image's <|image|> token becomes what the
+# processor writes: the begin token, one image token per soft token (its features as the rows set_mm_rows gives), the end token.
 # The picture's rows come from the tower (gemma_pixels, gemma_encode). No M-RoPE positions: the rows take plain RoPE.
 sub image_prompt_gemma {
-    my ($m, $v, $ids, $images) = @_;
+    my ($m, $v, $ids, $images, %o) = @_;
     my ($pad, $boi, $eoi) = map { _text_ids($m, $_) } '<|image|>', '<|image>', '<image|>';  # (no BOS)
     croak 'ROCm::Inference::image_prompt: the tokenizer has no single <|image|>, <|image>, <image|>'
         unless @$pad == 1 && @$boi == 1 && @$eoi == 1;
@@ -713,35 +750,31 @@ sub image_prompt_gemma {
     my @pads = grep { $ids->[$_] == $pad } 0 .. $#$ids;
     croak sprintf('ROCm::Inference::image_prompt: %d image pads in the prompt, %d images', scalar @pads, scalar @$images)
         unless @pads == @$images;
-    my $E = hidden_size($m);
-    my $n_out = $v->n_out;
-    croak "ROCm::Inference::image_prompt: the vision tower's output ($n_out) is not the model's width ($E)" unless $n_out == $E;
-    my (@out, @emb, @use);
+    my (@out, @runs);
     my $last = 0;
     for my $i (0 .. $#pads) {
-        my ($rows, $pos, $n_soft) = $v->gemma_pixels($images->[$i]);
-        my $feat = $v->gemma_encode($rows, $pos, $n_soft);
-        push @out, @$ids[$last .. $pads[$i] - 1], $boi, ($pad) x $n_soft, $eoi;
-        push @use, (0) x ($pads[$i] - $last), 0, (1) x $n_soft, 0;
-        push @emb, pack('f<*', (0) x ($E * ($pads[$i] - $last + 1))), $feat, pack('f<*', (0) x $E);
+        my $bytes = $images->[$i];
+        my $key = $v->image_key($bytes);
+        my $px;  # [rows, positions, soft tokens]
+        my $n_soft = $v->{sizes}{$key} //= do { $px = [ $v->gemma_pixels($bytes) ]; $px->[2] };
+        push @out, @$ids[$last .. $pads[$i] - 1], $boi;
+        push @runs, [ scalar @out, $n_soft, $key, sub { $v->gemma_encode(@{ $px // [ $v->gemma_pixels($bytes) ] }) } ];
+        push @out, ($pad) x $n_soft, $eoi;
         $last = $pads[$i] + 1;
     }
     push @out, @$ids[$last .. $#$ids];
-    push @use, (0) x (@$ids - $last);
-    push @emb, pack('f<*', (0) x ($E * (@$ids - $last)));
-    set_mm($m, 0, scalar @out, join('', @emb), pack('C*', @use), undef);
-    return \@out;
+    return _image_rows($m, $v, \@out, \@runs, undef, $o{reuse});
 }
 
-# image_prompt_gemma3($m, $vision, \@ids, \@images): Gemma 3's placeholders, as its processor writes them: each
-# <start_of_image> is "\n\n<start_of_image>", one <image_soft_token> per soft token (256; the tower's rows, set_mm),
+# image_prompt_gemma3($m, $vision, \@ids, \@images, %o): Gemma 3's placeholders, as its processor writes them: each
+# <start_of_image> is "\n\n<start_of_image>", one <image_soft_token> per soft token (256; the tower's rows, set_mm_rows),
 # "<end_of_image>\n\n". The ids are those of the text with that done (chat tokenizes it so: gemma3_text), so the
 # blank lines join the text's newlines as the processor's do; here the begin token is followed by its end token, and the
 # soft tokens go between them.
 sub image_text { my ($v, $text) = @_; return $v->{kind} eq 'gemma3' ? gemma3_text($text) : $text }
 sub gemma3_text { my ($text) = @_; $text =~ s/<start_of_image>/\n\n<start_of_image><end_of_image>\n\n/g; return $text }
 sub image_prompt_gemma3 {
-    my ($m, $v, $ids, $images) = @_;
+    my ($m, $v, $ids, $images, %o) = @_;
     my ($pad, $boi, $eoi) = map { _text_ids($m, $_) } '<image_soft_token>', '<start_of_image>', '<end_of_image>';
     croak 'ROCm::Inference::image_prompt: the tokenizer has no single <image_soft_token>, <start_of_image>, <end_of_image>'
         unless @$pad == 1 && @$boi == 1 && @$eoi == 1;
@@ -749,24 +782,18 @@ sub image_prompt_gemma3 {
     my @at = grep { $ids->[$_] == $boi && ($ids->[$_ + 1] // -1) == $eoi } 0 .. $#$ids;
     croak sprintf('ROCm::Inference::image_prompt: %d images in the prompt, %d given', scalar @at, scalar @$images)
         unless @at == @$images;
-    my $E = hidden_size($m);
-    croak sprintf("ROCm::Inference::image_prompt: the vision tower's output (%d) is not the model's width (%d)", $v->n_out, $E)
-        unless $v->n_out == $E;
     my $n = $v->gemma3_n_soft;
-    my (@out, @emb, @use);
+    my (@out, @runs);
     my $last = 0;
     for my $i (0 .. $#at) {
-        my $feat = $v->gemma3_encode($images->[$i]);
-        push @out, @$ids[$last .. $at[$i]], ($pad) x $n;
-        push @use, (0) x ($at[$i] - $last + 1), (1) x $n;
-        push @emb, pack('f<*', (0) x ($E * ($at[$i] - $last + 1))), $feat;
+        my $bytes = $images->[$i];
+        push @out, @$ids[$last .. $at[$i]];
+        push @runs, [ scalar @out, $n, $v->image_key($bytes), sub { $v->gemma3_encode($bytes) } ];
+        push @out, ($pad) x $n;
         $last = $at[$i] + 1;
     }
     push @out, @$ids[$last .. $#$ids];
-    push @use, (0) x (@$ids - $last);
-    push @emb, pack('f<*', (0) x ($E * (@$ids - $last)));
-    set_mm($m, 0, scalar @out, join('', @emb), pack('C*', @use), undef);
-    return \@out;
+    return _image_rows($m, $v, \@out, \@runs, undef, $o{reuse});
 }
 
 package ROCm::Inference::Vision;
@@ -790,6 +817,24 @@ sub new {
 # Gemma 4: the picture's pixel rows and positions (the processor), and the soft tokens (the device tower)
 sub gemma_pixels { my ($v, $bytes) = @_; return ROCm::Inference::_g4v_pixels($bytes, ROCm::Inference::_g4v_max_soft($v->{p})) }
 sub gemma_encode { my ($v, $rows, $pos, $n_soft) = @_; return ROCm::Inference::_g4v_encode($v->{p}, $rows, $pos, $n_soft) }
+
+# image_key($bytes): what the image's rows are known by in the KV cache and the block store (32 bytes): the hash of the
+# file's bytes and of what turns them into rows: the tower (its file's size and first 4 MB, as the store knows a model) and
+# the processor (IMAGE_ROWS: to be raised when a change to either gives other rows for the same file)
+use constant IMAGE_ROWS => 'image rows v1';
+sub image_key {
+    my ($v, $bytes) = @_;
+    $v->{id} //= do {
+        open my $fh, '<:raw', $v->{path} or die "vision tower $v->{path}: $!\n";
+        my $n = read $fh, my $head, 4 << 20;
+        die "vision tower $v->{path}: $!\n" unless $n;
+        my $size = -s $fh;
+        close $fh or die "vision tower $v->{path}: $!\n";
+        Digest::SHA::sha256(join "\0", IMAGE_ROWS, $size, $head);
+    };
+    $v->{sizes} = {} if keys %{ $v->{sizes} // {} } > 1000;  # (the known images' sizes: image_prompt)
+    return Digest::SHA::sha256($v->{id} . $bytes);
+}
 
 sub info { @{ $_[0]{info} } }
 sub n_out { $_[0]{kind} eq 'gemma4' ? ROCm::Inference::_g4v_text_hidden($_[0]{p}) : $_[0]{info}[0] }
@@ -1143,13 +1188,11 @@ sub chat_start {
     my $ids = tokenize($m, $text);
     my %g = (reuse_prefix => 1, %o);
     if ($images && @$images) {
-        # an image chat: its prompt is prefilled whole from a reset of the current sequence (as chat does), with the
-        # images' features and M-RoPE positions as the sequence's overrides (they go with the sequence)
+        # an image chat (as chat does): the images' features and M-RoPE positions are the sequence's overrides (they go
+        # with the sequence), and the prompt's prefix is reused by the images' keys
         croak 'ROCm::Inference::chat_start: images need a vision model (vision => vision_load($mmproj))' unless $vision;
-        ROCm::Inference::reset($m);  # (the builtin reset is not this one)
         $ids = tokenize($m, image_text($vision, $text)) if $vision->{kind} eq 'gemma3';
-        $ids = image_prompt($m, $vision, $ids, $images);
-        $g{reuse_prefix} = 0;
+        $ids = image_prompt($m, $vision, $ids, $images, reuse => $g{reuse_prefix});
     }
     $c->{prompt_n} = @$ids;
     $c->{stream} = stream_begin($m, $ids, \%g);
