@@ -21,8 +21,8 @@ f2_text_t* f2_text_open(const char* te_path);
 void f2_text_close(f2_text_t* text);
 
 /* the pipeline: the transformer (dit_path), the VAE (vae_path), the text encoder (f2_text_open's), and the tokenizer (vocab: nv token
- * strings by id; merges: nm merge rules "a b"). window: the transformer's tensors are registered block by block as they run (the BFL file
- * too large to register with the rest: klein 9B's BF16); else the whole transformer is registered here. Returns NULL on error. */
+ * strings by id; merges: nm merge rules "a b"). The transformer is registered whole here. window (the BFL layout: klein 9B's BF16): when
+ * that is refused, its tensors are registered block by block as they run, about a fifth slower; else it is an error. NULL on error. */
 f2_pipe_t* f2_open(const char* dit_path, const char* vae_path, f2_text_t* text, const char** vocab, size_t nv, const char** merges,
                    size_t nm, int window);
 void f2_close(f2_pipe_t* pipe);

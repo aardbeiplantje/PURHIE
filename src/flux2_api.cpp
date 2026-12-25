@@ -123,10 +123,18 @@ f2_pipe_t* f2_open(const char* dit_path, const char* vae_path, f2_text_t* text, 
         return nullptr;
     }
     p->text_dim = (int)ctx;
-    if (!p->window && !p->dit.register_device()) {
-        g_error = "flux2: the transformer's registration failed";
-        delete p;
-        return nullptr;
+    /* registered whole, once: a block's window on each step costs about a fifth of it (klein 9B BF16, 2025 tokens: 16.6 s against
+     * 13.6 s, the same bits: tests/flux2_step_time.cpp). window: when that is refused (no memory to lock it), the blocks are
+     * registered as they run instead of failing the load */
+    if (!p->dit.register_device()) {
+        if (!p->window) {
+            g_error = "flux2: the transformer's registration failed";
+            delete p;
+            return nullptr;
+        }
+        fprintf(stderr, "flux2: the transformer %s is not registered whole; its blocks are registered as they run\n", dit_path);
+    } else {
+        p->window = false;
     }
     if (!p->vae.register_device()) {
         g_error = "flux2: the VAE's registration failed";

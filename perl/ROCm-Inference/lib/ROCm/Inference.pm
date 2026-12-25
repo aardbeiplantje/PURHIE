@@ -1879,7 +1879,7 @@ sub new {
 
 # FLUX.2 klein 9B (text to image; four steps, no guidance; BFL layout): transformer => FILE (the NVFP4 or the BF16 checkpoint), vae =>
 # FILE (flux2-vae.safetensors), text => a ROCm::Inference::Flux2::Text (Qwen3-8B, shared with the other 9B pipeline), tokenizer =>
-# FILE (the Qwen3 tokenizer.json), window => 1 for a transformer too large to register with the text encoder (the BF16 checkpoint: its
+# FILE (the Qwen3 tokenizer.json), window => 1 to go on when the whole transformer cannot be registered (the BF16 checkpoint: its
 # tensors are registered block by block). The files are read in place.
 sub klein9b {
     my ($class, %o) = @_;

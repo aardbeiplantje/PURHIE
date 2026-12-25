@@ -274,7 +274,7 @@ sub aux_get {
 # ---- FLUX.2 klein (text to image; four steps, no guidance). Each model is an aux record, a unit of the memory policy: loaded by its
 # first request, unloaded when another model needs the room (aux_load, make_room). The models are found in --models-dir each time it
 # is scanned (scan_flux2): FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors (flux2-klein-9b-nvfp4), FLUX.2-klein-9b/
-# flux-2-klein-9b.safetensors (flux2-klein-9b, its BF16 transformer registered block by block) and flux2-klein-4b/ (its four files,
+# flux-2-klein-9b.safetensors (flux2-klein-9b, its BF16 transformer registered whole, or block by block when that is refused) and flux2-klein-4b/ (its four files,
 # flux2-klein-4b). The 9B pair needs Qwen3-8B/ beside them (its model.safetensors.index.json and tokenizer.json, one text encoder for
 # both) and the FLUX.2 VAE: the ComfyUI tree's vae/flux2-vae.safetensors under --zimage. The flags give the same models at other paths
 # (--flux2 DIR, --flux2-9b-nvfp4 FILE, --flux2-9b FILE, --flux2-9b-text DIR, --flux2-vae FILE); they are checked at the start.
@@ -424,7 +424,7 @@ sub scan_qwenimage1 {
     }
     elsif ($cur && !$cur->{m}) { delete $AUX{qwenimage1} }
 }
-# a FLUX.2 klein 9B pipeline of record $a: the NVFP4 transformer whole, or (window) the BF16 one registered block by block. The
+# a FLUX.2 klein 9B pipeline of record $a: the NVFP4 transformer, or the BF16 one (window: block by block if the whole is refused). The
 # Qwen3-8B encoder is shared while a pipeline holds it (the weak copy here reuses it, and the last pipeline frees it).
 sub flux2_9b {
     my ($a, $window) = @_;
@@ -5569,7 +5569,7 @@ model does not edit yet. The weights are read in place: about
 
 FLUX.2 klein 9B, text to image (four steps, no guidance, 1024 x 1024 by default), the BFL layout: C<--flux2-9b-nvfp4> is the NVFP4
 checkpoint (served as C<flux2-klein-9b-nvfp4>), C<--flux2-9b> the BF16 one (served as C<flux2-klein-9b>, its transformer registered
-block by block). Both take C<--flux2-9b-text DIR> (Qwen3-8B: its C<model.safetensors.index.json> and C<tokenizer.json>; one text
+whole, or block by block when there is not the memory to lock it). Both take C<--flux2-9b-text DIR> (Qwen3-8B: its C<model.safetensors.index.json> and C<tokenizer.json>; one text
 encoder for both) and C<--flux2-vae FILE> (flux2-vae.safetensors). C<flux2-klein-9b-nvfp4> and C<flux2-klein-9b> (BF16) also edit a picture, as C<flux2-klein-4b>
 does (C</v1/images/edits> or C</v1/images/jobs> with C<image>, the prompt and C<size>); the BF16 one takes the same request. Either flux2 name, or both, may be given; they may run with C<--flux2>
 and C<--zimage> in one process. Without the flags they are found in the models directory (F<FLUX.2-klein-9b-nvfp4/>, F<FLUX.2-klein-9b/>,

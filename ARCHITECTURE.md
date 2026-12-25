@@ -642,7 +642,7 @@ centre-cropped). An edit job (`f2_job_begin_edit`, `Flux2->edit_job`) encodes th
 steps, so the server shares the device with other models as it does for text to image. The output keeps the picture's
 shape at the `size`'s pixel count (`f2_edit_size_within`), or is the picture's own edit size without one. The klein 9B NVFP4
 model edits the same way (its DiT is the NVFP4 file, its text stack Qwen3-8B's), and so does the klein 9B BF16 model (since
-2026-12-17, with the two-part products of section 12c). Dev's edit path is in the engine but refused by the server (section 12c).
+2026-12-17, with the two-part products of section 12c). Dev edits too (section 12c).
 Checks: `tests/flux2_edit_verify.cpp` (the encoder's stages, the pass with the reference, the
 sampler and the image, against `tools/flux2_edit_oracle.py`; `--variant` picks the klein 4B, the 9B BF16 or the 9B NVFP4),
 `tests/flux2_edit_api_verify.cpp` (the C API and its pieces), `t/78-flux2.t` (`edit_job`), `t/79-flux2-edit-server.t` (the
@@ -650,7 +650,8 @@ routes, the 4B), `t/80-flux2-9b-edit-server.t` (the routes, the 9B NVFP4) and `t
 
 ## 12c. FLUX.2 klein 9B and dev: precision, LoRA, residency
 
-**The models.** Klein 9B comes as NVFP4 (`FLUX.2-klein-9b-nvfp4/`) and BF16 (`FLUX.2-klein-9b/`, run windowed); both take
+**The models.** Klein 9B comes as NVFP4 (`FLUX.2-klein-9b-nvfp4/`) and BF16 (`FLUX.2-klein-9b/`, registered whole since 2026-12-25: its blocks' windows cost 3.1 s of a 16.7 s step at 2025 tokens, the
+same bits, `build/flux2_step_time`; they stay the fallback when the whole registration is refused); both take
 Qwen3-8B's text stack (`Qwen3-8B/`) and ComfyUI's FLUX.2 VAE. Dev is the FP8 transformer (`flux2_dev_fp8mixed.safetensors`, 35.5 GB),
 the Mistral-Small-3.1 text encoder (35.6 GB, BF16) on the engine (`flux2::dev_mistral_stack`), guidance 4 and 28 steps by default (50, the reference pipeline's
 default, looked no better on the one scene compared and took 21.8 minutes against 12.5: the user's choice, 2026-12-24).

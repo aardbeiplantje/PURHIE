@@ -142,8 +142,8 @@ Refreshed 2026-12-24. Each item names its open part only.
     - Dev's NVFP4 file (`/data/flux2-dev-nvfp4/`, not served; 28 s a step): the server's memory figure counts the FP8 set (74 GB with
       the largest LoRA; the NVFP4 set is about 58.7 GB with the text encoder).
     - The klein 9B BF16 edit runs through aicli (2026-12-24, 512 x 512 from one picture: 76.2 s, 17 to 23 s a step; dev 11 s). The
-      two-part products are about 2x of it; its blocks are also registered anew on each step, which is not measured: with room for the
-      whole file it could stay registered, as dev's does.
+      two-part products are about 2x of it. Its blocks' registration on each step was 3.1 s of 16.7 s; the file is registered whole since
+      2026-12-25 (the same bits).
     - The klein 9B's stage bar for the BF16 file should be the measured floor, not 1e-2 (the first double block's image attention is
       6.3e-4 from float64). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's).
     - The default memory margin with a chat model beside the three klein models: not measured.
