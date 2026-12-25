@@ -251,6 +251,10 @@ Refreshed 2026-12-24. Each item names its open part only.
     skins under 0.1 mm in the way, from facets that do not match), but the entrance stops 1.75 mm below the top, so it cannot get in;
     the horizontal grooves are 4 mm deep (2 asked). It read `openscad_fit`'s overlap (the sleeve's bore is 3 mm shorter than the core)
     as the nub's. It also asked `ask_medical` for PLA's bed temperature (23 s and a model swap): the description now says medical questions about people alone.
+    A fourth run (2026-12-25, 1200 s, qwen4 at `low`): worse, no part rendered. It looked at no picture, so the picture reuse made no
+    difference; it searched the disk for OpenSCAD instead of using the `openscad` tool, debugged its own solver, and then argued with
+    itself about which end of the sleeve is closed until the time was up (its nub was again cut away with the bore). The runs differ
+    more by luck than by the tools: qwen4 is for simple parts, and the maze is not worth more runs with it.
     Open: the other models with the tools, a print.
 
 
