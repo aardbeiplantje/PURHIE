@@ -154,7 +154,7 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
     transport is our own HTTP stream with SSE. Open:
     - The legacy `/voice` fallback: FLM through `AI_ASR_FILE_URL` (aicli `acd05dd`): not run against a live FLM (the host's `flm` service
       and the broker's `.env`).
-    - Browser checks not run here: `tools/ui-check/live-mic.js`, the per-recording socket and its cancel, the "transcribing, N s
+    - Browser checks not run here: `aicli.git/tools/ui-check/live-mic.js`, the per-recording socket and its cancel, the "transcribing, N s
       behind" line, a real mic during a chat's prefill (measured in-process: the last words 1.5 s after the audio during an 18.6k-token
       prefill).
     - The browser to aicli hops are not measured. Look-ahead 0 would show words about 0.2 s sooner without revision (accuracy not
