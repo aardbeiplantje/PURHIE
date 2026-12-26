@@ -3,12 +3,13 @@
 A standalone inference engine for **AMD Strix Halo (gfx1151, RDNA3.5 APU, 128 GB unified memory)**: GGUF models
 are memory-mapped and read in place by HIP kernels (no copies, no repacking), with ROCmFP4 / K-quant int8 dot
 products, WMMA prefill, a KV cache of shareable files and MTP speculative decoding. A C library
-(`libinference.so`) and a Perl XS module (`ROCm::Inference`).
+(`libinference.so`), a Perl XS module (`ROCm::Inference`) and one OpenAI-compatible server for chat (with pictures), embeddings,
+image generation and editing (FLUX.2, Qwen-Image, Z-Image, MiniMax-H3-Image), image to 3D (TRELLIS.2), speech in and out, sound and OCR.
 
 | Model | Generation | Prefill |
 |---|---|---|
 | Qwen3-0.6B (Q8_0) | 184 tok/s | 7,200 tok/s |
-| Qwen3.5-0.8B (UD-Q8_K_XL) | 120 tok/s | 4,110 tok/s |
+| Qwen3.5-0.8B (UD-Q8_K_XL) | 120 tok/s | 9,470 tok/s |
 | Qwen3.5-4B (ROCmFP4) | 59 tok/s | 1,850 tok/s |
 | Qwen3.6-35B-A3B (ROCmFP4) | 62 tok/s | 2,075 tok/s |
 | Qwen3.8-27B (ROCmFP4_FAST, dense) | 13.8 tok/s | 296 tok/s |

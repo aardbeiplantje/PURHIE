@@ -1,8 +1,9 @@
 # Project Plan: rocm-hip (Strix Halo, gfx1151)
 
-State as of 2026-12-22. This file holds open work only: the next steps, the open items with what is known about them, the leads, the
+State as of 2026-12-26. This file holds open work only: the next steps, the open items with what is known about them, the leads, the
 decisions that still matter, and the measured dead ends. Finished work is in git (the commits name what was checked) and in
-ARCHITECTURE.md (how it is built). The file before the 2026-12-22 pruning is at `31df996`, before the 2026-12-07 pruning at `6acecb0`.
+ARCHITECTURE.md (how it is built). The file before the 2026-12-26 pruning is at `792a043`, before 2026-12-22's at `31df996`, before
+2026-12-07's at `6acecb0`.
 Item numbers are kept from those files, because code comments cite them; numbers of closed items are not reused.
 
 How the work runs: each open item is a package with its check. The main session briefs it, reviews the commit, reruns the check on
@@ -11,18 +12,11 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 
 ## ▶ Next
 
-Refreshed 2026-12-24. Each item names its open part only.
+Refreshed 2026-12-26. Nothing is half done; each line names an open part.
 
-2. **The GGUF lock window: not worth building now** (looked at 2026-12-24). A GGUF's pages are locked only after the read-ahead, unlike
-   the safetensors reader's (`weights_lock_ahead`). In the log's 89 loads the part after the read is 2.2 s in the median. The worst, 422 s
-   (a 9B with 13.7 GB available, 2026-12-23), is a load `room_for` now refuses or holds back; the worst since that is 10.0 s, and the
-   four since `go_small` reads without compaction are 0.6 to 2.1 s. Its cost: `make_room` runs again after the read and would count the
-   model twice (locked pages leave MemAvailable), so it would unload other models for nothing unless the server learns what is locked.
-   Take it up if a `load` line shows many seconds after a `read-ahead` line again with enough memory available.
-3. **Vision** (items 25, 26): the models are compared; open is the user's choice of the default (item 25). Gemma 4's greedy text divergence on
-   the vase picture (low priority).
-4. **Live speech** (item 22): the browser checks (`tools/ui-check/live-mic.js`, the per-recording socket, the "N s behind" line) and the
-   `/voice` fallback against a live FLM. Both need the user's browser or host.
+1. **Vision model** (item 25): the user's choice of aicli's default; qwen4 is proposed.
+2. **Live speech** (item 22): the browser checks and the `/voice` fallback against a live FLM. Both need the user's browser or host.
+3. **Jobs over a restart** (item 23): a job goes on at its step instead of starting again, if the lost minutes prove to matter.
 
 ## Status in brief
 
@@ -38,13 +32,12 @@ Refreshed 2026-12-24. Each item names its open part only.
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference, `rocm-inference-server` (OpenAI-compatible; one
   process for every model kind, LRU eviction under the memory check), `bin/rocm-convert`, and the AI harness (`./aicli.git`) with a
   tool per generator.
-- **Deployment:** the image is built from GitHub `main` (`.build-trigger`, `build-watch.log`). Last build 2026-12-22 21:12 (exit 0)
-  from `845257e`; aicli last deployed 2026-12-23 10:33 (`5722ebb`).
-- **Tests:** the rocm-hip suite (`prove -I lib -I blib/arch`, 44 files, 1571 tests) passed on 2026-12-07; later runs are per area and
-  named in the commits. `make regress` (quick tier) last passed 2026-11-16. aicli: `t/142`, `t/146`, `t/162` pass (2026-12-22); the
-  full aicli suite has failures that fail the same at HEAD (t/60, 90, 95, 117, 124, 127, 134, 160, 186, 192, 194, 198, 201), and t/100,
-  t/166 and t/102 do not run in this container. `t/13-load-steps.t` check 17 (io_uring with 20 ms pieces: progress 0.000 after the
-  step that takes the piece) fails the same without the huge-page watch (2026-12-22, Qwen3-0.6B); `t/65-readahead.t` passes.
+- **Deployment:** the image is built from GitHub `main` (`.build-trigger`, `build-watch.log`). Last build 2026-12-25 19:45 (exit 0)
+  from `be1c3f1`; aicli last deployed 2026-12-26 10:47 (`6bbadf4`, with stl2goo in its image).
+- **Tests:** the whole rocm-hip suite (`prove -I lib -I blib/arch`) last passed on 2026-12-07; later runs are per area and named in the
+  commits. `make regress` (quick tier) last passed 2026-11-16. `t/13-load-steps.t` check 17 (io_uring with 20 ms pieces: progress 0.000
+  after the step that takes the piece) fails, with or without the huge-page watch. aicli's `t/100`, `t/102` and `t/166` do not run in
+  this container; its full run was not repeated here since aicli `cc3b8f8` (tests in parallel).
 
 ## Open items
 
@@ -96,8 +89,6 @@ Refreshed 2026-12-24. Each item names its open part only.
     16 GB KV budget caps it at about 600k at F16). The fork's qwen4exp is behind upstream's (`recurrent_layers` as indices): the user's
     to port.
 
-12. **Watch or table:** Qwen3.8-2.4T-A95B (tabled); the memory measurement of the deployment's GPU pins (tabled).
-
 13. **The Perl suite on the 122B.** `t/10` and `t/15` failed with `hipHostRegister failed (-3)` on an in-process 122B load (a process
     held about 29 GiB registered in this container then; the source was not found). The 122B file was deleted 2026-12-02; to rerun,
     convert Qwen3.5-122B-A10B as `q4_0_rocmfp4_fast` (settings at the top of `/data/rocm-work/q35-122b/convert.log`) and set
@@ -131,17 +122,12 @@ Refreshed 2026-12-24. Each item names its open part only.
 
 18. **FLUX.2 klein 4B, klein 9B and dev (served; jobs).** What is served and how is in ARCHITECTURE.md; dev keeps the original's results
     (FP8, bit-identical speed work only). Open:
-    - **Dev's edit:** served and checked (ARCHITECTURE.md). Not checked: an edit with a LoRA (the server refuses it).
-    - **Dev after the 2026-12-22 fixes** (text encoder released after the text stage, the job started on a thread, the expansion out
-      of the request, the load waiting for a busy model): verified through aicli for a plain 50-step run (1141.8 s, the same picture
-      for the same seeds) and Turbo (215.9 s), both with cached text rows. A fresh
-      text stage through aicli: 12.5 s (2026-12-24, after 132 s that morning: the encoder's pages reclaimed before their lock, then a
-      failed compaction for each fault).
+    - Dev's edit with a LoRA is not checked (the server refuses it).
     - Dev's NVFP4 file (`/data/flux2-dev-nvfp4/`, not served; 28 s a step): the server's memory figure counts the FP8 set (74 GB with
       the largest LoRA; the NVFP4 set is about 58.7 GB with the text encoder).
-    - The klein 9B BF16 edit runs through aicli (2026-12-24, 512 x 512 from one picture: 76.2 s, 17 to 23 s a step; dev 11 s). The
-      two-part products are about 2x of it. Its blocks' registration on each step was 3.1 s of 16.7 s; the file is registered whole since
-      2026-12-25 (the same bits).
+    - The two-part products under 1024 tokens (small pictures and their edits) still take the other kernels (`linear_bf16_split`): not
+      looked at. A whole klein 4B picture at 1024 x 1024 was neither timed nor checked against float32 with the fast kernels (its
+      products were: 2 to 3.6 times faster, the same error).
     - The klein 9B's stage bar for the BF16 file should be the measured floor, not 1e-2 (the first double block's image attention is
       6.3e-4 from float64). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's).
     - The default memory margin with a chat model beside the three klein models: not measured.
@@ -177,10 +163,10 @@ Refreshed 2026-12-24. Each item names its open part only.
     - The successor's other 39 locales are not checked on any clip.
     - Minor: the idle sweep of streams runs only when a stream opens; resampling is linear for rates that are not multiples of 16 kHz.
 
-23. **Jobs over a restart: the image and audio jobs are kept** (`--jobs`, 2026-12-25; ARCHITECTURE.md section 13; aicli 14406b6 goes on asking
-    while the server is away). Open: a job starts again from step 1 (a 1024 x 1024 dev picture loses up to 12 minutes): the latents and the
-    step saved every few steps would let it go on, an engine change (`f2dev_job`), if it proves to matter; a restart of aicli itself still
-    ends its jobs; the OCR jobs are in memory only; the account key is `X-Remote-User` until item 15 i lands.
+23. **Jobs over a restart: the image and audio jobs are kept** (ARCHITECTURE.md section 13). Open: a job starts again from step 1 (a
+    1024 x 1024 dev picture loses up to 12 minutes): the latents and the step saved every few steps would let it go on, an engine change
+    (`f2dev_job`); a restart of aicli itself still ends its jobs; the OCR jobs are in memory only; the account key is `X-Remote-User`
+    until item 15 i lands.
 
 25. **Vision model choice: measured, the user's decision open.** 14 questions on 8 pictures (a page of notes, a card, a table, a chart, shapes to
     count, an OpenSCAD four-view render, two generated pictures with faults, two photos), temperature 0, one run each on the live server
@@ -194,67 +180,21 @@ Refreshed 2026-12-24. Each item names its open part only.
     priority): on the BF16 vase picture the greedy text diverges from transformers after "motifs"; the processor's rows differ by 6e-4
     and one-level pixel flips move the soft tokens by up to 1.8, so the pixel rounding decides it, not the tower.
 
-27. **MedGemma 2 26B-A4B (served from 2026-12-22 as `medgemma-2-26B-A4B-it-Q4_0_ROCMFP4`; the user accepted its terms).** A fine-tune of Gemma 4 26B-A4B (ARCHITECTURE.md section 16):
-    `/data/medgemma/medgemma-2-26B-A4B-it-Q4_0_ROCMFP4.gguf` (14.6 GB) and its `.mmproj.gguf` (2.3 GB, the 1120 soft-token budget).
-    Checked: the tower against transformers at 1120 (30 of 30 stages on the device), the template against transformers (5 cases),
-    a text and a picture answer through a local server (1089 soft tokens, the picture described correctly). Open:
-    - Both files are in `/models` (copied 2026-12-22 17:18, byte-checked); the server's rescan finds it, and lists it with the
-      capability `medical` (by its name). aicli (14168ee): the `ask_medical` tool sends a medical question (and a picture) to it from
-      any chat model, and aicli's model list is asked again after 60 s, so a model copied in later is offered without a restart.
-      Tried through aicli (2026-12-22, the user: "perfect"): Qwen3.5-4B called ask_medical for a glucose question (30 s with the
-      load) instead of a web search, and switched the chat to MedGemma itself on request (its models and model tools); MedGemma
-      then answered from the history (10,978 tokens prefilled at 246 tok/s, Gemma's fp32 prefill: 45 s to the first token).
-    - ask_medical asks with thinking off (AI_MEDICAL_THINKING) and is not offered when the chat model is itself medical (aicli
-      a later commit, 2026-12-22). Not tried yet: a picture through ask_medical.
-    - No greedy text check against transformers (the BF16 model on the CPU needs about 52 GB, more than was free beside the server);
-      the engine's gemma4 path is the one checked for Gemma 4 26B.
+27. **MedGemma 2 26B-A4B: served**, asked through aicli's `ask_medical` (ARCHITECTURE.md section 16). Open:
+    - A picture through `ask_medical` is not tried.
+    - No greedy text check against transformers (the BF16 model on the CPU needs about 52 GB); the gemma4 path is the one checked.
     - A `null` tool-call argument renders as `[]` (transformers: `null`): a Perl undef reaches Minijinja as undefined, not none. A fix
       in perl-minijinja-xs (undef inside lists and hashes as none) changes every model's templates, so it needs its own check.
 
-28. **TranslateGemma 27B (arch `gemma3`; served from 2026-12-22 as `translategemma-27b-it-Q4_0_ROCMFP4`; ARCHITECTURE.md
-    section 16).** Converted from the user's download in `/data4/translategemma-27b-it` (15.9 GB, in `/models`); the text path passes
-    against llama.cpp (21 tokens) and translates (en->nl, cs->de, nl->en, en->ja, 2 to 5 s a sentence). The model list gives it the
-    capability `translation`; a request with TranslateGemma's own items (`source_lang_code`, `target_lang_code`) uses its template,
-    plain messages render as Gemma turns (`plain_turns`: it then answers more chattily, with options). aicli's `translate` tool
-    (fbf20e7, deployed 2026-12-22 20:37) sends a text in that form (languages as codes or English names; no source: the template's
-    instruction in a plain turn), offered beside a chat model that is not one itself. Its pictures of text go through the SigLIP tower (NAME.mmproj.gguf,
-    2026-12-22; every stage against transformers, a sign translated into Dutch, German and French). aicli's `translate` also takes a picture
-    (`image`) or a document (`file`, in parts), and `read_document` reads Word, OpenDocument, PowerPoint, Excel, RTF and PDF (0aeebab,
-    deployed 2026-12-22 22:03). Open: trying them through aicli (a real .doc: catdoc is in the aicli image, untested here). The long-prompt check passes
-    (2026-12-22): 2492 tokens against llama.cpp's logits (`REF_DUMP_ONLY=result_output`, `gemma4_verify`'s logits-only mode), cos
-    0.9965, the same top token, the reference's top 5 all in ours.
-    TranslateGemma 4B (2026-12-23): converted from `/data4/translategemma-4b-it` with its tower, passes the same checks (llama.cpp
-    46 and 2492 tokens, the tower against transformers, the sign), 68 tok/s against the 27B's 13; aicli's `translate` takes the
-    smallest translation model by default (c9e228d). Both 4B files are in `/models` (2026-12-23 09:32, byte-checked); tried through
-    aicli's `translate` by the user (2026-12-23): works. The page's model list is asked again on a page load when older than
-    `AI_MODELS_MAX_AGE` (aicli 5722ebb), so a model copied in later shows without a restart. Still open: a real .doc through aicli.
+28. **TranslateGemma 27B and 4B: served**, used by aicli's `translate` (ARCHITECTURE.md section 16). Open: a real `.doc` through aicli
+    (catdoc is in its image, untested).
 
-29. **OpenSCAD through aicli (2026-12-23; the general part of item 19 (a)).** aicli's `openscad` tool (e539ba2, deployed 13:41) renders a
-    `.scad` to an STL, checks it (errors with lines, size, volume, bodies, cavities) and makes a four-view picture. The fine-tune
-    `prithivMLmods/OpenSCAD-Code-Qwen3.5-Preview` is converted (source in `/data4`, GGUF and mmproj in `/models` as
-    `OpenSCAD-Code-Qwen3.5-9B-Q4_0_ROCMFP4`); not checked against a reference. Comparison (a box with a lid, a screw-cap jar, a maze
-    puzzle; `/data/openscad-test/bench`): the 27B with thinking unlimited wrote no file in 20 min (box, jar: 15-16k tokens thinking);
-    the 9B at `low` made one STL with both parts for the box and looped in its answer on the jar and the maze (10 min each, no file).
-    At `low`, after a restart (15 min a job): qwen4 made the box and lid right in 57 s; the 27B rendered both right in shape
-    but ran out of time while laying the lid flat; Qwen3.6-35B's lid (407 s) has its lip 2.2 mm off centre and pointing down. The jar and the maze: only qwen4 wrote STLs, and neither works: the jar's thread is a
-    sliver (a profile in r and z twisted by `linear_extrude`), the sleeve has 2.3 mm of clearance (0.3 asked) and its nub at
-    mid-height. Qwen3.6-35B called a tool `think` that is not there and was stopped. So: qwen4 for simple parts; no model here does
-    threads or mating parts unaided. With BOSL2 in the aicli image and the tool `openscad_fit` (the same day), qwen4 at `low` made the box and
-    lid (250 s) and the jar with its screw cap (227 s; the thread holds, but the neck's wall is 1 mm, which it did not say). The maze
-    (2026-12-24, stopped at 40 tool turns after 889 s): the maze is right (72 of 72 cells reached) but its grooves lack the corners, so
-    the nub is stopped in 47 of 72 cells; the sleeve has no nub (drawn before the bore, which cuts it off) and lost its lowest 5 mm.
-    Since then `openscad_fit` also says how far part 2 can turn (a missing nub shows), and the description says that what sticks into
-    a hole is added after the hole is cut. The maze again with those (2026-12-24, qwen4 at `low`, stopped at 1200 s, unfinished; more than a
-    third of it pictures prefilled again on each turn, fixed 2026-12-25, and 4 min a loop in its own program): the nub is there and runs through all 71 passages, corners too (only
-    skins under 0.1 mm in the way, from facets that do not match), but the entrance stops 1.75 mm below the top, so it cannot get in;
-    the horizontal grooves are 4 mm deep (2 asked). It read `openscad_fit`'s overlap (the sleeve's bore is 3 mm shorter than the core)
-    as the nub's. It also asked `ask_medical` for PLA's bed temperature (23 s and a model swap): the description now says medical questions about people alone.
-    A fourth run (2026-12-25, 1200 s, qwen4 at `low`): worse, no part rendered. It looked at no picture, so the picture reuse made no
-    difference; it searched the disk for OpenSCAD instead of using the `openscad` tool, debugged its own solver, and then argued with
-    itself about which end of the sleeve is closed until the time was up (its nub was again cut away with the bore). The runs differ
-    more by luck than by the tools: qwen4 is for simple parts, and the maze is not worth more runs with it.
+29. **OpenSCAD through aicli** (the general part of item 19 (a)): the tools `openscad` and `openscad_fit`, BOSL2 in the image, and the
+    fine-tune `OpenSCAD-Code-Qwen3.5-9B-Q4_0_ROCMFP4` (not checked against a reference). Measured 2026-12-23 to 25
+    (`/data/openscad-test/bench`): use qwen4 at `low`. It makes simple parts (a box and lid in 57 s, a jar with a screw cap in 227 s with
+    the tools); the 27B is right but too slow, Qwen3.6-35B places parts wrong, the 9B loops. No model here makes the maze puzzle's mating
+    parts: four runs, none usable, differing more by luck than by the tools. Not worth more runs with qwen4.
     Open: the other models with the tools, a print.
-
 
 ## Audio, vision and image: what is open per feature
 
@@ -299,8 +239,9 @@ Speed:
 - Decode leftovers on Flash (each under 5%): `moe_router`, `hc_norm`, `deltanet_rule`, `hc_mix`, about 930 launches with 1.7 us gaps.
 - Prefill: `deltanet_conv` at about 100 GB/s; the quantizing producers compute both Q8_0 and Q8_K; attn_k and attn_v as two launches.
 - Small F16 matrices (1024 to 2048 rows) are latency-bound at 55 to 76 GB/s; BF16 FFN down (K 17408) is the slowest shape (23 TFLOPS).
-- hipBLASLt's FP32-output plans: the tuner's first candidate is about 5.5 TFLOPS on the DiT shapes; any other FP32-output large product
-  is worth checking (`sd_gemm_bench`).
+- hipBLASLt's FP32-output plans: the tuner's first candidate is about 5.5 TFLOPS on the DiT shapes. The FLUX.2 two-part products name a
+  faster one (`blt::kSplitAlgo`); any other FP32-output large product is worth the same (`SD_BLT_CALIBRATE=1`, `sd_gemm_bench`).
+  Its products with in = 16384 would be faster split in two (not tried).
 - Qwen-Image 2.1's decoder: an implicit-GEMM convolution (item 16); Qwen-Image 1's VAE still takes the FP32 route.
 - Z-Image's MLP-down activation layout is ours to lay out (hipBLASLt runs these now).
 - `sd_flash_attn` (Qwen-Image 2.1 and FLUX.2): Q in 64 registers, 46 VGPRs spill, about 12 to 14 TFLOPS; a kernel under the limit is
@@ -340,12 +281,15 @@ ComfyUI's nodes call (encode text, sample, decode). The image models stay BF16 (
 
 ## Decisions by the user
 
+- 2026-12-25: the FLUX.2 klein 4B and 9B BF16 models take hipBLASLt's fast kernel by name, although their pictures then differ in
+  rounding from the earlier ones. The image and audio jobs are kept over a restart, in `/mnt/data3/rocm-jobs`.
+- 2026-12-24: dev runs its 28 steps without the Turbo LoRA by default (the user dislikes its doubled shapes).
 - 2026-12-22: a job's prompt expansion runs alone on the expander's queue so a caption stays the same; `expand_seed` sets it (a number or
   `random`), 0 by default. A dev job's start (LoRA, text stage) runs off the server's loop so chat is never blocked.
 - 2026-12-18: Z-Image-Turbo's 1024 pass mark is 27 dB against diffusers. The Qwen-Image 1 VAE is not worth optimizing. The OCR decode
   closes at 55 ms a token, with no requantised weight path.
-- 2026-12-17: the two-part BF16 products are the default for the all-BF16 FLUX.2 models (klein 4B, klein 9B BF16): about 2x a step;
-  option (c) chosen for the 9B BF16 edit's accuracy.
+- 2026-12-17: the two-part BF16 products are the default for the all-BF16 FLUX.2 models (klein 4B, klein 9B BF16), for the edit's
+  accuracy.
 - 2026-12-16: dev keeps the original's results: FP8 stays the default, the NVFP4 lo product stays, dev speed work must be
   bit-identical, and dev speed is tabled. The edit checks use f32 references (the attention-matched ones stay a diagnostic). The
   full-depth float32 dev reference, then ruled out for its size, runs since 2026-12-24 with its blocks streamed.
@@ -380,16 +324,9 @@ ComfyUI's nodes call (encode text, sample, decode). The image models stay BF16 (
 - 2026-11-07: a conversation's KV persists; one conversation's cache is not cleared by another's.
 - 2026-11-04: the older architectures (gpt-oss, deepseek2, glm4, phi3, gemma2 / gemma3, Mistral) are tabled.
 
-## Future support models
-
-Named by the user; none started. Each needs its architecture, chat template and licence checked, and an oracle before a device path is
-served.
-
-- **TranslateGemma 27B** (`google/translategemma-27b-it`): architecture, template, licence and size (about 54 GB in BF16) not checked.
-- **MedGemma:** MedGemma 2 26B-A4B is item 27.
-
 ## Tabled
 
+- Qwen3.8-2.4T-A95B; the memory measurement of the deployment's GPU pins.
 - FLUX.2 dev speed (2026-12-16): FP8 at 21.65 s a step at 1024 px (about 22.8 s through the server); NVFP4 28 s a step and not dev's
   default.
 - The CLI's live input (2026-12-09): `/voice` records the whole file before it sends.
@@ -404,6 +341,9 @@ served.
 
 ## Tried and rejected (measured; do not repeat without a new idea)
 
+- Closing the GGUF lock window (2026-12-24, not built): a GGUF's pages are locked only after the read-ahead, but over 89 logged loads
+  that part takes 2.2 s in the median, and `room_for` now refuses the load that took 422 s. `make_room` would count the model twice
+  unless the server learned what is locked. Take it up if a `load` line shows many seconds after a `read-ahead` line with memory free.
 - Prefill attention with 32-position blocks (2026-11-12): slower on every shape (D 256 41.7 / 42.7 ms against 31.7 / 32.6, D 128 28.3
   against 22.8, D 64 22.7 against 21.0). The same code with 16-position blocks already loses 8 to 19% on D 256 from the aliasing; the Q row
   padding is neutral.

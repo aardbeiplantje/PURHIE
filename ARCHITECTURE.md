@@ -4,7 +4,7 @@ How the inference engine in this repository is built: a standalone, zero-copy LL
 (gfx1151, RDNA3.5 APU, 128 GB unified memory)**, a C library (`libinference.so`) with a Perl XS binding
 (`ROCm::Inference`). This file describes the design as it is; [PLAN.md](PLAN.md) holds what is open (next steps,
 planned work, leads). The measurements behind each decision and the history are in the git history (PLAN.md as of
-commit 7d4ed63 has them all up to 2026-11; as of 31df996 those up to 2026-12-22).
+commit 7d4ed63 has them all up to 2026-11, as of 31df996 those up to 2026-12-22, and as of 792a043 those up to 2026-12-26).
 
 ## 1. Principles
 
@@ -62,9 +62,8 @@ All GPU-visible memory is host memory registered with HIP; there are no device a
 | Draft head | its own GGUF mapping (a sidecar) or the model's (its own MTP block) + one-layer KV cache | as above | Loaded on demand |
 
 The `/dev/shm` files of the scratch, the recurrent state and the GLM-5.3 state are anonymous (`O_TMPFILE`: `shm_private_fd` in
-`src/qwen_model.cpp`), private to their process. They used to be fixed names opened with `O_TRUNC` and unlinked after the map, so two
-processes loading a model at the same moment could map one file, each writing its activations into the other's (garbage text in both;
-`t/12-scratch-private.t`).
+`src/qwen_model.cpp`), private to their process: under a shared name
+two processes loading at the same moment would write into each other's activations (`t/12-scratch-private.t`).
 
 ### The memory policy: every model that fits on its own works next to the others
 
@@ -72,11 +71,9 @@ The goal: on the 128 GB box, any model that fits in memory by itself works, thro
 is loaded, with no manual unloads. The server decides what stays, what goes and what waits:
 
 - **Locked weights** (`src/weights_pin.h`). Every registration of file-backed weights locks the range (`mlock`) and then registers
-  it (`hipHostRegister`); its release unregisters and unlocks it. A registered page is still page cache: until 2026-12-21 the
-  kernel could reclaim it (or compaction move it), and each time the amdgpu driver stopped the GPU's queues, validated the range
-  again on the CPU and started them again. Before `amdgpu.no_system_mem_limit=1` (2026-12-20) the driver refused registrations
-  past about 29 GB, which kept memory from filling; without the limit, everything registered, memory filled, and the GPU sat
-  idle while one or two cores restored pages (FLUX.2 dev next to a chat model; FLUX.2 klein 9B with 59 GB free but fragmented).
+  it (`hipHostRegister`); its release unregisters and unlocks it. A registered page is still page cache:
+  unlocked, the kernel can reclaim it (or compaction move it), and each time the amdgpu driver stops the GPU's queues, validates the
+  range again on the CPU and starts them again: the GPU idle, one or two cores busy.
   Locked, the pages stay; MemAvailable leaves them out, so the memory check sees the real room; and a lock that does not fit
   fails the load with "registration" in its message, which makes the server unload its least recently used idle model and try
   again (`load`, `aux_load`, `flux2_dev_load`). The host keeps `vm.compact_unevictable_allowed=0`, so compaction does not move
@@ -85,9 +82,8 @@ is loaded, with no manual unloads. The server decides what stays, what goes and 
 - **`make_room`** (before a load): unloads idle models, least recently used first, until the new one fits in MemAvailable less
   `--models-margin` (`mem_room`). The loaded models' locked weights are not in MemAvailable; the KV store is taken off it while
   a chat model that reads and writes it stays (on disk it is page cache that MemAvailable counts as free, 32 GB here). A model's size is its files and KV caches; FLUX.2 dev's also counts its largest LoRA, which is
-  registered whole next to the transformer (about 74 GB in all). Measured 2026-12-21: without the store counted, FLUX.2 dev was
-  loaded next to Gemma 4 26B and a 32 GB store, 126 GB for 124: the kernel evicted the weights the GPU reads and read them in
-  again (two cores busy, the GPU idle, the text stage 434 s against 21 s, one block of a step 735 s).
+  registered whole next to the transformer (about 74 GB in all). Without the store counted, FLUX.2 dev was loaded
+  next to Gemma 4 26B and a 32 GB store, 126 GB for 124, and the kernel evicted the weights the GPU reads (a text stage of 434 s against 21).
 - **`held_back`** (a request for a model that is not loaded): while an image or audio model is loading or running a job, a model
   that does not fit next to it waits (its request deferred, `waits for X to finish: no room next to it` in the log), and loads
   once the job is done. `make_room` cannot unload a busy model, and a load anyway would push out the job's weights. A model
@@ -96,7 +92,7 @@ is loaded, with no manual unloads. The server decides what stays, what goes and 
 - **`room_for`** (a chat or embedding model, before it is read): what it needs is what the engine will lock (`load_begin`'s bytes, not
   the file's size: Qwen3.8-Flash-Next locks 63 of 114 GB), its KV caches whole and the margin. It loads when that is there or idle
   models can go for it, waits (deferred, `waits for X to be idle` in the log) while a busy model holds it, and is refused (503, with
-  the figures) when it cannot fit even then. Such a load used to run anyway and held the server's thread for 7 minutes (2026-12-23).
+  the figures) when it cannot fit even then.
 - **Read in before registration.** A cold file registered as it is faults its pages in one at a time inside `hipHostRegister`
   (which holds the process's memory map meanwhile): FLUX.2 dev's 35 GB transformer took over 5 minutes that way. GGUF models are
   read ahead in steps (`inference_load_begin`, io_uring); safetensors files are read in by `SafeTensors::register_device` and
@@ -110,13 +106,11 @@ is loaded, with no manual unloads. The server decides what stays, what goes and 
   registered whole by the text stage of a new prompt and released after it (`SafeTensors::release_device`: unregistered,
   unlocked, and the file mapped again over the same range, since `hipHostUnregister` alone leaves the driver's SVM range
   resident). Its pages stay in the page cache, movable and evictable, so the next prompt reads them in quickly. Kept locked
-  for good (2026-12-21), it left 100 GB locked with the transformer, the LoRA and the other models: no free block over 64 kB,
-  compaction failing 420 times a second (locked pages are not moved: `compact_unevictable_allowed=0`), the page cache
-  reclaimed and read back in a loop, and a text stage of 494 s (2026-12-22). The text stage's rows of the last 4 prompts are
+  for good it leaves 100 GB locked and no free block over 64 kB, and the text stage takes 494 s (PLAN.md, Tried and rejected). The text stage's rows of the last 4 prompts are
   kept (31.5 MB each): the same prompt again, with another seed, size or step count, skips the encoder.
 - **A dev job starts on a thread** (`f2dev_job_start`): its LoRA's load and its text stage run there, holding the device's run
   mutex, and the server's loop polls it (`Flux2::Job::starting`, the job's stage `preparing`) and goes on answering chats and
-  other requests. Before (until 2026-12-22) both ran inside the job's request, so a slow text stage held every request.
+  other requests.
 - **An image job's prompt expansion is queued, not run in its request** (`expand_begin`, `exp_drive`): the job waits (stage
   `expanding`) while the expander is loaded in steps if needed and its chat runs as an `alone` job of the expander's queue (it
   starts when nothing else runs on that model, and nothing starts beside it, so the caption is a single run's, the one
@@ -197,7 +191,7 @@ bits per weight. `Q4_0_ROCMFP4_FAST` (101): 17 bytes, `qs[16] e`, one scale; 4.2
 a sign bit and an index into `{0, 1, 2, 3, 4, 6, 8, 10}`; a scale byte is UE4M3 at half scale (`ue4m3_half`;
 0x7f and above decode to 0). The int8 kernels turn four nibbles into four int8 codes with two `v_perm` lookups
 (a positive and a negative 8-entry table, the sign choosing; mask bytes kept ≤ 7, whose behaviour on gfx1151 was
-measured, PLAN.md) and multiply them with `v_dot4` against the Q8_0 activation, which is quantized exactly as
+measured) and multiply them with `v_dot4` against the Q8_0 activation, which is quantized exactly as
 ggml's CPU does, so each block's integer sum equals the reference's. Large ROCmFP4 / FAST matvecs run at
 185–230 GB/s (peak ~256).
 
@@ -316,7 +310,12 @@ DeltaNet (`ssm_alpha`); MoE (`ffn_gate_inp`) or dense FFN.
 | `qwen3moe` | Qwen3-30B-A3B | Qwen3's attention, a 128-expert top-8 MoE with no shared expert |
 | `qwen35` | Qwen3.5-0.8B, Qwen3.5-4B | 3 DeltaNet : 1 gated attention (head_dim 256), dense SwiGLU, RMSNorm residual |
 | `qwen35moe` | Qwen3.6-35B-A3B, Qwen3.5-122B-A10B | the same with a 256-expert top-8 MoE + gated shared expert |
-| `qwen4exp` | Qwen3.8-Flash-Next (177B) | + hyper-connections, PLE, 512 experts top-10, sigmoid DeltaNet gate, MTP draft head |
+| `qwen4exp` | Qwen3.8-Flash-Next (177B), Qwen4-35B-A3B | + hyper-connections, PLE, 512 experts top-10 (Flash), sigmoid DeltaNet gate, MTP draft head; Qwen4-35B-A3B's trunk attention is sparse (QSA, `src/qsa.hip`) |
+| `gemma4` | Gemma 4 26B-A4B, MedGemma 2 26B-A4B | MoE beside a dense MLP, sliding-window and global attention, a vision tower (section 16) |
+| `gemma3` | TranslateGemma 27B and 4B | dense, every 6th layer global, a SigLIP tower (section 16) |
+| `gemma-embedding` | EmbeddingGemma 300M | embeddings |
+| `nemotron_h_moe` | Nemotron-3 | Mamba-2, attention and MoE layers by a hybrid pattern |
+| `glm5-next` | GLM-5.3-Flash | KDA / MLA + indexer, mHC, MoE; experts paged from disk (section 3) |
 
 Attention kernels are compiled for head_dim 64, 128, 256 and 512 (`attn_*_64` ...); `attn_gated` (from `attn_q`'s
 shape) selects the [Q | gate] layout and the output gate. Flash attention (prefill) has variants for every query /
@@ -535,7 +534,7 @@ it is 4.0 s, 58 tok/s and 0.28 s; `--no-readahead` 4.0 s and a 3.4 s pause. No t
 `hipHostRegister` holds the process's memory map (`mmap_lock`) while it faults a cold file in, so a loader thread would
 stall any `mmap` or `munmap` on the server's thread for the whole registration (3.2 s for the 27B in one range; 60 ms a
 piece in 64 MB pieces), while a populate lets go of it as it waits for the disk. The other ways measured (`MAP_POPULATE`,
-`MAP_LOCKED`, `readahead(2)`, `posix_fadvise`, a `dd` child) are in `PLAN.md` item 9. The pattern is the image jobs'
+`MAP_LOCKED`, `readahead(2)`, `posix_fadvise`, a `dd` child) are in `PLAN.md`, Tried and rejected. The pattern is the image jobs'
 (`f2_job_begin`, `step`, `finish`, driven by the tick). `t/13-load-steps.t` (the binding, both ways) and
 `t/65-readahead.t` (the server, both ways, and that it does not spin while it waits; the engine's
 `INFERENCE_LOAD_SLOW_MS` paces the pieces so the read can be watched).
@@ -555,9 +554,7 @@ which could be another model's whole step. Measured 2026-12-14, Qwen3-0.6B strea
 
 | beside | small model during the prefill | its longest pause | big prefill alone / with it | big decode alone / with it |
 |---|---|---|---|---|
-| Qwen3.8-27B, before | 2 tok/s | 0.84 s | 12.9 / 12.9 s | 13.7 / 13.3 tok/s, small 13 tok/s |
 | Qwen3.8-27B, shared | 95 tok/s | 0.22 s | 12.2 / 28.1 s | 14.1 / 6.8 tok/s, small 100 tok/s |
-| qwen4-35b-a3b, before | 6 tok/s | 0.28 s | 3.7 / 3.9 s | 54.8 / 46.0 tok/s, small 46 tok/s |
 | qwen4-35b-a3b, shared | 99 tok/s | 0.21 s | 3.7 / 7.4 s | 61.6 / 30.4 tok/s, small 95 tok/s |
 
 A new request to the small model during the 27B's prefill has its first token in 0.1 s. A FLUX.2 run takes the device in
@@ -601,7 +598,7 @@ hold the request until the image is made: a pull response, so its JSON or PNG go
 answer at once and take the image's answer from a file in `--files` when it is done: through nginx, `GET .../content` is
 `X-Accel-Redirect` to `/rocm-files/` (the 3D files' route; nginx sends the file with its length), else the bytes with
 their length. The jobs run one at a time, driven by `tick` (`img_drive`), and wait for the device like the synchronous answers.
-They are in memory (a restart drops them). The routes are checked by `t/73-qwenimage21.t`, `t/75-qwenimage21-cancel.t` and
+With `--jobs` they are kept over a restart (section 13). The routes are checked by `t/73-qwenimage21.t`, `t/75-qwenimage21-cancel.t` and
 `t/77-qwenimage1.t`; section 13 has the device rules that all the jobs share.
 
 ## 12. Image to 3D (TRELLIS.2)
@@ -665,8 +662,7 @@ activations into two BF16 parts (hi and lo) for two products.
 
 **Two-part BF16 products.** The all-BF16 models (klein 4B, klein 9B BF16) run each BF16 linear's input as two BF16 parts and two
 products (`sddev::linear_bf16_split`), and the attention as `sddev::attention_split` (`sd_flash_attn_split`: K, V and P in two parts;
-S = Qh Kh + Qh Kl, O = Ph Vh + Ph Vl + Pl Vh; Q one part). It is the default since 2026-12-17 (about 2x a step: 23.8 s against 12.0 s
-a 1024 px pass on the 9B), chosen for the edit's accuracy against f32: the BF16 input roundings were the whole error. The flag is set
+S = Qh Kh + Qh Kl, O = Ph Vh + Ph Vl + Pl Vh; Q one part). It is the default since 2026-12-17, chosen for the edit's accuracy against f32: the BF16 input roundings were the whole error. The flag is set
 per model at load (`src/flux2_dit.cpp`): a model with any FP8 or NVFP4 linear keeps the one-part products, so dev and the NVFP4 file
 keep their results. `FLUX2_BF16_SPLIT=0` gives the one-part products for comparison.
 The large products (T >= 1024) take one hipBLASLt algorithm by name (`blt::kSplitAlgo` in `src/sd_device.cpp`, 2026-12-25), not the tuner's
