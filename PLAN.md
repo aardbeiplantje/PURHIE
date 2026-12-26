@@ -19,8 +19,8 @@ Refreshed 2026-12-24. Each item names its open part only.
    four since `go_small` reads without compaction are 0.6 to 2.1 s. Its cost: `make_room` runs again after the read and would count the
    model twice (locked pages leave MemAvailable), so it would unload other models for nothing unless the server learns what is locked.
    Take it up if a `load` line shows many seconds after a `read-ahead` line again with enough memory available.
-3. **Vision** (items 25, 26): compare the picture readers on our pictures (qwen4, Qwen3.8-27B, Qwen3.6-35B-A3B, Gemma 4 26B, the 4B) and
-   set the wrapper's `AI_VISION_MODEL`; Gemma 4's greedy text divergence on the vase picture (low priority).
+3. **Vision** (items 25, 26): the models are compared; open is the user's choice of the default (item 25). Gemma 4's greedy text divergence on
+   the vase picture (low priority).
 4. **Live speech** (item 22): the browser checks (`tools/ui-check/live-mic.js`, the per-recording socket, the "N s behind" line) and the
    `/voice` fallback against a live FLM. Both need the user's browser or host.
 
@@ -182,11 +182,13 @@ Refreshed 2026-12-24. Each item names its open part only.
     step saved every few steps would let it go on, an engine change (`f2dev_job`), if it proves to matter; a restart of aicli itself still
     ends its jobs; the OCR jobs are in memory only; the account key is `X-Remote-User` until item 15 i lands.
 
-25. **Vision model choice.** qwen4 (`qwen4-35b-a3b`) reads pictures with its own tower, and Gemma 4 26B with its own (item 26); aicli's
-    fallback is Qwen3.5-4B. The user asked whether qwen4 is good enough. Open: the same pictures and questions on qwen4, the 27B, the
-    35B-A3B, Gemma 4 and the 4B (`AI_VISION_MODEL` per run, no code change), the answers and prefill times compared, then the wrapper
-    set (`AI_MODEL`, `AI_VISION_MODEL`). The 27B's tower has no picture request in the log yet. (Item 24, the tool-round loop on picture
-    turns, closed 2026-12-19: not seen on Gemma; reopen if it comes back on qwen4, with a cap of about three tool rounds.)
+25. **Vision model choice: measured, the user's decision open.** 14 questions on 8 pictures (a page of notes, a card, a table, a chart, shapes to
+    count, an OpenSCAD four-view render, two generated pictures with faults, two photos), temperature 0, one run each on the live server
+    (2026-12-26), read by hand. Right answers with thinking off / low, and the median seconds an answer: qwen4 13 / 13 (7.2 / 7.4 s),
+    Qwen3.8-27B 13 / 14 (32 / 38 s), Qwen3.5-4B 11 / 11 (7.7 / 13 s), Gemma 4 26B 10 / 12 (3.0 / 15 s), Qwen3.6-35B-A3B 10 / 11 (7.1 / 15 s;
+    one answer looped to the token limit). Gemma gives a picture about 280 tokens where the Qwens give a 1024 x 1024 one about 1050. No
+    model saw that the signs in a picture were doubled, only that their text was garbled. Proposed: qwen4 as the vision model (aicli's
+    setting, or `AI_VISION_MODEL`); it is 42 GB and takes about 45 s to load, the 4B 3 GB.
 
 26. **Gemma 4 vision: served** (`NAME.mmproj.gguf`; the tower's 30 stages and the 16 greedy tokens match transformers). Open (low
     priority): on the BF16 vase picture the greedy text diverges from transformers after "motifs"; the processor's rows differ by 6e-4
