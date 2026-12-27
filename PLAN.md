@@ -105,12 +105,11 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
       in `/models/trellis2/TRELLIS.2-Turbo` (links to the original's other files), run by the engine as it is (`0953216`: the samplers come from
       `pipeline.json`). Measured 2026-12-27 at 1024, shape steps: panda 876 s to 171, vase 323 to 58; Chamfer against the original
       0.0056 (the original with other noise: 0.0060; the same mesh sampled twice: 0.0045); its vase has a slit that the printing solid
-      closes. Served as `trellis-2-turbo`, the default when a request names no model; `trellis-2` by name. The texture flow is now the
-      slowest stage (panda 431 s); the 4-step texture LoRA of
-      `zjwfufu/SMD-TRELLIS.2` (MIT; merged by `tools/trellis_merge_lora.cpp` into `/data/smd-trellis2/tex_1024_merged.safetensors`, bit-equal to
-      a PyTorch merge) takes the texture flow at 1024 from 432 to 155 s (panda), 388 to 129 (backpack), 157 to 60 (vase); same mesh and
-      noise, mean colour difference 2.7 to 6.7 of 255, 2 to 5 levels darker in the main colours, no visible loss. Not served: it is for the
-      1024 flow only, and `pipeline.json` has one `tex_slat_sampler` for both resolutions (512 must keep the original flow at 12 steps).
+      closes. Served as `trellis-2-turbo`, the default when a request names no model; `trellis-2` by name. Its texture flow at 1024 is
+      `zjwfufu/SMD-TRELLIS.2`'s 4-step LoRA (MIT, `/data/smd-trellis2/texture`) merged into the original by `tools/trellis_merge_lora.cpp`,
+      with its steps in `pipeline.json`'s `tex_slat_sampler_1024`; 512 keeps the original flow at 12 steps. Texture flow: panda 432 s to
+      155, backpack 388 to 129, vase 157 to 60; same mesh and noise, mean colour difference 2.7 to 6.7 of 255, no visible loss. The whole
+      textured panda over HTTP: 736 s (2026-12-28; before: 1009 s).
     - (e) printing: the rules are the user's (Decisions, 2026-11-26); not checked on a model with a designed cavity (a whistle).
     - (i) access by the harness's login: waits on the user (when this project joins `./aicli.git`, or its RS256 JWT is accepted here:
       `auth_request` to `/auth/verify`, `X-User`, `X-Account`; files under `/scratch/<acct>/` and `/rocm-files/<acct>/`). Until then:
