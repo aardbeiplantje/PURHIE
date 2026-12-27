@@ -48,8 +48,8 @@ for (1 .. 600) { last if -S $sock; sleep 0.1 }
 ok(-S $sock, 'the server with --trellis2 listens') or BAIL_OUT('no server');
 
 my ($st, $body) = http(GET => '/v1/models?kind=3d');
-my ($m) = eval { @{ $J->decode($body)->{data} } };
-is($m && $m->{id}, 'trellis-2', 'the 3D model is listed') or diag $body;
+my ($m) = eval { grep { $_->{id} eq 'trellis-2' } @{ $J->decode($body)->{data} } };  # (trellis-2-turbo is listed too, when served)
+is($m && $m->{id}, 'trellis-2', 'the 3D model trellis-2 is listed') or diag $body;
 is($m && $m->{kind}, '3d', 'its kind is 3d');
 is_deeply($m && $m->{endpoints}, ['/v1/3d/generations'], 'its endpoint');
 ok($m && $m->{description} && $m->{usage} && $m->{parameters}{image}, 'its purpose and usage');

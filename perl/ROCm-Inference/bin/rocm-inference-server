@@ -115,7 +115,11 @@ my %ENDPOINTS = (chat => ["/v1/chat/completions", "/v1/completions"], embedding 
                  image => ["/v1/images/generations"], audio => ["/v1/audio/generations", "/v1/audio/jobs"], '3d' => ["/v1/3d/generations"],
                  ocr => ["/v1/ocr", "/v1/ocr/jobs"], stream => ["/v1/audio/streams"]);
 my %AUX_KIND = (whisper => "transcription", nemotron => "stream", tts => "speech", sd => "image", trellis2 => "3d", qwenimage21 => "image", ocr => "ocr",
-                'flux2-4b' => "image", 'flux2-9b-nvfp4' => "image", 'flux2-9b' => "image", 'flux2-dev' => "image", qwenimage1 => "image");
+                'flux2-4b' => "image", 'flux2-9b-nvfp4' => "image", 'flux2-9b' => "image", 'flux2-dev' => "image", qwenimage1 => "image",
+                'trellis2-turbo' => "3d");
+# the TRELLIS.2 models: the id a request names, and the kind of the aux record that serves it. trellis-2 is the 4B model (DIR/TRELLIS.2-4B,
+# always with --trellis2); trellis-2-turbo the distilled one (DIR/TRELLIS.2-Turbo, when it is complete)
+my %T2_KIND = ('trellis-2' => 'trellis2', 'trellis-2-turbo' => 'trellis2-turbo');
 # the limits the requests are checked against: GET /v1/models lists each model's (model_limits), GET /v1/version the server's
 my $API_VERSION     = 1;      # the API's version: a client checks it before it relies on a field of a newer one
 my $LOGPROBS_MAX    = 5;      # a raw completion's logprobs: the most probable alternatives per token, 0 to 5
@@ -234,6 +238,12 @@ sub aux_load {
         my $m = flux2_dev_load($a) or return undef;
         return aux_loaded($a, $kind, $m);
     }
+    # the two TRELLIS.2 models share most of their files, but each locks its own pages (about 16 GB): the other one is unloaded
+    # first when it is loaded and idle
+    if ($kind =~ /\Atrellis2/) {
+        my $other = $AUX{ $kind eq 'trellis2' ? 'trellis2-turbo' : 'trellis2' };
+        unload($other) if $other && $other->{m} && idle($other);
+    }
     make_room($a);
     my $m;
     while (1) {
@@ -242,6 +252,7 @@ sub aux_load {
           : $kind eq 'nemotron' ? ROCm::Inference::nemotron_load($a->{path})
           : $kind eq 'tts'     ? speech_load($a->{path}, $a->{codec})
           : $kind eq 'trellis2' ? ROCm::Inference::Trellis2->new($a->{path}, comfyui => $o{zimage})
+          : $kind eq 'trellis2-turbo' ? ROCm::Inference::Trellis2->new($a->{path}, comfyui => $o{zimage}, turbo => 1)
           : $kind eq 'qwenimage21' ? ROCm::Inference::QwenImage21->new($a->{path})
           : $kind eq 'qwenimage1' ? ROCm::Inference::QwenImage1->new($a->{path})
           : $kind eq 'ocr' ? ROCm::Inference::OCR->new($a->{path})
@@ -679,14 +690,27 @@ die "--audioldm2 $o{audioldm2}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n"
 $LOG->info('model', model => 'audioldm2', event => 'load', msg => "loaded from $o{audioldm2}") if $AUDIOLDM2;
 $LOG->info('model', model => 'trellis-2', event => 'available', msg => "from $o{trellis2}; loaded on its first request") if $o{trellis2};
 # TRELLIS.2 (--trellis2 DIR: the files of ROCm::Inference::Trellis2): an image to a textured 3D model (binary glTF); its name is
-# "trellis-2". A unit of the memory policy (its files, about 16 GB, are registered for the device when it is loaded): loaded by its
-# first request, unloaded when another model needs the room and no job runs. The files are checked at the start.
+# "trellis-2" (the 4B model). A unit of the memory policy (its files, about 16 GB, are registered for the device when it is
+# loaded): loaded by its first request, unloaded when another model needs the room and no job runs. The files are checked at the start.
+# "trellis-2-turbo" (the distilled model, DIR/TRELLIS.2-Turbo: the same layout, 4 steps): served when that directory is complete; an
+# incomplete one is logged and left out. The default model is trellis-2-turbo when it is served.
 die "--trellis2 $o{trellis2}: not a directory\n" if $o{trellis2} && !-d $o{trellis2};
 if ($o{trellis2}) {
     my $bytes = eval { ROCm::Inference::Trellis2->bytes($o{trellis2}, comfyui => $o{zimage}) };
     die "--trellis2 $o{trellis2}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" unless defined $bytes;
     $AUX{trellis2} = { id => 'trellis-2', aux => 'trellis2', path => $o{trellis2}, info => { bytes => $bytes }, dir => 1, m => undef,
                        used => 0, queue => [], running => [] };
+    if (-d "$o{trellis2}/TRELLIS.2-Turbo") {
+        my $turbo = eval { ROCm::Inference::Trellis2->bytes($o{trellis2}, comfyui => $o{zimage}, turbo => 1) };
+        if (defined $turbo) {
+            $AUX{'trellis2-turbo'} = { id => 'trellis-2-turbo', aux => 'trellis2-turbo', path => $o{trellis2}, info => { bytes => $turbo },
+                                       dir => 1, m => undef, used => 0, queue => [], running => [] };
+            $LOG->info('model', model => 'trellis-2-turbo', event => 'available',
+                       msg => "from $o{trellis2}/TRELLIS.2-Turbo; loaded on its first request");
+        } else {
+            $LOG->warn_(model => 'trellis-2-turbo', event => 'available', msg => "left out: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
+        }
+    }
 }
 # Qwen-Image 2.1 (--qwen-image DIR, else the --zimage directory when it has the files: a ComfyUI models directory, see
 # ROCm::Inference::QwenImage21): text to image, an RGBA PNG; its name is "qwen-image-2.1". A unit of the memory policy (about 24 GB
@@ -1446,7 +1470,8 @@ my %IMAGE_COMMON = (
 );
 my %IMAGE_INFO = (
     'trellis-2' => {
-        description => 'An image to a textured 3D model (binary glTF) with TRELLIS.2 (--trellis2 DIR). The object is cut out (the image\'s '
+        description => 'An image to a textured 3D model (binary glTF) with TRELLIS.2, the 4B model (--trellis2 DIR, DIR/TRELLIS.2-4B; '
+                     . 'the default unless trellis-2-turbo is served). The object is cut out (the image\'s '
                      . 'alpha channel, or BiRefNet) and cropped as the ComfyUI workflow does; 512, or the 1024 cascade; simplified to 700,000 '
                      . 'faces with a 4096 texture; or the mesh alone (texture false), or a binary STL of it for 3D printing (format stl). '
                      . 'A job takes minutes: POST starts it, GET polls it, GET .../content gives the model.',
@@ -1566,6 +1591,15 @@ my %IMAGE_INFO = (
             fast => { type => 'boolean', default => 'false (--minimax-fast: true)', note => 'the fast linears (hipBLASLt, about twice as fast, the image a little different) or the exact path' } },
     },
 );
+# trellis-2-turbo: the same parameters and endpoint as trellis-2 (they share one structure: its description and usage differ)
+$IMAGE_INFO{'trellis-2-turbo'} = { %{ $IMAGE_INFO{'trellis-2'} },
+    description => 'An image to a textured 3D model (binary glTF) with TRELLIS.2, the distilled model (--trellis2 DIR, '
+                 . 'DIR/TRELLIS.2-Turbo: the same pipeline with 4 sampling steps for the shape and no guidance, about five times faster '
+                 . 'in those steps). The default when it is served; trellis-2 is the 4B model with the full sampler. Otherwise the same '
+                 . 'as trellis-2: the object is cut out, '
+                 . 'and the output is a textured binary glTF, a mesh alone (texture false), or a binary STL (format stl).',
+    usage => 'POST /v1/3d/generations {"model":"trellis-2-turbo","image":"<base64 PNG>","resolution":1024,"seed":0}; then '
+           . 'GET /v1/3d/generations/<id> until its status is completed; then GET /v1/3d/generations/<id>/content' };
 sub with_image_info {  # an image model's entry with its purpose, usage and parameters
     my ($e) = @_;
     return $e unless ($e->{kind} // '') =~ /\A(?:image|3d)\z/;
@@ -3159,13 +3193,15 @@ sub exp_answer {
 # ---- 3D (TRELLIS.2). POST /v1/3d/generations starts a job on an image and answers at once with its id (a job takes minutes);
 # GET /v1/3d/generations/ID is its state (in_progress with the stage and its step, completed, failed); GET /v1/3d/generations/ID/content
 # is the model (binary glTF, model/gltf-binary); GET /v1/3d/generations lists the jobs kept. The request: JSON with the image in base64
-# (or a data URL), or multipart/form-data with the image file in the part "image"; the options: resolution (512, or 1024: the cascade;
+# (or a data URL), or multipart/form-data with the image file in the part "image"; the options: model (trellis-2-turbo when served,
+# else trellis-2), resolution (512, or 1024: the cascade;
 # 1024 by default), seed (0), faces (700000: the simplification's target), texture_size (4096), remove_background (auto: the alpha
 # channel when the image has one, else BiRefNet; true; false: the whole image). One job at a time (429 while one runs); the image and
 # audio generators answer 503 meanwhile (the job holds the device layer). The last few finished jobs keep their models for downloads,
 # as files in $FILES (through nginx, nginx sends them). A job is its user's (nginx's X-Remote-User; without one, every request is
 # the same user): another user's requests do not see it (404, as for an id that does not exist; not in the listing; not named in
-# the busy answers), and its id is random (128 bits), so it cannot be guessed.
+# the busy answers), and its id is random (128 bits), so it cannot be guessed. The model: trellis-2 (the 4B model) or trellis-2-turbo
+# (DIR/TRELLIS.2-Turbo, the default when it is served); a job keeps its model (its record's aux kind), and a resume uses that model.
 my (%JOB3D, @JOB3D_ORDER, $JOB3D_RUN);
 my $JOB3D_KEEP = 4;
 # --jobs DIR: the 3D jobs on disk: a record per job (its user, options, start options, status, output), its input image, its
@@ -3182,7 +3218,7 @@ sub write_whole {  # bytes into a file, written whole (a temporary name, then re
 sub job3d_save {  # the job's record (nothing without --jobs)
     my ($j) = @_;
     return unless $JOBS3D;
-    my %rec = map { $_ => $j->{$_} } qw(id user created status options start bytes error file seconds);
+    my %rec = map { $_ => $j->{$_} } qw(id user created status options start bytes error file seconds aux);
     write_whole("$JOBS3D/$j->{id}.json", $J->encode(\%rec))
         or $LOG->warn_(event => '3d', msg => "$j->{id}: cannot write its record in $JOBS3D");
 }
@@ -3204,12 +3240,17 @@ sub job3d_forget {  # a job dropped from the list: its record, its input and its
     file_drop($old->{file});
     unlink "$JOBS3D/$old->{id}.json", "$JOBS3D/$old->{id}.image" if $JOBS3D;
 }
-sub job3d_start {  # the job's start on the trellis model; with --jobs its stage outputs go to DIR/3d/cache
-    my ($T, $image, %opts) = @_;
+# the stage outputs of a model's jobs (--jobs): DIR/3d/cache for trellis-2, DIR/3d/cache-turbo for trellis-2-turbo. The engine's stage
+# keys do not name the model, so the two models never share a directory.
+sub job3d_cache_dir { my ($kind) = @_; return ($kind // '') eq 'trellis2-turbo' ? "$JOBS3D/cache-turbo" : "$JOBS3D/cache" }
+sub job3d_start {  # the job's start on the trellis model of $kind; with --jobs its stage outputs go to the model's cache directory
+    my ($T, $kind, $image, %opts) = @_;
     if ($JOBS3D) {
-        mkdir $JOBS3D unless -d $JOBS3D;
-        mkdir "$JOBS3D/cache" unless -d "$JOBS3D/cache";
-        $T->cache_dir("$JOBS3D/cache");
+        for my $d ($JOBS3D, job3d_cache_dir($kind)) {
+            next if -d $d;
+            mkdir $d or $LOG->warn_(event => '3d', msg => "cannot make $d: $!");
+        }
+        $T->cache_dir(job3d_cache_dir($kind));
     }
     return $T->start($image, %opts);
 }
@@ -3242,6 +3283,7 @@ sub job3d_load {  # --jobs: the records become the jobs again; one the server st
         close $fh;
         my $j = eval { $J->decode($text) };
         next unless ref $j eq 'HASH' && ($j->{id} // '') eq $id;
+        $j->{aux} //= 'trellis2';  # (a record from before the two models: trellis-2)
         if ($j->{status} eq 'in_progress') {
             $j->{status} = 'interrupted';
             $j->{error} = 'the server stopped while it ran: POST /v1/3d/generations/ID/resume continues it';
@@ -3280,7 +3322,7 @@ sub job3d_running_note {  # the running job's id for its own user's busy answers
 sub job3d_reap {  # the running job's state; a finished job's model (or error) into its record
     return unless defined $JOB3D_RUN;
     my $j = $JOB3D{$JOB3D_RUN};
-    my $a = $AUX{trellis2};
+    my $a = $j ? $AUX{ $j->{aux} } : undef;  # the record of the job's own model
     if (!$j || !$a || !$a->{m}) {
         undef $JOB3D_RUN;
         $a->{busy} = 0 if $a;
@@ -3317,7 +3359,7 @@ sub job3d_reap {  # the running job's state; a finished job's model (or error) i
         my $path;  # (kept in memory only when the file cannot be written)
         if ($JOBS3D) {
             $path = "$JOBS3D/$name" if write_whole("$JOBS3D/$name", $glb);
-            cache_prune("$JOBS3D/cache", $JOBS3D_CACHE_MAX);
+            cache_prune(job3d_cache_dir($j->{aux}), $JOBS3D_CACHE_MAX);
         } else {
             $path = file_put($name, $glb);
         }
@@ -4525,9 +4567,15 @@ route::get '/v1/ocr/jobs/:id/content' => sub {
     return { object => 'ocr', model => $j->{model}, created => $j->{created}, text => $j->{text} };
 };
 
+sub job3d_model {  # a job's model id (its aux kind; a record without one is trellis-2)
+    my ($j) = @_;
+    my %id = reverse %T2_KIND;
+    return $id{ $j->{aux} // 'trellis2' } // 'trellis-2';
+}
+sub served_3d { return grep { $AUX{ $T2_KIND{$_} } } sort keys %T2_KIND }  # the 3D model ids this server serves
 sub job3d_entry {
     my ($j) = @_;
-    return { id => $j->{id}, object => '3d.generation', model => 'trellis-2', created => $j->{created}, status => $j->{status},
+    return { id => $j->{id}, object => '3d.generation', model => job3d_model($j), created => $j->{created}, status => $j->{status},
              options => $j->{options}, seconds => 0 + sprintf('%.1f', $j->{seconds} // 0),
              ($j->{status} eq 'in_progress' ? (progress => { stage => $j->{stage}, step => $j->{step}, steps => $j->{steps} }) : ()),
              ($j->{status} eq 'completed' ? (bytes => $j->{bytes}, content => "/v1/3d/generations/$j->{id}/content") : ()),
@@ -4551,7 +4599,7 @@ sub image_to_png {  # an image ffmpeg reads (WebP, ...) as PNG bytes with its al
 
 route::post '/v1/3d/generations' => sub {
     my ($req) = @_;
-    my $a = $AUX{trellis2} or error(503, 'no 3D model: start the server with --trellis2 DIR', 'server_error');
+    error(503, 'no 3D model: start the server with --trellis2 DIR', 'server_error') unless $AUX{trellis2};
     job3d_reap();
     qi21_reap();
     error(503, qi_busy_text(), 'server_error') if $QI21{running};
@@ -4574,8 +4622,11 @@ route::post '/v1/3d/generations' => sub {
         $image = decode_base64($b64);
     }
     error(400, 'image: empty, or not base64') unless defined $image && length $image;
-    my $model = $p->{model} // 'trellis-2';
-    error(400, "model: '$model' is not served (this server has trellis-2)") unless $model eq 'trellis-2';
+    # the model: trellis-2-turbo when the server serves it (DIR/TRELLIS.2-Turbo), else trellis-2; a name the server does not serve is 400
+    my $model = $p->{model} // ($AUX{'trellis2-turbo'} ? 'trellis-2-turbo' : 'trellis-2');
+    my $kind = ref $model ? undef : $T2_KIND{$model};
+    error(400, "model: '$model' is not served (this server has " . join(' and ', served_3d()) . ")") unless $kind && $AUX{$kind};
+    my $a = $AUX{$kind};
     my $res = $p->{resolution} // 1024;
     error(400, "resolution: 512 or 1024, not '$res'") unless $res =~ /\A(?:512|1024)\z/;
     my $seed = $p->{seed} // 0;
@@ -4605,20 +4656,20 @@ route::post '/v1/3d/generations' => sub {
                 remove_background => $rb eq 'auto' ? 'auto' : ($rb eq 'true' || $rb eq '1') ? 1 : 0,
                 texture => $texture, format => $fmt, ($fmt eq 'stl' ? (size_mm => 0 + $size) : ()),
                 ($hollow > 0 ? (hollow_mm => 0 + $hollow, drain_mm => 0 + $drain) : ()));
-    my $T = eval { aux_get('trellis2') } or error(500, '3D model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
-    my $started = eval { job3d_start($T, $image, %opts) };
+    my $T = eval { aux_get($kind) } or error(500, '3D model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
+    my $started = eval { job3d_start($T, $kind, $image, %opts) };
     my $input = $image;  # (the bytes the job read: kept with its record)
     if (!defined $started && $@ =~ /cannot be decoded/) {  # WebP and the other formats stb_image does not read: through ffmpeg, as PNG
         my $png = image_to_png($image);
         if (defined $png) {
             $input = $png;
-            $started = eval { job3d_start($T, $png, %opts) };
+            $started = eval { job3d_start($T, $kind, $png, %opts) };
         }
     }
     error(400, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) =~ s/\AROCm::Inference: t2_start: //r) unless defined $started;
     error(429, 'a 3D generation is running: try again when it completes', 'rate_limit_error') unless $started;
     my $id = job3d_new_id();
-    $JOB3D{$id} = { id => $id, user => job3d_user($req), created => time, status => 'in_progress',
+    $JOB3D{$id} = { id => $id, user => job3d_user($req), aux => $kind, created => time, status => 'in_progress',
                     options => { %opts, remove_background => $rb, texture => $opts{texture} ? JSON::PP::true : JSON::PP::false },
                     start => { %opts }, stage => 'starting', step => 0, steps => 0, seconds => 0 };
     push @JOB3D_ORDER, $id;
@@ -4638,18 +4689,20 @@ route::post '/v1/3d/generations' => sub {
 # started with are read back, and the stages it finished are not run again
 route::post '/v1/3d/generations/:id/resume' => sub {
     my ($req) = @_;
-    my $a = $AUX{trellis2} or error(503, 'no 3D model: start the server with --trellis2 DIR', 'server_error');
     job3d_reap();
     my $j = job3d_of($req);
     error(409, "the 3D generation is $j->{status}: only an interrupted one resumes") unless $j->{status} eq 'interrupted';
+    # the job's own model: when the server does not serve it any more, 503 names it
+    my $a = $AUX{ $j->{aux} } or error(503, job3d_model($j) . ' is not served by this server (trellis-2 needs --trellis2 DIR; '
+                                            . 'trellis-2-turbo needs DIR/TRELLIS.2-Turbo as well): its job cannot resume', 'server_error');
     error(429, 'a 3D generation is running' . job3d_running_note($req) . ': try again when it completes', 'rate_limit_error')
         if defined $JOB3D_RUN;
     error(503, qi_busy_text(), 'server_error') if $QI21{running};
     error(409, 'it cannot be resumed: its start options or its files are not kept (--jobs)') unless $JOBS3D && ref $j->{start} eq 'HASH';
     my $image = job3d_read_image($j->{id});
     error(409, 'its input image is gone: submit the job again') unless defined $image && length $image;
-    my $T = eval { aux_get('trellis2') } or error(500, '3D model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
-    my $started = eval { job3d_start($T, $image, %{ $j->{start} }) };
+    my $T = eval { aux_get($j->{aux}) } or error(500, '3D model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
+    my $started = eval { job3d_start($T, $j->{aux}, $image, %{ $j->{start} }) };
     error(500, ($@ || 'the job did not start') =~ s/ at \S+ line \d+\.?\n?\z//r) unless defined $started;
     error(429, 'a 3D generation is running: try again when it completes', 'rate_limit_error') unless $started;
     @$j{qw(status error stage step steps seconds)} = ('in_progress', undef, 'starting', 0, 0, 0);
@@ -4677,7 +4730,8 @@ route::delete '/v1/3d/generations/:id' => sub {
     my $j = job3d_of($req);
     error(409, "3D generation '$j->{id}' is $j->{status}: only a running one is cancelled", 'invalid_request_error')
         unless defined $JOB3D_RUN && $JOB3D_RUN eq $j->{id};
-    $AUX{trellis2}{m}->cancel if $AUX{trellis2} && $AUX{trellis2}{m};
+    my $a = $AUX{ $j->{aux} };  # the running job's own model
+    $a->{m}->cancel if $a && $a->{m};
     $LOG->info('request', event => '3d', msg => "$j->{id}: cancel requested");
     return job3d_entry($j);
 };
@@ -5405,7 +5459,7 @@ $JOBS3D = $o{jobs} ? "$o{jobs}/3d" : undef;  # the jobs kept on disk (--jobs): t
 $JOBSIMG = $o{jobs} ? "$o{jobs}/images" : undef;
 if ($JOBS3D) {
     # the directories: --jobs itself must exist (a mount, say); the rest is made here
-    for my $d ($o{jobs}, $JOBS3D, "$JOBS3D/cache", $JOBSIMG) {
+    for my $d ($o{jobs}, $JOBS3D, "$JOBS3D/cache", "$JOBS3D/cache-turbo", $JOBSIMG) {
         next if -d $d;
         next if mkdir $d;
         # (the server serves without it: the jobs are in memory only)
@@ -5647,15 +5701,20 @@ rest) for C</v1/audio/generations>. Loaded at the start, on the GPU. A server wi
 
 =item --trellis2 F<dir>
 
-TRELLIS.2, an image to a textured 3D model (binary glTF), for C</v1/3d/generations>; its name is C<trellis-2>. The
-directory holds the TRELLIS.2-4B checkpoints (F<dir/TRELLIS.2-4B> or F<dir> itself: F<pipeline.json> and F<ckpts/>),
+TRELLIS.2, an image to a textured 3D model (binary glTF), for C</v1/3d/generations>. Two models: C<trellis-2>, the 4B
+model (F<dir/TRELLIS.2-4B>), and C<trellis-2-turbo>, the distilled one (F<dir/TRELLIS.2-Turbo>: the same layout, its own
+F<pipeline.json> and F<ckpts/>, most of its checkpoints symlinks into F<TRELLIS.2-4B>). The Turbo model takes 4 steps for the
+shape (no guidance), about five times faster in those steps; it is served when its directory is complete (an incomplete one
+is logged and left out) and is the default: a request without C<model> gets it, else C<trellis-2>. The directory holds the
+TRELLIS.2-4B checkpoints (F<dir/TRELLIS.2-4B> or F<dir> itself: F<pipeline.json> and F<ckpts/>),
 TRELLIS-image-large's sparse-structure decoder (F<ss_dec_conv3d_16l8_fp16.safetensors> in F<dir/TRELLIS-image-large/ckpts>,
 F<dir/ckpts> or F<dir>), DINOv3 (F<dino_v3_L_naf_fp32.safetensors> in F<dir> or F<dir/clip_vision>) and, optional, BiRefNet
 (F<birefnet.safetensors> in F<dir> or F<dir/background_removal>: without it only images with an alpha channel are cut out).
 With C<--zimage> (a ComfyUI models directory), its F<clip_vision> and F<background_removal> are searched too, so the two
 need not be copied next to TRELLIS.2.
-The files are checked at the start; the model is loaded by its first request (about 16 GB, registered for the device) and is
-a unit of the memory policy, as a chat model is (never unloaded while a job runs).
+The files are checked at the start; each model is loaded by its first request (about 16 GB, registered for the device) and is
+a unit of the memory policy, as a chat model is (never unloaded while a job runs). The two share most files but lock their own
+pages, so loading one unloads the other when it is idle.
 
 =item --ocr F<dir>
 
@@ -5812,8 +5871,9 @@ server does not do it again and again.
 The 3D jobs (F<dir>/3d): each job's record and input image, its model (C<3d_ID.glb> or C<.stl>), and the stage
 outputs of the pipeline (F<dir>/3d/cache: the sparse structure and the shape latents, each under a key of the image, the seed
 and the stage). A job survives a restart of the server: one that was running is C<interrupted>, and
-C<POST /v1/3d/generations/ID/resume> continues it from its finished stages. Another job on the same image and seed reuses
-its sparse structure (the resolution does not change it). The stage files are kept up to 1 GB (the least recently written
+C<POST /v1/3d/generations/ID/resume> continues it from its finished stages. Another job of the same model on the same image and
+seed reuses its sparse structure (the resolution does not change it); each model has its own directory (F<dir>/3d/cache for
+C<trellis-2>, F<dir>/3d/cache-turbo for C<trellis-2-turbo>), and its stage files are kept up to 1 GB (the least recently written
 go first). Without it, the jobs live in memory only, and a restart loses them.
 
 =item --files F<dir>
@@ -6011,7 +6071,8 @@ with its step, while it runs), C<DELETE /v1/audio/jobs/ID> cancels it (at its ne
 
 C<POST /v1/3d/generations> (with C<--trellis2>): an image to a textured 3D model. A JSON body with the C<image> in base64
 (PNG, JPEG, their EXIF orientation applied; WebP and the rest through ffmpeg) or as a data URL, or C<multipart/form-data> with the image file in the part
-C<image>; the options C<resolution> (512, or 1024: the cascade; 1024 by default), C<seed> (0), C<faces> (700000: the
+C<image>; the options C<model> (C<trellis-2-turbo> when the server serves it, else C<trellis-2>; another name is 400), C<resolution> (512,
+or 1024: the cascade; 1024 by default), C<seed> (0), C<faces> (700000: the
 simplification's target), C<texture_size> (4096), C<remove_background> (C<auto>: the alpha channel when the image has
 one, else BiRefNet; C<true>; C<false>: the whole image), C<texture> (C<true>; C<false>: the mesh alone, without the texture
 flow, the unwrap and the bake, so faster), C<format> (C<glb>; C<stl>: a binary STL of the mesh, no texture, for 3D printing:

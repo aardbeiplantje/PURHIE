@@ -28,7 +28,8 @@ HOST_TZ=${HOST_TZ:-UTC}
 # only, so they default on only when ZIMAGE_DIR is set.
 #   comfyui/         a ComfyUI models directory: Z-Image (--zimage) and Qwen-Image 2.1 (--qwen-image)
 #   audioldm2/       AudioLDM 2 (--audioldm2)
-#   trellis2/        TRELLIS.2 (--trellis2); its DINOv3 and BiRefNet are links into the ComfyUI tree
+#   trellis2/        TRELLIS.2 (--trellis2): TRELLIS.2-4B, and TRELLIS.2-Turbo (the distilled model, when there);
+#                    its DINOv3 and BiRefNet are links into the ComfyUI tree
 #   flux2-klein-4b/, FLUX.2-klein-9b-nvfp4/ and FLUX.2-klein-9b/  FLUX.2 klein (4B, 9B NVFP4, 9B BF16): the server finds them here, no
 #                    flag; the 9B pair reads Qwen3-8B/ from here, and the 4B's and 9B's VAE and text encoder are links into the ComfyUI tree
 #   minimax-h3/      MiniMax-H3-Image (--minimax)

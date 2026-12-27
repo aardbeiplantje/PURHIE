@@ -2490,12 +2490,21 @@ my @T2_CKPTS = qw(ss_flow_img_dit_1_3B_64_bf16 slat_flow_img2shape_dit_1_3B_512_
 
 # the files of DIR: { trellis2_dir, ss_dec, dinov3, birefnet (undef: none), all => [every file] }; dies when one is missing.
 # comfyui => MODELS: a ComfyUI models directory searched too for DINOv3 (clip_vision/) and BiRefNet (background_removal/)
+# turbo => 1: the distilled model, DIR/TRELLIS.2-Turbo (its own pipeline.json and ckpts/: 4 steps, no guidance, read from the
+# pipeline.json by the engine; its ckpts/ share most files with TRELLIS.2-4B). Everything else is shared with the 4B model.
 sub files {
     my ($class, $dir, %o) = @_;
     my @comfy = grep { defined && length } $o{comfyui};
     my ($first) = sub { (grep { -f } @_)[0] };
-    my ($t2) = grep { -f "$_/pipeline.json" && -d "$_/ckpts" } ("$dir/TRELLIS.2-4B", $dir);
-    die "trellis2: no TRELLIS.2-4B directory (pipeline.json and ckpts/) in $dir\n" unless $t2;
+    my $t2;
+    if ($o{turbo}) {
+        $t2 = "$dir/TRELLIS.2-Turbo";
+        die "trellis2: no TRELLIS.2-Turbo directory (pipeline.json and ckpts/) in $dir\n"
+            unless -f "$t2/pipeline.json" && -d "$t2/ckpts";
+    } else {
+        ($t2) = grep { -f "$_/pipeline.json" && -d "$_/ckpts" } ("$dir/TRELLIS.2-4B", $dir);
+        die "trellis2: no TRELLIS.2-4B directory (pipeline.json and ckpts/) in $dir\n" unless $t2;
+    }
     my @ck = map { "$t2/ckpts/$_.safetensors" } @T2_CKPTS;
     for my $f (@ck) { die "trellis2: no file $f\n" unless -f $f }
     my $ss = $o{ss_dec} // $first->(map { "$_/ss_dec_conv3d_16l8_fp16.safetensors" } "$dir/TRELLIS-image-large/ckpts", "$dir/ckpts", $dir);

@@ -627,6 +627,10 @@ is the model). The stages, each checked against its python oracle (`tests/*_veri
   condition in its cost kernel). `tests/solid_verify.cpp` checks the device against a host reference and the topology.
 - **Files:** the finished models are files in a scratch tmpfs (`--files`), sent by nginx (`X-Accel-Redirect`); a job
   belongs to its user (`X-Remote-User`) and has a random 128-bit id.
+- **Two models:** `trellis-2` is the 4B model (`DIR/TRELLIS.2-4B`); `trellis-2-turbo` is the distilled one (`DIR/TRELLIS.2-Turbo`,
+  the same layout with 4 shape steps and no guidance, about five times faster in them). Turbo is served when its directory is
+  complete and is the default (a request without `model`); a job keeps its model, and the two load one at a time (each locks its
+  own pages, about 16 GB).
 
 ## 12b. FLUX.2 klein 4B: text to image and edit
 
