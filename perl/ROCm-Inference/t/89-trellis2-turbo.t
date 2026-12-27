@@ -15,7 +15,9 @@ use Time::HiRes qw(sleep);
 # The directory without TRELLIS.2-Turbo lists trellis-2 alone and defaults to it; an incomplete TRELLIS.2-Turbo (empty) leaves it out
 # and the server starts. With --jobs, a record written before the models (no "aux") is listed as trellis-2. The servers run one after
 # the other. Needs the TRELLIS.2 files with TRELLIS.2-Turbo (ROCM_INFERENCE_TEST_TRELLIS2=DIR) and an image
-# (ROCM_INFERENCE_TEST_TRELLIS2_IMAGE=PNG); the 512 jobs with texture false, a few minutes each with the model loads.
+# (ROCM_INFERENCE_TEST_TRELLIS2_IMAGE=PNG); the 512 jobs with texture false, a few minutes each with the model loads. The texture jobs
+# (512 and 1024, texture true) are stopped once their texture flow is seen: the 1024 job runs the shape cascade first, so each takes
+# several minutes; each poll is limited to 20 minutes.
 my $dirt = $ENV{ROCM_INFERENCE_TEST_TRELLIS2};
 my $img = $ENV{ROCM_INFERENCE_TEST_TRELLIS2_IMAGE};
 plan skip_all => 'set ROCM_INFERENCE_TEST_TRELLIS2 (the --trellis2 directory) and ROCM_INFERENCE_TEST_TRELLIS2_IMAGE (a PNG) to run'
@@ -132,6 +134,41 @@ is((eval { $J->decode($body) } // {})->{model}, 'trellis-2', 'the cancel answer 
 ($state) = run_to_end($job->{id}, @alice);
 is($state->{status}, 'failed', 'the cancelled job ends as failed') or diag $J->encode($state);
 like($state->{error} // '', qr/cancelled/, 'with the error "cancelled"');
+
+# the texture flow of trellis-2-turbo runs the steps of its pipeline.json: 512 its tex_slat_sampler, 1024 tex_slat_sampler_1024
+# (tex_slat_sampler when that entry is absent)
+open my $pjh, '<:raw', "$dirt/TRELLIS.2-Turbo/pipeline.json" or die "$dirt/TRELLIS.2-Turbo/pipeline.json: $!";
+my $pjs = do { local $/; <$pjh> };
+close $pjh or die "$dirt/TRELLIS.2-Turbo/pipeline.json: $!";
+my $pargs = $J->decode($pjs)->{args};
+my %want = (512 => $pargs->{tex_slat_sampler}{params}{steps},
+            1024 => ($pargs->{tex_slat_sampler_1024} // $pargs->{tex_slat_sampler})->{params}{steps});
+for my $res (512, 1024) {
+    ($st, $body) = http(POST => '/v1/3d/generations', { image => encode_base64($png, ''), resolution => $res, seed => 1,
+                                                        texture => JSON::PP::true }, @alice);
+    is($st, 200, "a texture job at $res starts") or diag substr($body, 0, 300);
+    $job = eval { $J->decode($body) } // {};
+    my ($tstate, $tsteps, $seen) = ({}, undef, 0);
+    for (1 .. 4800) {  # at most 20 minutes
+        my ($gst, $gbody) = http(GET => "/v1/3d/generations/$job->{id}", undef, @alice);
+        $tstate = eval { $J->decode($gbody) } // {};
+        my $p = $tstate->{progress};
+        if (ref $p eq 'HASH' && ($p->{stage} // '') eq 'texture flow') {
+            ($seen, $tsteps) = (1, $p->{steps});
+            last;
+        }
+        last unless ($tstate->{status} // '') eq 'in_progress';
+        sleep 0.25;
+    }
+    ok($seen, "the texture flow at $res is seen") or diag 'the job ended or timed out first: ' . $J->encode($tstate);
+    is($tsteps, $want{$res}, "the texture flow at $res runs the steps of pipeline.json") if $seen;
+    if (($tstate->{status} // '') eq 'in_progress') {
+        ($st, $body) = http(DELETE => "/v1/3d/generations/$job->{id}", undef, @alice);
+        is($st, 200, "the texture job at $res is cancelled") or diag $body;
+    }
+    my ($end) = run_to_end($job->{id}, @alice);
+    ok(($end->{status} // '') ne 'in_progress', "the texture job at $res has ended") or diag $J->encode($end);
+}
 stop_server($pid, $srv);
 
 # ---- --trellis2 without TRELLIS.2-Turbo: trellis-2 alone, and the default

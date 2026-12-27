@@ -80,8 +80,19 @@ bool json_number(const std::string& s, size_t from, size_t to, const char* name,
     return end != s.c_str() + c + 1;
 }
 
+// whether pipeline.json has the key "name" (both quotes): present is false when it is absent, and the file must be readable
+bool has_key(const std::string& pipeline_json, const char* name, bool& present, std::string& error) {
+    std::string s;
+    if (!read_file(pipeline_json, s)) {
+        error = "cannot read " + pipeline_json;
+        return false;
+    }
+    present = s.find(std::string("\"") + name + "\"") != std::string::npos;
+    return true;
+}
+
 // A sampler's params in pipeline.json ("shape_slat_sampler", ...): the steps, the guidance and its interval, the time warp. The
-// distilled weights (TRELLIS.2 Turbo) differ from the original's by these: 4 steps and no guidance (1.0) for the shape.
+// distilled weights (TRELLIS.2 Turbo) differ from the original's by these: 4 steps and no guidance (1.0), for the shape and the 1024 texture.
 bool read_sampler(const std::string& pipeline_json, const char* name, FlowSampler& f, std::string& error) {
     std::string s;
     if (!read_file(pipeline_json, s)) {
@@ -175,7 +186,7 @@ struct ImageTo3D::Impl {
     std::unique_ptr<ShapePipeline> shape;
     std::unique_ptr<TexturePipeline> tex;
     float smean[32], sstd[32], tmean[32], tstd[32];
-    FlowSampler ss_sampler, slat_sampler, tex_sampler;  // pipeline.json's
+    FlowSampler ss_sampler, slat_sampler, tex_sampler, tex_sampler_1024;  // pipeline.json's (1024: tex_slat_sampler_1024 if present)
     std::vector<uint8_t> last_input;
     std::vector<std::pair<std::string, double>> timings;
     std::string error;
@@ -186,14 +197,24 @@ struct ImageTo3D::Impl {
 ImageTo3D::ImageTo3D(const ImageTo3DFiles& files) : p_(new Impl) {
     Impl& m = *p_;
     m.files = files;
-    if (!read_trellis2_normalisation(files.trellis2_dir + "/pipeline.json", m.smean, m.sstd, m.tmean, m.tstd, m.error)) return;
-    if (!read_sampler(files.trellis2_dir + "/pipeline.json", "sparse_structure_sampler", m.ss_sampler, m.error) ||
-        !read_sampler(files.trellis2_dir + "/pipeline.json", "shape_slat_sampler", m.slat_sampler, m.error) ||
-        !read_sampler(files.trellis2_dir + "/pipeline.json", "tex_slat_sampler", m.tex_sampler, m.error)) {
+    const std::string pj = files.trellis2_dir + "/pipeline.json";
+    if (!read_trellis2_normalisation(pj, m.smean, m.sstd, m.tmean, m.tstd, m.error)) return;
+    if (!read_sampler(pj, "sparse_structure_sampler", m.ss_sampler, m.error) ||
+        !read_sampler(pj, "shape_slat_sampler", m.slat_sampler, m.error) ||
+        !read_sampler(pj, "tex_slat_sampler", m.tex_sampler, m.error)) {
         return;
     }
+    // the texture flow at 1024 (the cascade) takes tex_slat_sampler_1024 when pipeline.json has it, else tex_slat_sampler
+    m.tex_sampler_1024 = m.tex_sampler;
+    bool has_1024 = false;
+    if (!has_key(pj, "tex_slat_sampler_1024", has_1024, m.error)) return;
+    if (has_1024 && !read_sampler(pj, "tex_slat_sampler_1024", m.tex_sampler_1024, m.error)) return;
     if (m.tex_sampler.guidance != 1.0f) {
-        m.error = files.trellis2_dir + "/pipeline.json: tex_slat_sampler has a guidance, which the texture flow does not run";
+        m.error = pj + ": tex_slat_sampler has a guidance, which the texture flow does not run";
+        return;
+    }
+    if (m.tex_sampler_1024.guidance != 1.0f) {
+        m.error = pj + ": tex_slat_sampler_1024 has a guidance, which the texture flow does not run";
         return;
     }
     const std::string ck = files.trellis2_dir + "/ckpts/";
@@ -449,7 +470,7 @@ bool ImageTo3D::generate(const uint8_t* rgba, int w, int h, bool has_alpha, cons
         scfg.cache = &stage_cache;
     }
     TexConfig tcfg;
-    tcfg.sampler = m.tex_sampler;
+    tcfg.sampler = cascade ? m.tex_sampler_1024 : m.tex_sampler;
     for (int c = 0; c < 32; ++c) {
         tcfg.shape_mean[c] = m.smean[c];
         tcfg.shape_std[c] = m.sstd[c];

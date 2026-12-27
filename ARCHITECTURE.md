@@ -628,9 +628,11 @@ is the model). The stages, each checked against its python oracle (`tests/*_veri
 - **Files:** the finished models are files in a scratch tmpfs (`--files`), sent by nginx (`X-Accel-Redirect`); a job
   belongs to its user (`X-Remote-User`) and has a random 128-bit id.
 - **Two models:** `trellis-2` is the 4B model (`DIR/TRELLIS.2-4B`); `trellis-2-turbo` is the distilled one (`DIR/TRELLIS.2-Turbo`,
-  the same layout with 4 shape steps and no guidance, about five times faster in them). Turbo is served when its directory is
-  complete and is the default (a request without `model`); a job keeps its model, and the two load one at a time (each locks its
-  own pages, about 16 GB).
+  the same layout with 4 shape steps and no guidance, about five times faster in them). Turbo also paints in 4 steps at 1024, with
+  the texture LoRA of zjwfufu/SMD-TRELLIS.2 (MIT) merged into the 1024 texture flow by `tools/trellis_merge_lora.cpp`; pipeline.json's
+  `tex_slat_sampler_1024` holds those steps. 512 keeps the original flow and 12 steps. Measured at 1024, the texture flow of three
+  test objects took 157 to 432 s before and 60 to 155 s now. Turbo is served when its directory is complete and is the default
+  (a request without `model`); a job keeps its model, and the two load one at a time (each locks its own pages, about 16 GB).
 
 ## 12b. FLUX.2 klein 4B: text to image and edit
 

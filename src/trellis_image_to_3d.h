@@ -14,7 +14,7 @@
 namespace trellis {
 
 struct ImageTo3DFiles {
-    std::string trellis2_dir;  // the TRELLIS.2-4B directory: pipeline.json (the latent normalisations, the samplers) and ckpts/*.safetensors
+    std::string trellis2_dir;  // the TRELLIS.2-4B directory: pipeline.json (the latent normalisations, the samplers, the optional 1024 texture sampler) and ckpts/*.safetensors
     std::string ss_dec;        // TRELLIS-image-large's ckpts/ss_dec_conv3d_16l8_fp16.safetensors
     std::string dinov3;        // dino_v3_L_naf_fp32.safetensors (ComfyUI's clip_vision copy)
     std::string birefnet;      // birefnet.safetensors (optional: without it only images with an alpha channel are cut out)

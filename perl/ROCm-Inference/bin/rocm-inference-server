@@ -1595,7 +1595,8 @@ my %IMAGE_INFO = (
 $IMAGE_INFO{'trellis-2-turbo'} = { %{ $IMAGE_INFO{'trellis-2'} },
     description => 'An image to a textured 3D model (binary glTF) with TRELLIS.2, the distilled model (--trellis2 DIR, '
                  . 'DIR/TRELLIS.2-Turbo: the same pipeline with 4 sampling steps for the shape and no guidance, about five times faster '
-                 . 'in those steps). The default when it is served; trellis-2 is the 4B model with the full sampler. Otherwise the same '
+                 . 'in those steps, and 4 steps for the texture at 1024 too). The default when it is served; trellis-2 is the 4B model '
+                 . 'with the full sampler. Otherwise the same '
                  . 'as trellis-2: the object is cut out, '
                  . 'and the output is a textured binary glTF, a mesh alone (texture false), or a binary STL (format stl).',
     usage => 'POST /v1/3d/generations {"model":"trellis-2-turbo","image":"<base64 PNG>","resolution":1024,"seed":0}; then '
@@ -5704,7 +5705,8 @@ rest) for C</v1/audio/generations>. Loaded at the start, on the GPU. A server wi
 TRELLIS.2, an image to a textured 3D model (binary glTF), for C</v1/3d/generations>. Two models: C<trellis-2>, the 4B
 model (F<dir/TRELLIS.2-4B>), and C<trellis-2-turbo>, the distilled one (F<dir/TRELLIS.2-Turbo>: the same layout, its own
 F<pipeline.json> and F<ckpts/>, most of its checkpoints symlinks into F<TRELLIS.2-4B>). The Turbo model takes 4 steps for the
-shape (no guidance), about five times faster in those steps; it is served when its directory is complete (an incomplete one
+shape (no guidance), about five times faster in those steps, and 4 steps for the texture at 1024 (its texture flow, from
+C<tex_slat_sampler_1024> in F<pipeline.json>); it is served when its directory is complete (an incomplete one
 is logged and left out) and is the default: a request without C<model> gets it, else C<trellis-2>. The directory holds the
 TRELLIS.2-4B checkpoints (F<dir/TRELLIS.2-4B> or F<dir> itself: F<pipeline.json> and F<ckpts/>),
 TRELLIS-image-large's sparse-structure decoder (F<ss_dec_conv3d_16l8_fp16.safetensors> in F<dir/TRELLIS-image-large/ckpts>,
