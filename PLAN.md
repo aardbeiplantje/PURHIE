@@ -123,8 +123,7 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
 18. **FLUX.2 klein 4B, klein 9B and dev (served; jobs).** What is served and how is in ARCHITECTURE.md; dev keeps the original's results
     (FP8, bit-identical speed work only). Open:
     - Dev's edit with a LoRA is not checked (the server refuses it).
-    - Dev's NVFP4 file (`/data/flux2-dev-nvfp4/`, not served; 28 s a step): the server's memory figure counts the FP8 set (74 GB with
-      the largest LoRA; the NVFP4 set is about 58.7 GB with the text encoder).
+    - Dev's NVFP4 file (28 s a step, never served) was deleted 2026-12-27; `flux2_nvfp4_convert convert` makes it again from the FP8 file.
     - The two-part products under 1024 tokens (small pictures and their edits) still take the other kernels (`linear_bf16_split`): not
       looked at.
     - The klein 9B's stage bar for the BF16 file should be the measured floor, not 1e-2 (the first double block's image attention is

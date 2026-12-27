@@ -68,6 +68,7 @@ VARIANTS = {
     # dev: the FP8 file and the NVFP4 one, their blocks streamed
     "dev": {"transformer": "/comfyui/diffusion_models/flux2_dev_fp8mixed.safetensors",
             "text": "/data/flux2-dev-ref/text-a/stack.f32", "config": None, "stream": True, "tokens": 512},
+    # (the file was deleted 2026-12-27: tools/flux2_nvfp4_convert.cpp makes it from the FP8 one)
     "dev-nvfp4": {"transformer": "/data/flux2-dev-nvfp4/flux2_dev_nvfp4.safetensors",
                   "text": "/data/flux2-dev-ref/text-a/stack.f32", "config": None, "stream": True, "tokens": 512},
 }

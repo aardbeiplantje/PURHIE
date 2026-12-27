@@ -9,7 +9,8 @@
 //            the NVFP4 one, with the 9B oracle's REF: /data/flux2-edit-ref/klein9b-nvfp4 for the NVFP4 file, klein9b-f32 for the
 //            BF16 file; not klein9b, the oracle's BF16-rounded default run, which is no gate reference: ARCHITECTURE.md section 12c)
 //   (FLUX.2 dev, FP8: /data/flux2-dev-edit-ref/fp8 /comfyui/vae/flux2-vae.safetensors /comfyui/diffusion_models/flux2_dev_fp8mixed.safetensors
-//   /data/flux2-dev-ref/text-a; its NVFP4 file: .../nvfp4 with /data/flux2-dev-nvfp4/flux2_dev_nvfp4.safetensors)
+//   /data/flux2-dev-ref/text-a; its NVFP4 file: .../nvfp4 with /data/flux2-dev-nvfp4/flux2_dev_nvfp4.safetensors,
+//   deleted 2026-12-27: tools/flux2_nvfp4_convert.cpp makes it from the FP8 file)
 //   TEXT     the text stack's directory (stack.f32, meta.txt; default /data/flux2-klein-ref/text-b; the 9B's: /data/flux2-klein9b-ref/text-a)
 // Run from build/co (the kernels), as the other device checks.
 #include "flux2_dit.h"
