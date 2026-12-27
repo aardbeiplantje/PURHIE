@@ -101,6 +101,12 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
 15. **TRELLIS.2 (image to 3D): served** (ARCHITECTURE.md section 12; the vase at 512 about 131 s for an STL, 200 s textured). Open:
     - (b) the 1536 cascade the ComfyUI workflow runs; (c) the normal-map and AO bakes; (d) UnwrapMesh's "pec" segmenter; (f) the
       simplification stops below its target (667k for 700k); (g) the unwrap (74 s, single-threaded xatlas) and the host sorts.
+    - (j) **TRELLIS.2 Turbo** (voyager-so, MIT; the two shape flows distilled to 4 steps without guidance, the rest the original's):
+      in `/data/trellis2-turbo` (links to the original's other files), run by the engine as it is (`0953216`: the samplers come from
+      `pipeline.json`). Measured 2026-12-27 at 1024, shape steps: panda 876 s to 171, vase 323 to 58; Chamfer against the original
+      0.0056 (the original with other noise: 0.0060; the same mesh sampled twice: 0.0045); its vase has a slit that the printing solid
+      closes. Not served yet: a choice beside `trellis-2`, sharing the files that are the same. The texture flow is then the slowest
+      stage (panda 431 s); `zjwfufu/SMD-TRELLIS.2` has a 4-step texture LoRA (MIT, 0.3 GB), not tried.
     - (e) printing: the rules are the user's (Decisions, 2026-11-26); not checked on a model with a designed cavity (a whistle).
     - (i) access by the harness's login: waits on the user (when this project joins `./aicli.git`, or its RS256 JWT is accepted here:
       `auth_request` to `/auth/verify`, `X-User`, `X-Account`; files under `/scratch/<acct>/` and `/rocm-files/<acct>/`). Until then:
