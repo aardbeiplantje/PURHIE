@@ -106,7 +106,11 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
       `pipeline.json`). Measured 2026-12-27 at 1024, shape steps: panda 876 s to 171, vase 323 to 58; Chamfer against the original
       0.0056 (the original with other noise: 0.0060; the same mesh sampled twice: 0.0045); its vase has a slit that the printing solid
       closes. Served as `trellis-2-turbo`, the default when a request names no model; `trellis-2` by name. The texture flow is now the
-      slowest stage (panda 431 s); `zjwfufu/SMD-TRELLIS.2` has a 4-step texture LoRA (MIT, 0.3 GB), not tried.
+      slowest stage (panda 431 s); the 4-step texture LoRA of
+      `zjwfufu/SMD-TRELLIS.2` (MIT; merged by `tools/trellis_merge_lora.cpp` into `/data/smd-trellis2/tex_1024_merged.safetensors`, bit-equal to
+      a PyTorch merge) takes the texture flow at 1024 from 432 to 155 s (panda), 388 to 129 (backpack), 157 to 60 (vase); same mesh and
+      noise, mean colour difference 2.7 to 6.7 of 255, 2 to 5 levels darker in the main colours, no visible loss. Not served: it is for the
+      1024 flow only, and `pipeline.json` has one `tex_slat_sampler` for both resolutions (512 must keep the original flow at 12 steps).
     - (e) printing: the rules are the user's (Decisions, 2026-11-26); not checked on a model with a designed cavity (a whistle).
     - (i) access by the harness's login: waits on the user (when this project joins `./aicli.git`, or its RS256 JWT is accepted here:
       `auth_request` to `/auth/verify`, `X-User`, `X-Account`; files under `/scratch/<acct>/` and `/rocm-files/<acct>/`). Until then:
