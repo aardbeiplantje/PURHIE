@@ -69,6 +69,48 @@ bool json_array32(const std::string& s, size_t from, size_t to, const char* name
     return true;
 }
 
+// the number of "name": x within s[from, to)
+bool json_number(const std::string& s, size_t from, size_t to, const char* name, double& out) {
+    const std::string key = std::string("\"") + name + "\"";
+    const size_t k = s.find(key, from);
+    const size_t c = k == std::string::npos || k >= to ? std::string::npos : s.find(':', k + key.size());
+    if (c == std::string::npos || c >= to) return false;
+    char* end = nullptr;
+    out = std::strtod(s.c_str() + c + 1, &end);
+    return end != s.c_str() + c + 1;
+}
+
+// A sampler's params in pipeline.json ("shape_slat_sampler", ...): the steps, the guidance and its interval, the time warp. The
+// distilled weights (TRELLIS.2 Turbo) differ from the original's by these: 4 steps and no guidance (1.0) for the shape.
+bool read_sampler(const std::string& pipeline_json, const char* name, FlowSampler& f, std::string& error) {
+    std::string s;
+    if (!read_file(pipeline_json, s)) {
+        error = "cannot read " + pipeline_json;
+        return false;
+    }
+    const size_t k = s.find(std::string("\"") + name + "\"");
+    const size_t p = k == std::string::npos ? k : s.find("\"params\"", k);
+    const size_t end = p == std::string::npos ? p : s.find('}', p);
+    double steps = 0, guidance = 0, rescale = 0, warp = 0;
+    bool ok = end != std::string::npos && json_number(s, p, end, "steps", steps) && json_number(s, p, end, "guidance_strength", guidance) &&
+              json_number(s, p, end, "guidance_rescale", rescale) && json_number(s, p, end, "rescale_t", warp);
+    const size_t iv = ok ? s.find("\"guidance_interval\"", p) : std::string::npos;
+    const size_t br = iv == std::string::npos || iv >= end ? std::string::npos : s.find('[', iv);
+    double lo = 0, hi = 0;
+    ok = ok && br != std::string::npos && br < end && std::sscanf(s.c_str() + br, "[ %lf , %lf", &lo, &hi) == 2;
+    if (!ok || !(steps >= 1 && steps <= 1000) || !(warp > 0)) {
+        error = pipeline_json + ": no " + name + " with its steps, guidance and time warp";
+        return false;
+    }
+    f.steps = (int)steps;
+    f.guidance = (float)guidance;
+    f.guidance_rescale = (float)rescale;
+    f.rescale_t = warp;
+    f.interval_lo = lo;
+    f.interval_hi = hi;
+    return true;
+}
+
 }  // namespace
 
 bool read_trellis2_normalisation(const std::string& pipeline_json, float shape_mean[32], float shape_std[32], float tex_mean[32],
@@ -133,6 +175,7 @@ struct ImageTo3D::Impl {
     std::unique_ptr<ShapePipeline> shape;
     std::unique_ptr<TexturePipeline> tex;
     float smean[32], sstd[32], tmean[32], tstd[32];
+    FlowSampler ss_sampler, slat_sampler, tex_sampler;  // pipeline.json's
     std::vector<uint8_t> last_input;
     std::vector<std::pair<std::string, double>> timings;
     std::string error;
@@ -144,6 +187,15 @@ ImageTo3D::ImageTo3D(const ImageTo3DFiles& files) : p_(new Impl) {
     Impl& m = *p_;
     m.files = files;
     if (!read_trellis2_normalisation(files.trellis2_dir + "/pipeline.json", m.smean, m.sstd, m.tmean, m.tstd, m.error)) return;
+    if (!read_sampler(files.trellis2_dir + "/pipeline.json", "sparse_structure_sampler", m.ss_sampler, m.error) ||
+        !read_sampler(files.trellis2_dir + "/pipeline.json", "shape_slat_sampler", m.slat_sampler, m.error) ||
+        !read_sampler(files.trellis2_dir + "/pipeline.json", "tex_slat_sampler", m.tex_sampler, m.error)) {
+        return;
+    }
+    if (m.tex_sampler.guidance != 1.0f) {
+        m.error = files.trellis2_dir + "/pipeline.json: tex_slat_sampler has a guidance, which the texture flow does not run";
+        return;
+    }
     const std::string ck = files.trellis2_dir + "/ckpts/";
     m.enc.reset(new DinoV3(files.dinov3));
     if (!m.enc->ok()) {
@@ -368,17 +420,14 @@ bool ImageTo3D::generate(const uint8_t* rgba, int w, int h, bool has_alpha, cons
     }
     m.timings.push_back({"conditioning", seconds_since(t0)});
 
-    // 3. the shape and the texture (the samplers of pipeline.json; the cascade's 512 stage with the workflow's steps)
+    // 3. the shape and the texture (the samplers of pipeline.json; the cascade's 512 stage with the workflow's steps, unless distilled)
     ShapeConfig scfg;
-    scfg.ss.steps = 12;
-    scfg.ss.guidance = 7.5f;
-    scfg.ss.guidance_rescale = 0.7f;
-    scfg.ss.rescale_t = 5.0;
-    scfg.slat.steps = 12;
-    scfg.slat.guidance = 7.5f;
-    scfg.slat.guidance_rescale = 0.5f;
-    scfg.slat.rescale_t = 3.0;
-    scfg.slat_lr_steps = cascade ? opt.slat_lr_steps : 0;
+    scfg.ss = m.ss_sampler;
+    scfg.slat = m.slat_sampler;
+    // a distilled shape flow (no guidance) runs the steps it was made for in both passes
+    const bool distilled = m.slat_sampler.guidance == 1.0f;
+    const int lr_steps = opt.slat_lr_steps > 0 ? opt.slat_lr_steps : distilled ? m.slat_sampler.steps : 20;
+    scfg.slat_lr_steps = cascade ? lr_steps : 0;
     for (int c = 0; c < 32; ++c) {
         scfg.slat_mean[c] = m.smean[c];
         scfg.slat_std[c] = m.sstd[c];
@@ -389,22 +438,18 @@ bool ImageTo3D::generate(const uint8_t* rgba, int w, int h, bool has_alpha, cons
     trellis::ShapeStageCache stage_cache;
     if (!opt.cache_dir.empty()) {
         ::mkdir(opt.cache_dir.c_str(), 0755);  // (an existing directory is fine: the cache is best effort)
+        const std::string turbo = distilled ? ",distilled" : "";  // (other weights: not the original's latents)
         const std::map<std::string, std::string> params = {
             {"ss", ""},
-            {"slat", "steps=" + std::to_string(scfg.slat.steps)},
-            {"slat_lr", "steps=" + std::to_string(opt.slat_lr_steps)},
-            {"hr", "res=" + std::to_string(opt.resolution) + ",lr=" + std::to_string(opt.slat_lr_steps)},
+            {"slat", "steps=" + std::to_string(scfg.slat.steps) + turbo},
+            {"slat_lr", "steps=" + std::to_string(lr_steps) + turbo},
+            {"hr", "res=" + std::to_string(opt.resolution) + ",lr=" + std::to_string(lr_steps) + turbo},
         };
         stage_cache = make_stage_cache(opt.cache_dir, input_key(rgba, w, h, has_alpha, opt.remove_background, opt.seed), params);
         scfg.cache = &stage_cache;
     }
     TexConfig tcfg;
-    tcfg.sampler.steps = 12;
-    tcfg.sampler.guidance = 1.0f;
-    tcfg.sampler.guidance_rescale = 0.0f;
-    tcfg.sampler.rescale_t = 3.0;
-    tcfg.sampler.interval_lo = 0.6;
-    tcfg.sampler.interval_hi = 0.9;
+    tcfg.sampler = m.tex_sampler;
     for (int c = 0; c < 32; ++c) {
         tcfg.shape_mean[c] = m.smean[c];
         tcfg.shape_std[c] = m.sstd[c];

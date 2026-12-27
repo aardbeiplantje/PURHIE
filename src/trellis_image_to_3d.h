@@ -14,7 +14,7 @@
 namespace trellis {
 
 struct ImageTo3DFiles {
-    std::string trellis2_dir;  // the TRELLIS.2-4B directory: pipeline.json (the latent normalisations) and ckpts/*.safetensors
+    std::string trellis2_dir;  // the TRELLIS.2-4B directory: pipeline.json (the latent normalisations, the samplers) and ckpts/*.safetensors
     std::string ss_dec;        // TRELLIS-image-large's ckpts/ss_dec_conv3d_16l8_fp16.safetensors
     std::string dinov3;        // dino_v3_L_naf_fp32.safetensors (ComfyUI's clip_vision copy)
     std::string birefnet;      // birefnet.safetensors (optional: without it only images with an alpha channel are cut out)
@@ -26,7 +26,7 @@ struct ImageTo3DOptions {
     int faces = 700000;          // the simplification's target (the workflow's DecimateMesh)
     int texture_size = 4096;     // the UV atlas and the bake, texels per side (the workflow's 4096)
     int remove_background = -1;  // -1: the alpha when the image has one, else BiRefNet; 0: the whole image; 1: BiRefNet always
-    int slat_lr_steps = 20;      // the cascade's 512 shape-SLAT steps (the workflow's 20)
+    int slat_lr_steps = 0;       // the cascade's 512 shape-SLAT steps (0: the workflow's 20, or a distilled flow's own)
     bool texture = true;         // false: the mesh alone (no texture flow, unwrap or bake: faster)
     enum class Format { Glb, Stl } format = Format::Glb;  // Stl: a binary STL of the mesh (no texture), for 3D printing
     double stl_size_mm = 100;    // the STL's largest side in millimetres (0: the mesh's own units, a unit cube)
