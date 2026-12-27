@@ -270,9 +270,11 @@ Quality and correctness:
 
 `/comfyui` holds the user's model library. In use: Z-Image-Turbo (17), Qwen-Image 1 and 2.1 (16), FLUX.2 with the Turbo LoRA (18),
 BiRefNet and DINOv3 (15). References: diffusers 0.43.0 in `/data/zimage-lib2`, `/data/zimage-ref`. Not planned or not started: the SD1.5
-family (needs a config-driven UNet), MoGe-2, Pixal3D, the Qwen-Image InstantX ControlNet Union (Qwen-Image 1 only), the Lightning LoRAs,
-`full_encoder_small_decoder` (probably a narrower FLUX.2 decoder; not checked), the TRELLIS int8 ConvRot files. `text_encoders/.cache`
-holds about 0.6 GB of `.incomplete` downloads (the user's library; not deleted).
+family (needs a config-driven UNet), MoGe-2, the Qwen-Image InstantX ControlNet Union (Qwen-Image 1 only), the Lightning LoRAs,
+Qwen-Image-Edit 2509 (the same tensors and shapes as Qwen-Image 1 behind the prefix `model.diffusion_model.`), Lotus depth,
+`full_encoder_small_decoder` (probably a narrower FLUX.2 decoder; not checked), the TRELLIS int8 ConvRot files, and Pixal3D (one view
+and multi-view, int8 ConvRot): TRELLIS.2's blocks, with a `proj_linear` (2048 to 1536) added beside each cross-attention (headers
+compared 2026-12-27).
 
 Decisions (2026-11-20): the component API and node package are on hold until the engine supports the models. Ours would be the step set
 ComfyUI's nodes call (encode text, sample, decode). The image models stay BF16 (or F32); FP8 sources stay FP8.
