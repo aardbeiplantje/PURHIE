@@ -56,6 +56,7 @@ t/79-expand.t
 t/80-seq.t
 t/87-image-reuse.t
 t/88-image-jobs-restart.t
+t/89-trellis2-turbo.t
 t/90-embed.t
 t/95-quantize.t
 xt/pod-coverage.t

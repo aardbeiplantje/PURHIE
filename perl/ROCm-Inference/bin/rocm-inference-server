@@ -3240,17 +3240,17 @@ sub job3d_forget {  # a job dropped from the list: its record, its input and its
     file_drop($old->{file});
     unlink "$JOBS3D/$old->{id}.json", "$JOBS3D/$old->{id}.image" if $JOBS3D;
 }
-# the stage outputs of a model's jobs (--jobs): DIR/3d/cache for trellis-2, DIR/3d/cache-turbo for trellis-2-turbo. The engine's stage
-# keys do not name the model, so the two models never share a directory.
-sub job3d_cache_dir { my ($kind) = @_; return ($kind // '') eq 'trellis2-turbo' ? "$JOBS3D/cache-turbo" : "$JOBS3D/cache" }
-sub job3d_start {  # the job's start on the trellis model of $kind; with --jobs its stage outputs go to the model's cache directory
-    my ($T, $kind, $image, %opts) = @_;
+# the stage outputs of the jobs (--jobs): DIR/3d/cache, shared by both models. That is right: the sparse structure is the same
+# weights in both, so a Turbo job reuses a trellis-2 job's structure and the reverse; the engine adds ",distilled" to the keys of the
+# shape stages of a distilled model, so its shape latents never mix with the 4B model's.
+sub job3d_start {  # the job's start on the trellis model; with --jobs its stage outputs go to DIR/3d/cache
+    my ($T, $image, %opts) = @_;
     if ($JOBS3D) {
-        for my $d ($JOBS3D, job3d_cache_dir($kind)) {
+        for my $d ($JOBS3D, "$JOBS3D/cache") {
             next if -d $d;
             mkdir $d or $LOG->warn_(event => '3d', msg => "cannot make $d: $!");
         }
-        $T->cache_dir(job3d_cache_dir($kind));
+        $T->cache_dir("$JOBS3D/cache");
     }
     return $T->start($image, %opts);
 }
@@ -3325,7 +3325,7 @@ sub job3d_reap {  # the running job's state; a finished job's model (or error) i
     my $a = $j ? $AUX{ $j->{aux} } : undef;  # the record of the job's own model
     if (!$j || !$a || !$a->{m}) {
         undef $JOB3D_RUN;
-        $a->{busy} = 0 if $a;
+        $_->{busy} = 0 for grep { defined } @AUX{qw(trellis2 trellis2-turbo)};  # (the busy flag of the job's model, whichever it was)
         return;
     }
     my $p = $a->{m}->poll;
@@ -3359,7 +3359,7 @@ sub job3d_reap {  # the running job's state; a finished job's model (or error) i
         my $path;  # (kept in memory only when the file cannot be written)
         if ($JOBS3D) {
             $path = "$JOBS3D/$name" if write_whole("$JOBS3D/$name", $glb);
-            cache_prune(job3d_cache_dir($j->{aux}), $JOBS3D_CACHE_MAX);
+            cache_prune("$JOBS3D/cache", $JOBS3D_CACHE_MAX);
         } else {
             $path = file_put($name, $glb);
         }
@@ -4657,13 +4657,13 @@ route::post '/v1/3d/generations' => sub {
                 texture => $texture, format => $fmt, ($fmt eq 'stl' ? (size_mm => 0 + $size) : ()),
                 ($hollow > 0 ? (hollow_mm => 0 + $hollow, drain_mm => 0 + $drain) : ()));
     my $T = eval { aux_get($kind) } or error(500, '3D model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
-    my $started = eval { job3d_start($T, $kind, $image, %opts) };
+    my $started = eval { job3d_start($T, $image, %opts) };
     my $input = $image;  # (the bytes the job read: kept with its record)
     if (!defined $started && $@ =~ /cannot be decoded/) {  # WebP and the other formats stb_image does not read: through ffmpeg, as PNG
         my $png = image_to_png($image);
         if (defined $png) {
             $input = $png;
-            $started = eval { job3d_start($T, $kind, $png, %opts) };
+            $started = eval { job3d_start($T, $png, %opts) };
         }
     }
     error(400, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) =~ s/\AROCm::Inference: t2_start: //r) unless defined $started;
@@ -4702,7 +4702,7 @@ route::post '/v1/3d/generations/:id/resume' => sub {
     my $image = job3d_read_image($j->{id});
     error(409, 'its input image is gone: submit the job again') unless defined $image && length $image;
     my $T = eval { aux_get($j->{aux}) } or error(500, '3D model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
-    my $started = eval { job3d_start($T, $j->{aux}, $image, %{ $j->{start} }) };
+    my $started = eval { job3d_start($T, $image, %{ $j->{start} }) };
     error(500, ($@ || 'the job did not start') =~ s/ at \S+ line \d+\.?\n?\z//r) unless defined $started;
     error(429, 'a 3D generation is running: try again when it completes', 'rate_limit_error') unless $started;
     @$j{qw(status error stage step steps seconds)} = ('in_progress', undef, 'starting', 0, 0, 0);
@@ -5459,7 +5459,7 @@ $JOBS3D = $o{jobs} ? "$o{jobs}/3d" : undef;  # the jobs kept on disk (--jobs): t
 $JOBSIMG = $o{jobs} ? "$o{jobs}/images" : undef;
 if ($JOBS3D) {
     # the directories: --jobs itself must exist (a mount, say); the rest is made here
-    for my $d ($o{jobs}, $JOBS3D, "$JOBS3D/cache", "$JOBS3D/cache-turbo", $JOBSIMG) {
+    for my $d ($o{jobs}, $JOBS3D, "$JOBS3D/cache", $JOBSIMG) {
         next if -d $d;
         next if mkdir $d;
         # (the server serves without it: the jobs are in memory only)
@@ -5872,9 +5872,8 @@ The 3D jobs (F<dir>/3d): each job's record and input image, its model (C<3d_ID.g
 outputs of the pipeline (F<dir>/3d/cache: the sparse structure and the shape latents, each under a key of the image, the seed
 and the stage). A job survives a restart of the server: one that was running is C<interrupted>, and
 C<POST /v1/3d/generations/ID/resume> continues it from its finished stages. Another job of the same model on the same image and
-seed reuses its sparse structure (the resolution does not change it); each model has its own directory (F<dir>/3d/cache for
-C<trellis-2>, F<dir>/3d/cache-turbo for C<trellis-2-turbo>), and its stage files are kept up to 1 GB (the least recently written
-go first). Without it, the jobs live in memory only, and a restart loses them.
+seed reuses its sparse structure (the resolution does not change it; the two models share it, as their structure is the same weights,
+and their shape stages are keyed apart), and the stage files are kept up to 1 GB (the least recently written go first). Without it, the jobs live in memory only, and a restart loses them.
 
 =item --files F<dir>
 
