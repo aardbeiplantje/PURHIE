@@ -126,8 +126,7 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
     - Dev's NVFP4 file (`/data/flux2-dev-nvfp4/`, not served; 28 s a step): the server's memory figure counts the FP8 set (74 GB with
       the largest LoRA; the NVFP4 set is about 58.7 GB with the text encoder).
     - The two-part products under 1024 tokens (small pictures and their edits) still take the other kernels (`linear_bf16_split`): not
-      looked at. A whole klein 4B picture at 1024 x 1024 was neither timed nor checked against float32 with the fast kernels (its
-      products were: 2 to 3.6 times faster, the same error).
+      looked at.
     - The klein 9B's stage bar for the BF16 file should be the measured floor, not 1e-2 (the first double block's image attention is
       6.3e-4 from float64). The 9B's tokenizer folder is not local (the oracle used Qwen3-8B's).
     - The default memory margin with a chat model beside the three klein models: not measured.
@@ -191,7 +190,7 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
 
 29. **OpenSCAD through aicli** (the general part of item 19 (a)): the tools `openscad` and `openscad_fit`, BOSL2 in the image, and the
     fine-tune `OpenSCAD-Code-Qwen3.5-9B-Q4_0_ROCMFP4` (not checked against a reference). Measured 2026-12-23 to 25
-    (`/data/openscad-test/bench`): use qwen4 at `low`. It makes simple parts (a box and lid in 57 s, a jar with a screw cap in 227 s with
+    (`/data/openscad-bench`): use qwen4 at `low`. It makes simple parts (a box and lid in 57 s, a jar with a screw cap in 227 s with
     the tools); the 27B is right but too slow, Qwen3.6-35B places parts wrong, the 9B loops. No model here makes the maze puzzle's mating
     parts: four runs, none usable, differing more by luck than by the tools. Not worth more runs with qwen4.
     Open: the other models with the tools, a print.

@@ -49,6 +49,9 @@ VARIANTS = {
                 "guidance": False, "double": 8, "single": 24},  # BF16 (the default: the native checkpoint)
     "klein9b-nvfp4": {"weights": "/models/FLUX.2-klein-9b-nvfp4/flux-2-klein-9b-nvfp4.safetensors", "heads": 32, "ctx": 12288,
                       "guidance": False, "double": 8, "single": 24},
+    # BF16, in diffusers' own tensor names (no conversion): --stream only
+    "klein4b": {"weights": "/models/flux2-klein-4b/transformer.safetensors", "heads": 24, "ctx": 7680,
+                "guidance": False, "double": 5, "single": 20, "diffusers": True},
 }
 
 
@@ -189,13 +192,19 @@ def main():
         model = Flux2Transformer2DModel(**config)
     model.eval()
 
-    keys = needed_keys(double, single, v["guidance"])
+    if v.get("diffusers"):
+        if not a.stream or a.bf16_linear_inputs or (double, single) != (v["double"], v["single"]):
+            raise SystemExit(f"{a.variant}: the whole model in float32, with --stream")
+        with safe_open(weights, framework="pt") as f:
+            keys = sorted(f.keys())
+    else:
+        keys = needed_keys(double, single, v["guidance"])
     bfl, quantised = load_bfl(weights, keys, torch.bfloat16 if a.stream else dtype)
     if a.lora:
         merged, skipped = merge_lora(bfl, a.lora, dim, dtype)
         print(f"lora {a.lora}: {merged} modules merged, {skipped} for blocks the run does not take", flush=True)
     shapes = {k: tuple(bfl[k].shape) for k in keys}
-    diffusers_sd = convert_flux2_transformer_checkpoint_to_diffusers(bfl)
+    diffusers_sd = bfl if v.get("diffusers") else convert_flux2_transformer_checkpoint_to_diffusers(bfl)
     del bfl
     missing, unexpected = model.load_state_dict(diffusers_sd, strict=False, assign=True)
     if missing or unexpected:
@@ -277,7 +286,7 @@ def main():
     model.norm_out.register_forward_hook(keep("norm_out"))
     model.transformer_blocks[0].attn.register_forward_hook(keep("dbl0_attn"))
     model.transformer_blocks[0].ff.register_forward_hook(keep("dbl0_ff"))
-    if a.variant.startswith("klein9b"):
+    if a.variant.startswith("klein"):
         model.transformer_blocks[-1].register_forward_hook(keep("dblN"))
         model.single_transformer_blocks[-1].register_forward_hook(keep("sglN"))
 
@@ -302,7 +311,7 @@ def main():
     write(a.out, "dbl0_ff", taps["dbl0_ff"][0].float().numpy())
     write(a.out, "sgl0", taps["sgl0"][0].float().numpy())
     write(a.out, "norm_out", taps["norm_out"][0, :N].float().numpy())  # the noise rows (the projection's input, as the engine's tap)
-    if a.variant.startswith("klein9b"):
+    if a.variant.startswith("klein"):
         write(a.out, "dblN_img", taps["dblN_img"][0].float().numpy())
         write(a.out, "dblN_txt", taps["dblN_txt"][0].float().numpy())
         write(a.out, "sglN", taps["sglN"][0].float().numpy())

@@ -666,13 +666,15 @@ S = Qh Kh + Qh Kl, O = Ph Vh + Ph Vl + Pl Vh; Q one part). It is the default sin
 per model at load (`src/flux2_dit.cpp`): a model with any FP8 or NVFP4 linear keeps the one-part products, so dev and the NVFP4 file
 keep their results. `FLUX2_BF16_SPLIT=0` gives the one-part products for comparison.
 The large products (T >= 1024) take one hipBLASLt algorithm by name (`blt::kSplitAlgo` in `src/sd_device.cpp`, 2026-12-25), not the tuner's
-same-bits choice, whose first candidate runs at about 5.5 TFLOPS with FP32 outputs: a whole klein 9B pass at 1024 px is 12.1 s against 26.9 s.
+same-bits choice, whose first candidate runs at about 5.5 TFLOPS with FP32 outputs: a whole klein 9B pass at 1024 px is 12.1 s against 26.9 s,
+a klein 4B one 5.6 s against 13.6 s (`build/flux2_step_time 64 64 2 whole [4b]`).
 The choice does not depend on a timing, so a seed gives one picture on every start. When the library does not offer the algorithm, a log
 line says so and the tuner chooses. `SD_BLT_NOCALIB=1` gives the old choice; `SD_BLT_CALIBRATE=1` times every candidate and prints its
 algorithm bytes (look again after a ROCm update). The edit gates (458 tokens) do not reach these products; the check at this size is
 `tests/flux2_dit_verify /data/flux2-klein9b-ref/dit-1024 WEIGHTS`, a full pass at 1024 px against float32 (velocity 0.31% RMS, 0.28% with the
 old choice). Its reference: `tools/flux2_bfl_transformer_oracle.py --variant klein9b --h 64 --w 64 --t 0.7 --text .../text-a/stack.f32 --stream`
-(a few minutes on the CPU; the weights stay mapped).
+(a few minutes on the CPU; the weights stay mapped). The klein 4B's: `/data/flux2-klein-ref/dit-1024`, `--variant klein4b` with its own `text-b/stack.f32`
+(velocity 0.31% RMS with either choice, 2026-12-27).
 
 **Dev's text conditioning.** The text rows stack the encoder's hidden states after layers 10, 20 and 30, all raw: the encoder has
 40 layers, so hidden_states[30] is not the last entry and no final norm is applied (diffusers; ComfyUI's llama.py takes explicit taps

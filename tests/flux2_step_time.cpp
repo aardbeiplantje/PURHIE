@@ -4,7 +4,7 @@
 // The klein 9B BF16 file is an all-BF16 model, so this times the split by default.
 // Then the same passes with the tensors registered block by block (Options::window), and the velocities compared bit for bit: what
 // the windows cost a step, and that they change nothing.
-// Usage: flux2_step_time [H W REPS [whole]]   (whole: the block-by-block passes left out; the latent's rows and columns: 1024 px is 64 64; default 64 64, 3 timed passes)
+// Usage: flux2_step_time [H W REPS [whole [4b]]]   (whole: the block-by-block passes left out; 4b: the klein 4B; the latent's rows and columns: 1024 px is 64 64; default 64 64, 3 timed passes)
 // Run from build/co (the kernels), as the other device checks.
 #include "flux2_dit.h"
 #include "zimage_dit.h"
@@ -22,8 +22,10 @@ int main(int argc, char** argv) {
     const int h = argc > 1 ? std::atoi(argv[1]) : 64;
     const int w = argc > 2 ? std::atoi(argv[2]) : 64;
     const int reps = argc > 3 ? std::atoi(argv[3]) : 3;
-    const char* weights = "/models/FLUX.2-klein-9b/flux-2-klein-9b.safetensors";
-    const char* text_path = "/data/flux2-klein9b-ref/text-a/stack.f32";  /* the text stack: 26 tokens of 3 x 4096 */
+    const bool four = argc > 5 && std::strcmp(argv[5], "4b") == 0;
+    const char* weights = four ? "/models/flux2-klein-4b/transformer.safetensors" : "/models/FLUX.2-klein-9b/flux-2-klein-9b.safetensors";
+    /* the text stack: 26 tokens of 3 x 4096 (the 4B: 3 x 2560) */
+    const char* text_path = four ? "/data/flux2-klein-ref/text-b/stack.f32" : "/data/flux2-klein9b-ref/text-a/stack.f32";
     const int tokens = 26;
     const bool whole_only = argc > 4 && std::strcmp(argv[4], "whole") == 0;
     if (h <= 0 || w <= 0 || reps < 1) {
