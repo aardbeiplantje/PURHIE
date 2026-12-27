@@ -954,6 +954,11 @@ FLUX2_NVFP4_CONVERT = $(BINDIR)/flux2_nvfp4_convert
 $(FLUX2_NVFP4_CONVERT): tools/flux2_nvfp4_convert.cpp $(SRCDIR)/quantize.h $(SRCDIR)/safetensors_mmap.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
 	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. tools/flux2_nvfp4_convert.cpp -Wl,--start-group $(QWEN_MODEL_LIB) $(INFERENCE_LIB) -Wl,--end-group $(LDFLAGS) -fopenmp -o $@
 
+# a LoRA merged into a BF16 safetensors checkpoint, on the host (tools/trellis_merge_lora.cpp; no GPU, no static libraries)
+TRELLIS_MERGE_LORA = $(BINDIR)/trellis_merge_lora
+$(TRELLIS_MERGE_LORA): tools/trellis_merge_lora.cpp $(SRCDIR)/safetensors_mmap.h $(SRCDIR)/safetensors_mmap.cpp
+	$(CLANG) $(CXXFLAGS) $(HOST_SIMD) -fopenmp -I. tools/trellis_merge_lora.cpp $(SRCDIR)/safetensors_mmap.cpp -fopenmp -o $@
+
 # FLUX.2 klein 9B's NVFP4 linears against diffusers' BFL dequantisation (tools/flux2_nvfp4_linear_oracle.py; run from build/co)
 FLUX2_NVFP4_VERIFY = $(BINDIR)/flux2_nvfp4_verify
 $(FLUX2_NVFP4_VERIFY): $(TESTSDIR)/flux2_nvfp4_verify.cpp $(SRCDIR)/sd_device.h $(SRCDIR)/zimage_dit.h $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
