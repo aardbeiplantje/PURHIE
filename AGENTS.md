@@ -83,6 +83,17 @@ All binaries use the same zero-copy approach:
   - aicli's tools (for example `generate_image`) drop what does not apply, treat `none` or `/` as empty, and look a
     LoRA up by a loose name; when a call cannot be repaired, the error names the valid choices.
 
+## Programming with Haiku agents
+
+- **Programming is done by Haiku subagents** (the Agent tool with `model: "haiku"`). The main session plans, briefs, reviews and commits.
+- **The brief** stands on its own, since an agent starts without the conversation: the exact files, commands and data paths, the rules
+  here that apply, an acceptance check, and the form of the report (one final report).
+- **Code changes** are made in an isolated worktree, committed early there; read-only work can use the main checkout. Long tests run in
+  the foreground.
+- **No timing runs** while other agents load the CPU or the GPU.
+- **The main session reviews each diff and reruns its check itself**, then commits to `main` and pushes. An agent's denied action is
+  reported to the user, not done another way.
+
 ## Error checking
 
 - **Every HIP call's result is checked**, and a failure is logged with the call, its file and line, and HIP's message:
