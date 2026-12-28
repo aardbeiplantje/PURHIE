@@ -115,7 +115,10 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
       1024 step 40 to 51 s in place of 393). 2026-12-28, Turbo meshes at 1024 with the colour photo: 905 s (panda, 70,775 tokens),
       888 (backpack, 75,329), 421 (vase, 37,177), up to 13.5 GiB. Crisper on the side the photo shows (face, scarf, buckles, webbing), no
       open edges; the sides it does not show get smoother (the panda's tail loses its fur), the vase gets thin scratches. Not tried: a
-      normal map as the picture (what the authors recommend), 1536, fewer steps.
+      normal map as the picture (what the authors recommend), 1536, fewer steps. Clay picture (klein 9B, 1024, same coarse meshes,
+      2026-12-28): panda 924 s, shape_ex 935 s, the klein clay pass about 134 s more. Its fur is carved as finely as the colour photo's
+      and the face reads the same; no clear win, so the colour photo is the input. The klein "short" normal map (recoloured) is
+      unusable. Build step: a picture input, the colour photo, as an optional detail setting; the clay pass waits.
     - (e) printing: the rules are the user's (Decisions, 2026-11-26); not checked on a model with a designed cavity (a whistle).
     - (i) access by the harness's login: waits on the user (when this project joins `./aicli.git`, or its RS256 JWT is accepted here:
       `auth_request` to `/auth/verify`, `X-User`, `X-Account`; files under `/scratch/<acct>/` and `/rocm-files/<acct>/`). Until then:
