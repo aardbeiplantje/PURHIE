@@ -119,6 +119,16 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
       2026-12-28): panda 924 s, shape_ex 935 s, the klein clay pass about 134 s more. Its fur is carved as finely as the colour photo's
       and the face reads the same; no clear win, so the colour photo is the input. The klein "short" normal map (recoloured) is
       unusable. Build step: a picture input, the colour photo, as an optional detail setting; the clay pass waits.
+      Build plan (2026-12-28), each stage checked against the PyTorch oracle before the next:
+      1. Oracle dumps in `/data/direct3d/ref`: DINO features, the coarse tokens, each DiT step's output at 512 and 1024, the decoder's
+         output, the final mesh's counts. Scratch only; no repository change.
+      2. Sparse DiT blocks in HIP (attention on `attn_wmma`, head size 96; the engine already has DINOv3 in `src/dinov3.h` and the
+         TRELLIS sparse code), each block checked against stage 1.
+      3. The full DiT at 512 and 1024 with the x0-prediction sampler; final tokens against the oracle.
+      4. Decoder and sparse marching cubes (the engine's `trellis_sdec`, `trellis_mesh`, `trellis_simplify` if they fit), then the
+         2,000,000-triangle output the reference gives.
+      5. Pipeline and API: an optional `detail` stage on the 3D job, picture input, weights pinned with `weights_pin`; peak about 14 GiB.
+      6. aicli and the harness only with the user's word.
     - (e) printing: the rules are the user's (Decisions, 2026-11-26); not checked on a model with a designed cavity (a whistle).
     - (i) access by the harness's login: waits on the user (when this project joins `./aicli.git`, or its RS256 JWT is accepted here:
       `auth_request` to `/auth/verify`, `X-User`, `X-Account`; files under `/scratch/<acct>/` and `/rocm-files/<acct>/`). Until then:
