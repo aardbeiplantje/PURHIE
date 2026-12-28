@@ -221,6 +221,8 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
     the tools); the 27B is right but too slow, Qwen3.6-35B places parts wrong, the 9B loops. No model here makes the maze puzzle's mating
     parts: four runs, none usable, differing more by luck than by the tools. Not worth more runs with qwen4.
     Open: the other models with the tools, a print.
+30. **NVIDIA PhysicsNeMo (requested 2026-12-28, not started).** The user asked for it on the to-do list. Open: what it contains (models,
+    checkpoints, licences) and which of them fit the engine's rules (gfx1151, zero copy, a device path checked against a reference).
 
 ## Audio, vision and image: what is open per feature
 
