@@ -121,7 +121,10 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
       unusable. Build step: a picture input, the colour photo, as an optional detail setting; the clay pass waits.
       Build plan (2026-12-28), each stage checked against the PyTorch oracle before the next:
       1. Oracle dumps in `/data/direct3d/ref`: DINO features, the coarse tokens, each DiT step's output at 512 and 1024, the decoder's
-         output, the final mesh's counts. Scratch only; no repository change.
+         output, the final mesh's counts. Scratch only; no repository change. Done 2026-12-28 for panda and shape_ex, but NOT an oracle:
+         they ran with the port's WMMA attention (`D3D_ATTN` unset, the default), so they only check port against port. A reference
+         is needed with `D3D_ATTN=math` (the reference's SDPA path, about 393 s a step at 1024): at least step 0 of block 0 and the
+         embedders at 512 and 1024, then the whole first step.
       2. Sparse DiT blocks in HIP (attention on `attn_wmma`, head size 96; the engine already has DINOv3 in `src/dinov3.h` and the
          TRELLIS sparse code), each block checked against stage 1.
       3. The full DiT at 512 and 1024 with the x0-prediction sampler; final tokens against the oracle.
