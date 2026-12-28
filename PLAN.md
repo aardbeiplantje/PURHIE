@@ -110,6 +110,12 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
       with its steps in `pipeline.json`'s `tex_slat_sampler_1024`; 512 keeps the original flow at 12 steps. Texture flow: panda 432 s to
       155, backpack 388 to 129, vase 157 to 60; same mesh and noise, mean colour difference 2.7 to 6.7 of 255, no visible loss. The whole
       textured panda over HTTP: 736 s (2026-12-28; before: 1009 s).
+    - (k) **Direct3D-V3 1.1 as a detail stage after TRELLIS.2 (evaluated, not served):** MIT; it refines a coarse mesh by a picture (512, then
+      1024). The PyTorch reference runs here in `/data/direct3d` (`port.diff`; its attention is our `attn_wmma_d64` at head size 96, a
+      1024 step 40 to 51 s in place of 393). 2026-12-28, Turbo meshes at 1024 with the colour photo: 905 s (panda, 70,775 tokens),
+      888 (backpack, 75,329), 421 (vase, 37,177), up to 13.5 GiB. Crisper on the side the photo shows (face, scarf, buckles, webbing), no
+      open edges; the sides it does not show get smoother (the panda's tail loses its fur), the vase gets thin scratches. Not tried: a
+      normal map as the picture (what the authors recommend), 1536, fewer steps.
     - (e) printing: the rules are the user's (Decisions, 2026-11-26); not checked on a model with a designed cavity (a whistle).
     - (i) access by the harness's login: waits on the user (when this project joins `./aicli.git`, or its RS256 JWT is accepted here:
       `auth_request` to `/auth/verify`, `X-User`, `X-Account`; files under `/scratch/<acct>/` and `/rocm-files/<acct>/`). Until then:
