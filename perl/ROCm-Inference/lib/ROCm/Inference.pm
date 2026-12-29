@@ -200,6 +200,8 @@ sub _jo_value {
         }
         return \@a;
     }
+    # a string with nothing to unescape is itself (JSON::PP goes through it a character at a time: 1.6 s for a 2 MB picture)
+    if ($$r =~ /\G"([^"\\\x00-\x1f]*)"/gc) { return my $plain = $1 }
     if ($$r =~ /\G("[^"\\]*(?:\\.[^"\\]*)*")/gcs) { return _js_one()->decode(my $raw = $1) }
     if ($$r =~ /\G(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)/gc) { return 0 + (my $n = $1) }
     if ($$r =~ /\Gtrue/gc) { require JSON::PP; return JSON::PP::true() }

@@ -181,7 +181,30 @@ sub watch_read {
     stop($pid, $srv);
 }
 
-# 6. --no-readahead: the load reads the file itself, at once, not in steps
+# 6. A chat with a picture waits for the read: its body (3 MB, one string with an escape in it, which takes seconds to
+# decode) is read once, not again each round, so the server answers the others and the read goes on at its pace
+{
+    my ($pid, $srv) = start();
+    my $c = send_req(POST => '/v1/chat/completions', { model => 'alpha', max_tokens => 1, messages => [ { role => 'user', content => [
+        { type => 'text', text => 'What is this?' },
+        { type => 'image_url', image_url => { url => "data:image/png;base64,\n" . 'QUJD' x 750_000 } } ] } ] });
+    for (1 .. 200) { last if lines('alpha', 'wait', qr/files to be read/); sleep 0.05 }
+    my $t0 = time;
+    my $worst = 0;
+    for (1 .. 5) {
+        my $t1 = time;
+        models();
+        $worst = time - $t1 if time - $t1 > $worst;
+    }
+    cmp_ok($worst, '<', 0.5, sprintf('a waiting chat with a picture does not hold the server (%.2f s at most)', $worst));
+    for (1 .. 400) { last if read_ends('alpha'); sleep 0.05 }
+    cmp_ok(time - $t0, '<', 4, sprintf('nor the read (%.2f s)', time - $t0));
+    my ($st, $body) = answer($c);
+    is($st, 400, 'the model has no vision tower: 400 once it is loaded') or diag($body);
+    stop($pid, $srv);
+}
+
+# 7. --no-readahead: the load reads the file itself, at once, not in steps
 {
     my ($pid, $srv) = start('--no-readahead');
     my ($st) = answer(chat_req('alpha'));

@@ -2,6 +2,7 @@ use strict;
 use warnings;
 use utf8;
 use Test::More;
+use Time::HiRes ();
 use File::Basename qw(dirname);
 use File::Spec;
 use JSON::PP;
@@ -72,6 +73,16 @@ is(ROCm::Inference::_py_tojson($o), '{"b": 2, "a": {"d": [{"z": 0, "y": 1}], "c"
 is(join(',', map { $_->[0] } @{ ROCm::Inference::_py_items($o) }), 'b,a', 'items keeps the order');
 is(ROCm::Inference::_py_tojson({ b => 1, a => 2 }), '{"a": 2, "b": 1}', 'an object built in Perl has its keys sorted');
 ok(!eval { ROCm::Inference::json_ordered('{"a" 1}'); 1 }, 'json_ordered refuses malformed text');
+# its strings are those JSON::PP reads: plain ones (taken as they are) and escaped ones; a raw control character is refused
+for my $t ('""', '"plain / text"', '"Zürich €"', '"a\\"b"', '"a\\\\"', '"\\u00e9\\n\\/"', '"\\ud83d\\ude00"', "\"del\x7f\"") {
+    is(ROCm::Inference::json_ordered($t), JSON::PP->new->allow_nonref->decode($t), "the string $t") ;
+}
+ok(!eval { ROCm::Inference::json_ordered("\"a\nb\""); 1 }, 'a string with a raw newline is refused');
+{
+    my $t0 = Time::HiRes::time();
+    is(length ROCm::Inference::json_ordered('["' . 'QUJD' x 750_000 . '"]')->[0], 3_000_000, 'a string of 3 MB (a picture in base64)');
+    cmp_ok(Time::HiRes::time() - $t0, '<', 0.5, 'is read at once');
+}
 
 # the converter gives the GGUF this template (Qwen4 has no template of its own)
 require ROCm::Inference::Convert;

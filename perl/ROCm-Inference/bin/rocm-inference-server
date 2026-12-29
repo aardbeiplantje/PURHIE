@@ -1784,9 +1784,12 @@ sub images_text {
 }
 
 # The request's messages and tools as the client wrote them: the body read again by json_ordered (each object keeps its
-# keys' order), so a tool definition and a tool call's arguments render in that order
+# keys' order), so a tool definition and a tool call's arguments render in that order. Once a request: a deferred one runs its
+# route again each round, and reading a body with a picture again each time held the loop 1.6 s a round (a model's read ahead of
+# its load, which goes on a batch a round, took 497 s: 2026-12-29). $p is the request's own, so what is put there stays
 sub ordered_fields {
     my ($req, $p, @fields) = @_;
+    return if $req->{ordered}++;
     return unless grep { exists $p->{$_} } @fields;
     my $text = $req->{body};
     return unless defined $text;
