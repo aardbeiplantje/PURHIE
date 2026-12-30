@@ -8,8 +8,8 @@
 
 namespace qwenimage {
 
-/* the most tokens the text encoder takes: the prompt with its template (the server takes prompts of at most 1000 characters, which
- * is well under this); the causal attention takes up to 16384 */
+/* the most tokens the text encoder takes: the prompt with its template (the server takes prompts of at most 2000 characters, which
+ * is about 500 tokens of English); the causal attention takes up to 16384 */
 constexpr int kTextMaxTokens = 1024;
 
 /* ids [T] (1 to kTextMaxTokens tokens) -> out [T][3584] (host memory) */

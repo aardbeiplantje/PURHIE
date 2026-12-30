@@ -1462,8 +1462,11 @@ sub aux_entry {
 }
 # What each image model is for and how to call it (GET /v1/models lists these with the model; GET /v1/models?kind=image
 # lists the image models alone). The keys are the model ids; "sd" is the sd-turbo file (its id is the file's name).
+# $PROMPT_CHARS: the longest prompt of an image model but minimax-h3-image (16384), and of an expanded caption for one: about 500 tokens of
+# English. The text encoders take 1024 tokens (a longer text is refused by them); FLUX.2 dev reads the first 512, sd-turbo's CLIP 77.
+my $PROMPT_CHARS = 2000;
 my %IMAGE_COMMON = (
-    prompt => { type => 'string', required => 1, note => 'at most 1000 characters' },
+    prompt => { type => 'string', required => 1, note => "at most $PROMPT_CHARS characters" },
     response_format => { type => 'string', default => 'b64_json', values => ['b64_json', 'png'],
                          note => 'b64_json: the PNG in data[0].b64_json; png: the PNG bytes as image/png' },
     n => { type => 'integer', default => 1, values => [1], note => 'one image per request' },
@@ -2943,7 +2946,7 @@ sub flux2_edit {
     job3d_busy($req);
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
-    error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
+    error(400, "prompt: at most $PROMPT_CHARS characters") if length $prompt > $PROMPT_CHARS;
     my $image = qi21_picture($p);
     no_edit_expand($p);
     my $o = stage_options($p, $f, undef, 1);
@@ -3002,8 +3005,8 @@ route::post '/v1/images/generations' => sub {
     }
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
-    # MiniMax-H3-Image takes up to 4096 tokens as the released API does (its text encoder truncates to them); the others 1000 characters
-    my $max_prompt = $staged && $staged->{aux} eq 'minimax' ? 16384 : 1000;
+    # MiniMax-H3-Image takes up to 4096 tokens as the released API does (its text encoder truncates to them); the others $PROMPT_CHARS characters
+    my $max_prompt = $staged && $staged->{aux} eq 'minimax' ? 16384 : $PROMPT_CHARS;
     error(400, "prompt: at most $max_prompt characters") if length $prompt > $max_prompt;
     my $n = $p->{n} // 1;
     error(400, 'n: 1 (one image per request)') unless $n =~ /\A1\z/;
@@ -3071,10 +3074,9 @@ sub minimax_fast {
 # minimax-h3-image (its release expands every prompt), on "expand": true for the others; "expand": false sends the prompt as it is.
 # Returns ($prompt, $revised, $ratio): the caption (the answer's revised prompt) and, for minimax-h3-image, its aspect ratio (the image's
 # size when the request gives none; the other models keep their default size, whose limits the ratio's sizes may not meet). A caption
-# for another model is cut at a sentence end within $EXP_CHARS (the FLUX.2 pipelines read 512 tokens; sd-turbo's CLIP reads 77 anyway).
+# for another model is cut at a sentence end within $PROMPT_CHARS (the FLUX.2 pipelines read 512 tokens; sd-turbo's CLIP reads 77 anyway).
 # The prompt as it is when the expansion fails (logged by expand_prompt). An edit is not expanded (expand: true is refused there).
 # Every generation route expands here.
-my $EXP_CHARS = 2000;
 sub image_expand {
     my ($p, $prompt, $model) = @_;
     my $mm = defined $model && $model eq 'minimax-h3-image';
@@ -3101,11 +3103,11 @@ sub expand_wanted {
     error(400, "expand_seed: a whole number, or random") unless !ref $s && $s =~ /\A\d{1,18}\z/;
     return 0 + $s;
 }
-# a caption for a model other than minimax-h3-image, cut at a sentence end within $EXP_CHARS
+# a caption for a model other than minimax-h3-image, cut at a sentence end within $PROMPT_CHARS
 sub caption_fit {
     my ($model, $caption) = @_;
-    return $caption if (defined $model && $model eq 'minimax-h3-image') || length $caption <= $EXP_CHARS;
-    my $cut = substr $caption, 0, $EXP_CHARS;
+    return $caption if (defined $model && $model eq 'minimax-h3-image') || length $caption <= $PROMPT_CHARS;
+    my $cut = substr $caption, 0, $PROMPT_CHARS;
     $cut =~ s/(?<=[.!?])\s[^.!?]*\z// or $cut =~ s/\s+\S*\z//;
     return $cut;
 }
@@ -3416,7 +3418,7 @@ sub qi1_extra {
     error(400, 'cfg: a number from 1 to 20') unless $cfg =~ /\A\d+(?:\.\d+)?\z/ && $cfg >= 1 && $cfg <= 20;
     my $neg = $p->{negative_prompt};
     error(400, 'negative_prompt: a string') if defined $neg && ref $neg;
-    error(400, 'negative_prompt: at most 1000 characters') if defined $neg && length $neg > 1000;
+    error(400, "negative_prompt: at most $PROMPT_CHARS characters") if defined $neg && length $neg > $PROMPT_CHARS;
     return (cfg => $cfg + 0, negative => $neg);
 }
 # The options of a qwen-image-2.1 request, checked as its answers check them: (prompt, size, steps, seed, response_format)
@@ -3425,7 +3427,7 @@ sub qi21_options {  # ($p, $kind): the Qwen-Image model's kind (qwenimage21 by d
     $kind //= 'qwenimage21';
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
-    error(400, 'prompt: at most 1000 characters') if length $prompt > 1000;
+    error(400, "prompt: at most $PROMPT_CHARS characters") if length $prompt > $PROMPT_CHARS;
     my $n = $p->{n} // 1;
     error(400, 'n: 1 (one image per request)') unless $n =~ /\A1\z/;
     my $size = $p->{size} // '1024x1024';
@@ -4132,7 +4134,7 @@ sub stage_request {
 sub stage_job {
     my ($req, $p, $f) = @_;
     my $mm = $f->{aux} eq 'minimax';
-    my $max = $mm ? 16384 : 1000;  # (MiniMax-H3-Image takes up to 4096 tokens, as the released API does: see the synchronous route)
+    my $max = $mm ? 16384 : $PROMPT_CHARS;  # (MiniMax-H3-Image takes up to 4096 tokens, as the released API does: see the synchronous route)
     my $prompt = $p->{prompt};
     error(400, "'prompt' is required") unless defined $prompt && !ref $prompt && length $prompt;
     error(400, "prompt: at most $max characters") if length $prompt > $max;

@@ -156,6 +156,19 @@ is($ys->{seconds}, 0, '  it ran for no seconds');
 ($st, $body) = http(GET => "/v1/images/jobs/$yj->{id}/content");
 is($st, 409, '  its content is refused: 409');
 
+# the prompt's limit: 2000 characters are taken and make an image, one more is refused
+my $long = substr('a detailed workbench with tools, wires and a small lamp, ' x 40, 0, 2000);
+for my $path ('/v1/images/jobs', '/v1/images/generations', '/v1/images/edits') {
+    my %b = (model => 'qwen-image-2.1', prompt => "${long}x", size => '256x256', steps => 2, seed => 9);
+    ($st, $body) = http(POST => $path, { %b, ($path =~ /edits/ ? (image => $edit{image}) : ()) });
+    is($st, 400, "$path: a prompt of 2001 characters: 400");
+    like($body // '', qr/prompt: at most 2000 characters/, '  with the limit');
+}
+($st, $body) = http(POST => '/v1/images/jobs', { model => 'qwen-image-2.1', prompt => $long, size => '256x256', steps => 2, seed => 9 });
+is($st, 202, 'a prompt of 2000 characters: 202') or diag substr($body // '', 0, 300);
+my $ldone = wait_until(eval { $J->decode($body)->{id} } // '', \&ended, 300);
+is($ldone->{status}, 'completed', '  its image is made') or diag $J->encode($ldone);
+
 # (d) a completed job cannot be cancelled: DELETE answers 409 (the reason given), and the job stays completed
 ($st, $body) = http(DELETE => "/v1/images/jobs/$xid");
 is($st, 409, 'DELETE of the completed job: 409') or diag substr($body // '', 0, 300);
