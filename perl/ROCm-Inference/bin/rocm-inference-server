@@ -6085,8 +6085,8 @@ file can carry its sampling defaults (C<general.sampling.*>, shown by GET /v1/mo
 request's value wins, and a key the request does not give takes the model's value when it has one. A key named in
 C<sampling_fallback> is only a fallback: the model's value wins when it has one, else the request's. Any other name
 in it, or a value that is not an array, is a 400. The start line shows the sampling in use when it is set.
-C<loop_guard> (a boolean; 0 or 1) turns the loop guard of this reply off (true) or on (false), as C<--no-loop-guard>
-does for all: a reply the guard ends has C<finish_reason> C<length> and a choice's C<finish_detail>
+C<loop_guard> (a boolean; 0 or 1) turns the loop guard of this reply on (true) or off (false; C<--no-loop-guard>
+turns it off for all): a reply the guard ends has C<finish_reason> C<length> and a choice's C<finish_detail>
 (C<< {"type":"repetition","period":N,"repeats":N,"kind":"content"} >>, the kind being C<reasoning>, C<content> or
 C<tool_call>); a loop in a tool call is ended before the call is complete, so the message has no tool call then.
 A request with no C<seed> (or C<-1>, as llama.cpp's) samples with a new one, so the same request asked again can

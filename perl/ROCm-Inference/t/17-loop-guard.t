@@ -135,6 +135,55 @@ sub write_gguf {
     close $fh or die "$file: $!";
 }
 
+# the ends of a chat's stream (ChatStream::_took) with a stand-in for the model: a loop in the reasoning closes it once and the
+# answer goes on, a second one ends the reply; a loop in a tool call ends the reply with no call
+{
+    package FakeStream; sub free { $_[0]{freed}++ }
+}
+{
+    no warnings 'redefine';
+    my @begun;
+    local *ROCm::Inference::seq_select = sub { };
+    local *ROCm::Inference::_text_ids = sub { [ $_[1] ] };
+    local *ROCm::Inference::stream_begin = sub { push @begun, $_[1][0]; bless {}, 'FakeStream' };
+    local *ROCm::Inference::chat_template = sub { q{} };
+    my $tags = ROCm::Inference::reply_tags(0);  # (the tags a Qwen model uses)
+    my $mk = sub {
+        my ($kind) = @_;
+        my ($deltas, $gst) = ([], { guard => ROCm::Inference::LoopGuard->new, tokens => 0 });
+        my $split = ROCm::Inference::_reply_splitter($kind, sub {
+            push @$deltas, [@_];
+            if (!$gst->{loop} && (my $hit = $gst->{guard}->feed(@_))) { $gst->{loop} = { %$hit, tokens => 0 } }
+            0;
+        }, $tags);
+        return bless { m => 0, seq => 0, max => 1e6, closing => $tags->{reasoning}[2] // $tags->{reasoning}[1], thinking => 0, n => 0, deltas => $deltas,
+                       opts => {}, gst => $gst, split => $split, stream => bless({}, 'FakeStream') }, 'ROCm::Inference::ChatStream';
+    };
+    my $run = sub { my ($c, $line, $n) = @_; my $i = 0; while ($i++ < $n) { my (undef, $on) = $c->_took(1, $line, 1, 0); return $i if !$on || @begun } $i };
+
+    my $c = $mk->('reasoning');
+    my $n = $run->($c, "Wait, I will write the file now.\n", 200);
+    ok($n < 60, "a loop in the reasoning is found ($n lines)");
+    is_deeply(\@begun, [ $c->{closing} ], '  the reasoning is closed, no budget needed');
+    ok(!$c->{done}, '  and the reply goes on');
+    $c->_took(1, 'The answer.', 1, 0);
+    $c->_took(1, '', 0, ROCm::Inference::STOP_EOG());
+    my ($content, $why, $msg) = $c->result;
+    like($content, qr/\AThe answer\.\z/, '  with its answer');
+    is($why, ROCm::Inference::STOP_EOG(), '  which ends as any other');
+    ok(!$msg->{repetition}, '  and is no repetition');
+
+    @begun = ();
+    $c = $mk->('content');
+    $c->_took(1, "<tool_call>\n<function=write>\n<parameter=content>\n", 1, 0);
+    $n = $run->($c, "(I will use write to create the file).\n", 2000);
+    ok($n > 300 && $n < 340, "a loop in a tool call is found late, by the loose rule ($n lines)");
+    (undef, $why, $msg) = $c->result;
+    is($why, ROCm::Inference::STOP_REPEAT(), '  the reply ends');
+    is($msg->{repetition}{kind}, 'tool_call', '  as a repetition in the call');
+    ok(!$msg->{tool_calls} && !$msg->{invalid_tool_calls}, '  and there is no call to run');
+}
+
 my $path = $ENV{ROCM_INFERENCE_TEST_MODEL};
 SKIP: {
     skip 'set ROCM_INFERENCE_TEST_MODEL to a GGUF model for the server test', 1 unless $path && -f $path;

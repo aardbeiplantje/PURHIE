@@ -45,10 +45,6 @@ use constant {
 # a reply stopped by the loop guard (LoopGuard): not one the C side reports (its stop reasons end at 5)
 use constant STOP_REPEAT => 6;
 
-# Python methods that chat templates call on strings and dicts (content.startswith('<tool_response>'),
-# content.split('</think>')[-1].lstrip('\n'), tool.get('name'), ...). Minijinja's C API has no pycompat layer,
-# so _py_methods rewrites RECV.name(args) inside template tags to (RECV|py_name(args)), and these filters give
-# the Python semantics; a name mapped to a string uses that builtin filter instead.
 # model_info($path): what a GGUF is, from its header (the XS _model_info_raw). The model's own sampling defaults
 # (general.sampling.*) come as the floats they were stored as (0.949999988 for 0.95): rounded to six significant
 # digits here
@@ -78,6 +74,10 @@ sub merge_sampling {
     return $req;
 }
 
+# Python methods that chat templates call on strings and dicts (content.startswith('<tool_response>'),
+# content.split('</think>')[-1].lstrip('\n'), tool.get('name'), ...). Minijinja's C API has no pycompat layer,
+# so _py_methods rewrites RECV.name(args) inside template tags to (RECV|py_name(args)), and these filters give
+# the Python semantics; a name mapped to a string uses that builtin filter instead.
 sub _py_strip_re { defined $_[0] ? '[' . quotemeta($_[0]) . ']' : '\s' }
 sub _py_bool { require JSON::PP; $_[0] ? JSON::PP::true() : JSON::PP::false() }
 our %PY_METHODS = (
@@ -716,7 +716,6 @@ sub _period {
 
 package ROCm::Inference;
 
-# the loop guard's merge with the model's sampling: see merge_sampling above
 # chat($model, \@messages, \%options): render the conversation, then generate the assistant's reply, reusing
 # what the model already holds of the same conversation (reuse_prefix). The reply is split into its reasoning
 # (the <think> block), its content and its tool calls. Returns the content, and in list context also the stop
