@@ -479,10 +479,11 @@ prefetch_begin(path)
     RETVAL
 
 SV*
-model_info(path)
+_model_info_raw(path)
     const char* path
   CODE:
-    /* What a GGUF is, from its header (inference_model_info): nothing loaded */
+    /* What a GGUF is, from its header (inference_model_info): nothing loaded. The Perl model_info (Inference.pm)
+       rounds the sampling floats and is the name callers use */
     inference_model_info_t mi;
     if (inference_model_info(path, &mi) != 0) croak_last(aTHX_ "model_info", INFERENCE_ERR_MODEL_LOAD);
     static const char* const kinds[] = {"unsupported", "chat", "embedding", "draft"};
@@ -494,6 +495,15 @@ model_info(path)
     (void)hv_stores(hv, "files", newSViv(mi.n_files));
     (void)hv_stores(hv, "bytes", newSVuv((UV)mi.bytes));
     (void)hv_stores(hv, "kv_bytes_per_token", newSVuv((UV)mi.kv_bytes_per_token));
+    if (mi.has_temp || mi.has_top_k || mi.has_top_p || mi.has_min_p) {
+        /* general.sampling.*: only the keys the file has */
+        HV* sh = newHV();
+        if (mi.has_temp) (void)hv_stores(sh, "temperature", newSVnv((NV)mi.temp));
+        if (mi.has_top_k) (void)hv_stores(sh, "top_k", newSViv((IV)mi.top_k));
+        if (mi.has_top_p) (void)hv_stores(sh, "top_p", newSVnv((NV)mi.top_p));
+        if (mi.has_min_p) (void)hv_stores(sh, "min_p", newSVnv((NV)mi.min_p));
+        (void)hv_stores(hv, "sampling", newRV_noinc((SV*)sh));
+    }
     RETVAL = newRV_noinc((SV*)hv);
   OUTPUT:
     RETVAL

@@ -110,6 +110,11 @@ typedef struct inference_model_info_t {
     int n_files;                  // files of the model (shards)
     unsigned long long bytes;     // their size
     unsigned long long kv_bytes_per_token;
+    // the model's own sampling defaults (general.sampling.temp / top_k / top_p / min_p): has_* is 0 when the key is
+    // absent or has a type other than the one it should have (then it is logged and ignored)
+    int has_temp, has_top_k, has_top_p, has_min_p;
+    float temp, top_p, min_p;
+    int top_k;
 } inference_model_info_t;
 int inference_model_info(const char* gguf_path, inference_model_info_t* out);
 

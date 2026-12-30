@@ -1300,6 +1300,23 @@ int inference_model_info(const char* path, inference_model_info_t* out) {
     const char* arch = gguf_arch(g);
     snprintf(out->arch, sizeof(out->arch), "%s", arch ? arch : "");
     out->n_ctx_train = gguf_context_length(g) > 0 ? gguf_context_length(g) : 0;
+    // general.sampling.*: a value of another type than its key's is logged and left out (has_* stays 0)
+    {
+        static const int32_t kGgufU32 = 4, kGgufI32 = 5, kGgufF32 = 6;  // GGUF value types
+        const int64_t it = gguf_find_kv(g, "general.sampling.temp");
+        if (it >= 0 && gguf_kv_type(g, it) == kGgufF32 && gguf_kv_get_f32(g, it, &out->temp) == 0) out->has_temp = 1;
+        else if (it >= 0) INFER_LOG("model_info: general.sampling.temp is not float32: ignored\n");
+        const int64_t ik = gguf_find_kv(g, "general.sampling.top_k");
+        const int t_k = ik >= 0 ? gguf_kv_type(g, ik) : 0;
+        if (ik >= 0 && (t_k == kGgufI32 || t_k == kGgufU32) && gguf_kv_get_i32(g, ik, &out->top_k) == 0) out->has_top_k = 1;
+        else if (ik >= 0) INFER_LOG("model_info: general.sampling.top_k is not int32 or uint32: ignored\n");
+        const int64_t ip = gguf_find_kv(g, "general.sampling.top_p");
+        if (ip >= 0 && gguf_kv_type(g, ip) == kGgufF32 && gguf_kv_get_f32(g, ip, &out->top_p) == 0) out->has_top_p = 1;
+        else if (ip >= 0) INFER_LOG("model_info: general.sampling.top_p is not float32: ignored\n");
+        const int64_t im = gguf_find_kv(g, "general.sampling.min_p");
+        if (im >= 0 && gguf_kv_type(g, im) == kGgufF32 && gguf_kv_get_f32(g, im, &out->min_p) == 0) out->has_min_p = 1;
+        else if (im >= 0) INFER_LOG("model_info: general.sampling.min_p is not float32: ignored\n");
+    }
     // the architectures the loader runs (ARCHITECTURE.md, models)
     static const char* const archs[] = {"qwen2",    "qwen3",  "qwen3moe", "qwen35",         "qwen35moe",
                                         "qwen4exp", "gemma4", "llama",    "nemotron_h_moe", "gemma-embedding",

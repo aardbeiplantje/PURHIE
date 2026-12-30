@@ -29,7 +29,8 @@ our @EXPORT_OK = qw(
     chat_render chat reply_tags thinking_levels
     vision_load image_prompt set_mm set_mm_rows prompt_reuse prompt_keys mm_rope_delta whisper_load nemotron_load speech_load speech_wav16 speech_flac16 speech_voice speech_voice_write
     speech_wav_samples sd_load
-    STOP_NONE STOP_EOG STOP_MAX_TOKENS STOP_STRING STOP_CALLBACK STOP_CONTEXT_FULL
+    STOP_NONE STOP_EOG STOP_MAX_TOKENS STOP_STRING STOP_CALLBACK STOP_CONTEXT_FULL STOP_REPEAT
+    merge_sampling
 );
 our %EXPORT_TAGS = (all => \@EXPORT_OK);
 
@@ -41,11 +42,42 @@ use constant {
     STOP_CALLBACK     => _constant_stop(4),
     STOP_CONTEXT_FULL => _constant_stop(5),
 };
+# a reply stopped by the loop guard (LoopGuard): not one the C side reports (its stop reasons end at 5)
+use constant STOP_REPEAT => 6;
 
 # Python methods that chat templates call on strings and dicts (content.startswith('<tool_response>'),
 # content.split('</think>')[-1].lstrip('\n'), tool.get('name'), ...). Minijinja's C API has no pycompat layer,
 # so _py_methods rewrites RECV.name(args) inside template tags to (RECV|py_name(args)), and these filters give
 # the Python semantics; a name mapped to a string uses that builtin filter instead.
+# model_info($path): what a GGUF is, from its header (the XS _model_info_raw). The model's own sampling defaults
+# (general.sampling.*) come as the floats they were stored as (0.949999988 for 0.95): rounded to six significant
+# digits here
+sub model_info {
+    my $info = _model_info_raw(@_);
+    my $s = $info->{sampling} or return $info;
+    $s->{$_} = 0 + sprintf('%.6g', $s->{$_}) for grep { exists $s->{$_} } qw(temperature top_p min_p);
+    return $info;
+}
+
+# merge_sampling(\%request, \%model_sampling, \@fallback): the request's sampling options (temperature, top_k, top_p,
+# min_p) against the model's own (model_info's sampling). Per key: the request's value wins; a key the request does
+# not give takes the model's value when it has one. A key named in @fallback is the request's value only as a
+# fallback: the model's value wins when it has one. Changes %request in place and returns it
+sub merge_sampling {
+    my ($req, $model, $fallback) = @_;
+    my %fb = map { $_ => 1 } @{ $fallback // [] };
+    for my $k (qw(temperature top_k top_p min_p)) {
+        my $has_req = defined $req->{$k};
+        my $has_model = ref $model eq 'HASH' && defined $model->{$k};
+        if ($fb{$k}) {
+            $req->{$k} = $model->{$k} if $has_model;
+        } elsif (!$has_req && $has_model) {
+            $req->{$k} = $model->{$k};
+        }
+    }
+    return $req;
+}
+
 sub _py_strip_re { defined $_[0] ? '[' . quotemeta($_[0]) . ']' : '\s' }
 sub _py_bool { require JSON::PP; $_[0] ? JSON::PP::true() : JSON::PP::false() }
 our %PY_METHODS = (
@@ -581,6 +613,110 @@ sub _parse_gemma_value {
     return;
 }
 
+# ROCm::Inference::LoopGuard: finds a reply that repeats one stretch of text for ever (a model that writes the same
+# line again and again). Text based and cheap: fed the reply's pieces as they stream (feed($text, $kind), kind
+# reasoning, content or tool_call), it keeps the last 24000 characters of the current kind and checks them each time
+# 128 more characters came. A repeat is looked for with a period of at most 1000 characters: the last 64 characters
+# are searched for earlier (rindex), each earlier place (at most 8) is a candidate period, and the candidate is
+# verified by the text repeating before it. Two rules: "prose" (a reasoning, or content outside a code fence, whose
+# period has at least two words of two or more letters) loops when it repeats 24 times over 400 characters, or has a
+# period of 200 characters or more and repeats 8 times; anything else (a tool call, code, tables, rows of zeros)
+# only when it covers 12000 characters and repeats 24 times, so that a code listing that repeats a line is left alone.
+package ROCm::Inference::LoopGuard;
+
+use strict;
+use warnings;
+
+my $KEEP = 24000;   # characters kept of the current kind
+my $EVERY = 128;    # new characters between two checks
+my $TAIL = 64;      # characters searched for earlier
+my $MAX_PERIOD = 1000;
+my $MAX_CANDIDATES = 8;
+
+sub new { return bless { buf => '', kind => undef, since => 0, fence => 0, tail => '' }, shift }
+
+sub reset {
+    my ($self) = @_;
+    $self->{$_} = $_ eq 'buf' || $_ eq 'tail' ? '' : 0 for qw(buf since fence tail);
+    $self->{kind} = undef;
+    return;
+}
+
+sub feed {
+    my ($self, $text, $kind) = @_;
+    $text //= '';
+    $kind //= 'content';
+    if (!defined $self->{kind} || $self->{kind} ne $kind) {  # a change of kind starts over
+        $self->reset;
+        $self->{kind} = $kind;
+    }
+    # the code fences of the content (a ``` split over two pieces counts too: the last two characters are kept)
+    if ($kind eq 'content') {
+        my $scan = $self->{tail} . $text;
+        my $at = 0;
+        while (($at = index($scan, '```', $at)) >= 0) { $self->{fence} = !$self->{fence}; $at += 3 }
+        $self->{tail} = substr($scan, -2) // '';
+    }
+    $self->{buf} .= $text;
+    substr($self->{buf}, 0, length($self->{buf}) - $KEEP, '') if length $self->{buf} > $KEEP;
+    $self->{since} += length $text;
+    return undef if $self->{since} < $EVERY;
+    $self->{since} = 0;
+    return $self->_check;
+}
+
+# the loop in the buffer, or undef: { period, repeats, kind }
+sub _check {
+    my ($self) = @_;
+    my $buf = $self->{buf};
+    my $len = length $buf;
+    return undef if $len < $TAIL + 1;
+    my $tail = substr($buf, -$TAIL);
+    my $from = $len - $TAIL - 1;  # the earlier places of the tail, the nearest first
+    for (1 .. $MAX_CANDIDATES) {
+        my $at = rindex($buf, $tail, $from);
+        last if $at < 0;
+        my $p = $len - $TAIL - $at;
+        last if $p > $MAX_PERIOD;
+        my $hit = $self->_period($p);
+        return $hit if $hit;
+        $from = $at - 1;
+        last if $from < 0;
+    }
+    return undef;
+}
+
+# the period $p of the buffer's end: how many whole copies of its last $p characters the text ends with, and
+# whether they are a loop by the rules
+sub _period {
+    my ($self, $p) = @_;
+    my $buf = $self->{buf};
+    my $len = length $buf;
+    my $unit = substr($buf, -$p);
+    my $repeats = 1;
+    $repeats++ while ($repeats + 1) * $p <= $len && substr($buf, -($repeats + 1) * $p, $p) eq $unit;
+    return undef if $repeats < 2;
+    my $covered = $repeats * $p;
+    my $kind = $self->{kind};
+    my $prose = $kind eq 'reasoning' || ($kind eq 'content' && !$self->{fence});
+    my $loop;
+    if ($prose) {
+        my $one = () = $unit =~ /\p{L}{2,}/g;
+        my $two = () = ($unit x 2) =~ /\p{L}{2,}/g;  # the period doubled: a rotation of it counts the same
+        if ($one >= 2 && $two >= 3) {
+            $loop = ($repeats >= 24 && $covered >= 400) || ($p >= 200 && $repeats >= 8);
+        } else {
+            $loop = $covered >= 12000 && $repeats >= 24;
+        }
+    } else {
+        $loop = $covered >= 12000 && $repeats >= 24;
+    }
+    return $loop ? { period => $p, repeats => $repeats, kind => $kind } : undef;
+}
+
+package ROCm::Inference;
+
+# the loop guard's merge with the model's sampling: see merge_sampling above
 # chat($model, \@messages, \%options): render the conversation, then generate the assistant's reply, reusing
 # what the model already holds of the same conversation (reuse_prefix). The reply is split into its reasoning
 # (the <think> block), its content and its tool calls. Returns the content, and in list context also the stop
@@ -594,6 +730,7 @@ sub chat {
     my %o = %{ $opts // {} };
     my %vars = %{ delete $o{vars} // {} };
     my ($on_delta, $budget, $on_token) = delete @o{qw(on_delta max_thinking_tokens on_token)};
+    my ($loop_guard, $on_loop) = delete @o{qw(loop_guard on_loop)};
     my ($images, $vision) = delete @o{qw(images vision)};
     my $text = chat_render($m, $messages, %vars);
     # Does the generation prompt open the reasoning (Qwen3.5+ with thinking on ends it with "<think>\n")?
@@ -601,10 +738,18 @@ sub chat {
     my ($open, $close, $closing) = @{ $tags->{reasoning} };
     my $history = eval { chat_render($m, $messages, %vars, add_generation_prompt => 0) } // '';
     my $gen = index($text, $history) == 0 ? substr($text, length $history) : $text;
-    my $split = _reply_splitter(rindex($gen, $open) > rindex($gen, $close) ? 'reasoning' : 'content', $on_delta,
-                                $tags);
+    # the loop guard (ROCm::Inference::LoopGuard) reads the pieces as the splitter gives them; $st->{loop} is the loop
+    my $st = { guard => $loop_guard ? ROCm::Inference::LoopGuard->new : undef, tokens => 0 };
+    my $split = _reply_splitter(rindex($gen, $open) > rindex($gen, $close) ? 'reasoning' : 'content', sub {
+        my ($t, $k) = @_;
+        if ($st->{guard} && !$st->{loop} && (my $hit = $st->{guard}->feed($t, $k))) {
+            $st->{loop} = { %$hit, tokens => $st->{tokens} };  # (on_loop: the tokens so far, for its log line)
+            $on_loop->($st->{loop}) if $on_loop;
+        }
+        return $on_delta ? $on_delta->($t, $k) : 0;
+    }, $tags);
 
-    my ($max, $thinking, @ids, $reason) = ($o{max_new_tokens} // 256, 0);
+    my ($max, $thinking, @ids, $reason, $looped, $repeat) = ($o{max_new_tokens} // 256, 0, undef, undef, 0);
     my %g = (reuse_prefix => 1, %o);
     my $prompt = tokenize($m, $text);
     if ($images && @$images) {
@@ -619,25 +764,44 @@ sub chat {
         $g{max_new_tokens} = $max - @ids;
         $g{on_token} = sub {
             my ($tok, $piece) = @_;
+            ++$st->{tokens} if $tok >= 0;
             $stopped = 1 if $on_token && $on_token->($tok, $piece);
             $stopped = 1 if $split->{feed}->($piece);
+            # a loop in the reasoning is closed as an exhausted budget is (once: the second one ends the reply)
+            if (my $lp = $st->{loop}) {  # the reasoning's loop is closed below (once); any other ends the reply
+                if ($lp->{kind} eq 'reasoning' && !$looped) { $budget_hit = 1 } else { $stopped = 1 }
+            }
             $budget_hit = 1 if defined $budget && $tok >= 0 && $split->{kind}->() eq 'reasoning' && ++$thinking >= $budget;
             return $stopped || $budget_hit;
         };
         my ($ids, $why) = generate($m, $prompt, \%g);
         push @ids, @$ids;
         $reason = $why;
+        if (my $lp = $st->{loop}) {
+            if ($lp->{kind} ne 'reasoning' || $looped) { $repeat = $lp; $reason = STOP_REPEAT(); last }
+        }
         last unless $budget_hit && !$stopped && $why == STOP_CALLBACK() && @ids < $max;
-        # Out of thinking budget: close the reasoning as the model would and continue with the answer, right
-        # after the tokens generated so far
+        # Out of thinking budget (or a loop in the reasoning): close the reasoning as the model would and continue
+        # with the answer, right after the tokens generated so far
         $closing //= $close;
         $prompt = _text_ids($m, $closing);
         $split->{feed}->($closing);
         $budget = undef;
+        if ($st->{loop}) { $looped = 1; $st->{loop} = undef; $st->{guard}->reset }
         $g{reuse_prefix} = 0;
     }
     my $msg = $split->{finish}->();
+    $msg = _repeat_msg($msg, $repeat) if $repeat;
     return wantarray ? ($msg->{content}, $reason, $msg) : $msg->{content};
+}
+
+# A reply the loop guard ended (STOP_REPEAT): the message with its repetition, and no tool call when the loop was in
+# one (a half-written call must never run)
+sub _repeat_msg {
+    my ($msg, $lp) = @_;
+    delete @$msg{qw(tool_calls invalid_tool_calls)} if $lp->{kind} eq 'tool_call';
+    $msg->{repetition} = { period => $lp->{period}, repeats => $lp->{repeats}, kind => $lp->{kind} };
+    return $msg;
 }
 
 # Text in the middle of a sequence as tokens: without the BOS tokenize adds for models that want one (Gemma)
@@ -1172,6 +1336,7 @@ sub chat_start {
     my %o = %{ $opts // {} };
     my %vars = %{ delete $o{vars} // {} };
     my $budget = delete $o{max_thinking_tokens};
+    my ($loop_guard, $on_loop) = delete @o{qw(loop_guard on_loop)};
     my ($images, $vision) = delete @o{qw(images vision)};
     croak "ROCm::Inference::chat_start: no on_delta / on_token (step returns the deltas)"
         if exists $o{on_delta} || exists $o{on_token};
@@ -1181,12 +1346,22 @@ sub chat_start {
     my $history = eval { chat_render($m, $messages, %vars, add_generation_prompt => 0) } // '';
     my $gen = index($text, $history) == 0 ? substr($text, length $history) : $text;
     my $deltas = [];
+    # the loop guard's state ($gst->{loop}: the loop found) is kept apart from $c, as the deltas are
+    my $gst = { guard => $loop_guard ? ROCm::Inference::LoopGuard->new : undef, on_loop => $on_loop, tokens => 0 };
     my $c = bless { m => $m, seq => seq_current($m), max => $o{max_new_tokens} // 256, budget => $budget,
-                    closing => $closing // $close, thinking => 0, n => 0, deltas => $deltas, opts => { %o } },
+                    closing => $closing // $close, thinking => 0, n => 0, deltas => $deltas, opts => { %o },
+                    gst => $gst },
                   'ROCm::Inference::ChatStream';
     # (the closure holds the list, not $c: a cycle through $c would keep the chat, and its model, for good)
-    $c->{split} = _reply_splitter(rindex($gen, $open) > rindex($gen, $close) ? 'reasoning' : 'content',
-                                  sub { push @$deltas, [@_]; 0 }, $tags);
+    $c->{split} = _reply_splitter(rindex($gen, $open) > rindex($gen, $close) ? 'reasoning' : 'content', sub {
+        my ($t, $k) = @_;
+        push @$deltas, [$t, $k];
+        if ($gst->{guard} && !$gst->{loop} && (my $hit = $gst->{guard}->feed($t, $k))) {
+            $gst->{loop} = { %$hit, tokens => $gst->{tokens} };
+            $gst->{on_loop}->($gst->{loop}) if $gst->{on_loop};
+        }
+        return 0;
+    }, $tags);
     my $ids = tokenize($m, $text);
     my %g = (reuse_prefix => 1, %o);
     if ($images && @$images) {
@@ -1266,17 +1441,26 @@ sub _took {
     my $m = $c->{m};
     $c->{reason} = $why;
     ++$c->{n} if $tok >= 0;
+    $c->{gst}{tokens} = $c->{n};
     $c->{split}{feed}->($text) if length $text;
-    if ($going && defined $c->{budget} && $tok >= 0 && $c->{split}{kind}->() eq 'reasoning' &&
+    my $lp = $c->{gst}{loop};
+    if ($going && $lp && $lp->{kind} eq 'reasoning' && !$c->{looped} && $c->{n} < $c->{max}) {
+        # a loop in the reasoning: closed as an exhausted budget is, once; the answer goes on
+        $c->{looped} = 1;
+        $c->{gst}{loop} = undef;
+        $c->{gst}{guard}->reset;
+        $c->_close_reasoning;
+    } elsif ($going && defined $c->{budget} && $tok >= 0 && $c->{split}{kind}->() eq 'reasoning' &&
         ++$c->{thinking} >= $c->{budget} && $c->{n} < $c->{max}) {
         # out of thinking budget: close the reasoning as the model would, right after the tokens so far
-        $c->{stream}->free;
-        ROCm::Inference::seq_select($m, $c->{seq});
-        $c->{split}{feed}->($c->{closing});
-        $c->{stream} = ROCm::Inference::stream_begin($m, ROCm::Inference::_text_ids($m, $c->{closing}),
-                                                     { %{ $c->{opts} }, reuse_prefix => 0,
-                                                       max_new_tokens => $c->{max} - $c->{n} });
+        $c->_close_reasoning;
         $c->{budget} = undef;
+    } elsif ($lp && $going) {
+        # a loop in the content or a tool call, or a second one in the reasoning: the reply ends (STOP_REPEAT)
+        $c->{done} = 1;
+        $c->{stream}->free;
+        $c->{msg} = ROCm::Inference::_repeat_msg($c->{split}{finish}->(), $lp);
+        $c->{reason} = ROCm::Inference::STOP_REPEAT();
     } elsif (!$going) {
         $c->{done} = 1;
         $c->{stream}->free;
@@ -1285,6 +1469,20 @@ sub _took {
     my @d = @{ $c->{deltas} };
     @{ $c->{deltas} } = ();
     return (\@d, !$c->{done});
+}
+
+# the reasoning closed right after the tokens so far (the budget's close, and the loop's): the closing tag, then the
+# answer's stream from there
+sub _close_reasoning {
+    my ($c) = @_;
+    my $m = $c->{m};
+    $c->{stream}->free;
+    ROCm::Inference::seq_select($m, $c->{seq});
+    $c->{split}{feed}->($c->{closing});
+    $c->{stream} = ROCm::Inference::stream_begin($m, ROCm::Inference::_text_ids($m, $c->{closing}),
+                                                 { %{ $c->{opts} }, reuse_prefix => 0,
+                                                   max_new_tokens => $c->{max} - $c->{n} });
+    return;
 }
 
 sub seq { $_[0]{seq} }
@@ -2720,6 +2918,18 @@ not run), C<arch>, C<n_ctx_train> (0 if not given), C<files> and C<bytes> (a spl
 F<-00001-of-0000N> file: all its files), C<kv_bytes_per_token> (K and V of one position as F16 over the attention
 layers: an estimate of the KV cache, Q8_0 about half, Q4_0 a quarter). Dies if the file is not a GGUF.
 
+C<sampling>, when the file has any of C<general.sampling.temp>, C<top_k>, C<top_p> or C<min_p>: a hash reference
+with only the keys it has, C<temperature>, C<top_k>, C<top_p>, C<min_p> (the floats to six significant digits, so
+0.949999988 reads 0.95). A value of another type than its key's is logged (INFERENCE_VERBOSE) and left out. The
+server takes these as the model's own sampling defaults: a request's value wins, see the server's C<sampling_fallback>.
+
+=item merge_sampling(\%request, \%model_sampling, \@fallback)
+
+The rule the server applies to a request's sampling options (temperature, top_k, top_p, min_p) against the model's
+own (C<model_info>'s C<sampling>). Per key: the request's value wins; a key the request does not give takes the
+model's value when it has one; a key named in C<@fallback> is the request's value only as a fallback (the model's
+value wins when it has one). Changes C<%request> in place and returns it. Keys other than the four are left alone.
+
 =item quantize($dst_type, $src_type, $bytes, $n_rows, $n_cols, $n_threads)
 
 C<$n_rows> rows of C<$n_cols> values of ggml type C<$src_type> (any type the engine decodes), given as a byte
@@ -2878,6 +3088,24 @@ streamed by kind, C<reasoning>, C<content> or C<tool_call>, without the tags; re
 the templates trim them, so the deltas of a kind add up to the message's field) and C<max_thinking_tokens>
 (after that many reasoning tokens, close the reasoning as the model would and go on with the answer).
 
+C<loop_guard> (true: the loop guard, C<ROCm::Inference::LoopGuard>, is on; off by default) stops a reply that
+repeats one stretch of text for ever. A loop in the reasoning is closed as an exhausted budget is, once (the
+answer goes on; the budget is not needed for it); a second one, or a loop in the content or a tool call, ends the
+reply: its reason is C<STOP_REPEAT>, and the message has C<repetition> ({ period, repeats, kind }) and no tool
+calls when the loop was in one. C<on_loop> (C<< sub { my ($loop) = @_ } >>) is called when a loop is found, with
+C<period>, C<repeats>, C<kind> and C<tokens> (the reply's tokens so far).
+
+=item ROCm::Inference::LoopGuard
+
+C<< my $g = ROCm::Inference::LoopGuard->new >>, then C<< $g->feed($text, $kind) >> with the reply's pieces as
+they stream (C<$kind>: C<reasoning>, C<content> or C<tool_call>). It returns undef, or when the reply loops
+C<< { period => chars, repeats => n, kind => $kind } >>. It is text based and cheap: it keeps the last 24000
+characters of the current kind (a change of kind starts over), checks each time 128 new characters came, and looks
+for a period of at most 1000 characters among the last 64 characters' earlier places. A prose loop (a reasoning, or
+content outside a code fence, with two words of two or more letters in its period) is one that repeats 24 times
+over 400 characters, or has a period of 200 characters or more and repeats 8 times; any other loop (a tool call,
+code, tables, rows of zeros) is one that covers 12000 characters and repeats 24 times. C<reset> starts over.
+
 =item seq_new($m), seq_select($m, $seq), seq_current($m), seq_free($m, $seq)
 
 Several conversations on one model, each with its own KV cache (of C<kv_cache_init>'s size), recurrent state and
@@ -2950,7 +3178,8 @@ As the C functions of the same name (C<inference_*>). C<get_logits> returns pack
 
 =head1 CONSTANTS
 
-C<STOP_NONE STOP_EOG STOP_MAX_TOKENS STOP_STRING STOP_CALLBACK STOP_CONTEXT_FULL>: the stop reasons.
+C<STOP_NONE STOP_EOG STOP_MAX_TOKENS STOP_STRING STOP_CALLBACK STOP_CONTEXT_FULL>: the stop reasons;
+C<STOP_REPEAT> (6, not the C library's: a chat reply the loop guard ended).
 
 =head1 SEE ALSO
 
