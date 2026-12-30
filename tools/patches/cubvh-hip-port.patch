@@ -1,0 +1,1316 @@
+diff --git a/include/cpu/decimation.h b/include/cpu/decimation.h
+index 0fab396..5067f54 100644
+--- a/include/cpu/decimation.h
++++ b/include/cpu/decimation.h
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+ #include <vector>
+diff --git a/include/cpu/fill_holes.h b/include/cpu/fill_holes.h
+index ba3df3a..de03a2f 100644
+--- a/include/cpu/fill_holes.h
++++ b/include/cpu/fill_holes.h
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+ #include <vector>
+diff --git a/include/cpu/merge_vertices.h b/include/cpu/merge_vertices.h
+index 057529e..eedb056 100644
+--- a/include/cpu/merge_vertices.h
++++ b/include/cpu/merge_vertices.h
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+ #include <vector>
+diff --git a/include/cpu/spmc.h b/include/cpu/spmc.h
+index 6275927..be7ae9a 100644
+--- a/include/cpu/spmc.h
++++ b/include/cpu/spmc.h
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+ #include <vector>
+@@ -52,7 +53,7 @@ static const int edgeTable[256] = {
+ 	0xe90, 0xf99, 0xc93, 0xd9a, 0xa96, 0xb9f, 0x895, 0x99c,
+ 	0x69c, 0x795, 0x49f, 0x596, 0x29a, 0x393, 0x99 , 0x190,
+ 	0xf00, 0xe09, 0xd03, 0xc0a, 0xb06, 0xa0f, 0x905, 0x80c,
+-	0x70c, 0x605, 0x50f, 0x406, 0x30a, 0x203, 0x109, 0x0   
++	0x70c, 0x605, 0x50f, 0x406, 0x30a, 0x203, 0x109, 0x0
+ };
+ 
+ static const int triTable[256][16] = {
+diff --git a/include/gpu/api_gpu.h b/include/gpu/api_gpu.h
+index 9a8d575..c7378c8 100644
+--- a/include/gpu/api_gpu.h
++++ b/include/gpu/api_gpu.h
+@@ -1,9 +1,9 @@
+ #pragma once
+ 
+ #include <Eigen/Dense>
+-#include <ATen/cuda/CUDAContext.h>
++#include <c10/hip/HIPStream.h>
+ #include <torch/torch.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
+ #include <memory>
+ 
+ using namespace Eigen;
+diff --git a/include/gpu/bounding_box.cuh b/include/gpu/bounding_box.cuh
+index 6519359..aeaee22 100644
+--- a/include/gpu/bounding_box.cuh
++++ b/include/gpu/bounding_box.cuh
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+ #include <gpu/common.h>
+diff --git a/include/gpu/bvh.cuh b/include/gpu/bvh.cuh
+index 102bb11..d9ff56b 100644
+--- a/include/gpu/bvh.cuh
++++ b/include/gpu/bvh.cuh
+@@ -67,13 +67,13 @@ protected:
+ public:
+     virtual void build(std::vector<Triangle>& triangles, uint32_t n_primitives_per_leaf) = 0;
+ 
+-    virtual void signed_distance_gpu(uint32_t n_elements, uint32_t mode, const float* positions, float* distances, int64_t* face_id, float* uvw, const Triangle* gpu_triangles, cudaStream_t stream) = 0;
+-    virtual void unsigned_distance_gpu(uint32_t n_elements, const float* positions, float* distances, int64_t* face_id, float* uvw, const Triangle* gpu_triangles, cudaStream_t stream) = 0;
+-    virtual void ray_trace_gpu(uint32_t n_elements, const float* rays_o, const float* rays_d, float* positions, int64_t* face_id, float* depth, const Triangle* gpu_triangles, cudaStream_t stream) = 0;
++    virtual void signed_distance_gpu(uint32_t n_elements, uint32_t mode, const float* positions, float* distances, int64_t* face_id, float* uvw, const Triangle* gpu_triangles, hipStream_t stream) = 0;
++    virtual void unsigned_distance_gpu(uint32_t n_elements, const float* positions, float* distances, int64_t* face_id, float* uvw, const Triangle* gpu_triangles, hipStream_t stream) = 0;
++    virtual void ray_trace_gpu(uint32_t n_elements, const float* rays_o, const float* rays_d, float* positions, int64_t* face_id, float* depth, const Triangle* gpu_triangles, hipStream_t stream) = 0;
+ 
+     // KIUI: not supported now.
+     // virtual bool touches_triangle(const BoundingBox& bb, const Triangle* __restrict__ triangles) const = 0;
+-    // virtual void build_optix(const GPUMemory<Triangle>& triangles, cudaStream_t stream) = 0;
++    // virtual void build_optix(const GPUMemory<Triangle>& triangles, hipStream_t stream) = 0;
+ 
+     static std::unique_ptr<TriangleBvh> make();
+ 
+diff --git a/include/gpu/common.h b/include/gpu/common.h
+index 48e0fa3..f69867f 100644
+--- a/include/gpu/common.h
++++ b/include/gpu/common.h
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+ #include <iostream>
+@@ -7,9 +8,9 @@
+ #include <cstdint>
+ #include <cmath>
+ 
+-#include <cuda.h>
+-#include <cuda_runtime.h>
+-#include <cuda_fp16.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_fp16.h>
+ 
+ #include <Eigen/Dense>
+ 
+@@ -40,7 +41,7 @@ constexpr uint32_t n_blocks_linear(T n_elements) {
+ }
+ 
+ template <typename K, typename T, typename ... Types>
+-inline void linear_kernel(K kernel, uint32_t shmem_size, cudaStream_t stream, T n_elements, Types ... args) {
++inline void linear_kernel(K kernel, uint32_t shmem_size, hipStream_t stream, T n_elements, Types ... args) {
+     if (n_elements <= 0) {
+         return;
+     }
+@@ -99,9 +100,9 @@ __device__ __host__ Eigen::Vector3f fibonacci_dir(uint32_t i, const Eigen::Vecto
+ inline __host__ __device__ float safe_divide(float numerator, float denominator, float epsilon = 1e-6f) {
+ 	if (fabs(denominator) < epsilon) {
+ 		if (denominator <= 0)
+-			return -(numerator / epsilon); 
++			return -(numerator / epsilon);
+ 		else
+-			return numerator / epsilon; 
++			return numerator / epsilon;
+ 	}
+ 	return numerator / denominator;
+ }
+diff --git a/include/gpu/floodfill.cuh b/include/gpu/floodfill.cuh
+index 359e8a0..8daf195 100644
+--- a/include/gpu/floodfill.cuh
++++ b/include/gpu/floodfill.cuh
+@@ -1,96 +1,97 @@
+-#include <cuda.h>  
+-#include <cuda_runtime.h>
++#include "hip/hip_runtime.h"
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ 
+ #include <cstdint>
+ #include <cmath>
+ 
+ #define THREADS_PER_BLOCK 256
+ 
+-/* ------------------------------------------------------------------------- */  
+-/*  K E R N E L S                                                            */  
++/* ------------------------------------------------------------------------- */
++/*  K E R N E L S                                                            */
+ /* ------------------------------------------------------------------------- */
+ 
+ // Initialise: label[i] = i for free voxels, -1 for blocked
+-__global__ void initLabels(const bool* __restrict__ grid, int * __restrict__ labels, int Ntot)  
+-{  
+-    int idx = blockIdx.x * blockDim.x + threadIdx.x;  
++__global__ void initLabels(const bool* __restrict__ grid, int * __restrict__ labels, int Ntot)
++{
++    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+     if (idx < Ntot) {
+         // Only free voxels get valid labels, blocked voxels get -1
+         labels[idx] = grid[idx] ? -1 : idx;
+     }
+ }
+ 
+-/*  
+- * Hook step for batched volumes.  
+- *  - Nvol  := H * W * D            (size of ONE volume)  
+- *  - Ntot  := B * Nvol             (size of the whole batch)  
+- *  
+- * The only difference to the single-volume version is that we build the  
+- * voxel coordinates (x,y,z) from the *local* index inside the volume  
+- * instead of the global thread index.  
+- */  
+-__global__ void hookBatch(  
+-    const bool* __restrict__ grid,  
+-          int*  __restrict__ labels,  
+-          int*  __restrict__ changed,  
+-    int H, int W, int D,  
+-    int Nvol,                // stride between consecutive batches  
+-    int Ntot)                // total number of voxels  
+-{  
+-    int idx = blockIdx.x * blockDim.x + threadIdx.x;  
+-    if (idx >= Ntot) return;  
++/*
++ * Hook step for batched volumes.
++ *  - Nvol  := H * W * D            (size of ONE volume)
++ *  - Ntot  := B * Nvol             (size of the whole batch)
++ *
++ * The only difference to the single-volume version is that we build the
++ * voxel coordinates (x,y,z) from the *local* index inside the volume
++ * instead of the global thread index.
++ */
++__global__ void hookBatch(
++    const bool* __restrict__ grid,
++          int*  __restrict__ labels,
++          int*  __restrict__ changed,
++    int H, int W, int D,
++    int Nvol,                // stride between consecutive batches
++    int Ntot)                // total number of voxels
++{
++    int idx = blockIdx.x * blockDim.x + threadIdx.x;
++    if (idx >= Ntot) return;
+     if (grid[idx] != 0) return;        // blocked voxel
+ 
+-    /* ---------- local coordinates inside the current volume -------------- */  
++    /* ---------- local coordinates inside the current volume -------------- */
+     int batch_idx = idx / Nvol;        // which batch this voxel belongs to
+-    int local = idx % Nvol;            // 0 … Nvol-1  
+-    int x =  local % W;  
+-    int y = (local / W) % H;  
++    int local = idx % Nvol;            // 0 … Nvol-1
++    int x =  local % W;
++    int y = (local / W) % H;
+     int z =  local / (W * H);
+-    
++
+     // Base index of current batch
+     int batch_base = batch_idx * Nvol;
+ 
+-    /* ----------------------- six-neighbour search with bounds checking ---- */  
++    /* ----------------------- six-neighbour search with bounds checking ---- */
+     int best = labels[idx];
+ 
+     // X-direction neighbors (ensure we stay within the same batch)
+-    if (x > 0) { 
+-        int n = idx - 1; 
+-        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0) 
+-            best = min(best, labels[n]); 
+-    }  
+-    if (x < W - 1) { 
+-        int n = idx + 1; 
+-        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0) 
+-            best = min(best, labels[n]); 
++    if (x > 0) {
++        int n = idx - 1;
++        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0)
++            best = min(best, labels[n]);
++    }
++    if (x < W - 1) {
++        int n = idx + 1;
++        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0)
++            best = min(best, labels[n]);
+     }
+ 
+     // Y-direction neighbors
+-    if (y > 0) { 
+-        int n = idx - W; 
+-        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0) 
+-            best = min(best, labels[n]); 
+-    }  
+-    if (y < H - 1) { 
+-        int n = idx + W; 
+-        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0) 
+-            best = min(best, labels[n]); 
++    if (y > 0) {
++        int n = idx - W;
++        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0)
++            best = min(best, labels[n]);
++    }
++    if (y < H - 1) {
++        int n = idx + W;
++        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0)
++            best = min(best, labels[n]);
+     }
+ 
+     // Z-direction neighbors
+-    if (z > 0) { 
+-        int n = idx - W * H; 
+-        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0) 
+-            best = min(best, labels[n]); 
+-    }  
+-    if (z < D - 1) { 
+-        int n = idx + W * H; 
+-        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0) 
+-            best = min(best, labels[n]); 
++    if (z > 0) {
++        int n = idx - W * H;
++        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0)
++            best = min(best, labels[n]);
++    }
++    if (z < D - 1) {
++        int n = idx + W * H;
++        if (n >= batch_base && n < batch_base + Nvol && !grid[n] && labels[n] >= 0)
++            best = min(best, labels[n]);
+     }
+ 
+-    /* --------------------------- atomic update --------------------------- */  
++    /* --------------------------- atomic update --------------------------- */
+     int current_label = labels[idx];
+     if (current_label >= 0 && best < current_label) {
+         // Use atomic compare-and-swap to avoid race conditions
+@@ -100,35 +101,35 @@ __global__ void hookBatch(
+             // Use atomic exchange instead of OR to reduce contention
+             atomicExch(changed, 1);
+         }
+-    }  
++    }
+ }
+ 
+-/* Safe pointer-jump compression with bounds checking */  
+-__global__ void compress(int * __restrict__ labels, int Ntot)  
+-{  
+-    int idx = blockIdx.x * blockDim.x + threadIdx.x;  
++/* Safe pointer-jump compression with bounds checking */
++__global__ void compress(int * __restrict__ labels, int Ntot)
++{
++    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+     if (idx >= Ntot || labels[idx] < 0) return;  // Skip invalid labels
+-    
++
+     // Find root with bounds checking
+     int current = idx;
+     int root = labels[current];
+-    
++
+     // Traverse to find root (with cycle detection)
+     int steps = 0;
+     const int MAX_STEPS = 1000;  // Prevent infinite loops
+-    
++
+     while (root != current && root >= 0 && root < Ntot && steps < MAX_STEPS) {
+         current = root;
+         root = labels[current];
+         steps++;
+     }
+-    
++
+     if (steps >= MAX_STEPS) {
+         // Corrupted data detected, reset to self-reference
+         labels[idx] = idx;
+         return;
+     }
+-    
++
+     // Path compression with bounds checking
+     current = idx;
+     steps = 0;
+@@ -140,61 +141,61 @@ __global__ void compress(int * __restrict__ labels, int Ntot)
+     }
+ }
+ 
+-/* ------------------------------------------------------------------------- */  
+-/*  H O S T   U T I L I T Y                                                  */  
++/* ------------------------------------------------------------------------- */
++/*  H O S T   U T I L I T Y                                                  */
+ /* ------------------------------------------------------------------------- */
+ 
+ static int divUp(int a, int b) { return (a + b - 1) / b; }
+ 
+-/* ------------------------------------------------------------------------- */  
+-/*  P U B L I C   A P I                                                      */  
++/* ------------------------------------------------------------------------- */
++/*  P U B L I C   A P I                                                      */
+ /* ------------------------------------------------------------------------- */
+ 
+-/*  
+- * grid  : pointer to B·H·W·D bools (0 = free, 1 = blocked)  
+- * mask  : output, B·H·W·D int32 labels  
+- */  
+-extern "C"  
+-void _floodfill_batch(  
+-        const bool *grid,  
+-        int B, int H, int W, int D,  
+-        int32_t *mask)  
+-{  
+-    const int Nvol = H * W * D;          // size of one volume  
++/*
++ * grid  : pointer to B·H·W·D bools (0 = free, 1 = blocked)
++ * mask  : output, B·H·W·D int32 labels
++ */
++extern "C"
++void _floodfill_batch(
++        const bool *grid,
++        int B, int H, int W, int D,
++        int32_t *mask)
++{
++    const int Nvol = H * W * D;          // size of one volume
+     const int Ntot = B * Nvol;           // size of entire batch
+ 
+-    const size_t bytesGrid  = Ntot * sizeof(bool);  
++    const size_t bytesGrid  = Ntot * sizeof(bool);
+     const size_t bytesLabel = Ntot * sizeof(int);
+ 
+-    /* --------------------------- allocate -------------------------------- */  
+-    bool *d_grid    = nullptr;  
+-    int  *d_labels  = nullptr;  
++    /* --------------------------- allocate -------------------------------- */
++    bool *d_grid    = nullptr;
++    int  *d_labels  = nullptr;
+     int  *d_changed = nullptr;
+ 
+-    cudaMalloc(&d_grid,    bytesGrid);  
+-    cudaMalloc(&d_labels,  bytesLabel);  
+-    cudaMalloc(&d_changed, sizeof(int));
++    hipMalloc(&d_grid,    bytesGrid);
++    hipMalloc(&d_labels,  bytesLabel);
++    hipMalloc(&d_changed, sizeof(int));
++
++    hipMemcpy(d_grid, grid, bytesGrid, hipMemcpyHostToDevice);
+ 
+-    cudaMemcpy(d_grid, grid, bytesGrid, cudaMemcpyHostToDevice);
++    /* --------------------------- init ------------------------------------ */
++    {
++        int blocks = divUp(Ntot, THREADS_PER_BLOCK);
++        initLabels<<<blocks, THREADS_PER_BLOCK>>>(d_grid, d_labels, Ntot);
++        hipDeviceSynchronize();
+ 
+-    /* --------------------------- init ------------------------------------ */  
+-    {  
+-        int blocks = divUp(Ntot, THREADS_PER_BLOCK);  
+-        initLabels<<<blocks, THREADS_PER_BLOCK>>>(d_grid, d_labels, Ntot);  
+-        cudaDeviceSynchronize();
+-        
+         // Check for kernel launch errors
+-        cudaError_t err = cudaGetLastError();
+-        if (err != cudaSuccess) {
+-            printf("CUDA Error in initLabels: %s\n", cudaGetErrorString(err));
+-            cudaFree(d_grid);
+-            cudaFree(d_labels);
+-            cudaFree(d_changed);
++        hipError_t err = hipGetLastError();
++        if (err != hipSuccess) {
++            printf("CUDA Error in initLabels: %s\n", hipGetErrorString(err));
++            hipFree(d_grid);
++            hipFree(d_labels);
++            hipFree(d_changed);
+             return;
+         }
+     }
+ 
+-    /* -------------------- iterated hook / compress with bounds ----------- */  
++    /* -------------------- iterated hook / compress with bounds ----------- */
+     // Improved iteration limit: account for diagonal propagation distance and batch size
+     const int diagonal_dist = (int)ceil(sqrt((double)(H*H + W*W + D*D)));
+     // For small grids (like 3x3x3 batches), use a smaller limit
+@@ -203,36 +204,36 @@ void _floodfill_batch(
+     int h_changed = 1;
+     int iteration = 0;
+     int no_change_count = 0;  // Track consecutive iterations with no changes
+-    
+-    while (h_changed && iteration < MAX_ITERATIONS) {  
+-        cudaMemset(d_changed, 0, sizeof(int));
+-
+-        /* hook */  
+-        {  
+-            int blocks = divUp(Ntot, THREADS_PER_BLOCK);  
+-            hookBatch<<<blocks, THREADS_PER_BLOCK>>>(  
+-                d_grid, d_labels, d_changed,  
+-                H, W, D, Nvol, Ntot);  
++
++    while (h_changed && iteration < MAX_ITERATIONS) {
++        hipMemset(d_changed, 0, sizeof(int));
++
++        /* hook */
++        {
++            int blocks = divUp(Ntot, THREADS_PER_BLOCK);
++            hookBatch<<<blocks, THREADS_PER_BLOCK>>>(
++                d_grid, d_labels, d_changed,
++                H, W, D, Nvol, Ntot);
+         }
+ 
+-        /* compress - only run every few iterations to reduce overhead */  
++        /* compress - only run every few iterations to reduce overhead */
+         if (iteration % 5 == 4 || iteration < 10) {  // Compress more frequently early on
+-            int blocks = divUp(Ntot, THREADS_PER_BLOCK);  
+-            compress<<<blocks, THREADS_PER_BLOCK>>>(d_labels, Ntot);  
++            int blocks = divUp(Ntot, THREADS_PER_BLOCK);
++            compress<<<blocks, THREADS_PER_BLOCK>>>(d_labels, Ntot);
+         }
+ 
+-        cudaDeviceSynchronize();
+-        
++        hipDeviceSynchronize();
++
+         // Check for kernel errors
+-        cudaError_t err = cudaGetLastError();
+-        if (err != cudaSuccess) {
+-            printf("CUDA Error in iteration %d: %s\n", iteration, cudaGetErrorString(err));
++        hipError_t err = hipGetLastError();
++        if (err != hipSuccess) {
++            printf("CUDA Error in iteration %d: %s\n", iteration, hipGetErrorString(err));
+             break;
+         }
+-        
+-        cudaMemcpy(&h_changed, d_changed, sizeof(int), cudaMemcpyDeviceToHost);
++
++        hipMemcpy(&h_changed, d_changed, sizeof(int), hipMemcpyDeviceToHost);
+         iteration++;
+-        
++
+         // Early termination: if no changes for several iterations, we've likely converged
+         if (h_changed == 0) {
+             no_change_count++;
+@@ -242,31 +243,31 @@ void _floodfill_batch(
+         } else {
+             no_change_count = 0;
+         }
+-        
++
+         // Progress reporting for very long runs
+         // if (iteration % 50 == 0) {  // Report more frequently
+-        //     printf("Flood fill iteration %d/%d (grid: %dx%dx%d, batches: %d)\n", 
++        //     printf("Flood fill iteration %d/%d (grid: %dx%dx%d, batches: %d)\n",
+         //            iteration, MAX_ITERATIONS, H, W, D, B);
+         // }
+     }
+-    
++
+     if (iteration >= MAX_ITERATIONS) {
+         printf("WARNING: Flood fill did not converge after %d iterations!\n", MAX_ITERATIONS);
+         printf("Grid info: %dx%dx%d, %d batches. This may indicate a bug.\n", H, W, D, B);
+     }
+ 
+-    /* final flatten */  
+-    {  
+-        int blocks = divUp(Ntot, THREADS_PER_BLOCK);  
+-        compress<<<blocks, THREADS_PER_BLOCK>>>(d_labels, Ntot);  
+-        cudaDeviceSynchronize();  
++    /* final flatten */
++    {
++        int blocks = divUp(Ntot, THREADS_PER_BLOCK);
++        compress<<<blocks, THREADS_PER_BLOCK>>>(d_labels, Ntot);
++        hipDeviceSynchronize();
+     }
+ 
+-    /* copy back */  
+-    cudaMemcpy(mask, d_labels, bytesLabel, cudaMemcpyDeviceToHost);
++    /* copy back */
++    hipMemcpy(mask, d_labels, bytesLabel, hipMemcpyDeviceToHost);
+ 
+-    /* cleanup */  
+-    cudaFree(d_grid);  
+-    cudaFree(d_labels);  
+-    cudaFree(d_changed);  
+-}  
++    /* cleanup */
++    hipFree(d_grid);
++    hipFree(d_labels);
++    hipFree(d_changed);
++}
+diff --git a/include/gpu/gpu_memory.h b/include/gpu/gpu_memory.h
+index 772f809..132fc34 100644
+--- a/include/gpu/gpu_memory.h
++++ b/include/gpu/gpu_memory.h
+@@ -1,6 +1,6 @@
+ /*
+  * Copyright (c) 2020-2022, NVIDIA CORPORATION.  All rights reserved.
+- * 
++ *
+  * Redistribution and use in source and binary forms, with or without modification, are permitted
+  * provided that the following conditions are met:
+  *     * Redistributions of source code must retain the above copyright notice, this list of
+@@ -11,7 +11,7 @@
+  *     * Neither the name of the NVIDIA CORPORATION nor the names of its contributors may be used
+  *       to endorse or promote products derived from this software without specific prior written
+  *       permission.
+- * 
++ *
+  * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+  * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+  * FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL NVIDIA CORPORATION BE LIABLE
+@@ -41,9 +41,9 @@
+ /// Checks the result of a cudaXXXXXX call and throws an error on failure
+ #define CUDA_CHECK_THROW(x)                                                                                               \
+     do {                                                                                                                  \
+-        cudaError_t result = x;                                                                                           \
+-        if (result != cudaSuccess)                                                                                        \
+-            throw std::runtime_error(std::string("CUDA Error: " #x " failed with error ") + cudaGetErrorString(result));  \
++        hipError_t result = x;                                                                                           \
++        if (result != hipSuccess)                                                                                        \
++            throw std::runtime_error(std::string("CUDA Error: " #x " failed with error ") + hipGetErrorString(result));  \
+     } while(0)
+ 
+ 
+@@ -86,12 +86,12 @@ public:
+             return;
+         uint8_t buf[DEBUG_GUARD_SIZE];
+         const uint8_t *rawptr=(const uint8_t *)m_data;
+-        cudaMemcpy(buf, rawptr-DEBUG_GUARD_SIZE, DEBUG_GUARD_SIZE, cudaMemcpyDeviceToHost);
++        hipMemcpy(buf, rawptr-DEBUG_GUARD_SIZE, DEBUG_GUARD_SIZE, hipMemcpyDeviceToHost);
+         for (int i=0;i<DEBUG_GUARD_SIZE;++i) if (buf[i] != 0xff) {
+             printf("TRASH BEFORE BLOCK offset %d data %p, read 0x%02x expected 0xff!\n", i, m_data, buf[i] );
+             break;
+         }
+-        cudaMemcpy(buf, rawptr+m_size*sizeof(T), DEBUG_GUARD_SIZE, cudaMemcpyDeviceToHost);
++        hipMemcpy(buf, rawptr+m_size*sizeof(T), DEBUG_GUARD_SIZE, hipMemcpyDeviceToHost);
+         for (int i=0;i<DEBUG_GUARD_SIZE;++i) if (buf[i] != 0xfe) {
+             printf("TRASH AFTER BLOCK offset %d data %p, read 0x%02x expected 0xfe!\n", i, m_data, buf[i] );
+             break;
+@@ -109,10 +109,10 @@ public:
+ #endif
+ 
+         uint8_t *rawptr = nullptr;
+-        CUDA_CHECK_THROW(cudaMalloc(&rawptr, n_bytes+DEBUG_GUARD_SIZE*2));
++        CUDA_CHECK_THROW(hipMalloc(&rawptr, n_bytes+DEBUG_GUARD_SIZE*2));
+ #if DEBUG_GUARD_SIZE > 0
+-        CUDA_CHECK_THROW(cudaMemset(rawptr , 0xff, DEBUG_GUARD_SIZE));
+-        CUDA_CHECK_THROW(cudaMemset(rawptr+n_bytes+DEBUG_GUARD_SIZE , 0xfe, DEBUG_GUARD_SIZE));
++        CUDA_CHECK_THROW(hipMemset(rawptr , 0xff, DEBUG_GUARD_SIZE));
++        CUDA_CHECK_THROW(hipMemset(rawptr+n_bytes+DEBUG_GUARD_SIZE , 0xfe, DEBUG_GUARD_SIZE));
+ #endif
+         if (rawptr) rawptr+=DEBUG_GUARD_SIZE;
+         m_data=(T*)(rawptr);
+@@ -126,7 +126,7 @@ public:
+ 
+         uint8_t *rawptr = (uint8_t*)m_data;
+         if (rawptr) rawptr-=DEBUG_GUARD_SIZE;
+-        CUDA_CHECK_THROW(cudaFree(rawptr));
++        CUDA_CHECK_THROW(hipFree(rawptr));
+ 
+         total_n_bytes_allocated() -= get_bytes();
+ 
+@@ -140,7 +140,7 @@ public:
+ 
+     /// Frees memory again
+     __host__ __device__ ~GPUMemory() {
+-#ifndef __CUDA_ARCH__
++#ifndef __HIP_DEVICE_COMPILE__
+         if (!m_owned) {
+             return;
+         }
+@@ -207,7 +207,7 @@ public:
+         }
+ 
+         try {
+-            CUDA_CHECK_THROW(cudaMemset(m_data + offset, value, num_elements * sizeof(T)));
++            CUDA_CHECK_THROW(hipMemset(m_data + offset, value, num_elements * sizeof(T)));
+         } catch (std::runtime_error error) {
+             throw std::runtime_error(std::string("Could not set memory: ") + error.what());
+         }
+@@ -225,7 +225,7 @@ public:
+     /// Copy data of num_elements from the raw pointer on the host
+     void copy_from_host(const T* host_data, const size_t num_elements) {
+         try {
+-            CUDA_CHECK_THROW(cudaMemcpy(data(), host_data, num_elements * sizeof(T), cudaMemcpyHostToDevice));
++            CUDA_CHECK_THROW(hipMemcpy(data(), host_data, num_elements * sizeof(T), hipMemcpyHostToDevice));
+         } catch (std::runtime_error error) {
+             throw std::runtime_error(std::string("Could not copy from host: ") + error.what());
+         }
+@@ -290,7 +290,7 @@ public:
+             throw std::runtime_error(std::string("Trying to copy ") + std::to_string(num_elements) + std::string(" elements, but vector size is only ") + std::to_string(m_size));
+         }
+         try {
+-            CUDA_CHECK_THROW(cudaMemcpy(host_data, data(), num_elements * sizeof(T), cudaMemcpyDeviceToHost));
++            CUDA_CHECK_THROW(hipMemcpy(host_data, data(), num_elements * sizeof(T), hipMemcpyDeviceToHost));
+         } catch (std::runtime_error error) {
+             throw std::runtime_error(std::string("Could not copy to host: ") + error.what());
+         }
+@@ -324,7 +324,7 @@ public:
+         }
+ 
+         try {
+-            CUDA_CHECK_THROW(cudaMemcpy(m_data, other.m_data, m_size * sizeof(T), cudaMemcpyDeviceToDevice));
++            CUDA_CHECK_THROW(hipMemcpy(m_data, other.m_data, m_size * sizeof(T), hipMemcpyDeviceToDevice));
+         } catch (std::runtime_error error) {
+             throw std::runtime_error(std::string("Could not copy from device: ") + error.what());
+         }
+@@ -337,7 +337,7 @@ public:
+         }
+ 
+         try {
+-            CUDA_CHECK_THROW(cudaMemcpy(m_data, other.m_data, size * sizeof(T), cudaMemcpyDeviceToDevice));
++            CUDA_CHECK_THROW(hipMemcpy(m_data, other.m_data, size * sizeof(T), hipMemcpyDeviceToDevice));
+         } catch (std::runtime_error error) {
+             throw std::runtime_error(std::string("Could not copy from device: ") + error.what());
+         }
+diff --git a/include/gpu/hashtable.cuh b/include/gpu/hashtable.cuh
+index 25d03f8..0f3f2e0 100644
+--- a/include/gpu/hashtable.cuh
++++ b/include/gpu/hashtable.cuh
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+ #include <gpu/common.h>
+@@ -175,7 +176,7 @@ struct HashTableInt {
+ 
+     // Initialize/prepare table (set all slots to -1)
+     // table_kvs: [capacity * 2]
+-    void prepare(cudaStream_t stream) {
++    void prepare(hipStream_t stream) {
+         if (capacity <= 0) return;
+         const uint32_t tpb = 256u;
+         const uint32_t blocks = (uint32_t)div_round_up(capacity, (int)tpb);
+@@ -184,7 +185,7 @@ struct HashTableInt {
+ 
+     // Insert a batch of coords
+     // d_coords_in: [n_keys * num_dims]
+-    void insert(const int* d_coords_in, int n_keys, cudaStream_t stream) {
++    void insert(const int* d_coords_in, int n_keys, hipStream_t stream) {
+         d_coords = d_coords_in;
+         num_coords = n_keys;
+         if (capacity <= 0 || n_keys <= 0) return;
+@@ -196,7 +197,7 @@ struct HashTableInt {
+ 
+     // Build convenience: set capacity, prepare, then insert in one call
+     // d_coords_in: [n_keys * num_dims]
+-    void build(const int* d_coords_in, int n_keys, cudaStream_t stream) {
++    void build(const int* d_coords_in, int n_keys, hipStream_t stream) {
+         // initialize capacity = max(16, 2 * n_keys)
+         int desired_capacity = n_keys * 2;
+         if (desired_capacity < 16) desired_capacity = 16;
+@@ -208,7 +209,7 @@ struct HashTableInt {
+     // Search a batch of queries; writes index or -1 per query
+     // d_queries:     [n_queries * num_dims]
+     // d_out_indices: [n_queries]
+-    void search(const int* d_queries, int n_queries, int* d_out_indices, cudaStream_t stream) const {
++    void search(const int* d_queries, int n_queries, int* d_out_indices, hipStream_t stream) const {
+         if (capacity <= 0 || n_queries <= 0) return;
+         const uint32_t tpb = 256u;
+         const uint32_t blocks = (uint32_t)div_round_up(n_queries, (int)tpb);
+diff --git a/include/gpu/pcg32.h b/include/gpu/pcg32.h
+index 8dc8543..2beb670 100644
+--- a/include/gpu/pcg32.h
++++ b/include/gpu/pcg32.h
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ /*
+  * Tiny self-contained version of the PCG Random Number Generation for C++
+  * put together from pieces of the much larger C/C++ codebase.
+diff --git a/include/gpu/spcumc.cuh b/include/gpu/spcumc.cuh
+index 1821b66..8944f02 100644
+--- a/include/gpu/spcumc.cuh
++++ b/include/gpu/spcumc.cuh
+@@ -1,5 +1,6 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
+ #include <thrust/device_vector.h>
+ #include <thrust/device_ptr.h>
+ #include <thrust/sequence.h>
+@@ -23,7 +24,7 @@ using V3f = float3;
+ // Triangle index structure
+ struct Tri { int v0, v1, v2; };
+ 
+-// Lookup tables (partial placeholder). 
++// Lookup tables (partial placeholder).
+ __device__ __constant__ int edgeTable[256] = {
+     0x0  , 0x109, 0x203, 0x30a, 0x406, 0x50f, 0x605, 0x70c,
+     0x80c, 0x905, 0xa0f, 0xb06, 0xc0a, 0xd03, 0xe09, 0xf00,
+@@ -56,7 +57,7 @@ __device__ __constant__ int edgeTable[256] = {
+     0xe90, 0xf99, 0xc93, 0xd9a, 0xa96, 0xb9f, 0x895, 0x99c,
+     0x69c, 0x795, 0x49f, 0x596, 0x29a, 0x393, 0x99 , 0x190,
+     0xf00, 0xe09, 0xd03, 0xc0a, 0xb06, 0xa0f, 0x905, 0x80c,
+-    0x70c, 0x605, 0x50f, 0x406, 0x30a, 0x203, 0x109, 0x0   
++    0x70c, 0x605, 0x50f, 0x406, 0x30a, 0x203, 0x109, 0x0
+ };
+ 
+ __device__ __constant__ int triTable[256][16] = {
+@@ -535,21 +536,21 @@ __global__ void collectCornerContributions(const int* coords, const float* corne
+                                           int* corner_x, int* corner_y, int* corner_z, float* corner_vals, int* corner_counts) {
+     int tid = blockIdx.x * blockDim.x + threadIdx.x;
+     if (tid >= N * 8) return;
+-    
++
+     int voxel_id = tid / 8;
+     int corner_id = tid % 8;
+-    
++
+     // Get voxel position
+     int vx = coords[voxel_id * 3 + 0];
+-    int vy = coords[voxel_id * 3 + 1]; 
++    int vy = coords[voxel_id * 3 + 1];
+     int vz = coords[voxel_id * 3 + 2];
+-    
++
+     // Get corner position
+     int3 offset = cornerOffset[corner_id];
+     int cx = vx + offset.x;
+     int cy = vy + offset.y;
+     int cz = vz + offset.z;
+-    
++
+     // Store corner data
+     corner_x[tid] = cx;
+     corner_y[tid] = cy;
+@@ -559,33 +560,33 @@ __global__ void collectCornerContributions(const int* coords, const float* corne
+ }
+ 
+ __global__ void updateCornerValues(const int* coords, float* corners, int N,
+-                                 const int* unique_x, const int* unique_y, const int* unique_z, 
++                                 const int* unique_x, const int* unique_y, const int* unique_z,
+                                  const float* avg_vals, int num_unique) {
+     int tid = blockIdx.x * blockDim.x + threadIdx.x;
+     if (tid >= N * 8) return;
+-    
++
+     int voxel_id = tid / 8;
+     int corner_id = tid % 8;
+-    
++
+     // Get voxel position
+     int vx = coords[voxel_id * 3 + 0];
+-    int vy = coords[voxel_id * 3 + 1]; 
++    int vy = coords[voxel_id * 3 + 1];
+     int vz = coords[voxel_id * 3 + 2];
+-    
++
+     // Get corner position
+     int3 offset = cornerOffset[corner_id];
+     int cx = vx + offset.x;
+     int cy = vy + offset.y;
+     int cz = vz + offset.z;
+-    
++
+     // Binary search for this corner coordinate
+     int left = 0, right = num_unique - 1;
+     while (left <= right) {
+         int mid = (left + right) / 2;
+         int mx = unique_x[mid];
+-        int my = unique_y[mid]; 
++        int my = unique_y[mid];
+         int mz = unique_z[mid];
+-        
++
+         if (cx < mx || (cx == mx && cy < my) || (cx == mx && cy == my && cz < mz)) {
+             right = mid - 1;
+         } else if (cx > mx || (cx == mx && cy > my) || (cx == mx && cy == my && cz > mz)) {
+@@ -603,13 +604,13 @@ struct CornerData {
+     int x, y, z;
+     float value;
+     int count;
+-    
++
+     __host__ __device__ bool operator<(const CornerData& other) const {
+         if (x != other.x) return x < other.x;
+         if (y != other.y) return y < other.y;
+         return z < other.z;
+     }
+-    
++
+     __host__ __device__ bool operator==(const CornerData& other) const {
+         return x == other.x && y == other.y && z == other.z;
+     }
+@@ -630,9 +631,9 @@ struct CornerAverage {
+ 
+ // Host function: sparse marching cubes
+ inline std::pair<thrust::device_vector<V3f>, thrust::device_vector<Tri>>
+-_sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float iso, bool ensure_consistency, cudaStream_t stream) {
++_sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float iso, bool ensure_consistency, hipStream_t stream) {
+     // Output containers
+-    thrust::device_vector<V3f> vertices; 
++    thrust::device_vector<V3f> vertices;
+     thrust::device_vector<Tri> triangles;
+     if (N <= 0) {
+         // No voxels, return empty mesh
+@@ -642,24 +643,24 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+     // Create a copy of corners data if we need to ensure consistency
+     thrust::device_vector<float> corners_copy;
+     const float* d_corners_to_use = d_corners;
+-    
++
+     if (ensure_consistency) {
+         // Copy original corner data
+         corners_copy.resize(N * 8);
+-        thrust::copy(thrust::cuda::par.on(stream), 
+-                     d_corners, d_corners + N * 8, 
++        thrust::copy(thrust::hip::par.on(stream),
++                     d_corners, d_corners + N * 8,
+                      corners_copy.begin());
+-        
++
+         // Total number of corner instances (8 per voxel)
+         const int total_corners = N * 8;
+-        
++
+         // Create arrays to store corner data
+         thrust::device_vector<int> corner_x(total_corners);
+         thrust::device_vector<int> corner_y(total_corners);
+         thrust::device_vector<int> corner_z(total_corners);
+         thrust::device_vector<float> corner_vals(total_corners);
+         thrust::device_vector<int> corner_counts(total_corners);
+-        
++
+         // Collect all corner contributions
+         int threads_corner = 256;
+         int blocks_corner = (total_corners + threads_corner - 1) / threads_corner;
+@@ -670,10 +671,10 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+             thrust::raw_pointer_cast(corner_z.data()),
+             thrust::raw_pointer_cast(corner_vals.data()),
+             thrust::raw_pointer_cast(corner_counts.data()));
+-        
++
+         // Create corner data structure for sorting and averaging
+         thrust::device_vector<CornerData> corner_data(total_corners);
+-        thrust::transform(thrust::cuda::par.on(stream),
++        thrust::transform(thrust::hip::par.on(stream),
+                           thrust::counting_iterator<int>(0),
+                           thrust::counting_iterator<int>(total_corners),
+                           corner_data.begin(),
+@@ -690,16 +691,16 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+                               data.count = corner_counts_ptr[i];
+                               return data;
+                           });
+-        
++
+         // Sort by corner coordinates
+-        thrust::sort(thrust::cuda::par.on(stream), corner_data.begin(), corner_data.end());
+-        
++        thrust::sort(thrust::hip::par.on(stream), corner_data.begin(), corner_data.end());
++
+         // Reduce by key to get average for each unique corner
+         thrust::device_vector<CornerData> unique_corners(total_corners);
+         thrust::device_vector<CornerData> corner_sums(total_corners);
+-        
++
+         auto new_end = thrust::reduce_by_key(
+-            thrust::cuda::par.on(stream),
++            thrust::hip::par.on(stream),
+             corner_data.begin(), corner_data.end(),
+             corner_data.begin(),
+             unique_corners.begin(),
+@@ -708,18 +709,18 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+                 return a.x == b.x && a.y == b.y && a.z == b.z;
+             },
+             CornerAverage());
+-        
++
+         int num_unique = new_end.first - unique_corners.begin();
+         unique_corners.resize(num_unique);
+         corner_sums.resize(num_unique);
+-        
++
+         // Compute averages and create coordinate arrays
+         thrust::device_vector<int> unique_x(num_unique);
+         thrust::device_vector<int> unique_y(num_unique);
+         thrust::device_vector<int> unique_z(num_unique);
+         thrust::device_vector<float> avg_vals(num_unique);
+-        
+-        thrust::transform(thrust::cuda::par.on(stream),
++
++        thrust::transform(thrust::hip::par.on(stream),
+                           thrust::counting_iterator<int>(0),
+                           thrust::counting_iterator<int>(num_unique),
+                           thrust::make_zip_iterator(thrust::make_tuple(
+@@ -731,7 +732,7 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+                               float avg = sum.value / sum.count;
+                               return thrust::make_tuple(corner.x, corner.y, corner.z, avg);
+                           });
+-        
++
+         // Update corner values using the simpler kernel
+         updateCornerValues<<<blocks_corner, threads_corner, 0, stream>>>(
+             d_coords,
+@@ -742,7 +743,7 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+             thrust::raw_pointer_cast(unique_z.data()),
+             thrust::raw_pointer_cast(avg_vals.data()),
+             num_unique);
+-        
++
+         d_corners_to_use = thrust::raw_pointer_cast(corners_copy.data());
+     }
+ 
+@@ -758,9 +759,9 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+ 
+     thrust::device_vector<int> prefixVert(N);
+     thrust::device_vector<int> prefixTri(N);
+-    thrust::exclusive_scan(thrust::cuda::par.on(stream),
++    thrust::exclusive_scan(thrust::hip::par.on(stream),
+                            vertCount.begin(), vertCount.end(), prefixVert.begin());
+-    thrust::exclusive_scan(thrust::cuda::par.on(stream),
++    thrust::exclusive_scan(thrust::hip::par.on(stream),
+                            triCount.begin(), triCount.end(), prefixTri.begin());
+ 
+     // Compute totals
+@@ -786,11 +787,11 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+     // Create index array [0, 1, ..., M-1] to track original positions
+     thrust::device_vector<int> indices(M);
+     if (M > 0) {
+-        thrust::sequence(thrust::cuda::par.on(stream), indices.begin(), indices.end());
++        thrust::sequence(thrust::hip::par.on(stream), indices.begin(), indices.end());
+ 
+         // Sort by key and reorder verts and indices in one pass (no extra vertsSorted buffer)
+         auto zipped_vals = thrust::make_zip_iterator(thrust::make_tuple(verts.begin(), indices.begin()));
+-        thrust::sort_by_key(thrust::cuda::par.on(stream), keys.begin(), keys.end(), zipped_vals);
++        thrust::sort_by_key(thrust::hip::par.on(stream), keys.begin(), keys.end(), zipped_vals);
+ 
+         // Build head flags using a transform iterator functor
+         EdgeKey* d_keys = thrust::raw_pointer_cast(keys.data());
+@@ -799,17 +800,17 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+ 
+         // Compute inclusive scan of head flags directly into group ids (1-based)
+         thrust::device_vector<int> mapSortedToUnique(M);
+-        thrust::inclusive_scan(thrust::cuda::par.on(stream), head_flags, head_flags + M, mapSortedToUnique.begin());
++        thrust::inclusive_scan(thrust::hip::par.on(stream), head_flags, head_flags + M, mapSortedToUnique.begin());
+ 
+         // Number of unique vertices
+         int uniqueCount = 0;
+-        cudaMemcpyAsync(&uniqueCount, thrust::raw_pointer_cast(mapSortedToUnique.data()) + (M - 1),
+-                        sizeof(int), cudaMemcpyDeviceToHost, stream);
+-        cudaStreamSynchronize(stream);
++        hipMemcpyAsync(&uniqueCount, thrust::raw_pointer_cast(mapSortedToUnique.data()) + (M - 1),
++                        sizeof(int), hipMemcpyDeviceToHost, stream);
++        hipStreamSynchronize(stream);
+         vertices.resize(uniqueCount);
+ 
+         // Emit unique vertices by copying only the heads
+-        thrust::copy_if(thrust::cuda::par.on(stream),
++        thrust::copy_if(thrust::hip::par.on(stream),
+                         verts.begin(), verts.end(),
+                         head_flags,
+                         vertices.begin(),
+@@ -818,11 +819,11 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+         // Build mapping from original vertex index -> new unique index
+         thrust::device_vector<int> mapOrigToNew(M);
+         // Convert to 0-based ids in-place and scatter back to original order
+-        thrust::transform(thrust::cuda::par.on(stream),
++        thrust::transform(thrust::hip::par.on(stream),
+                           mapSortedToUnique.begin(), mapSortedToUnique.end(),
+                           mapSortedToUnique.begin(),
+                           MinusOne());
+-        thrust::scatter(thrust::cuda::par.on(stream),
++        thrust::scatter(thrust::hip::par.on(stream),
+                         mapSortedToUnique.begin(), mapSortedToUnique.end(),
+                         indices.begin(),
+                         mapOrigToNew.begin());
+@@ -844,7 +845,7 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+         // Remap triangle vertex indices to the new deduplicated indices
+         if (T > 0) {
+             int* d_map = thrust::raw_pointer_cast(mapOrigToNew.data());
+-            thrust::for_each(thrust::cuda::par.on(stream),
++            thrust::for_each(thrust::hip::par.on(stream),
+                              triangles.begin(), triangles.end(),
+                              RemapTri{d_map});
+         }
+@@ -863,6 +864,6 @@ _sparse_marching_cubes(const int* d_coords, const float* d_corners, int N, float
+         }
+     }
+ 
+-    cudaStreamSynchronize(stream);
++    hipStreamSynchronize(stream);
+     return { std::move(vertices), std::move(triangles) };
+ }
+diff --git a/include/gpu/triangle.cuh b/include/gpu/triangle.cuh
+index c26c7f2..5227742 100644
+--- a/include/gpu/triangle.cuh
++++ b/include/gpu/triangle.cuh
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+ #include <gpu/common.h>
+@@ -154,7 +155,7 @@ struct Triangle {
+         float v = (d11 * d20 - d01 * d21) / denom;
+         float w = (d00 * d21 - d01 * d20) / denom;
+         float u = 1.0 - v - w;
+-        
++
+         return Eigen::Vector3f(u, v, w);
+     }
+ 
+diff --git a/src/api_gpu.cu b/src/api_gpu.cu
+index 3e02834..f4399ae 100644
+--- a/src/api_gpu.cu
++++ b/src/api_gpu.cu
+@@ -18,7 +18,7 @@ namespace cubvh {
+ class cuBVHImpl : public cuBVH {
+ public:
+ 
+-    // accept numpy array (cpu) to init 
++    // accept numpy array (cpu) to init
+     cuBVHImpl(Ref<const Verts> vertices, Ref<const Trigs> triangles) : cuBVH() {
+ 
+         const size_t n_vertices = vertices.rows();
+@@ -46,7 +46,7 @@ public:
+     void ray_trace(at::Tensor rays_o, at::Tensor rays_d, at::Tensor positions, at::Tensor face_id, at::Tensor depth) {
+ 
+         const uint32_t n_elements = rays_o.size(0);
+-        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++        hipStream_t stream = c10::hip::getCurrentHIPStream();
+ 
+         triangle_bvh->ray_trace_gpu(n_elements, rays_o.data_ptr<float>(), rays_d.data_ptr<float>(), positions.data_ptr<float>(), face_id.data_ptr<int64_t>(), depth.data_ptr<float>(), triangles_gpu.data(), stream);
+     }
+@@ -54,7 +54,7 @@ public:
+     void unsigned_distance(at::Tensor positions, at::Tensor distances, at::Tensor face_id, at::optional<at::Tensor> uvw) {
+ 
+         const uint32_t n_elements = positions.size(0);
+-        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++        hipStream_t stream = c10::hip::getCurrentHIPStream();
+ 
+         triangle_bvh->unsigned_distance_gpu(n_elements, positions.data_ptr<float>(), distances.data_ptr<float>(), face_id.data_ptr<int64_t>(), uvw.has_value() ? uvw.value().data_ptr<float>() : nullptr, triangles_gpu.data(), stream);
+ 
+@@ -63,7 +63,7 @@ public:
+     void signed_distance(at::Tensor positions, at::Tensor distances, at::Tensor face_id, at::optional<at::Tensor> uvw, uint32_t mode) {
+ 
+         const uint32_t n_elements = positions.size(0);
+-        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++        hipStream_t stream = c10::hip::getCurrentHIPStream();
+ 
+         triangle_bvh->signed_distance_gpu(n_elements, mode, positions.data_ptr<float>(), distances.data_ptr<float>(), face_id.data_ptr<int64_t>(), uvw.has_value() ? uvw.value().data_ptr<float>() : nullptr, triangles_gpu.data(), stream);
+     }
+@@ -72,7 +72,7 @@ public:
+     GPUMemory<Triangle> triangles_gpu;
+     std::shared_ptr<TriangleBvh> triangle_bvh;
+ };
+-    
++
+ cuBVH* create_cuBVH(Ref<const Verts> vertices, Ref<const Trigs> triangles) {
+     return new cuBVHImpl{vertices, triangles};
+ }
+@@ -121,7 +121,7 @@ std::tuple<at::Tensor, at::Tensor> sparse_marching_cubes(
+     const float  iso       = static_cast<float>(iso_d);
+ 
+     // Use the current PyTorch CUDA stream
+-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
+ 
+     // --- call the CUDA sparse MC core (header we wrote earlier) -------------------
+     auto mesh = _sparse_marching_cubes(d_coords, d_corners, N, iso, ensure_consistency, stream);
+@@ -138,18 +138,18 @@ std::tuple<at::Tensor, at::Tensor> sparse_marching_cubes(
+     at::Tensor tris  = at::empty({T, 3}, opts_i);
+ 
+     // Copy GPU→GPU (same stream ⇒ async & cheap)
+-    cudaMemcpyAsync(verts.data_ptr<float>(),
++    hipMemcpyAsync(verts.data_ptr<float>(),
+                     thrust::raw_pointer_cast(verts_vec.data()),
+                     M * 3 * sizeof(float),
+-                    cudaMemcpyDeviceToDevice, stream);
++                    hipMemcpyDeviceToDevice, stream);
+ 
+-    cudaMemcpyAsync(tris.data_ptr<int>(),
++    hipMemcpyAsync(tris.data_ptr<int>(),
+                     thrust::raw_pointer_cast(tris_vec.data()),
+                     T * 3 * sizeof(int),
+-                    cudaMemcpyDeviceToDevice, stream);
++                    hipMemcpyDeviceToDevice, stream);
+ 
+     // Make sure copies finish before we free device_vectors
+-    cudaStreamSynchronize(stream);
++    hipStreamSynchronize(stream);
+ 
+     return {verts, tris};
+ }
+@@ -174,7 +174,7 @@ public:
+     }
+ 
+     void prepare() override {
+-        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++        hipStream_t stream = c10::hip::getCurrentHIPStream();
+         ht.prepare(stream);
+     }
+ 
+@@ -186,7 +186,7 @@ public:
+         const int N = (int)coords.size(0);
+         const int D = (int)coords.size(1);
+         ht.set_num_dims(D);
+-        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++        hipStream_t stream = c10::hip::getCurrentHIPStream();
+         ht.insert(coords.data_ptr<int>(), N, stream);
+     }
+ 
+@@ -198,7 +198,7 @@ public:
+         const int N = (int)coords.size(0);
+         const int D = (int)coords.size(1);
+         ht.set_num_dims(D);
+-        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++        hipStream_t stream = c10::hip::getCurrentHIPStream();
+         ht.build(coords.data_ptr<int>(), N, stream);
+     }
+ 
+@@ -211,7 +211,7 @@ public:
+         const int M = (int)q.size(0);
+         auto opts_i = torch::TensorOptions().dtype(torch::kInt32).device(q.device());
+         at::Tensor out = at::empty({M}, opts_i);
+-        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++        hipStream_t stream = c10::hip::getCurrentHIPStream();
+         ht.search(q.data_ptr<int>(), M, out.data_ptr<int>(), stream);
+         return out;
+     }
+diff --git a/src/bindings.cpp b/src/bindings.cpp
+index 0485adc..fd905b8 100644
+--- a/src/bindings.cpp
++++ b/src/bindings.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ // #include <pybind11/pybind11.h>
+ #include <torch/extension.h>
+ 
+@@ -23,9 +24,9 @@ m.def("create_cuBVH", &create_cuBVH);
+ 
+ m.def("floodfill", &floodfill);
+ 
+-m.def("sparse_marching_cubes", &sparse_marching_cubes, 
+-    py::arg("coords"), py::arg("corners"), 
+-    py::arg("iso"), 
++m.def("sparse_marching_cubes", &sparse_marching_cubes,
++    py::arg("coords"), py::arg("corners"),
++    py::arg("iso"),
+     py::arg("ensure_consistency") = false
+ );
+ 
+@@ -50,14 +51,14 @@ m.def("fill_holes", &fill_holes,
+     py::arg("verbose") = false
+ );
+ 
+-m.def("merge_vertices", &merge_vertices, 
+-    py::arg("vertices"), py::arg("faces"), 
++m.def("merge_vertices", &merge_vertices,
++    py::arg("vertices"), py::arg("faces"),
+     py::arg("threshold")
+ );
+ 
+ m.def("sparse_marching_cubes_cpu", &sparse_marching_cubes_cpu,
+-    py::arg("coords"), py::arg("corners"), 
+-    py::arg("iso"), 
++    py::arg("coords"), py::arg("corners"),
++    py::arg("iso"),
+     py::arg("ensure_consistency") = false
+ );
+ 
+diff --git a/src/bvh.cu b/src/bvh.cu
+index 1c48314..89e3c94 100644
+--- a/src/bvh.cu
++++ b/src/bvh.cu
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ // #include <Eigen/Dense>
+ #include <gpu/common.h>
+ #include <gpu/triangle.cuh>
+@@ -427,7 +428,7 @@ public:
+     }
+ 
+ 
+-    void signed_distance_gpu(uint32_t n_elements, uint32_t mode, const float* positions, float* distances, int64_t* face_id, float* uvw, const Triangle* gpu_triangles, cudaStream_t stream) override {
++    void signed_distance_gpu(uint32_t n_elements, uint32_t mode, const float* positions, float* distances, int64_t* face_id, float* uvw, const Triangle* gpu_triangles, hipStream_t stream) override {
+ 
+         const Vector3f* positions_vec = (const Vector3f*)positions;
+         Vector3f* uvw_vec = (Vector3f*)uvw;
+@@ -460,7 +461,7 @@ public:
+         }
+     }
+ 
+-    void unsigned_distance_gpu(uint32_t n_elements, const float* positions, float* distances, int64_t* face_id, float* uvw, const Triangle* gpu_triangles, cudaStream_t stream) override {
++    void unsigned_distance_gpu(uint32_t n_elements, const float* positions, float* distances, int64_t* face_id, float* uvw, const Triangle* gpu_triangles, hipStream_t stream) override {
+ 
+         const Vector3f* positions_vec = (const Vector3f*)positions;
+         Vector3f* uvw_vec = (Vector3f*)uvw;
+@@ -477,13 +478,13 @@ public:
+         );
+     }
+ 
+-    void ray_trace_gpu(uint32_t n_elements, const float* rays_o, const float* rays_d, float* positions, int64_t* face_id, float* depth, const Triangle* gpu_triangles, cudaStream_t stream) override {
++    void ray_trace_gpu(uint32_t n_elements, const float* rays_o, const float* rays_d, float* positions, int64_t* face_id, float* depth, const Triangle* gpu_triangles, hipStream_t stream) override {
+ 
+         // cast float* to Vector3f*
+         const Vector3f* rays_o_vec = (const Vector3f*)rays_o;
+         const Vector3f* rays_d_vec = (const Vector3f*)rays_d;
+         Vector3f* positions_vec = (Vector3f*)positions;
+-        
++
+         linear_kernel(raytrace_kernel, 0u, stream,
+             n_elements,
+             rays_o_vec,
+@@ -626,7 +627,7 @@ __global__ void signed_distance_watertight_kernel(
+ 
+     auto res = TriangleBvh4::signed_distance_watertight(point, bvhnodes, triangles, max_distance*max_distance);
+ 
+-    // write 
++    // write
+     distances[i] = res.second;
+     face_id[i] = triangles[res.first].id;
+ 
+@@ -655,7 +656,7 @@ __global__ void signed_distance_raystab_kernel(
+ 
+     auto res = TriangleBvh4::signed_distance_raystab(point, bvhnodes, triangles, max_distance*max_distance, rng);
+ 
+-    // write 
++    // write
+     distances[i] = res.second;
+     face_id[i] = triangles[res.first].id;
+ 
+@@ -682,7 +683,7 @@ __global__ void unsigned_distance_kernel(
+ 
+     auto res = TriangleBvh4::closest_triangle(point, bvhnodes, triangles, max_distance*max_distance);
+ 
+-    // write 
++    // write
+     distances[i] = res.second;
+     face_id[i] = triangles[res.first].id;
+ 
+@@ -696,8 +697,8 @@ __global__ void unsigned_distance_kernel(
+ }
+ 
+ __global__ void raytrace_kernel(
+-    uint32_t n_elements, const Vector3f* __restrict__ rays_o, const Vector3f* __restrict__ rays_d, 
+-    Vector3f* __restrict__ positions, int64_t* __restrict__ face_id, float* __restrict__ depth, 
++    uint32_t n_elements, const Vector3f* __restrict__ rays_o, const Vector3f* __restrict__ rays_d,
++    Vector3f* __restrict__ positions, int64_t* __restrict__ face_id, float* __restrict__ depth,
+     const TriangleBvhNode* __restrict__ nodes, const Triangle* __restrict__ triangles
+ ) {
+     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -710,7 +711,7 @@ __global__ void raytrace_kernel(
+ 
+     // write depth
+     depth[i] = res.second;
+- 
++
+     // intersection point is written back to positions.
+     // non-intersect point reaches at most 10 depth
+     positions[i] = ro + res.second * rd;
+@@ -722,6 +723,6 @@ __global__ void raytrace_kernel(
+         face_id[i] = -1;
+     }
+ }
+-    
++
+ } // namespace cubvh
+ } // namespace cumesh
+\ No newline at end of file

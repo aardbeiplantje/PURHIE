@@ -7,25 +7,15 @@ only: it is git-ignored and not part of the repository.
 
 See `ARCHITECTURE.md` for how it is built. See `PLAN.md` for current status and roadmap. **On any request involving progress, next steps, or work planning, read `PLAN.md` first** to understand what is done and what remains. Do not read it for git maintenance or one-off code changes that don't affect the project trajectory.
 
-## State (2026-12-26)
+## State (2026-12-30)
 
-- **Image jobs:** FLUX.2 klein 4B, klein 9B (NVFP4 and BF16) and dev run as image jobs (`POST /v1/images/jobs`). The server drives
-  one sampler step per round and answers between rounds, with no callback. The job API is `f2_job_*` (klein, `src/flux2_api.h`),
-  `f2dev_job_*` (dev, `src/flux2_dev_api.h`) and `ROCm::Inference::Flux2::Job`. All of them edit pictures too. Qwen-Image 1 and 2.1 are jobs too, and so are
-  z-image-turbo, minimax-h3-image and sd.
-- **Audio jobs:** AudioLDM 2 runs one DDIM step per round (`POST /v1/audio/jobs`; its stages are `aud_gen_*` in
-  `src/audioldm2_api.h`, and `ROCm::Inference::AudioLDM2::Job` is the Perl side). `POST /v1/audio/generations` waits on such a job.
-- **Jobs over a restart:** the image and audio jobs are kept in `--jobs DIR` (`serve.sh`: `ROCM_JOBS_DIR`); the one that ran starts again
-  once, from step 1 (ARCHITECTURE.md section 13).
-- **Gemma 4 vision:** `gemma-4-26B-A4B-it-Q4_0_ROCMFP4` takes pictures through its `NAME.mmproj.gguf` tower (the device path, the
-  Perl route `image_prompt_gemma`). Open parts: PLAN.md item 26.
-- **Gemma fine-tunes:** MedGemma 2 (`medical`) and TranslateGemma 27B and 4B (`translation`), which aicli's `ask_medical` and
-  `translate` use (ARCHITECTURE.md section 16).
-- **OCR jobs:** `POST /v1/ocr/jobs` (Nanonets-OCR2-3B, `--ocr`) runs its transcription on the model's thread, one at a time, as the
-  synchronous `POST /v1/ocr` does. Transcription (`POST /v1/audio/transcriptions`) runs on the speech model's thread too
-  (`whisper_start/poll/take`), so it does not hold the event loop.
-- **Qwen4-35B-A3B** (`qwen4exp`, served as `qwen4-35b-a3b`): its trunk attention is sparse (QSA, `src/qsa.hip`), and its MTP block
-  is the draft head (`--draft`, `inference_set_draft_model`).
+- **One server for every model kind:** chat (text and pictures), embeddings, speech in and out, images, audio, OCR and image to 3D.
+  Images, audio, OCR and 3D run as jobs, in steps, so that the server answers in between (ARCHITECTURE.md section 13). The image and
+  audio jobs are kept over a restart; the one that ran starts again once, from step 1.
+- **The chat model in use** is Qwen4-35B-A3B (`qwen4exp`, served as `qwen4-35b-a3b`): sparse trunk attention (QSA, `src/qsa.hip`), its
+  MTP block as the draft head.
+- **The harness** (`aicli.git`) is how the user works with all of it. It has its own `PLAN.md` (agents, helpers).
+- **Being built:** Direct3D-V3 1.1 as a detail stage after TRELLIS.2 (PLAN.md item 15 k).
 - **Open work, decisions and measured dead ends** are in `PLAN.md`: start at `▶ Next`.
 
 ## Branches
@@ -33,7 +23,7 @@ See `ARCHITECTURE.md` for how it is built. See `PLAN.md` for current status and 
 All work happens on **`main`**.
 
 - **`main`** — everything: the engine, its tests, the Perl module and server, the container files, and the `aicli.git` and `perl-minijinja-xs` submodules.
-- **`q4_0_rocmfp4_q8_1`** — archived reference only: an earlier forked-llama.cpp snapshot (ROCmFP4 ftype 107/108, zero-copy GGUF loading, INTEGRATION_STATUS.md analysis incl. the Qwen3.8-Flash-DGX comparison). No new work goes here; cherry-pick anything still useful into `main`.
+- **`q4_0_rocmfp4_q8_1`** — archived reference only: an earlier forked-llama.cpp snapshot (ROCmFP4 ftype 107/108, zero-copy GGUF loading, INTEGRATION_STATUS.md analysis). No new work goes here; cherry-pick anything still useful into `main`.
 
 ## Core Pattern
 
@@ -120,8 +110,14 @@ and `/dev/shm` are inside the container: the user cannot reach them from the hos
 repository (`/work/rocm-hip`, the mounted checkout), e.g. `tools/` for host helpers. Scratch files go in `/tmp`, as below.
 
 `/workspace1` is a second workspace, for model checkpoints the engine reads (not the agent's own space): `gemma-4-26B-A4B-it/`
-(the official safetensors, with the vision tower, and its GGUFs), `Qwen3.5-122B-A10B/` and `Qwen4-35B-A3B/`. Read from it freely.
+(the official safetensors, with the vision tower, and its GGUFs) and `Qwen4-35B-A3B/`. Read from it freely.
 Do not delete, overwrite or move anything there; ask before writing to it. Deliverables still go in the repository, not here.
+
+**Reference repositories** (other projects' code, for reading and for the PyTorch oracles) are not needed for building. Clone one into the
+repository's root when it is needed and delete it afterwards: PLAN.md, "Reference code", has the addresses, commits and our patches
+(`tools/patches/`). The clones are git-ignored; never leave work in one only: save it as a patch.
+
+**New scripts are Perl.** Python is only for the PyTorch reference oracles.
 
 ## Workspace Cleanup
 

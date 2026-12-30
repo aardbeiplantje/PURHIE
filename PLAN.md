@@ -1,9 +1,9 @@
 # Project Plan: rocm-hip (Strix Halo, gfx1151)
 
-State as of 2026-12-26. This file holds open work only: the next steps, the open items with what is known about them, the leads, the
+State as of 2026-12-30. This file holds open work only: the next steps, the open items with what is known about them, the leads, the
 decisions that still matter, and the measured dead ends. Finished work is in git (the commits name what was checked) and in
-ARCHITECTURE.md (how it is built). The file before the 2026-12-26 pruning is at `792a043`, before 2026-12-22's at `31df996`, before
-2026-12-07's at `6acecb0`.
+ARCHITECTURE.md (how it is built). The file before the 2026-12-30 pruning is at `70dafae`, before 2026-12-26's at `792a043`, before
+2026-12-22's at `31df996`, before 2026-12-07's at `6acecb0`.
 Item numbers are kept from those files, because code comments cite them; numbers of closed items are not reused.
 
 How the work runs: each open item is a package with its check. The main session briefs it, reviews the commit, reruns the check on
@@ -12,11 +12,16 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 
 ## ▶ Next
 
-Refreshed 2026-12-26. Nothing is half done; each line names an open part.
+1. **Direct3D detail stage** (item 15 k): the user said to build it. The reference dumps are made and the port is planned; no engine
+   code yet. Next is the loader and the embedders.
+2. **A picture in a chat holds the server for 1.6 to 2.6 s** (item 9): the request body goes through a pure-Perl JSON decoder once. A
+   faster reader is offered to the user, not started.
+3. **NVIDIA PhysicsNeMo** (item 30): find out what it holds and what fits the engine.
+4. **Vision model** (item 25): the user's choice of aicli's default; qwen4 is proposed.
+5. **Live speech** (item 22): the browser checks and the `/voice` fallback against a live FLM. Both need the user's browser or host.
+6. **Jobs over a restart** (item 23): a job goes on at its step instead of starting again, if the lost minutes prove to matter.
 
-1. **Vision model** (item 25): the user's choice of aicli's default; qwen4 is proposed.
-2. **Live speech** (item 22): the browser checks and the `/voice` fallback against a live FLM. Both need the user's browser or host.
-3. **Jobs over a restart** (item 23): a job goes on at its step instead of starting again, if the lost minutes prove to matter.
+`/data` and `/models` are one disk with 11 GB free (2026-12-30): a new checkpoint needs room made first.
 
 ## Status in brief
 
@@ -24,7 +29,7 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
   MTP draft head), gemma4 (with its vision tower), gemma-embedding, nemotron_h_moe, llama and glm5-next (experts paged from disk, the
   CPU pass with a block store), from zero-copy GGUF mappings on the UMA.
 - **Images, audio, 3D:** sd-turbo; Z-Image-Turbo (17); Qwen-Image 2.1 and 1 (16); FLUX.2 klein 4B, klein 9B (NVFP4 and BF16) and dev
-  with the Turbo LoRA (18); MiniMax-H3-Image (7); AudioLDM 2; Qwen3-TTS; Whisper tiny; Nemotron live speech (22); vision towers for
+  (18); MiniMax-H3-Image (7); AudioLDM 2; Qwen3-TTS; Whisper tiny; Nemotron live speech (22); vision towers for
   chat models; TRELLIS.2 image to 3D with BiRefNet (15); Nanonets-OCR2-3B (20). All image and audio models run as jobs
   (`/v1/images/jobs`, `/v1/audio/jobs`), by stage, the server answering between rounds.
 - **Prompt expansion** (`--expander`, Qwen3.5-4B): a job's expansion runs out of its request, alone on the expander's queue, seeded by
@@ -32,12 +37,32 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference, `rocm-inference-server` (OpenAI-compatible; one
   process for every model kind, LRU eviction under the memory check), `bin/rocm-convert`, and the AI harness (`./aicli.git`) with a
   tool per generator.
-- **Deployment:** the image is built from GitHub `main` (`.build-trigger`, `build-watch.log`). Last build 2026-12-25 19:45 (exit 0)
-  from `be1c3f1`; aicli last deployed 2026-12-26 10:47 (`6bbadf4`, with stl2goo in its image).
+- **Deployment:** the image is built from GitHub `main` (`.build-trigger`, `build-watch.log`). Last build 2026-12-30 11:34 (exit 0)
+  from `70dafae`; aicli last deployed 2026-12-30 11:33 (its helpers, chats of their own on the agents, are planned and tracked in
+  `aicli.git/PLAN.md`).
 - **Tests:** the whole rocm-hip suite (`prove -I lib -I blib/arch`) last passed on 2026-12-07; later runs are per area and named in the
-  commits. `make regress` (quick tier) last passed 2026-11-16. `t/13-load-steps.t` check 17 (io_uring with 20 ms pieces: progress 0.000
-  after the step that takes the piece) fails, with or without the huge-page watch. aicli's `t/100`, `t/102` and `t/166` do not run in
-  this container; its full run was not repeated here since aicli `cc3b8f8` (tests in parallel).
+  commits. `t/13-load-steps.t` check 17 (io_uring with 20 ms pieces: progress 0.000 after the step that takes the piece) fails, with or
+  without the huge-page watch. In this container aicli's `t/100`, `t/102` and `t/166` do not run, and `t/160_highlight` and `t/95_cli`
+  test 35 fail (old failures).
+
+## Reference code (not needed for building: download when needed)
+
+The engine, its tests and the image use none of these repositories. They are only for reading how a model works, and for making
+reference dumps again (`tools/*_oracle.py`, `tools/alpamayo2/`); the dumps themselves are on `/data`. Clone one into the repository's
+root under the name given (all are git-ignored), and delete it when done.
+
+| Directory | Repository, commit | For |
+|---|---|---|
+| `alpamayo2/` | github.com/aardbeiplantje/alpamayo2, `5977692` | Item 8, Super. `tools/alpamayo2/expert_ref.py` reads its `src/alpamayo2_super` (`ALP_REPO` names another place) |
+| `alpamayo2-edge/` | github.com/aardbeiplantje/alpamayo2-edge, `02f55a7` | Item 8, Edge |
+| `TRELLIS.2/` | github.com/microsoft/TRELLIS.2, `75fbf01` | Item 15: the `tools/trellis_*_oracle.py`, `c2s`, `mesh` and `sdec` oracles import it from this path |
+| `cubvh/` | github.com/JeffreyXiang/cubvh, `ce92267` (branch `trellis.2`, with its submodule) + `cubvh-hip-port.patch` | TRELLIS.2's reference on this GPU |
+| `flexgemm/` | github.com/JeffreyXiang/FlexGEMM, `6dd94a8` + `flexgemm-hip-port.patch` | TRELLIS.2's reference: the sparse convolution |
+| `cumesh-ssh/` | github.com/aardbeiplantje/CuMesh, `12289e1` + `cumesh-hip-port.patch` | TRELLIS.2's reference: the mesh steps |
+| `MiniMax-H3-Image/` | github.com/MiniMax-AI/MiniMax-H3-Image, `4085090` | Item 7 |
+
+The patches are our HIP ports of the CUDA code, which exist nowhere else: `tools/patches/`. After
+`git checkout <commit>`, run `git apply ../tools/patches/<name>`. The cubvh port compiles for gfx1151 but was never run on the GPU.
 
 ## Open items
 
@@ -54,12 +79,11 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
    - Cost: a 1024 request renders on the 2048 x 2048 canvas, as the release does; a new prompt loads the text encoder (about 18 s) and
      opens the DiT (about 20 s; 66 GB pinned while open, released after 300 s idle).
 
-8. **Alpamayo 2 (Edge and Super).** OpenMDW-1.1 weights (gated), Apache-2.0 code; clones attached read only and untracked at
-   `/work/rocm-hip/alpamayo2` (Super, `5977692`) and `/work/rocm-hip/alpamayo2-edge` (Edge, `02f55a7`); pushes are refused. Super is a
+8. **Alpamayo 2 (Edge and Super).** OpenMDW-1.1 weights (gated), Apache-2.0 code (downloaded when needed: "Reference code"). Super is a
    Qwen3-VL-style backbone (64 layers, hidden 5120), an action expert (64 layers, width 1536) and flow matching (10 Euler steps), BF16
    71.6 GB. Done (2026-12-01, `tests/alpamayo_*_verify.cpp`): the expert on the device, the vision tower, layer 0 with the final norm,
-   the M-RoPE positions. Open:
-   - The other 63 backbone layers (about 60 GB; `/data` had about 27 GB free), so the expert's real cache and the reasoning decode
+   the M-RoPE positions. The weights and dumps so far are in `/data/alpamayo2-super` (12 GB). Open:
+   - The other 63 backbone layers (about 60 GB, more than `/data` has free), so the expert's real cache and the reasoning decode
      before a trajectory are not run. The free-running sampler is not a gate (1e-4 of start noise moves the reference's action by 5%).
    - Decision needed: the multi-camera input API. The card's benchmarks need a gated dataset.
    - Edge: only the weight headers are read.
@@ -77,6 +101,8 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
    - A model paged from disk holds the device for its whole step. A request to an idle small model more than 2 s after its last waits up
      to one large step (0.69 s for the 27B). Fairness and queue limits per user. The rest of a load (0.3 s for the 27B) runs on the
      server's thread. A cold Qwen4-35B read ran at 1.3 GB/s against the 27B's 6.6 GB/s from the same disk: not understood.
+   - A chat request with a picture holds the server's loop once while its body is decoded (`Web::Route::_read_request`, JSON::PP: about
+     1.6 s for a 2 MB picture, up to 2.6 s measured 2026-12-29). JSON::XS is in the image and would do it; not started.
    - Watch on the deployment: the store's resume (the `kv` line), `--store-max` 32 or more; the 10 identical resends in opencode's log.
 
 10. **Server identity and logging.** With `--parallel`, the done line's store counters are the model's over the request, so another
@@ -89,45 +115,29 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
     16 GB KV budget caps it at about 600k at F16). The fork's qwen4exp is behind upstream's (`recurrent_layers` as indices): the user's
     to port.
 
-13. **The Perl suite on the 122B.** `t/10` and `t/15` failed with `hipHostRegister failed (-3)` on an in-process 122B load (a process
-    held about 29 GiB registered in this container then; the source was not found). The 122B file was deleted 2026-12-02; to rerun,
-    convert Qwen3.5-122B-A10B as `q4_0_rocmfp4_fast` (settings at the top of `/data/rocm-work/q35-122b/convert.log`) and set
-    `ROCM_INFERENCE_TEST_MODEL`.
-
-14. **`--parallel 2` and a second big model (122B).** Loading one 122B-sized file and then another under `--parallel 2`
-    (`--models-max 1`) failed at the second's registration (`invalid argument (-3)`); `--parallel 1` passes. Not found: what
-    `--parallel 2` changes at load time. The host rule keeps such models at `parallel` 1. Needs the 122B file again (item 13).
+13. **122B-sized models.** Two failures are open, both at the registration (`hipHostRegister`, -3): `t/10` and `t/15` on an in-process
+    122B load, and a second such file under `--parallel 2` with `--models-max 1` (`--parallel 1` passes, so the host rule keeps these
+    models at 1). No 122B file is here any more; to rerun, convert Qwen3.5-122B-A10B as `q4_0_rocmfp4_fast` (settings at the top of
+    `/data/rocm-work/q35-122b/convert.log`) and set `ROCM_INFERENCE_TEST_MODEL`. (Item 14 is merged into this one.)
 
 15. **TRELLIS.2 (image to 3D): served** (ARCHITECTURE.md section 12; the vase at 512 about 131 s for an STL, 200 s textured). Open:
     - (b) the 1536 cascade the ComfyUI workflow runs; (c) the normal-map and AO bakes; (d) UnwrapMesh's "pec" segmenter; (f) the
       simplification stops below its target (667k for 700k); (g) the unwrap (74 s, single-threaded xatlas) and the host sorts.
-    - (j) **TRELLIS.2 Turbo** (voyager-so, MIT; the two shape flows distilled to 4 steps without guidance, the rest the original's):
-      in `/models/trellis2/TRELLIS.2-Turbo` (links to the original's other files), run by the engine as it is (`0953216`: the samplers come from
-      `pipeline.json`). Measured 2026-12-27 at 1024, shape steps: panda 876 s to 171, vase 323 to 58; Chamfer against the original
-      0.0056 (the original with other noise: 0.0060; the same mesh sampled twice: 0.0045); its vase has a slit that the printing solid
-      closes. Served as `trellis-2-turbo`, the default when a request names no model; `trellis-2` by name. Its texture flow at 1024 is
-      `zjwfufu/SMD-TRELLIS.2`'s 4-step LoRA (MIT, `/data/smd-trellis2/texture`) merged into the original by `tools/trellis_merge_lora.cpp`,
-      with its steps in `pipeline.json`'s `tex_slat_sampler_1024`; 512 keeps the original flow at 12 steps. Texture flow: panda 432 s to
-      155, backpack 388 to 129, vase 157 to 60; same mesh and noise, mean colour difference 2.7 to 6.7 of 255, no visible loss. The whole
-      textured panda over HTTP: 736 s (2026-12-28; before: 1009 s).
-    - (k) **Direct3D-V3 1.1 as a detail stage after TRELLIS.2 (evaluated, not served):** MIT; it refines a coarse mesh by a picture (512, then
-      1024). The PyTorch reference runs here in `/data/direct3d` (`port.diff`; its attention is our `attn_wmma_d64` at head size 96, a
-      1024 step 40 to 51 s in place of 393). 2026-12-28, Turbo meshes at 1024 with the colour photo: 905 s (panda, 70,775 tokens),
-      888 (backpack, 75,329), 421 (vase, 37,177), up to 13.5 GiB. Crisper on the side the photo shows (face, scarf, buckles, webbing), no
-      open edges; the sides it does not show get smoother (the panda's tail loses its fur), the vase gets thin scratches. Not tried: a
-      normal map as the picture (what the authors recommend), 1536, fewer steps. Clay picture (klein 9B, 1024, same coarse meshes,
-      2026-12-28): panda 924 s, shape_ex 935 s, the klein clay pass about 134 s more. Its fur is carved as finely as the colour photo's
-      and the face reads the same; no clear win, so the colour photo is the input. The klein "short" normal map (recoloured) is
-      unusable. Build step: a picture input, the colour photo, as an optional detail setting; the clay pass waits.
-      Build plan (2026-12-28), each stage checked against the PyTorch oracle before the next:
-      1. Oracle dumps in `/data/direct3d/ref`: DINO features, the coarse tokens, each DiT step's output at 512 and 1024, the decoder's
-         output, the final mesh's counts. Scratch only; no repository change. Done 2026-12-28 for panda and shape_ex, but NOT an oracle:
-         they ran with the port's WMMA attention (`D3D_ATTN` unset, the default), so they only check port against port. A reference
-         is needed with `D3D_ATTN=math` (the reference's SDPA path, about 393 s a step at 1024): at least step 0 of block 0 and the
-         embedders at 512 and 1024, then the whole first step.
-      2. Sparse DiT blocks in HIP (attention on `attn_wmma`, head size 96; the engine already has DINOv3 in `src/dinov3.h` and the
-         TRELLIS sparse code), each block checked against stage 1.
-      3. The full DiT at 512 and 1024 with the x0-prediction sampler; final tokens against the oracle.
+    - (j) TRELLIS.2 Turbo: done, served as the default (ARCHITECTURE.md section 12).
+    - (k) **Direct3D-V3 1.1 as a detail stage after TRELLIS.2 (being built, not served):** MIT; it refines a coarse mesh by a picture (512,
+      then 1024). The PyTorch reference runs here in `/data/direct3d` (24 GB; `port.diff`). Measured 2026-12-28 on Turbo meshes at 1024
+      with the colour photo: 905 s (panda, 70,775 tokens), 888 (backpack), 421 (vase), up to 13.5 GiB. Crisper on the side the photo
+      shows, no open edges; the sides it does not show get smoother (the panda's tail loses its fur), the vase gets thin scratches. A
+      clay picture (klein 9B, 134 s more) is no clear win and klein's "short" normal map is unusable, so the colour photo is the input.
+      Not tried: a real normal map (what the authors recommend), 1536, fewer steps.
+      Stages, each checked against the reference before the next:
+      1. Reference dumps: done. `/data/direct3d/ref_math/panda` (`D3D_ATTN=math`) is the oracle: all 15 steps at 512, and at 1024 the
+         first step with block 0 and the embedders. `/data/direct3d/ref` ran with the port's own attention: not an oracle.
+      2. The shape DiT in HIP (22 blocks, width 1536, 16 heads of 96, windowed self-attention), planned in
+         `/data/direct3d/port-stage2.md`, in this order: the loader and embedders (`src/direct3d_dit.{h,cpp}`, 664 tensors); the kernels for
+         head size 96; block 0 with the windows; the full DiT and the pixel decoder. Independent of these: the ViT-H+ encoder and the
+         x0-prediction sampler. Bars: embedders relative RMS 2e-3; block 0 and the DiT's output relative RMS 1e-2, max abs 0.04.
+      3. The sampler's run at 512 and 1024; final tokens against the reference.
       4. Decoder and sparse marching cubes (the engine's `trellis_sdec`, `trellis_mesh`, `trellis_simplify` if they fit), then the
          2,000,000-triangle output the reference gives.
       5. Pipeline and API: an optional `detail` stage on the 3D job, picture input, weights pinned with `weights_pin`; peak about 14 GiB.
@@ -215,8 +225,7 @@ Refreshed 2026-12-26. Nothing is half done; each line names an open part.
     - A `null` tool-call argument renders as `[]` (transformers: `null`): a Perl undef reaches Minijinja as undefined, not none. A fix
       in perl-minijinja-xs (undef inside lists and hashes as none) changes every model's templates, so it needs its own check.
 
-28. **TranslateGemma 27B and 4B: served**, used by aicli's `translate` (ARCHITECTURE.md section 16). Open: a real `.doc` through aicli
-    (catdoc is in its image, untested).
+28. **TranslateGemma: served.** Open: a real `.doc` through aicli (catdoc is in its image, untested).
 
 29. **OpenSCAD through aicli** (the general part of item 19 (a)): the tools `openscad` and `openscad_fit`, BOSL2 in the image, and the
     fine-tune `OpenSCAD-Code-Qwen3.5-9B-Q4_0_ROCMFP4` (not checked against a reference). Measured 2026-12-23 to 25
@@ -314,6 +323,8 @@ ComfyUI's nodes call (encode text, sample, decode). The image models stay BF16 (
 
 ## Decisions by the user
 
+- 2026-12-28: the Direct3D detail stage is to be built, with the colour photo as its picture.
+- 2026-12-28: a yes-or-no question left unanswered counts as yes (AGENTS.md).
 - 2026-12-25: the FLUX.2 klein 4B and 9B BF16 models take hipBLASLt's fast kernel by name, although their pictures then differ in
   rounding from the earlier ones. The image and audio jobs are kept over a restart, in `/mnt/data3/rocm-jobs`.
 - 2026-12-24: dev runs its 28 steps without the Turbo LoRA by default (the user dislikes its doubled shapes).
@@ -324,8 +335,7 @@ ComfyUI's nodes call (encode text, sample, decode). The image models stay BF16 (
 - 2026-12-17: the two-part BF16 products are the default for the all-BF16 FLUX.2 models (klein 4B, klein 9B BF16), for the edit's
   accuracy.
 - 2026-12-16: dev keeps the original's results: FP8 stays the default, the NVFP4 lo product stays, dev speed work must be
-  bit-identical, and dev speed is tabled. The edit checks use f32 references (the attention-matched ones stay a diagnostic). The
-  full-depth float32 dev reference, then ruled out for its size, runs since 2026-12-24 with its blocks streamed.
+  bit-identical, and dev speed is tabled. The edit checks use f32 references (the attention-matched ones stay a diagnostic)..
 - 2026-12-15: float64 stays on the oracles only; the engine has no float64 path.
 - 2026-12-14: an idle conversation's KV is not offloaded to make room (an idle model is evicted whole).
 - 2026-12-13: qwen4 with thinking off rarely calls tools (1 of 8 against 8 of 8 at `low`): the model's behaviour, accepted; `low` for
@@ -335,27 +345,18 @@ ComfyUI's nodes call (encode text, sample, decode). The image models stay BF16 (
 - 2026-12-07: Qwen4-35B-A3B finished, its open points accepted as they stand (the logits at 2,314 tokens miss the approved bar by
   0.0007; MoE gating, the DeltaNet gate and the layer-2 PLE table unchecked, the fork's graph the oracle; one draft a pass by a host
   rule; expert sharing off; the MTP head dense). A chat request during an image job is slowed, not held. `make regress-full` retired.
-- 2026-12-06: GLM-5.3-Flash's CPU work dropped; qwen-image-1's speed not pursued; the Qwen4 verifier's bars are the minimum over the
-  fork's perturbation floors.
+- 2026-12-06: the Qwen4 verifier's bars are the minimum over the fork's perturbation floors.
 - 2026-12-04: aicli's vision fallback is Qwen3.5-4B; pictures are not capped (`max_pixels` only when given).
-- 2026-12-03: MiniMax-H3-Image's default is the exact path. Models are found in `--models-dir` and loaded on their first request (LRU);
-  run.sh passes no FLUX.2 flags.
-- 2026-12-02: new scripts are Perl; Python only for the PyTorch oracles.
-- 2026-11-30: the FLUX.2 klein float path is tabled. aicli's `generate_image` lists the FLUX.2 models in its description by hand. The
-  container's time zone comes from the host (`TZ`).
+- 2026-12-03: MiniMax-H3-Image's default is the exact path.
+- 2026-12-02: new scripts are Perl (AGENTS.md).
 - 2026-11-29: the OCR's temporal positions follow transformers 5.5.1; pictures are rotated by their EXIF orientation (the oracle's
   checks on such photos use the rotated picture).
 - 2026-11-26: 3D printing: hollow prints with walls of at least 2 mm; a solid request stays solid; a model's own hollows are kept; the
   STL is a closed solid by default.
 - 2026-11-25: TRELLIS.2 without RemeshMesh.
-- 2026-11-22: hipBLASLt as a dependency; BF16 outputs for the DiT's large linears.
 - 2026-11-16: the speech pieces keep their own prosody; ffmpeg is in the image; the Q8_0 predictor is an option (BF16 default);
   Gemma-4's prefill keeps fp32; request logs roll over each hour; KV snapshots during prefill for the CPU-only models (done for GLM).
-- 2026-11-15: audio closed as functionally complete; the talker's and codec's device paths are the default.
 - 2026-11-14: the image models load from the original checkpoints, not GGUF; the DiT's BF16 stays the default (mixed Q8_0 an option).
-- 2026-11-12: GLM-5.3's speed work is tabled.
-- 2026-11-07: a conversation's KV persists; one conversation's cache is not cleared by another's.
-- 2026-11-04: the older architectures (gpt-oss, deepseek2, glm4, phi3, gemma2 / gemma3, Mistral) are tabled.
 
 ## Tabled
 
@@ -366,7 +367,6 @@ ComfyUI's nodes call (encode text, sample, decode). The image models stay BF16 (
 - NVIDIA-Nemotron-3.5-Transcribe-30B-A4B (offline speech LLM, for the file route): needs its audio encoder, projector, prompt format and
   the NemotronH backbone; BF16 about 67 GB, so FP8 or NVFP4 first. Not downloaded.
 - GLM-5.3-Flash's speed work, CPU KV store and CPU measurement.
-- qwen-image-1's speed.
 - Older architectures: gpt-oss, deepseek2, glm4, phi3, gemma2 / gemma3, Mistral.
 - The ROCmFP4_FAST WMMA kernel work (2026-11-04).
 - A CPAN release of ROCm::Inference, Minijinja and Web::Route (the Docker image builds them from source).

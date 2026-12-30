@@ -24,7 +24,8 @@ from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfi
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextModel, apply_rotary_pos_emb
 
 DIR = os.environ.get("ALP_DIR", "/data/alpamayo2-super")  # the shards and config.json of nvidia/Alpamayo2-Super
-REPO = os.environ.get("ALP_REPO", "/work/rocm-hip/alpamayo2/src/alpamayo2_super")  # the code: aardbeiplantje/alpamayo2
+# the code, cloned when needed (PLAN.md, "Reference code"): github.com/aardbeiplantje/alpamayo2 at 5977692
+REPO = os.environ.get("ALP_REPO", "/work/rocm-hip/alpamayo2/src/alpamayo2_super")
 SEED = int(os.environ.get("SEED", "1"))
 P = int(os.environ.get("PREFIX", "256"))  # the prefix (cache) length
 DELTA = int(os.environ.get("DELTA", "0"))  # the prompt's M-RoPE delta (lm_layer_ref's positions: max + 1 - length; 0 for text only)

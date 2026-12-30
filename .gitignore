@@ -77,3 +77,9 @@ TRELLIS.2/
 # nested CuMesh clones (their own repos, not part of this one)
 cumesh/
 cumesh-ssh/
+
+# reference clones (their own repositories; PLAN.md "Reference code" says where to get them)
+/alpamayo2/
+/alpamayo2-edge/
+/cubvh/
+/flexgemm/

@@ -1,0 +1,672 @@
+diff --git a/flex_gemm/kernels/cuda/ext.cpp b/flex_gemm/kernels/cuda/ext.cpp
+index 3242cfb..af9faea 100644
+--- a/flex_gemm/kernels/cuda/ext.cpp
++++ b/flex_gemm/kernels/cuda/ext.cpp
+@@ -24,7 +24,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+     // Grid sample functions
+     m.def("hashmap_build_grid_sample_3d_nearest_neighbor_map", &grid_sample::hashmap_build_grid_sample_3d_nearest_neighbor_map);
+     m.def("hashmap_build_grid_sample_3d_trilinear_neighbor_map_weight", &grid_sample::hashmap_build_grid_sample_3d_trilinear_neighbor_map_weight);
+-   
++
+     // Convolution functions
+     m.def("hashmap_build_submanifold_conv_neighbour_map", &spconv::hashmap_build_submanifold_conv_neighbour_map);
+     m.def("hashmap_build_sparse_conv_out_coords", &spconv::hashmap_build_sparse_conv_out_coords);
+diff --git a/flex_gemm/kernels/cuda/grid_sample/grid_sample.cu b/flex_gemm/kernels/cuda/grid_sample/grid_sample.cu
+index 165c098..b4d2d39 100644
+--- a/flex_gemm/kernels/cuda/grid_sample/grid_sample.cu
++++ b/flex_gemm/kernels/cuda/grid_sample/grid_sample.cu
+@@ -1,6 +1,7 @@
++#include "hip/hip_runtime.h"
+ #include <torch/extension.h>
+-#include <cuda.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ 
+ #include "grid_sample.h"
+ #include "../hash/api.h"
+@@ -12,7 +13,7 @@ namespace grid_sample {
+ 
+ /**
+  * Lookup grid sample neighbor map using hashmap
+- * 
++ *
+  * @param N             number of elements in the hashmap
+  * @param M             number of query points
+  * @param W             the number of width dimensions
+@@ -57,7 +58,7 @@ __global__ void hashmap_lookup_grid_sample_3d_nearest_neighbor_map_kernel(
+ 
+ /**
+  * Build the neighbor map for grid sample with nearest interpolation
+- * 
++ *
+  * @param hashmap_keys  [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_vals  [N] uint32 tensor containing the hashmap values as tensor indices
+  * @param coords        [N, 4] int32 tensor containing the coordinates of input features
+@@ -65,7 +66,7 @@ __global__ void hashmap_lookup_grid_sample_3d_nearest_neighbor_map_kernel(
+  * @param W             the number of width dimensions
+  * @param H             the number of height dimensions
+  * @param D             the number of depth dimensions
+- * 
++ *
+  * @return              [B, L] uint32 tensor containing the neighboring indices
+  */
+ torch::Tensor hashmap_build_grid_sample_3d_nearest_neighbor_map(
+@@ -133,7 +134,7 @@ torch::Tensor hashmap_build_grid_sample_3d_nearest_neighbor_map(
+ 
+ /**
+  * Lookup grid sample neighbor map and weights using hashmap
+- * 
++ *
+  * @param N             number of elements in the hashmap
+  * @param M             number of query points
+  * @param W             the number of width dimensions
+@@ -192,7 +193,7 @@ __global__ void hashmap_lookup_grid_sample_3d_trilinear_neighbor_map_weight_kern
+         for (int i = 0; i < 8; i++) {
+             w[i] /= max(w_sum, 1e-12f);
+         }
+-        
++
+         reinterpret_cast<uint4*>(neighbor + 8 * thread_id)[0] = *reinterpret_cast<const uint4*>(&n[0]);
+         reinterpret_cast<uint4*>(neighbor + 8 * thread_id)[1] = *reinterpret_cast<const uint4*>(&n[4]);
+         reinterpret_cast<float4*>(weight + 8 * thread_id)[0] = *reinterpret_cast<const float4*>(&w[0]);
+@@ -203,7 +204,7 @@ __global__ void hashmap_lookup_grid_sample_3d_trilinear_neighbor_map_weight_kern
+ 
+ /**
+  * Build the neighbor map and weights for grid sample with trilinear interpolation
+- * 
++ *
+  * @param hashmap_keys  [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_vals  [N] uint32 tensor containing the hashmap values as tensor indices
+  * @param coords        [N, 4] int32 tensor containing the coordinates of input features
+@@ -211,7 +212,7 @@ __global__ void hashmap_lookup_grid_sample_3d_trilinear_neighbor_map_weight_kern
+  * @param W             the number of width dimensions
+  * @param H             the number of height dimensions
+  * @param D             the number of depth dimensions
+- * 
++ *
+  * @return
+  *      [B, L, 8] uint32 tensor containing the neighboring indices
+  *      [B, L, 8] float tensor containing the weights
+diff --git a/flex_gemm/kernels/cuda/grid_sample/grid_sample.h b/flex_gemm/kernels/cuda/grid_sample/grid_sample.h
+index 69c07ae..0b26c7b 100644
+--- a/flex_gemm/kernels/cuda/grid_sample/grid_sample.h
++++ b/flex_gemm/kernels/cuda/grid_sample/grid_sample.h
+@@ -21,7 +21,7 @@ namespace grid_sample {
+ 
+ /**
+  * Build the neighbor map for grid sample with nearest interpolation
+- * 
++ *
+  * @param hashmap_keys  [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_vals  [N] uint32 tensor containing the hashmap values as tensor indices
+  * @param coords        [N, 4] int32 tensor containing the coordinates of input features
+@@ -29,7 +29,7 @@ namespace grid_sample {
+  * @param W             the number of width dimensions
+  * @param H             the number of height dimensions
+  * @param D             the number of depth dimensions
+- *  
++ *
+  * @return              [B, L] uint32 tensor containing the neighboring indices
+  */
+ torch::Tensor hashmap_build_grid_sample_3d_nearest_neighbor_map(
+@@ -45,7 +45,7 @@ torch::Tensor hashmap_build_grid_sample_3d_nearest_neighbor_map(
+ 
+ /**
+  * Build the neighbor map and weights for grid sample with trilinear interpolation
+- * 
++ *
+  * @param hashmap_keys  [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_vals  [N] uint32 tensor containing the hashmap values as tensor indices
+  * @param coords        [N, 4] int32 tensor containing the coordinates of input features
+@@ -53,7 +53,7 @@ torch::Tensor hashmap_build_grid_sample_3d_nearest_neighbor_map(
+  * @param W             the number of width dimensions
+  * @param H             the number of height dimensions
+  * @param D             the number of depth dimensions
+- * 
++ *
+  * @return
+  *      [B, L, 8] uint32 tensor containing the neighboring indices
+  *      [B, L, 8] float tensor containing the weights
+diff --git a/flex_gemm/kernels/cuda/hash/api.h b/flex_gemm/kernels/cuda/hash/api.h
+index e7f4ad6..fe60667 100644
+--- a/flex_gemm/kernels/cuda/hash/api.h
++++ b/flex_gemm/kernels/cuda/hash/api.h
+@@ -21,7 +21,7 @@ namespace hash {
+ 
+ /**
+  * Insert keys into the hashmap
+- * 
++ *
+  * @param hashmap_keys      [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_values    [N] uint32/uint64 tensor containing the hashmap values
+  * @param keys              [M] uint32/uint64 tensor containing the keys to be inserted
+@@ -37,7 +37,7 @@ void hashmap_insert(
+ 
+ /**
+  * Lookup keys in the hashmap
+- * 
++ *
+  * @param hashmap_keys      [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_values    [N] uint32/uint64 tensor containing the hashmap values
+  * @param keys              [M] uint32/uint64 tensor containing the keys to be looked up
+@@ -52,7 +52,7 @@ torch::Tensor hashmap_lookup(
+ 
+ /**
+  * Insert 3D coordinates into the hashmap
+- * 
++ *
+  * @param hashmap_keys      [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_values    [N] uint32/uint64 tensor containing the hashmap values
+  * @param coords            [M, 4] int32 tensor containing the keys to be inserted
+@@ -74,14 +74,14 @@ void hashmap_insert_3d(
+ 
+ /**
+  * Lookup 3D coordinates in the hashmap
+- * 
++ *
+  * @param hashmap_keys      [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_values    [N] uint32/uint64 tensor containing the hashmap values
+  * @param coords            [M, 4] int32 tensor containing the keys to be looked up
+  * @param W                 the number of width dimensions
+  * @param H                 the number of height dimensions
+  * @param D                 the number of depth dimensions
+- * 
++ *
+  * @return                  [M] uint32/uint64 tensor containing the values of the keys
+  */
+ torch::Tensor hashmap_lookup_3d(
+@@ -96,7 +96,7 @@ torch::Tensor hashmap_lookup_3d(
+ 
+ /**
+  * Insert 3D coordinates into the hashmap using index as value
+- * 
++ *
+  * @param hashmap_keys      [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_values    [N] uint32/uint64 tensor containing the hashmap values
+  * @param coords            [M, 4] int32 tensor containing the keys to be inserted
+diff --git a/flex_gemm/kernels/cuda/hash/hash.cu b/flex_gemm/kernels/cuda/hash/hash.cu
+index ba807b0..78cdb24 100644
+--- a/flex_gemm/kernels/cuda/hash/hash.cu
++++ b/flex_gemm/kernels/cuda/hash/hash.cu
+@@ -1,6 +1,7 @@
++#include "hip/hip_runtime.h"
+ #include <torch/extension.h>
+-#include <cuda.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ 
+ #include "api.h"
+ #include "hash.cuh"
+@@ -51,7 +52,7 @@ static void dispatch_hashmap_insert(
+ 
+ /**
+  * Insert keys into the hashmap
+- * 
++ *
+  * @param hashmap_keys      [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_values    [N] uint32/uint64 tensor containing the hashmap values
+  * @param keys              [M] uint32/uint64 tensor containing the keys to be inserted
+@@ -130,7 +131,7 @@ static void dispatch_hashmap_lookup(
+ 
+ /**
+  * Lookup keys in the hashmap
+- * 
++ *
+  * @param hashmap_keys      [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_values    [N] uint32/uint64 tensor containing the hashmap values
+  * @param keys              [M] uint32/uint64 tensor containing the keys to be looked up
+@@ -225,7 +226,7 @@ static void dispatch_hashmap_insert_3d(
+ 
+ /**
+  * Insert 3D coordinates into the hashmap
+- * 
++ *
+  * @param hashmap_keys      [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_values    [N] uint32/uint64 tensor containing the hashmap values
+  * @param coords            [M, 4] int32 tensor containing the keys to be inserted
+@@ -264,7 +265,7 @@ void hashmap_insert_3d(
+     }
+     else {
+         TORCH_CHECK(false, "Unsupported data type");
+-    }   
++    }
+ }
+ 
+ 
+@@ -323,14 +324,14 @@ static void dispatch_hashmap_lookup_3d(
+ 
+ /**
+  * Lookup 3D coordinates in the hashmap
+- * 
++ *
+  * @param hashmap_keys      [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_values    [N] uint32/uint64 tensor containing the hashmap values
+  * @param coords            [M, 4] int32 tensor containing the keys to be looked up
+  * @param W                 the number of width dimensions
+  * @param H                 the number of height dimensions
+  * @param D                 the number of depth dimensions
+- * 
++ *
+  * @return                  [M] uint32/uint64 tensor containing the values of the keys
+  */
+ torch::Tensor hashmap_lookup_3d(
+@@ -360,7 +361,7 @@ torch::Tensor hashmap_lookup_3d(
+     else {
+         TORCH_CHECK(false, "Unsupported data type");
+     }
+-    
++
+     return output;
+ }
+ 
+@@ -414,7 +415,7 @@ static void dispatch_hashmap_insert_3d_idx_as_val(
+ 
+ /**
+  * Insert 3D coordinates into the hashmap using index as value
+- * 
++ *
+  * @param hashmap_keys      [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_values    [N] uint32/uint64 tensor containing the hashmap values
+  * @param coords            [M, 4] int32 tensor containing the keys to be inserted
+diff --git a/flex_gemm/kernels/cuda/hash/hash.cuh b/flex_gemm/kernels/cuda/hash/hash.cuh
+index a26ab80..8f93a52 100644
+--- a/flex_gemm/kernels/cuda/hash/hash.cuh
++++ b/flex_gemm/kernels/cuda/hash/hash.cuh
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ namespace flex_gemm {
+ namespace hash {
+ 
+diff --git a/flex_gemm/kernels/cuda/serialize/hilbert.h b/flex_gemm/kernels/cuda/serialize/hilbert.h
+index 4ac9ed0..af9d6f8 100644
+--- a/flex_gemm/kernels/cuda/serialize/hilbert.h
++++ b/flex_gemm/kernels/cuda/serialize/hilbert.h
+@@ -1,7 +1,8 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+-#include <cuda.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ 
+ #include "utils.h"
+ 
+@@ -61,10 +62,10 @@ __host__ __device__ __forceinline__ void hilbert_encode(uint32_t b, uint32_t x,
+     T xx = flex_gemm::serialize::utils::expandBits(static_cast<T>(point[0]));
+     T yy = flex_gemm::serialize::utils::expandBits(static_cast<T>(point[1]));
+     T zz = flex_gemm::serialize::utils::expandBits(static_cast<T>(point[2]));
+-    
++
+     T c_code = xx * 4 + yy * 2 + zz;
+     T mask = (std::numeric_limits<T>::max() >> (sizeof(T) * 8 - 3 * bit_length));
+-    
++
+     // Combine with batch index
+     code = (c_code & mask) | (static_cast<T>(b) << (3 * bit_length));
+ }
+@@ -143,7 +144,7 @@ __global__ void hilbert_encode(
+ ) {
+     const size_t thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+     if (thread_id >= N) return;
+-    
++
+     // Vectorized load for performance
+     uint4 coord = *(reinterpret_cast<const uint4*>(coords + 4 * thread_id));
+     T code;
+diff --git a/flex_gemm/kernels/cuda/serialize/utils.h b/flex_gemm/kernels/cuda/serialize/utils.h
+index e0d3279..0455b9b 100644
+--- a/flex_gemm/kernels/cuda/serialize/utils.h
++++ b/flex_gemm/kernels/cuda/serialize/utils.h
+@@ -1,7 +1,7 @@
+ #pragma once
+ 
+-#include <cuda.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ 
+ 
+ namespace flex_gemm {
+diff --git a/flex_gemm/kernels/cuda/serialize/z_order.h b/flex_gemm/kernels/cuda/serialize/z_order.h
+index 54b797b..cb82b80 100644
+--- a/flex_gemm/kernels/cuda/serialize/z_order.h
++++ b/flex_gemm/kernels/cuda/serialize/z_order.h
+@@ -1,7 +1,8 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+-#include <cuda.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ 
+ #include "utils.h"
+ 
+@@ -102,7 +103,7 @@ __global__ void z_order_decode(
+ } // namespace cuda
+ 
+ namespace cpu {
+-    
++
+ /**
+  * Z-order encode 3D points
+  *
+diff --git a/flex_gemm/kernels/cuda/spconv/migemm_neighmap_pp.cu b/flex_gemm/kernels/cuda/spconv/migemm_neighmap_pp.cu
+index 0f6e3a8..3e61077 100644
+--- a/flex_gemm/kernels/cuda/spconv/migemm_neighmap_pp.cu
++++ b/flex_gemm/kernels/cuda/spconv/migemm_neighmap_pp.cu
+@@ -1,6 +1,7 @@
++#include "hip/hip_runtime.h"
+ #include <torch/extension.h>
+-#include <cuda.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ 
+ #include "migemm_neighmap_pp.h"
+ #include "../hash/api.h"
+@@ -49,9 +50,9 @@ __global__ void neighbor_map_to_gray_binary_code_kernel(
+  * decoded binary index. This induces a Gray-order linearization of the mask
+  * space, grouping similar neighbor patterns together, which reduces kernel
+  * specialization and active pattern diversity within a thread block.
+- *  
++ *
+  * @param neighbor_map     [N, V] uint32 tensor containing the neighbor map
+- * 
++ *
+  * @return                 [N] gray code
+  *                         [N] sorted idx
+  */
+@@ -180,11 +181,11 @@ __global__ void gather_idx_val_seg_from_prefix_sum_kernel(
+ 
+ /**
+  * Interpret the neighbor bitmask as a Gray-code word and sort elements by its
+- * decoded binary index. 
++ * decoded binary index.
+  * Also prepare valid pairs for masked implicit gemm bachward pass
+- *  
++ *
+  * @param neighbor_map     [N, V] uint32 tensor containing the neighbor map
+- * 
++ *
+  * @return                 [N] gray code
+  *                         [N] sorted idx
+  *                         [N] valid signal idx for input tensor
+@@ -277,7 +278,7 @@ __global__ void reduce_code_kernel(
+         }
+         __syncthreads();
+     }
+-    
++
+     if (iters_warpwise > 0 && threadIdx.x < warpSize) {
+         #pragma unroll
+         for (int i = 0; i < iters_warpwise; i++) {
+@@ -294,13 +295,13 @@ __global__ void reduce_code_kernel(
+         if (thread_id == 0) seglen[0] = 0;
+     }
+ }
+-    
+-    
++
++
+ __global__ void scatter_reduced_code_kernel(
+     const int num_blocks,
+     const int32_t* __restrict__ reduced_code,
+     const int32_t* __restrict__ seglen,
+-    int32_t* __restrict__ idx 
++    int32_t* __restrict__ idx
+ ) {
+     int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+     if (thread_id < num_blocks) {
+@@ -319,11 +320,11 @@ __global__ void scatter_reduced_code_kernel(
+ 
+ /**
+  * Get valid kernel indices for masked implicit gemm
+- * 
++ *
+  * @param gray_code     [N] gray code
+  * @param sorted_idx    [N] sorted idx
+  * @param block_size    the block size of CUDA kernel (must be power of 2)
+- * 
++ *
+  * @return              [L] uint32 tensor containing the valid kernel indices
+  *                      [num_blocks + 1] uint32 tensor containing the segment of valid kernel indices
+  */
+@@ -333,7 +334,7 @@ std::tuple<torch::Tensor, torch::Tensor> neighbor_map_post_process_for_masked_im
+     int block_size
+ ) {
+     const uint32_t N = gray_code.size(0);
+-    
++
+     // Reduce gray code to reduced code and segment length
+     auto num_blocks = (N + block_size - 1) / block_size;
+     auto reduced_code = torch::empty({num_blocks}, torch::dtype(torch::kInt32).device(gray_code.device()));
+diff --git a/flex_gemm/kernels/cuda/spconv/migemm_neighmap_pp.h b/flex_gemm/kernels/cuda/spconv/migemm_neighmap_pp.h
+index bbc458f..6a0621d 100644
+--- a/flex_gemm/kernels/cuda/spconv/migemm_neighmap_pp.h
++++ b/flex_gemm/kernels/cuda/spconv/migemm_neighmap_pp.h
+@@ -37,11 +37,11 @@ std::tuple<torch::Tensor, torch::Tensor> neighbor_map_post_process_for_masked_im
+ 
+ /**
+  * Interpret the neighbor bitmask as a Gray-code word and sort elements by its
+- * decoded binary index. 
++ * decoded binary index.
+  * Also prepare valid pairs for masked implicit gemm bachward pass
+- * 
++ *
+  * @param neighbor_map     [N, V] uint32 tensor containing the neighbor map
+- * 
++ *
+  * @return                 [N] gray code
+  *                         [N] sorted idx
+  *                         [N] valid signal idx for input tensor
+@@ -55,11 +55,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+ 
+ /**
+  * Get valid kernel indices for masked implicit gemm
+- * 
++ *
+  * @param gray_code     [N] gray code
+  * @param sorted_idx    [N] sorted idx
+  * @param block_size    the block size of CUDA kernel (must be power of 2)
+- * 
++ *
+  * @return              [L] uint32 tensor containing the valid kernel indices
+  *                      [num_blocks + 1] uint32 tensor containing the segment of valid kernel indices
+  */
+diff --git a/flex_gemm/kernels/cuda/spconv/sparse_neighbor_map.cu b/flex_gemm/kernels/cuda/spconv/sparse_neighbor_map.cu
+index d1346bb..9948f64 100644
+--- a/flex_gemm/kernels/cuda/spconv/sparse_neighbor_map.cu
++++ b/flex_gemm/kernels/cuda/spconv/sparse_neighbor_map.cu
+@@ -1,6 +1,7 @@
++#include "hip/hip_runtime.h"
+ #include <torch/extension.h>
+-#include <cuda.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ 
+ #include "sparse_neighbor_map.h"
+ #include "utils.h"
+@@ -405,7 +406,7 @@ torch::Tensor expand_unique_build_sparse_conv_out_coords(
+ 
+ /**
+  * Lookup sparse convolution neighbor map with hashmap
+- * 
++ *
+  * @param N             number of elements in the hashmap
+  * @param M             number of 3d coordinates
+  * @param W             the number of width dimensions
+@@ -504,7 +505,7 @@ std::tuple<torch::Tensor, torch::Tensor> hashmap_build_sparse_conv_neighbour_map
+     if (VOL < std::numeric_limits<uint32_t>::max()) {
+         auto hashmap_keys = torch::full({static_cast<int64_t>(hashmap_size)}, std::numeric_limits<uint32_t>::max(), torch::dtype(torch::kUInt32).device(in_coords.device()));
+         auto hashmap_vals = torch::empty({static_cast<int64_t>(hashmap_size)}, torch::dtype(torch::kUInt32).device(in_coords.device()));
+-    
++
+         // Insert 3D coordinates into the hashmap
+         flex_gemm::hash::hashmap_insert_3d_idx_as_val(
+             hashmap_keys,
+@@ -533,7 +534,7 @@ std::tuple<torch::Tensor, torch::Tensor> hashmap_build_sparse_conv_neighbour_map
+     } else if (VOL < std::numeric_limits<uint64_t>::max()) {
+         auto hashmap_keys = torch::full({static_cast<int64_t>(hashmap_size)}, std::numeric_limits<uint64_t>::max(), torch::dtype(torch::kUInt64).device(in_coords.device()));
+         auto hashmap_vals = torch::empty({static_cast<int64_t>(hashmap_size)}, torch::dtype(torch::kUInt32).device(in_coords.device()));
+-    
++
+         // Insert 3D coordinates into the hashmap
+         flex_gemm::hash::hashmap_insert_3d_idx_as_val(
+             hashmap_keys,
+diff --git a/flex_gemm/kernels/cuda/spconv/sparse_neighbor_map.h b/flex_gemm/kernels/cuda/spconv/sparse_neighbor_map.h
+index 219e687..a16a357 100644
+--- a/flex_gemm/kernels/cuda/spconv/sparse_neighbor_map.h
++++ b/flex_gemm/kernels/cuda/spconv/sparse_neighbor_map.h
+@@ -21,7 +21,7 @@ namespace spconv {
+ 
+ /**
+  * Build sparse convolution neighbor map with hashmap
+- * 
++ *
+  * @param in_coords         [M, 4] int32 tensor containing the coordinates of input tensor
+  * @param hashmap_ratio     the ratio of hashmap size to the potential output size
+  * @param serialize_mode    the serialize mode, 0 for bxyz, 1 for z_order, 2 for hilbert
+@@ -41,7 +41,7 @@ namespace spconv {
+  * @param Dw                the dialation of width
+  * @param Dh                the dialation of height
+  * @param Dd                the dialation of depth
+- *  
++ *
+  * @return                  [L, 4] uint32 tensor containing the sparse convolution output coordinates
+  */
+ torch::Tensor hashmap_build_sparse_conv_out_coords(
+@@ -58,7 +58,7 @@ torch::Tensor hashmap_build_sparse_conv_out_coords(
+ 
+ /**
+  * Build sparse convolution neighbor map with expand-unique
+- * 
++ *
+  * @param in_coords         [M, 4] int32 tensor containing the coordinates of input tensor
+  * @param serialize_mode    the serialize mode, 0 for bxyz, 1 for z_order, 2 for hilbert
+  * @param B                 the number of batch dimensions
+@@ -77,7 +77,7 @@ torch::Tensor hashmap_build_sparse_conv_out_coords(
+  * @param Dw                the dialation of width
+  * @param Dh                the dialation of height
+  * @param Dd                the dialation of depth
+- *  
++ *
+  * @return                  [L, 4] uint32 tensor containing the sparse convolution output coordinates
+  */
+ torch::Tensor expand_unique_build_sparse_conv_out_coords(
+@@ -93,7 +93,7 @@ torch::Tensor expand_unique_build_sparse_conv_out_coords(
+ 
+ /**
+  * Build sparse convolution neighbor map with hashmap
+- * 
++ *
+  * @param in_coords         [M, 4] int32 tensor containing the coordinates of input tensor
+  * @param out_coords        [L, 4] int32 tensor containing the coordinates of output tensor
+  * @param hashmap_ratio     the ratio of hashmap size to the potential output size
+@@ -114,7 +114,7 @@ torch::Tensor expand_unique_build_sparse_conv_out_coords(
+  * @param Dw                the dialation of width
+  * @param Dh                the dialation of height
+  * @param Dd                the dialation of depth
+- *  
++ *
+  * @return                  [L, Kw * Kh * Kd] uint32 tensor containing the sparse convolution neighbor map for forward pass
+  *                          [M, Kw * Kh * Kd] optional uint32 tensor containing the sparse convolution neighbor map for backward pass
+  */
+diff --git a/flex_gemm/kernels/cuda/spconv/subm_neighbor_map.cu b/flex_gemm/kernels/cuda/spconv/subm_neighbor_map.cu
+index 3a5c415..1124267 100644
+--- a/flex_gemm/kernels/cuda/spconv/subm_neighbor_map.cu
++++ b/flex_gemm/kernels/cuda/spconv/subm_neighbor_map.cu
+@@ -1,6 +1,7 @@
++#include "hip/hip_runtime.h"
+ #include <torch/extension.h>
+-#include <cuda.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ 
+ #include "subm_neighbor_map.h"
+ #include "../hash/api.h"
+@@ -12,7 +13,7 @@ namespace spconv {
+ 
+ /**
+  * Lookup sparse submanifold convolution neighbor map with hashmap
+- * 
++ *
+  * @param N             number of elements in the hashmap
+  * @param M             number of 3d coordinates
+  * @param W             the number of width dimensions
+@@ -60,7 +61,7 @@ __global__ void hashmap_lookup_submanifold_conv_neighbour_map_kernel(
+         int z = coord.w - Kd / 2 * Dd;
+         int KhKd = Kh * Kd;
+         int v = thread_id % half_V;
+-        
++
+         uint32_t value = std::numeric_limits<uint32_t>::max();
+         if (v == half_V - 1) {
+             value = idx;
+@@ -85,7 +86,7 @@ __global__ void hashmap_lookup_submanifold_conv_neighbour_map_kernel(
+ 
+ /**
+  * Build sparse submanifold convolution neighbor map with hashmap
+- * 
++ *
+  * @param hashmap_keys  [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_vals  [N] uint32 tensor containing the hashmap values as tensor indices
+  * @param coords        [M, 4] int32 tensor containing the keys to be looked up
+@@ -98,7 +99,7 @@ __global__ void hashmap_lookup_submanifold_conv_neighbour_map_kernel(
+  * @param Dw            the dialation of width
+  * @param Dh            the dialation of height
+  * @param Dd            the dialation of depth
+- *  
++ *
+  * @return              [M, Kw * Kh * Kd] uint32 tensor containing the submanifold convolution neighbor map
+  */
+ torch::Tensor hashmap_build_submanifold_conv_neighbour_map(
+diff --git a/flex_gemm/kernels/cuda/spconv/subm_neighbor_map.h b/flex_gemm/kernels/cuda/spconv/subm_neighbor_map.h
+index 52f98cc..c0551fd 100644
+--- a/flex_gemm/kernels/cuda/spconv/subm_neighbor_map.h
++++ b/flex_gemm/kernels/cuda/spconv/subm_neighbor_map.h
+@@ -21,7 +21,7 @@ namespace spconv {
+ 
+ /**
+  * Build sparse submanifold convolution neighbor map with hashmap
+- * 
++ *
+  * @param hashmap_keys  [N] uint32/uint64 tensor containing the hashmap keys
+  * @param hashmap_vals  [N] uint32 tensor containing the hashmap values as tensor indices
+  * @param coords        [M, 4] int32 tensor containing the keys to be looked up
+@@ -34,7 +34,7 @@ namespace spconv {
+  * @param Dw            the dialation of width
+  * @param Dh            the dialation of height
+  * @param Dd            the dialation of depth
+- *  
++ *
+  * @return              [M, Kw * Kh * Kd] uint32 tensor containing the submanifold convolution neighbor map
+  */
+ torch::Tensor hashmap_build_submanifold_conv_neighbour_map(
+diff --git a/flex_gemm/kernels/cuda/spconv/utils.h b/flex_gemm/kernels/cuda/spconv/utils.h
+index 1cf7033..fd51574 100644
+--- a/flex_gemm/kernels/cuda/spconv/utils.h
++++ b/flex_gemm/kernels/cuda/spconv/utils.h
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ #include "../serialize/z_order.h"
+ #include "../serialize/hilbert.h"
+@@ -26,9 +27,9 @@ struct BxyzSerializeFunc {
+     __host__ __device__ BxyzSerializeFunc(int W, int H, int D) : W(W), H(H), D(D) {}
+ 
+     __device__ __forceinline__ T encode(int b, int x, int y, int z) const {
+-        size_t key = (size_t)b * W * H * D + 
+-                     (size_t)x * H * D + 
+-                     (size_t)y * D + 
++        size_t key = (size_t)b * W * H * D +
++                     (size_t)x * H * D +
++                     (size_t)y * D +
+                      (size_t)z;
+         return static_cast<T>(key);
+     }

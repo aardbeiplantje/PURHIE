@@ -1,0 +1,3411 @@
+diff --git a/src/atlas.cu b/src/atlas.cu
+index d48031f..a6d1e1d 100644
+--- a/src/atlas.cu
++++ b/src/atlas.cu
+@@ -1,8 +1,9 @@
++#include "hip/hip_runtime.h"
+ #include "cumesh.h"
+ #include "dtypes.cuh"
+ #include "shared.h"
+-#include <cub/cub.cuh>
+-#include <c10/cuda/CUDAStream.h>
++#include <hipcub/hipcub.hpp>
++#include <c10/hip/HIPStream.h>
+ 
+ 
+ namespace cumesh {
+@@ -279,7 +280,7 @@ static __global__ void collapse_edges_kernel(
+ 
+ static void get_chart_connectivity(
+     CuMesh& mesh,
+-    cudaStream_t stream
++    hipStream_t stream
+ ) {
+     size_t M = mesh.manifold_face_adj.size;
+ 
+@@ -288,8 +289,8 @@ static void get_chart_connectivity(
+     mesh.atlas_chart_adj.resize(M);
+     mesh.atlas_chart_adj_length.resize(M);
+     float *cu_raw_lengths, *cu_sorted_lengths;
+-    CUDA_CHECK(cudaMalloc(&cu_raw_lengths, M * sizeof(float)));
+-    CUDA_CHECK(cudaMalloc(&cu_sorted_lengths, M * sizeof(float)));
++    CUDA_CHECK(hipMalloc(&cu_raw_lengths, M * sizeof(float)));
++    CUDA_CHECK(hipMalloc(&cu_sorted_lengths, M * sizeof(float)));
+ 
+     init_chart_adj_kernel<<<(M + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         mesh.vertices.ptr,
+@@ -300,12 +301,12 @@ static void get_chart_connectivity(
+         mesh.atlas_chart_adj.ptr,
+         cu_raw_lengths
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // 1.2 Sort
+     size_t temp_storage_bytes = 0;
+     mesh.temp_storage.resize(M * sizeof(uint64_t));
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         nullptr, temp_storage_bytes,
+         mesh.atlas_chart_adj.ptr,
+         reinterpret_cast<uint64_t*>(mesh.temp_storage.ptr),
+@@ -314,7 +315,7 @@ static void get_chart_connectivity(
+         M, 0, sizeof(uint64_t) * 8, stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         mesh.atlas_chart_adj.ptr,
+         reinterpret_cast<uint64_t*>(mesh.temp_storage.ptr),
+@@ -326,15 +327,15 @@ static void get_chart_connectivity(
+     #if CUDART_VERSION >= 12090
+         auto reduce_op = ::cuda::std::plus();
+     #else
+-        auto reduce_op = cub::Sum();
++        auto reduce_op = hipcub::Sum();
+     #endif
+ 
+ 
+     // 1.3 Reduce By Key (Aggregate duplicate chart pairs by summing lengths)
+     int* cu_num_chart_adjs;
+-    CUDA_CHECK(cudaMalloc(&cu_num_chart_adjs, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_num_chart_adjs, sizeof(int)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceReduce::ReduceByKey(
++    CUDA_CHECK(hipcub::DeviceReduce::ReduceByKey(
+         nullptr, temp_storage_bytes,
+         reinterpret_cast<uint64_t*>(mesh.temp_storage.ptr),
+         mesh.atlas_chart_adj.ptr,
+@@ -345,7 +346,7 @@ static void get_chart_connectivity(
+         M, stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceReduce::ReduceByKey(
++    CUDA_CHECK(hipcub::DeviceReduce::ReduceByKey(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         reinterpret_cast<uint64_t*>(mesh.temp_storage.ptr),
+         mesh.atlas_chart_adj.ptr,
+@@ -355,18 +356,18 @@ static void get_chart_connectivity(
+         reduce_op,
+         M, stream
+     ));
+-    CUDA_CHECK(cudaMemcpyAsync(&mesh.atlas_chart_adj.size, cu_num_chart_adjs, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(hipMemcpyAsync(&mesh.atlas_chart_adj.size, cu_num_chart_adjs, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
+     mesh.atlas_chart_adj_length.size = mesh.atlas_chart_adj.size;
+-    CUDA_CHECK(cudaFree(cu_raw_lengths));
+-    CUDA_CHECK(cudaFree(cu_sorted_lengths));
+-    CUDA_CHECK(cudaFree(cu_num_chart_adjs));
++    CUDA_CHECK(hipFree(cu_raw_lengths));
++    CUDA_CHECK(hipFree(cu_sorted_lengths));
++    CUDA_CHECK(hipFree(cu_num_chart_adjs));
+     // Remove invalid edge (UINT64_MAX) if present
+     // Since we sorted, invalid edges are at the end.
+     uint64_t last_key;
+     if (mesh.atlas_chart_adj.size > 0) {
+-        CUDA_CHECK(cudaMemcpyAsync(&last_key, mesh.atlas_chart_adj.ptr + mesh.atlas_chart_adj.size - 1, sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipMemcpyAsync(&last_key, mesh.atlas_chart_adj.ptr + mesh.atlas_chart_adj.size - 1, sizeof(uint64_t), hipMemcpyDeviceToHost, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+         if (last_key == UINT64_MAX) {
+             mesh.atlas_chart_adj.size -= 1;
+             mesh.atlas_chart_adj_length.size -= 1;
+@@ -392,18 +393,18 @@ static void get_chart_connectivity(
+         mesh.atlas_chart2edge_cnt.ptr,
+         mesh.atlas_chart_perims.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     // 2.2 Prepare CSR format for chart-edge connectivity
+     mesh.atlas_chart2edge_offset.resize(C + 1);
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         mesh.atlas_chart2edge_cnt.ptr,
+         mesh.atlas_chart2edge_offset.ptr,
+         C + 1, stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         mesh.atlas_chart2edge_cnt.ptr,
+         mesh.atlas_chart2edge_offset.ptr,
+@@ -419,7 +420,7 @@ static void get_chart_connectivity(
+         mesh.atlas_chart2edge_offset.ptr,
+         mesh.atlas_chart2edge_cnt.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+@@ -485,7 +486,7 @@ static __global__ void update_normal_cones_kernel(
+ 
+ void compute_chart_normal_cones(
+     CuMesh& mesh,
+-    cudaStream_t stream
++    hipStream_t stream
+ ) {
+     size_t C = mesh.atlas_num_charts;
+     size_t F = mesh.faces.size;
+@@ -494,82 +495,82 @@ void compute_chart_normal_cones(
+     int* sorted_chart_ids;
+     int* faces_ids;
+     int* argsorted_faces_ids;
+-    CUDA_CHECK(cudaMalloc(&sorted_chart_ids, F * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&faces_ids, F * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&argsorted_faces_ids, F * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&sorted_chart_ids, F * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&faces_ids, F * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&argsorted_faces_ids, F * sizeof(int)));
+     arange_kernel<<<(F + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         faces_ids,
+         F
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         nullptr, temp_storage_bytes,
+         mesh.atlas_chart_ids.ptr, sorted_chart_ids,
+         faces_ids, argsorted_faces_ids,
+         F, 0, sizeof(int) * 8, stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         mesh.atlas_chart_ids.ptr, sorted_chart_ids,
+         faces_ids, argsorted_faces_ids,
+         F, 0, sizeof(int) * 8, stream
+     ));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(faces_ids));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(faces_ids));
+ 
+     // 2. Get CSR format for chart-face assignment
+     int* cu_chart_size;
+     int* cu_num_charts;
+     int* cu_unique_chart_ids;
+-    CUDA_CHECK(cudaMalloc(&cu_chart_size, (C + 1) * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_num_charts, sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_unique_chart_ids, (C + 1) * sizeof(int)));
+-    CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
++    CUDA_CHECK(hipMalloc(&cu_chart_size, (C + 1) * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_num_charts, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_unique_chart_ids, (C + 1) * sizeof(int)));
++    CUDA_CHECK(hipcub::DeviceRunLengthEncode::Encode(
+         nullptr, temp_storage_bytes,
+         sorted_chart_ids, cu_unique_chart_ids, cu_chart_size, cu_num_charts,
+         F, stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
++    CUDA_CHECK(hipcub::DeviceRunLengthEncode::Encode(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         sorted_chart_ids, cu_unique_chart_ids, cu_chart_size, cu_num_charts,
+         F, stream
+     ));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_num_charts));
+-    CUDA_CHECK(cudaFree(cu_unique_chart_ids));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_num_charts));
++    CUDA_CHECK(hipFree(cu_unique_chart_ids));
+ 
+     int* cu_chart_offsets;
+-    CUDA_CHECK(cudaMalloc(&cu_chart_offsets, (C + 1) * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_chart_offsets, (C + 1) * sizeof(int)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         cu_chart_size, cu_chart_offsets,
+         C + 1, stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         cu_chart_size, cu_chart_offsets,
+         C + 1, stream
+     ));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_chart_size));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_chart_size));
+ 
+     // 3. Compute chart normals and areas
+     float* cu_sorted_face_areas;
+-    CUDA_CHECK(cudaMalloc(&cu_sorted_face_areas, F * sizeof(float)));
++    CUDA_CHECK(hipMalloc(&cu_sorted_face_areas, F * sizeof(float)));
+     index_kernel<<<(F + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         mesh.face_areas.ptr,
+         argsorted_faces_ids,
+         F,
+         cu_sorted_face_areas
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     mesh.atlas_chart_areas.resize(C);
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Sum(
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Sum(
+         nullptr, temp_storage_bytes,
+         cu_sorted_face_areas, mesh.atlas_chart_areas.ptr,
+         C,
+@@ -577,30 +578,30 @@ void compute_chart_normal_cones(
+         stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Sum(
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Sum(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         cu_sorted_face_areas, mesh.atlas_chart_areas.ptr,
+         C,
+         cu_chart_offsets, cu_chart_offsets + 1,
+         stream
+     ));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_sorted_face_areas));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_sorted_face_areas));
+ 
+     float3* cu_sorted_face_normals;
+-    CUDA_CHECK(cudaMalloc(&cu_sorted_face_normals, F * sizeof(float3)));
++    CUDA_CHECK(hipMalloc(&cu_sorted_face_normals, F * sizeof(float3)));
+     index_kernel<<<(F + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         mesh.face_normals.ptr,
+         argsorted_faces_ids,
+         F,
+         cu_sorted_face_normals
+     );
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(argsorted_faces_ids));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(argsorted_faces_ids));
+     float3* cu_chart_normals;
+-    CUDA_CHECK(cudaMalloc(&cu_chart_normals, C * sizeof(float3)));
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Reduce(
++    CUDA_CHECK(hipMalloc(&cu_chart_normals, C * sizeof(float3)));
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Reduce(
+         nullptr, temp_storage_bytes,
+         cu_sorted_face_normals, cu_chart_normals,
+         C,
+@@ -610,7 +611,7 @@ void compute_chart_normal_cones(
+         stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Reduce(
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Reduce(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         cu_sorted_face_normals, cu_chart_normals,
+         C,
+@@ -623,11 +624,11 @@ void compute_chart_normal_cones(
+         cu_chart_normals,
+         C
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // 4. Compute normal difference
+     float* cu_normal_diff;
+-    CUDA_CHECK(cudaMalloc(&cu_normal_diff, F * sizeof(float)));
++    CUDA_CHECK(hipMalloc(&cu_normal_diff, F * sizeof(float)));
+     normal_diff_kernel<<<(F + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_chart_normals,
+         cu_sorted_face_normals,
+@@ -635,16 +636,16 @@ void compute_chart_normal_cones(
+         F,
+         cu_normal_diff
+     );
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_sorted_face_normals));
+-    CUDA_CHECK(cudaFree(sorted_chart_ids));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_sorted_face_normals));
++    CUDA_CHECK(hipFree(sorted_chart_ids));
+ 
+     // 5. Compute new cone half angles
+     float* cu_new_cone_half_angles;
+-    CUDA_CHECK(cudaMalloc(&cu_new_cone_half_angles, C * sizeof(float)));
++    CUDA_CHECK(hipMalloc(&cu_new_cone_half_angles, C * sizeof(float)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Max(
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Max(
+         nullptr, temp_storage_bytes,
+         cu_normal_diff, cu_new_cone_half_angles,
+         C,
+@@ -652,16 +653,16 @@ void compute_chart_normal_cones(
+         stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Max(
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Max(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         cu_normal_diff, cu_new_cone_half_angles,
+         C,
+         cu_chart_offsets, cu_chart_offsets + 1,
+         stream
+     ));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_chart_offsets));
+-    CUDA_CHECK(cudaFree(cu_normal_diff));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_chart_offsets));
++    CUDA_CHECK(hipFree(cu_normal_diff));
+ 
+     // 6. Update chart normal cones
+     mesh.atlas_chart_normal_cones.resize(C);
+@@ -671,10 +672,10 @@ void compute_chart_normal_cones(
+         cu_new_cone_half_angles,
+         C
+     );
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_chart_normals));
+-    CUDA_CHECK(cudaFree(cu_new_cone_half_angles));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_chart_normals));
++    CUDA_CHECK(hipFree(cu_new_cone_half_angles));
+ }
+ 
+ 
+@@ -842,7 +843,7 @@ __global__ void hook_edges_if_same_chart_kernel(
+ 
+ static void reassign_chart_ids(
+     CuMesh& mesh,
+-    cudaStream_t stream
++    hipStream_t stream
+ ) {
+     size_t F = mesh.faces.size;
+     size_t M = mesh.manifold_face_adj.size;
+@@ -852,14 +853,14 @@ static void reassign_chart_ids(
+         reinterpret_cast<int*>(mesh.temp_storage.ptr),
+         F
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     int* cu_end_flag; int h_end_flag;
+-    CUDA_CHECK(cudaMalloc(&cu_end_flag, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_end_flag, sizeof(int)));
+     do {
+         h_end_flag = 1;
+-        CUDA_CHECK(cudaMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), cudaMemcpyHostToDevice, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), hipMemcpyHostToDevice, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+ 
+         // Hook
+         hook_edges_if_same_chart_kernel<<<(M+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -869,18 +870,18 @@ static void reassign_chart_ids(
+             reinterpret_cast<int*>(mesh.temp_storage.ptr),
+             cu_end_flag
+         );
+-        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(hipGetLastError());
+ 
+         // Compress
+         compress_components_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+             reinterpret_cast<int*>(mesh.temp_storage.ptr),
+             F
+         );
+-        CUDA_CHECK(cudaGetLastError());
+-        CUDA_CHECK(cudaMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipGetLastError());
++        CUDA_CHECK(hipMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), hipMemcpyDeviceToHost, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+     } while (h_end_flag == 0);
+-    CUDA_CHECK(cudaFree(cu_end_flag));
++    CUDA_CHECK(hipFree(cu_end_flag));
+ 
+     swap_buffers(mesh.atlas_chart_ids, mesh.temp_storage);
+     mesh.atlas_num_charts = compress_ids(mesh.atlas_chart_ids.ptr, F, mesh.cub_temp_storage);
+@@ -953,7 +954,7 @@ static __global__ void unpack_vertex_ids_kernel(
+ 
+ void construct_chart_mesh(
+     CuMesh& mesh,
+-    cudaStream_t stream
++    hipStream_t stream
+ ) {
+     size_t F = mesh.faces.size;
+ 
+@@ -963,70 +964,70 @@ void construct_chart_mesh(
+     int* cu_sorted_chart_ids;
+     int* cu_face_idx;
+     int* cu_sorted_face_idx;
+-    CUDA_CHECK(cudaMalloc(&cu_sorted_chart_ids, F * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_face_idx, F * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_sorted_face_idx, F * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_sorted_chart_ids, F * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_face_idx, F * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_sorted_face_idx, F * sizeof(int)));
+     arange_kernel<<<(F + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_face_idx,
+         F
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         nullptr, temp_storage_bytes,
+         mesh.atlas_chart_ids.ptr, cu_sorted_chart_ids,
+         cu_face_idx, cu_sorted_face_idx,
+         F, 0, sizeof(int) * 8, stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         mesh.atlas_chart_ids.ptr, cu_sorted_chart_ids,
+         cu_face_idx, cu_sorted_face_idx,
+         F, 0, sizeof(int) * 8, stream
+     ));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_face_idx));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_face_idx));
+     // 2. RLE for chart size
+     int* cu_chart_size;
+     int* cu_num_chart;
+     int* cu_unique_chart_ids;
+-    CUDA_CHECK(cudaMalloc(&cu_chart_size, (mesh.atlas_num_charts + 1) * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_num_chart, sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_unique_chart_ids, mesh.atlas_num_charts * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_chart_size, (mesh.atlas_num_charts + 1) * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_num_chart, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_unique_chart_ids, mesh.atlas_num_charts * sizeof(int)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
++    CUDA_CHECK(hipcub::DeviceRunLengthEncode::Encode(
+         nullptr, temp_storage_bytes,
+         cu_sorted_chart_ids, cu_unique_chart_ids, cu_chart_size, cu_num_chart,
+         F, stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
++    CUDA_CHECK(hipcub::DeviceRunLengthEncode::Encode(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         cu_sorted_chart_ids, cu_unique_chart_ids, cu_chart_size, cu_num_chart,
+         F, stream
+     ));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_unique_chart_ids));
+-    CUDA_CHECK(cudaFree(cu_num_chart));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_unique_chart_ids));
++    CUDA_CHECK(hipFree(cu_num_chart));
+     // 3. Exclusive scan for chart face offset
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         cu_chart_size, mesh.atlas_chart_faces_offset.ptr,
+         mesh.atlas_num_charts + 1, stream
+     ));
+     mesh.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         mesh.cub_temp_storage.ptr, temp_storage_bytes,
+         cu_chart_size, mesh.atlas_chart_faces_offset.ptr,
+         mesh.atlas_num_charts + 1, stream
+     ));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_chart_size));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_chart_size));
+     // 4. Expand chart ids and vertex ids
+     uint64_t* cu_pack;
+-    CUDA_CHECK(cudaMalloc(&cu_pack, 3 * F * sizeof(uint64_t)));
++    CUDA_CHECK(hipMalloc(&cu_pack, 3 * F * sizeof(uint64_t)));
+     expand_chart_ids_and_vertex_ids_kernel<<<(F + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_sorted_chart_ids,
+         cu_sorted_face_idx,
+@@ -1034,13 +1035,13 @@ void construct_chart_mesh(
+         F,
+         cu_pack
+     );
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_sorted_chart_ids));
+-    CUDA_CHECK(cudaFree(cu_sorted_face_idx));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_sorted_chart_ids));
++    CUDA_CHECK(hipFree(cu_sorted_face_idx));
+     // 5. Compress pair to construct all maps
+     uint64_t* cu_inverse_pack;
+-    CUDA_CHECK(cudaMalloc(&cu_inverse_pack, 3 * F * sizeof(uint64_t)));
++    CUDA_CHECK(hipMalloc(&cu_inverse_pack, 3 * F * sizeof(uint64_t)));
+     int new_num_vertices = compress_ids(
+         cu_pack,
+         3 * F,
+@@ -1055,16 +1056,16 @@ void construct_chart_mesh(
+         mesh.atlas_chart_vertex_map.ptr,
+         mesh.atlas_chart_vertex_offset.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     unpack_faces_kernel<<<(F + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_pack,
+         F,
+         mesh.atlas_chart_faces.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_inverse_pack));
+-    CUDA_CHECK(cudaFree(cu_pack));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_inverse_pack));
++    CUDA_CHECK(hipFree(cu_pack));
+ }
+ 
+ 
+@@ -1076,7 +1077,7 @@ void CuMesh::compute_charts(
+     float area_penalty_weight,
+     float perimeter_area_ratio_weight
+ ) {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+ 
+     if (this->manifold_face_adj.is_empty()) {
+         this->get_manifold_face_adjacency();
+@@ -1096,16 +1097,16 @@ void CuMesh::compute_charts(
+         this->atlas_chart_ids.ptr,
+         F
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Main Iteration: Collapse and Refine
+     int* cu_end_flag; int h_end_flag;
+-    CUDA_CHECK(cudaMalloc(&cu_end_flag, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_end_flag, sizeof(int)));
+     for (int i = 0; i < global_iterations; i++) {
+         while (true) {
+             h_end_flag = 1;
+-            CUDA_CHECK(cudaMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), cudaMemcpyHostToDevice, stream));
+-            CUDA_CHECK(cudaStreamSynchronize(stream));
++            CUDA_CHECK(hipMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), hipMemcpyHostToDevice, stream));
++            CUDA_CHECK(hipStreamSynchronize(stream));
+ 
+             // 1. Compute chart connectivity
+             get_chart_connectivity(*this, stream);
+@@ -1128,7 +1129,7 @@ void CuMesh::compute_charts(
+                 E,
+                 this->edge_collapse_costs.ptr
+             );
+-            CUDA_CHECK(cudaGetLastError());
++            CUDA_CHECK(hipGetLastError());
+ 
+             // 4. Propagate costs
+             size_t C = this->atlas_num_charts;
+@@ -1140,7 +1141,7 @@ void CuMesh::compute_charts(
+                 C,
+                 this->propagated_costs.ptr
+             );
+-            CUDA_CHECK(cudaGetLastError());
++            CUDA_CHECK(hipGetLastError());
+ 
+             // 5. Collapse edges
+             this->vertices_map.resize(C);      // store collapse map
+@@ -1158,11 +1159,11 @@ void CuMesh::compute_charts(
+                 this->atlas_chart_normal_cones.ptr,
+                 cu_end_flag
+             );
+-            CUDA_CHECK(cudaGetLastError());
++            CUDA_CHECK(hipGetLastError());
+ 
+             // End of iteration
+-            CUDA_CHECK(cudaMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-            CUDA_CHECK(cudaStreamSynchronize(stream));
++            CUDA_CHECK(hipMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), hipMemcpyDeviceToHost, stream));
++            CUDA_CHECK(hipStreamSynchronize(stream));
+             if (h_end_flag == 1) break;
+ 
+             // 6. Compress chart ids
+@@ -1174,7 +1175,7 @@ void CuMesh::compute_charts(
+                 F,
+                 reinterpret_cast<int*>(this->temp_storage.ptr)
+             );
+-            CUDA_CHECK(cudaGetLastError());
++            CUDA_CHECK(hipGetLastError());
+             swap_buffers(this->atlas_chart_ids, this->temp_storage);
+         }
+ 
+@@ -1195,7 +1196,7 @@ void CuMesh::compute_charts(
+                 this->atlas_chart_ids.ptr,
+                 reinterpret_cast<int*>(this->temp_storage.ptr)
+             );
+-            CUDA_CHECK(cudaGetLastError());
++            CUDA_CHECK(hipGetLastError());
+             swap_buffers(this->atlas_chart_ids, this->temp_storage);
+             this->atlas_num_charts = compress_ids(this->atlas_chart_ids.ptr, F, this->cub_temp_storage);
+         }
+@@ -1203,7 +1204,7 @@ void CuMesh::compute_charts(
+         // After refinement, the chart may become disconnected, so we need to re-assign chart ids
+         reassign_chart_ids(*this, stream);
+     }
+-    CUDA_CHECK(cudaFree(cu_end_flag));
++    CUDA_CHECK(hipFree(cu_end_flag));
+ 
+     // Finalizing: calculate vmap, chart face and chart face offset
+     construct_chart_mesh(*this, stream);
+@@ -1211,42 +1212,42 @@ void CuMesh::compute_charts(
+ 
+ 
+ std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> CuMesh::read_atlas_charts() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+ 
+     auto chart_ids = torch::empty({ static_cast<int64_t>(this->faces.size) }, torch::dtype(torch::kInt32).device(torch::kCUDA));
+-    CUDA_CHECK(cudaMemcpyAsync(
++    CUDA_CHECK(hipMemcpyAsync(
+         chart_ids.data_ptr<int>(),
+         this->atlas_chart_ids.ptr,
+         this->faces.size * sizeof(int),
+-        cudaMemcpyDeviceToDevice, stream
++        hipMemcpyDeviceToDevice, stream
+     ));
+     auto vertex_map = torch::empty({ static_cast<int64_t>(this->atlas_chart_vertex_map.size) }, torch::dtype(torch::kInt32).device(torch::kCUDA));
+-    CUDA_CHECK(cudaMemcpyAsync(
++    CUDA_CHECK(hipMemcpyAsync(
+         vertex_map.data_ptr<int>(),
+         this->atlas_chart_vertex_map.ptr,
+         this->atlas_chart_vertex_map.size * sizeof(int),
+-        cudaMemcpyDeviceToDevice, stream
++        hipMemcpyDeviceToDevice, stream
+     ));
+     auto chart_faces = torch::empty({ static_cast<int64_t>(this->atlas_chart_faces.size), 3 }, torch::dtype(torch::kInt32).device(torch::kCUDA));
+-    CUDA_CHECK(cudaMemcpyAsync(
++    CUDA_CHECK(hipMemcpyAsync(
+         chart_faces.data_ptr<int>(),
+         this->atlas_chart_faces.ptr,
+         this->atlas_chart_faces.size * 3 * sizeof(int),
+-        cudaMemcpyDeviceToDevice, stream
++        hipMemcpyDeviceToDevice, stream
+     ));
+     auto chart_vertex_offset = torch::empty({ static_cast<int64_t>(this->atlas_chart_vertex_offset.size) }, torch::dtype(torch::kInt32).device(torch::kCUDA));
+-    CUDA_CHECK(cudaMemcpyAsync(
++    CUDA_CHECK(hipMemcpyAsync(
+         chart_vertex_offset.data_ptr<int>(),
+         this->atlas_chart_vertex_offset.ptr,
+         this->atlas_chart_vertex_offset.size * sizeof(int),
+-        cudaMemcpyDeviceToDevice, stream
++        hipMemcpyDeviceToDevice, stream
+     ));
+     auto chart_face_offset = torch::empty({ static_cast<int64_t>(this->atlas_chart_faces_offset.size) }, torch::dtype(torch::kInt32).device(torch::kCUDA));
+-    CUDA_CHECK(cudaMemcpyAsync(
++    CUDA_CHECK(hipMemcpyAsync(
+         chart_face_offset.data_ptr<int>(),
+         this->atlas_chart_faces_offset.ptr,
+         this->atlas_chart_faces_offset.size * sizeof(int),
+-        cudaMemcpyDeviceToDevice, stream
++        hipMemcpyDeviceToDevice, stream
+     ));
+     return std::make_tuple(this->atlas_num_charts, chart_ids, vertex_map, chart_faces, chart_vertex_offset, chart_face_offset);
+ }
+diff --git a/src/clean_up.cu b/src/clean_up.cu
+index a72b1d0..8bf0e8d 100644
+--- a/src/clean_up.cu
++++ b/src/clean_up.cu
+@@ -1,8 +1,10 @@
++#include "hip/hip_runtime.h"
++#include <rocprim/types/tuple.hpp>
+ #include "cumesh.h"
+ #include "dtypes.cuh"
+ #include "shared.h"
+-#include <cub/cub.cuh>
+-#include <c10/cuda/CUDAStream.h>
++#include <hipcub/hipcub.hpp>
++#include <c10/hip/HIPStream.h>
+ 
+ 
+ namespace cumesh {
+@@ -32,66 +34,66 @@ static __global__ void copy_T_to_T3_kernel(
+ 
+ 
+ void CuMesh::remove_faces(torch::Tensor& face_mask) {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     size_t F = this->faces.size;
+ 
+     size_t temp_storage_bytes = 0;
+     int *cu_new_num_faces;
+     int3 *cu_new_faces;
+-    CUDA_CHECK(cudaMalloc(&cu_new_num_faces, sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_new_faces, F * sizeof(int3)));
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipMalloc(&cu_new_num_faces, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_new_faces, F * sizeof(int3)));
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         nullptr, temp_storage_bytes,
+         this->faces.ptr, face_mask.data_ptr<bool>(), cu_new_faces, cu_new_num_faces,
+         F, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         this->faces.ptr, face_mask.data_ptr<bool>(), cu_new_faces, cu_new_num_faces,
+         F, stream
+     ));
+     int new_num_faces;
+-    CUDA_CHECK(cudaMemcpyAsync(&new_num_faces, cu_new_num_faces, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(hipMemcpyAsync(&new_num_faces, cu_new_num_faces, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
+     this->faces.resize(new_num_faces);
+-    CUDA_CHECK(cudaMemcpyAsync(this->faces.ptr, cu_new_faces, new_num_faces * sizeof(int3), cudaMemcpyDeviceToDevice, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_new_num_faces));
+-    CUDA_CHECK(cudaFree(cu_new_faces));
++    CUDA_CHECK(hipMemcpyAsync(this->faces.ptr, cu_new_faces, new_num_faces * sizeof(int3), hipMemcpyDeviceToDevice, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_new_num_faces));
++    CUDA_CHECK(hipFree(cu_new_faces));
+ 
+     this->remove_unreferenced_vertices();
+ }
+ 
+ 
+ void CuMesh::_remove_faces(uint8_t* face_mask) {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     size_t F = this->faces.size;
+ 
+     size_t temp_storage_bytes = 0;
+     int *cu_new_num_faces;
+     int3 *cu_new_faces;
+-    CUDA_CHECK(cudaMalloc(&cu_new_num_faces, sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_new_faces, F * sizeof(int3)));
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipMalloc(&cu_new_num_faces, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_new_faces, F * sizeof(int3)));
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         nullptr, temp_storage_bytes,
+         this->faces.ptr, face_mask, cu_new_faces, cu_new_num_faces,
+         F, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         this->faces.ptr, face_mask, cu_new_faces, cu_new_num_faces,
+         F, stream
+     ));
+     int new_num_faces;
+-    CUDA_CHECK(cudaMemcpyAsync(&new_num_faces, cu_new_num_faces, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(hipMemcpyAsync(&new_num_faces, cu_new_num_faces, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
+     this->faces.resize(new_num_faces);
+-    CUDA_CHECK(cudaMemcpyAsync(this->faces.ptr, cu_new_faces, new_num_faces * sizeof(int3), cudaMemcpyDeviceToDevice, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_new_num_faces));
+-    CUDA_CHECK(cudaFree(cu_new_faces));
++    CUDA_CHECK(hipMemcpyAsync(this->faces.ptr, cu_new_faces, new_num_faces * sizeof(int3), hipMemcpyDeviceToDevice, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_new_num_faces));
++    CUDA_CHECK(hipFree(cu_new_faces));
+ 
+     this->remove_unreferenced_vertices();
+ }
+@@ -141,35 +143,35 @@ static __global__ void remap_faces_kernel(
+ 
+ 
+ void CuMesh::remove_unreferenced_vertices() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     size_t V = this->vertices.size;
+     size_t F = this->faces.size;
+ 
+     // Mark referenced vertices
+     int* cu_vertex_is_referenced;
+-    CUDA_CHECK(cudaMalloc(&cu_vertex_is_referenced, (V+1) * sizeof(int)));
+-    CUDA_CHECK(cudaMemsetAsync(cu_vertex_is_referenced, 0, (V+1) * sizeof(int), stream));
++    CUDA_CHECK(hipMalloc(&cu_vertex_is_referenced, (V+1) * sizeof(int)));
++    CUDA_CHECK(hipMemsetAsync(cu_vertex_is_referenced, 0, (V+1) * sizeof(int), stream));
+     set_vertex_is_referenced<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         this->faces.ptr,
+         F,
+         cu_vertex_is_referenced
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Get vertices map
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         cu_vertex_is_referenced, V+1, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_vertex_is_referenced, V+1, stream
+     ));
+     int new_num_vertices;
+-    CUDA_CHECK(cudaMemcpyAsync(&new_num_vertices, cu_vertex_is_referenced + V, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(hipMemcpyAsync(&new_num_vertices, cu_vertex_is_referenced + V, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
+ 
+     // Compress vertices
+     this->temp_storage.resize(new_num_vertices * sizeof(float3));
+@@ -179,7 +181,7 @@ void CuMesh::remove_unreferenced_vertices() {
+         V,
+         reinterpret_cast<float3*>(this->temp_storage.ptr)
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     swap_buffers(this->temp_storage, this->vertices);
+ 
+     // Update faces
+@@ -188,9 +190,9 @@ void CuMesh::remove_unreferenced_vertices() {
+         F,
+         this->faces.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_vertex_is_referenced));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_vertex_is_referenced));
+ 
+     // Delete all cached info since mesh has changed
+     this->clear_cache();
+@@ -239,43 +241,43 @@ static __global__ void select_first_in_each_group_kernel(
+ 
+ struct int3_decomposer
+ {
+-    __host__ __device__ ::cuda::std::tuple<int&, int&, int&> operator()(int3& key) const
++    __host__ __device__ rocprim::tuple<int&, int&, int&> operator()(int3& key) const
+     {
+-        return {key.x, key.y, key.z};
++        return rocprim::tuple<int&, int&, int&>(key.x, key.y, key.z);
+     }
+ };
+ 
+ 
+ void CuMesh::remove_duplicate_faces() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     size_t F = this->faces.size;
+ 
+     // Create a temporary sorted copy of faces for duplicate detection
+     // Do NOT modify the original faces to preserve vertex order and normals
+     int3 *cu_sorted_faces;
+-    CUDA_CHECK(cudaMalloc(&cu_sorted_faces, F * sizeof(int3)));
+-    CUDA_CHECK(cudaMemcpyAsync(cu_sorted_faces, this->faces.ptr, F * sizeof(int3), cudaMemcpyDeviceToDevice, stream));
++    CUDA_CHECK(hipMalloc(&cu_sorted_faces, F * sizeof(int3)));
++    CUDA_CHECK(hipMemcpyAsync(cu_sorted_faces, this->faces.ptr, F * sizeof(int3), hipMemcpyDeviceToDevice, stream));
+ 
+     // Sort vertices within each face (in the temporary copy)
+     sort_faces_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_sorted_faces,
+         F
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Sort all faces globally by their sorted vertex indices
+     size_t temp_storage_bytes = 0;
+     int *cu_sorted_face_indices;
+-    CUDA_CHECK(cudaMalloc(&cu_sorted_face_indices, F * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_sorted_face_indices, F * sizeof(int)));
+     arange_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(cu_sorted_face_indices, F);
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     int *cu_sorted_indices_output;
+     int3 *cu_sorted_faces_output;
+-    CUDA_CHECK(cudaMalloc(&cu_sorted_indices_output, F * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_sorted_faces_output, F * sizeof(int3)));
++    CUDA_CHECK(hipMalloc(&cu_sorted_indices_output, F * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_sorted_faces_output, F * sizeof(int3)));
+ 
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         nullptr, temp_storage_bytes,
+         cu_sorted_faces, cu_sorted_faces_output,
+         cu_sorted_face_indices, cu_sorted_indices_output,
+@@ -284,7 +286,7 @@ void CuMesh::remove_duplicate_faces() {
+         stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_sorted_faces, cu_sorted_faces_output,
+         cu_sorted_face_indices, cu_sorted_indices_output,
+@@ -295,36 +297,36 @@ void CuMesh::remove_duplicate_faces() {
+ 
+     // Select first in each group of duplicate faces (based on sorted faces)
+     uint8_t* cu_face_mask_sorted;
+-    CUDA_CHECK(cudaMalloc(&cu_face_mask_sorted, F * sizeof(uint8_t)));
++    CUDA_CHECK(hipMalloc(&cu_face_mask_sorted, F * sizeof(uint8_t)));
+     select_first_in_each_group_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_sorted_faces_output,
+         F,
+         cu_face_mask_sorted
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Map the mask back to original face order using scatter
+     // scatter: output[indices[i]] = values[i]
+     // This maps: cu_face_mask_original[original_idx] = cu_face_mask_sorted[sorted_position]
+     uint8_t* cu_face_mask_original;
+-    CUDA_CHECK(cudaMalloc(&cu_face_mask_original, F * sizeof(uint8_t)));
++    CUDA_CHECK(hipMalloc(&cu_face_mask_original, F * sizeof(uint8_t)));
+     scatter_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_sorted_indices_output,  // indices: sorted_position -> original_idx
+         cu_face_mask_sorted,       // values: mask at sorted_position
+         F,
+         cu_face_mask_original      // output: mask at original position
+     );
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_sorted_faces));
+-    CUDA_CHECK(cudaFree(cu_sorted_face_indices));
+-    CUDA_CHECK(cudaFree(cu_sorted_faces_output));
+-    CUDA_CHECK(cudaFree(cu_face_mask_sorted));
+-    CUDA_CHECK(cudaFree(cu_sorted_indices_output));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_sorted_faces));
++    CUDA_CHECK(hipFree(cu_sorted_face_indices));
++    CUDA_CHECK(hipFree(cu_sorted_faces_output));
++    CUDA_CHECK(hipFree(cu_face_mask_sorted));
++    CUDA_CHECK(hipFree(cu_sorted_indices_output));
+ 
+     // Select faces to keep (preserving original vertex order)
+     this->_remove_faces(cu_face_mask_original);
+-    CUDA_CHECK(cudaFree(cu_face_mask_original));
++    CUDA_CHECK(hipFree(cu_face_mask_original));
+ }
+ 
+ 
+@@ -369,7 +371,7 @@ void CuMesh::remove_degenerate_faces(float abs_thresh, float rel_thresh) {
+     size_t F = this->faces.size;
+ 
+     uint8_t* cu_face_mask;
+-    CUDA_CHECK(cudaMalloc(&cu_face_mask, F * sizeof(uint8_t)));
++    CUDA_CHECK(hipMalloc(&cu_face_mask, F * sizeof(uint8_t)));
+     mark_degenerate_faces_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE>>>(
+         this->vertices.ptr,
+         this->faces.ptr,
+@@ -377,10 +379,10 @@ void CuMesh::remove_degenerate_faces(float abs_thresh, float rel_thresh) {
+         F,
+         cu_face_mask
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     this->_remove_faces(cu_face_mask);
+-    CUDA_CHECK(cudaFree(cu_face_mask));
++    CUDA_CHECK(hipFree(cu_face_mask));
+ }
+ 
+ 
+@@ -448,7 +450,7 @@ struct LessThanOp {
+ 
+ 
+ void CuMesh::fill_holes(float max_hole_perimeter) {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->loop_boundaries.is_empty() || this->loop_boundaries_offset.is_empty()) {
+         this->get_boundary_loops();
+     }
+@@ -465,7 +467,7 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+ 
+     // Compute loop boundary lengths
+     float* cu_loop_boundary_lengths;
+-    CUDA_CHECK(cudaMalloc(&cu_loop_boundary_lengths, E * sizeof(float)));
++    CUDA_CHECK(hipMalloc(&cu_loop_boundary_lengths, E * sizeof(float)));
+     compute_loop_boundary_lengths<<<(E+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         this->vertices.ptr,
+         this->edges.ptr,
+@@ -473,13 +475,13 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+         E,
+         cu_loop_boundary_lengths
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Segment sum
+     size_t temp_storage_bytes = 0;
+     float *cu_bound_loop_perimeters;
+-    CUDA_CHECK(cudaMalloc(&cu_bound_loop_perimeters, L * sizeof(float)));
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Sum(
++    CUDA_CHECK(hipMalloc(&cu_bound_loop_perimeters, L * sizeof(float)));
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Sum(
+         nullptr, temp_storage_bytes,
+         cu_loop_boundary_lengths, cu_bound_loop_perimeters,
+         L,
+@@ -488,7 +490,7 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+         stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Sum(
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Sum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_loop_boundary_lengths, cu_bound_loop_perimeters,
+         L,
+@@ -499,7 +501,7 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+ 
+     // Mask small loops
+     uint8_t* cu_bound_loop_mask;
+-    CUDA_CHECK(cudaMalloc(&cu_bound_loop_mask, L * sizeof(uint8_t)));
++    CUDA_CHECK(hipMalloc(&cu_bound_loop_mask, L * sizeof(uint8_t)));
+     compare_kernel<<<(L+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_bound_loop_perimeters,
+         max_hole_perimeter,
+@@ -507,64 +509,64 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+         LessThanOp(),
+         cu_bound_loop_mask
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Compress bound loops size
+     int* cu_bound_loops_cnt;
+-    CUDA_CHECK(cudaMalloc(&cu_bound_loops_cnt, L * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_bound_loops_cnt, L * sizeof(int)));
+     diff_kernel<<<(L+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         this->loop_boundaries_offset.ptr,
+         L,
+         cu_bound_loops_cnt
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     int *cu_new_loop_boundaries_cnt, *cu_new_num_bound_loops;
+-    CUDA_CHECK(cudaMalloc(&cu_new_loop_boundaries_cnt, (L+1) * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_new_num_bound_loops, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_new_loop_boundaries_cnt, (L+1) * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_new_num_bound_loops, sizeof(int)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         nullptr, temp_storage_bytes,
+         cu_bound_loops_cnt, cu_bound_loop_mask, cu_new_loop_boundaries_cnt, cu_new_num_bound_loops,
+         L, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_bound_loops_cnt, cu_bound_loop_mask, cu_new_loop_boundaries_cnt, cu_new_num_bound_loops,
+         L, stream
+     ));
+     int new_num_bound_loops;
+-    CUDA_CHECK(cudaMemcpyAsync(&new_num_bound_loops, cu_new_num_bound_loops, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_loop_boundary_lengths));
+-    CUDA_CHECK(cudaFree(cu_bound_loop_perimeters));
+-    CUDA_CHECK(cudaFree(cu_bound_loops_cnt));
+-    CUDA_CHECK(cudaFree(cu_new_num_bound_loops));
++    CUDA_CHECK(hipMemcpyAsync(&new_num_bound_loops, cu_new_num_bound_loops, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_loop_boundary_lengths));
++    CUDA_CHECK(hipFree(cu_bound_loop_perimeters));
++    CUDA_CHECK(hipFree(cu_bound_loops_cnt));
++    CUDA_CHECK(hipFree(cu_new_num_bound_loops));
+     if (new_num_bound_loops == 0) {
+-        CUDA_CHECK(cudaFree(cu_new_loop_boundaries_cnt));
+-        CUDA_CHECK(cudaFree(cu_bound_loop_mask));
++        CUDA_CHECK(hipFree(cu_new_loop_boundaries_cnt));
++        CUDA_CHECK(hipFree(cu_bound_loop_mask));
+         return;
+     }
+ 
+     // Get loop ids of loop boundaries
+     int* cu_loop_bound_loop_ids;
+-    CUDA_CHECK(cudaMalloc(&cu_loop_bound_loop_ids, E * sizeof(int)));
+-    CUDA_CHECK(cudaMemsetAsync(cu_loop_bound_loop_ids, 0, E * sizeof(int), stream));
++    CUDA_CHECK(hipMalloc(&cu_loop_bound_loop_ids, E * sizeof(int)));
++    CUDA_CHECK(hipMemsetAsync(cu_loop_bound_loop_ids, 0, E * sizeof(int), stream));
+     if (L > 1) {
+         set_flag_kernel<<<(L-1+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+             this->loop_boundaries_offset.ptr + 1, L - 1,
+             cu_loop_bound_loop_ids
+         );
+-        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(hipGetLastError());
+     }
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::InclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::InclusiveSum(
+         nullptr, temp_storage_bytes,
+         cu_loop_bound_loop_ids,
+         E, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::InclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::InclusiveSum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_loop_bound_loop_ids,
+         E, stream
+@@ -572,72 +574,72 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+ 
+     // Mask loop boundaries
+     uint8_t* cu_loop_boundary_mask;
+-    CUDA_CHECK(cudaMalloc(&cu_loop_boundary_mask, E * sizeof(uint8_t)));
++    CUDA_CHECK(hipMalloc(&cu_loop_boundary_mask, E * sizeof(uint8_t)));
+     index_kernel<<<(E+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_bound_loop_mask,
+         cu_loop_bound_loop_ids,
+         E,
+         cu_loop_boundary_mask
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Compress loop boundaries
+     int *cu_new_loop_boundaries, *cu_new_num_loop_boundaries;
+-    CUDA_CHECK(cudaMalloc(&cu_new_loop_boundaries, E * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_new_num_loop_boundaries, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_new_loop_boundaries, E * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_new_num_loop_boundaries, sizeof(int)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         nullptr, temp_storage_bytes,
+         this->loop_boundaries.ptr, cu_loop_boundary_mask, cu_new_loop_boundaries, cu_new_num_loop_boundaries,
+         E, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         this->loop_boundaries.ptr, cu_loop_boundary_mask, cu_new_loop_boundaries, cu_new_num_loop_boundaries,
+         E, stream
+     ));
+     int new_num_loop_boundaries;
+-    CUDA_CHECK(cudaMemcpyAsync(&new_num_loop_boundaries, cu_new_num_loop_boundaries, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_bound_loop_mask));
+-    CUDA_CHECK(cudaFree(cu_loop_bound_loop_ids));
+-    CUDA_CHECK(cudaFree(cu_new_num_loop_boundaries));
+-    CUDA_CHECK(cudaFree(cu_loop_boundary_mask));
++    CUDA_CHECK(hipMemcpyAsync(&new_num_loop_boundaries, cu_new_num_loop_boundaries, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_bound_loop_mask));
++    CUDA_CHECK(hipFree(cu_loop_bound_loop_ids));
++    CUDA_CHECK(hipFree(cu_new_num_loop_boundaries));
++    CUDA_CHECK(hipFree(cu_loop_boundary_mask));
+ 
+     // Reconstruct new bound loops
+     int* cu_new_loop_boundaries_offset;
+-    CUDA_CHECK(cudaMalloc(&cu_new_loop_boundaries_offset, (new_num_loop_boundaries+1) * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_new_loop_boundaries_offset, (new_num_loop_boundaries+1) * sizeof(int)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         cu_new_loop_boundaries_cnt, cu_new_loop_boundaries_offset,
+         new_num_bound_loops + 1, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_new_loop_boundaries_cnt, cu_new_loop_boundaries_offset,
+         new_num_bound_loops + 1, stream
+     ));
+     int* cu_new_loop_bound_loop_ids;
+-    CUDA_CHECK(cudaMalloc(&cu_new_loop_bound_loop_ids, new_num_loop_boundaries * sizeof(int)));
+-    CUDA_CHECK(cudaMemsetAsync(cu_new_loop_bound_loop_ids, 0, new_num_loop_boundaries * sizeof(int), stream));
++    CUDA_CHECK(hipMalloc(&cu_new_loop_bound_loop_ids, new_num_loop_boundaries * sizeof(int)));
++    CUDA_CHECK(hipMemsetAsync(cu_new_loop_bound_loop_ids, 0, new_num_loop_boundaries * sizeof(int), stream));
+     if (new_num_bound_loops > 1) {
+         set_flag_kernel<<<(new_num_bound_loops-1+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+             cu_new_loop_boundaries_offset+1, new_num_bound_loops-1,
+             cu_new_loop_bound_loop_ids
+         );
+-        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(hipGetLastError());
+     }
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::InclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::InclusiveSum(
+         nullptr, temp_storage_bytes,
+         cu_new_loop_bound_loop_ids,
+         new_num_loop_boundaries, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::InclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::InclusiveSum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_new_loop_bound_loop_ids,
+         new_num_loop_boundaries, stream
+@@ -645,7 +647,7 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+ 
+     // Calculate new vertex positions as average of loop vertices
+     Vec3f* cu_new_loop_bound_centers;
+-    CUDA_CHECK(cudaMalloc(&cu_new_loop_bound_centers, new_num_loop_boundaries * sizeof(Vec3f)));
++    CUDA_CHECK(hipMalloc(&cu_new_loop_bound_centers, new_num_loop_boundaries * sizeof(Vec3f)));
+     compute_loop_boundary_midpoints<<<(new_num_loop_boundaries+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         this->vertices.ptr,
+         this->edges.ptr,
+@@ -653,11 +655,11 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+         new_num_loop_boundaries,
+         cu_new_loop_bound_centers
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     Vec3f* cu_new_vertices;
+-    CUDA_CHECK(cudaMalloc(&cu_new_vertices, new_num_bound_loops * sizeof(Vec3f)));
++    CUDA_CHECK(hipMalloc(&cu_new_vertices, new_num_bound_loops * sizeof(Vec3f)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Sum(
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Sum(
+         nullptr, temp_storage_bytes,
+         cu_new_loop_bound_centers, cu_new_vertices,
+         new_num_bound_loops,
+@@ -666,7 +668,7 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+         stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Sum(
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Sum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_new_loop_bound_centers, cu_new_vertices,
+         new_num_bound_loops,
+@@ -679,7 +681,7 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+         cu_new_loop_boundaries_cnt,
+         new_num_bound_loops
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Update mesh
+     this->vertices.extend(new_num_bound_loops);
+@@ -689,7 +691,7 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+         new_num_bound_loops,
+         this->vertices.ptr + V
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     connect_new_vertices_kernel<<<(new_num_loop_boundaries+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         this->edges.ptr,
+         cu_new_loop_boundaries,
+@@ -698,14 +700,14 @@ void CuMesh::fill_holes(float max_hole_perimeter) {
+         V,
+         this->faces.ptr + F
+     );
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_new_loop_bound_centers));
+-    CUDA_CHECK(cudaFree(cu_new_loop_boundaries_offset));
+-    CUDA_CHECK(cudaFree(cu_new_loop_boundaries_cnt));
+-    CUDA_CHECK(cudaFree(cu_new_vertices));
+-    CUDA_CHECK(cudaFree(cu_new_loop_boundaries));
+-    CUDA_CHECK(cudaFree(cu_new_loop_bound_loop_ids));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_new_loop_bound_centers));
++    CUDA_CHECK(hipFree(cu_new_loop_boundaries_offset));
++    CUDA_CHECK(hipFree(cu_new_loop_boundaries_cnt));
++    CUDA_CHECK(hipFree(cu_new_vertices));
++    CUDA_CHECK(hipFree(cu_new_loop_boundaries));
++    CUDA_CHECK(hipFree(cu_new_loop_bound_loop_ids));
+ 
+     // Delete all cached info since mesh has changed
+     this->clear_cache();
+@@ -785,7 +787,7 @@ static __global__ void index_vertice_kernel(
+ 
+ 
+ void CuMesh::repair_non_manifold_edges(){
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     // Always recompute manifold_face_adj to ensure it's up to date
+     // especially after operations like simplify() that modify the mesh
+     this->get_manifold_face_adjacency();
+@@ -795,26 +797,26 @@ void CuMesh::repair_non_manifold_edges(){
+ 
+     // Construct vertex adjacency pairs with manifold edges
+     int2* cu_vertex_adj_pairs;
+-    CUDA_CHECK(cudaMalloc(&cu_vertex_adj_pairs, 2*M*sizeof(int2)));
++    CUDA_CHECK(hipMalloc(&cu_vertex_adj_pairs, 2*M*sizeof(int2)));
+     construct_vertex_adj_pairs_kernel<<<(M+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         this->manifold_face_adj.ptr,
+         this->faces.ptr,
+         cu_vertex_adj_pairs,
+         M
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Iterative Hook and Compress
+     int* cu_vertex_ids;
+-    CUDA_CHECK(cudaMalloc(&cu_vertex_ids, 3 * F * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_vertex_ids, 3 * F * sizeof(int)));
+     arange_kernel<<<(3*F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(cu_vertex_ids, 3 * F);
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     int* cu_end_flag; int h_end_flag;
+-    CUDA_CHECK(cudaMalloc(&cu_end_flag, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_end_flag, sizeof(int)));
+     do {
+         h_end_flag = 1;
+-        CUDA_CHECK(cudaMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), cudaMemcpyHostToDevice, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), hipMemcpyHostToDevice, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+ 
+         // Hook
+         hook_edges_kernel<<<(2*M+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -823,26 +825,26 @@ void CuMesh::repair_non_manifold_edges(){
+             cu_vertex_ids,
+             cu_end_flag
+         );
+-        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(hipGetLastError());
+ 
+         // Compress
+         compress_components_kernel<<<(3*F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+             cu_vertex_ids,
+             3 * F
+         );
+-        CUDA_CHECK(cudaGetLastError());
+-        CUDA_CHECK(cudaMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipGetLastError());
++        CUDA_CHECK(hipMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), hipMemcpyDeviceToHost, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+     } while (h_end_flag == 0);
+-    CUDA_CHECK(cudaFree(cu_end_flag));
+-    CUDA_CHECK(cudaFree(cu_vertex_adj_pairs));
++    CUDA_CHECK(hipFree(cu_end_flag));
++    CUDA_CHECK(hipFree(cu_vertex_adj_pairs));
+ 
+     // Construct new faces
+     int* cu_new_vertices_ids;
+-    CUDA_CHECK(cudaMalloc(&cu_new_vertices_ids, 3 * F * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_new_vertices_ids, 3 * F * sizeof(int)));
+     int new_V = compress_ids(cu_vertex_ids, 3 * F, this->cub_temp_storage, cu_new_vertices_ids);
+     float3* cu_new_vertices;
+-    CUDA_CHECK(cudaMalloc(&cu_new_vertices, new_V * sizeof(float3)));
++    CUDA_CHECK(hipMalloc(&cu_new_vertices, new_V * sizeof(float3)));
+     index_vertice_kernel<<<(new_V+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_new_vertices_ids,
+         this->faces.ptr,
+@@ -850,16 +852,16 @@ void CuMesh::repair_non_manifold_edges(){
+         new_V,
+         cu_new_vertices
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     this->vertices.resize(new_V);
+-    CUDA_CHECK(cudaMemcpyAsync(this->vertices.ptr, cu_new_vertices, new_V * sizeof(float3), cudaMemcpyDeviceToDevice, stream));
++    CUDA_CHECK(hipMemcpyAsync(this->vertices.ptr, cu_new_vertices, new_V * sizeof(float3), hipMemcpyDeviceToDevice, stream));
+     this->faces.resize(F);
+     copy_T_to_T3_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(cu_vertex_ids, F, this->faces.ptr);
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_new_vertices_ids));
+-    CUDA_CHECK(cudaFree(cu_new_vertices));
+-    CUDA_CHECK(cudaFree(cu_vertex_ids));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_new_vertices_ids));
++    CUDA_CHECK(hipFree(cu_new_vertices));
++    CUDA_CHECK(hipFree(cu_vertex_ids));
+ 
+     // Delete all cached info since mesh has changed
+     this->clear_cache();
+@@ -900,7 +902,7 @@ static __global__ void mark_non_manifold_faces_kernel(
+ 
+ 
+ void CuMesh::remove_non_manifold_faces() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     // Get edge-face adjacency information
+     if (this->edge2face.is_empty() || this->edge2face_offset.is_empty()) {
+         this->get_edge_face_adjacency();
+@@ -913,8 +915,8 @@ void CuMesh::remove_non_manifold_faces() {
+ 
+     // Initialize face mask (1 = keep all faces initially)
+     uint8_t* cu_face_keep_mask;
+-    CUDA_CHECK(cudaMalloc(&cu_face_keep_mask, F * sizeof(uint8_t)));
+-    CUDA_CHECK(cudaMemsetAsync(cu_face_keep_mask, 1, F * sizeof(uint8_t), stream));
++    CUDA_CHECK(hipMalloc(&cu_face_keep_mask, F * sizeof(uint8_t)));
++    CUDA_CHECK(hipMemsetAsync(cu_face_keep_mask, 1, F * sizeof(uint8_t), stream));
+ 
+     // Mark faces on non-manifold edges for removal
+     mark_non_manifold_faces_kernel<<<(E+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -924,11 +926,11 @@ void CuMesh::remove_non_manifold_faces() {
+         E,
+         cu_face_keep_mask
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Remove marked faces
+     this->_remove_faces(cu_face_keep_mask);
+-    CUDA_CHECK(cudaFree(cu_face_keep_mask));
++    CUDA_CHECK(hipFree(cu_face_keep_mask));
+ 
+     // Clear cache since mesh has changed
+     this->clear_cache();
+@@ -943,7 +945,7 @@ struct GreaterThanOrEqualToOp {
+ 
+ 
+ void CuMesh::remove_small_connected_components(float min_area) {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->conn_comp_ids.is_empty()) {
+         this->get_connected_components();
+     }
+@@ -958,16 +960,16 @@ void CuMesh::remove_small_connected_components(float min_area) {
+     size_t temp_storage_bytes = 0;
+     int *cu_sorted_conn_comp_ids;
+     float *cu_sorted_face_areas;
+-    CUDA_CHECK(cudaMalloc(&cu_sorted_conn_comp_ids, F * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_sorted_face_areas, F * sizeof(float)));
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipMalloc(&cu_sorted_conn_comp_ids, F * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_sorted_face_areas, F * sizeof(float)));
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         nullptr, temp_storage_bytes,
+         this->conn_comp_ids.ptr, cu_sorted_conn_comp_ids,
+         this->face_areas.ptr, cu_sorted_face_areas,
+         F, 0, sizeof(int) * 8, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         this->conn_comp_ids.ptr, cu_sorted_conn_comp_ids,
+         this->face_areas.ptr, cu_sorted_face_areas,
+@@ -978,48 +980,48 @@ void CuMesh::remove_small_connected_components(float min_area) {
+     int* cu_conn_comp_num_faces;
+     int* cu_num_conn_comps;
+     int* cu_unique_conn_comp_ids; // Not needed, but we need to pass a valid pointer.
+-    CUDA_CHECK(cudaMalloc(&cu_conn_comp_num_faces, (this->num_conn_comps + 1) * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_num_conn_comps, sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_unique_conn_comp_ids, (this->num_conn_comps + 1) * sizeof(int)));
+-    CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
++    CUDA_CHECK(hipMalloc(&cu_conn_comp_num_faces, (this->num_conn_comps + 1) * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_num_conn_comps, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_unique_conn_comp_ids, (this->num_conn_comps + 1) * sizeof(int)));
++    CUDA_CHECK(hipcub::DeviceRunLengthEncode::Encode(
+         nullptr, temp_storage_bytes,
+         cu_sorted_conn_comp_ids, cu_unique_conn_comp_ids,
+         cu_conn_comp_num_faces, cu_num_conn_comps,
+         F, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
++    CUDA_CHECK(hipcub::DeviceRunLengthEncode::Encode(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_sorted_conn_comp_ids, cu_unique_conn_comp_ids,
+         cu_conn_comp_num_faces, cu_num_conn_comps,
+         F, stream
+     ));
+     int num_conn_comps;
+-    CUDA_CHECK(cudaMemcpyAsync(&num_conn_comps, cu_num_conn_comps, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_num_conn_comps));
+-    CUDA_CHECK(cudaFree(cu_sorted_conn_comp_ids));
+-    CUDA_CHECK(cudaFree(cu_unique_conn_comp_ids));
++    CUDA_CHECK(hipMemcpyAsync(&num_conn_comps, cu_num_conn_comps, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_num_conn_comps));
++    CUDA_CHECK(hipFree(cu_sorted_conn_comp_ids));
++    CUDA_CHECK(hipFree(cu_unique_conn_comp_ids));
+ 
+     // 3. Compute the total area for each connected component via segmented reduction.
+     int* cu_conn_comp_offsets;
+-    CUDA_CHECK(cudaMalloc(&cu_conn_comp_offsets, (num_conn_comps + 1) * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_conn_comp_offsets, (num_conn_comps + 1) * sizeof(int)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         cu_conn_comp_num_faces, cu_conn_comp_offsets,
+         num_conn_comps + 1, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_conn_comp_num_faces, cu_conn_comp_offsets,
+         num_conn_comps + 1, stream
+     ));
+ 
+     float *cu_conn_comp_areas;
+-    CUDA_CHECK(cudaMalloc(&cu_conn_comp_areas, num_conn_comps * sizeof(float)));
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Sum(
++    CUDA_CHECK(hipMalloc(&cu_conn_comp_areas, num_conn_comps * sizeof(float)));
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Sum(
+         nullptr, temp_storage_bytes,
+         cu_sorted_face_areas, cu_conn_comp_areas,
+         num_conn_comps,
+@@ -1028,7 +1030,7 @@ void CuMesh::remove_small_connected_components(float min_area) {
+         stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSegmentedReduce::Sum(
++    CUDA_CHECK(hipcub::DeviceSegmentedReduce::Sum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_sorted_face_areas, cu_conn_comp_areas,
+         num_conn_comps,
+@@ -1039,7 +1041,7 @@ void CuMesh::remove_small_connected_components(float min_area) {
+ 
+     // 4. Create a "keep" mask for components with area >= min_area.
+     uint8_t* cu_comp_keep_mask;
+-    CUDA_CHECK(cudaMalloc(&cu_comp_keep_mask, num_conn_comps * sizeof(uint8_t)));
++    CUDA_CHECK(hipMalloc(&cu_comp_keep_mask, num_conn_comps * sizeof(uint8_t)));
+     compare_kernel<<<(num_conn_comps+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_conn_comp_areas,
+         min_area,
+@@ -1047,11 +1049,11 @@ void CuMesh::remove_small_connected_components(float min_area) {
+         GreaterThanOrEqualToOp(),
+         cu_comp_keep_mask
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // 5. Propagate the component "keep" mask to every face.
+     uint8_t* cu_face_keep_mask;
+-    CUDA_CHECK(cudaMalloc(&cu_face_keep_mask, F * sizeof(uint8_t)));
++    CUDA_CHECK(hipMalloc(&cu_face_keep_mask, F * sizeof(uint8_t)));
+     // Use an index_kernel (gather operation)
+     index_kernel<<<(F + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_comp_keep_mask,      // Source array
+@@ -1059,16 +1061,16 @@ void CuMesh::remove_small_connected_components(float min_area) {
+         F,
+         cu_face_keep_mask       // Destination array
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // 6. Select the faces to keep and update the mesh.
+     this->_remove_faces(cu_face_keep_mask);
+-    CUDA_CHECK(cudaFree(cu_conn_comp_num_faces));
+-    CUDA_CHECK(cudaFree(cu_sorted_face_areas));
+-    CUDA_CHECK(cudaFree(cu_conn_comp_offsets));
+-    CUDA_CHECK(cudaFree(cu_conn_comp_areas));
+-    CUDA_CHECK(cudaFree(cu_comp_keep_mask));
+-    CUDA_CHECK(cudaFree(cu_face_keep_mask));
++    CUDA_CHECK(hipFree(cu_conn_comp_num_faces));
++    CUDA_CHECK(hipFree(cu_sorted_face_areas));
++    CUDA_CHECK(hipFree(cu_conn_comp_offsets));
++    CUDA_CHECK(hipFree(cu_conn_comp_areas));
++    CUDA_CHECK(hipFree(cu_comp_keep_mask));
++    CUDA_CHECK(hipFree(cu_face_keep_mask));
+ }
+ 
+ 
+@@ -1189,33 +1191,33 @@ static __global__ void inplace_flip_faces_with_flags_kernel(
+ 
+ 
+ void CuMesh::unify_face_orientations() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->manifold_face_adj.is_empty()) {
+         this->get_manifold_face_adjacency();
+     }
+ 
+     // 1. Compute the flipped flag for each edge.
+     uint8_t* cu_flipped;
+-    CUDA_CHECK(cudaMalloc(&cu_flipped, this->manifold_face_adj.size * sizeof(uint8_t)));
++    CUDA_CHECK(hipMalloc(&cu_flipped, this->manifold_face_adj.size * sizeof(uint8_t)));
+     get_flip_flags_kernel<<<(this->manifold_face_adj.size+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         this->manifold_face_adj.ptr,
+         this->faces.ptr,
+         this->manifold_face_adj.size,
+         cu_flipped
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // 2. Hook edges with flipped flag.
+     int* conn_comp_with_flip;
+-    CUDA_CHECK(cudaMalloc(&conn_comp_with_flip, this->faces.size * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&conn_comp_with_flip, this->faces.size * sizeof(int)));
+     arange_kernel<<<(this->faces.size+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(conn_comp_with_flip, this->faces.size, 2);
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     int* cu_end_flag; int h_end_flag;
+-    CUDA_CHECK(cudaMalloc(&cu_end_flag, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_end_flag, sizeof(int)));
+     do {
+         h_end_flag = 1;
+-        CUDA_CHECK(cudaMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), cudaMemcpyHostToDevice, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), hipMemcpyHostToDevice, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+ 
+         // Hook
+         hook_edges_with_orientation_kernel<<<(this->manifold_face_adj.size+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -1225,18 +1227,18 @@ void CuMesh::unify_face_orientations() {
+             conn_comp_with_flip,
+             cu_end_flag
+         );
+-        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(hipGetLastError());
+ 
+         // Compress
+         compress_components_with_orientation_kernel<<<(this->faces.size+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+             conn_comp_with_flip,
+             this->faces.size
+         );
+-        CUDA_CHECK(cudaGetLastError());
+-        CUDA_CHECK(cudaMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipGetLastError());
++        CUDA_CHECK(hipMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), hipMemcpyDeviceToHost, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+     } while (h_end_flag == 0);
+-    CUDA_CHECK(cudaFree(cu_end_flag));
++    CUDA_CHECK(hipFree(cu_end_flag));
+ 
+     // 3. Flip the orientation of the faces.
+     inplace_flip_faces_with_flags_kernel<<<(this->faces.size+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -1244,10 +1246,10 @@ void CuMesh::unify_face_orientations() {
+         conn_comp_with_flip,
+         this->faces.size
+     );
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_flipped));
+-    CUDA_CHECK(cudaFree(conn_comp_with_flip));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_flipped));
++    CUDA_CHECK(hipFree(conn_comp_with_flip));
+ }
+ 
+ 
+diff --git a/src/connectivity.cu b/src/connectivity.cu
+index de0471e..c72fb84 100644
+--- a/src/connectivity.cu
++++ b/src/connectivity.cu
+@@ -1,8 +1,9 @@
++#include "hip/hip_runtime.h"
+ #include "cumesh.h"
+ #include "shared.h"
+ 
+-#include <c10/cuda/CUDAStream.h>
+-#include <cub/cub.cuh>
++#include <c10/hip/HIPStream.h>
++#include <hipcub/hipcub.hpp>
+ 
+ 
+ namespace cumesh {
+@@ -58,7 +59,7 @@ static __global__ void fill_neighbor_face_ids_kernel(
+ 
+ 
+ void CuMesh::get_vertex_face_adjacency() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     size_t F = this->faces.size;
+     size_t V = this->vertices.size;
+ 
+@@ -66,18 +67,18 @@ void CuMesh::get_vertex_face_adjacency() {
+     this->vert2face_cnt.resize(V + 1);
+     this->vert2face_cnt.zero();
+     get_neighbor_face_cnt_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(this->faces.ptr, F, this->vert2face_cnt.ptr);
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // allocate memory for neighboring face ids
+     this->vert2face_offset.resize(V + 1);
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         this->vert2face_cnt.ptr, this->vert2face_offset.ptr,
+         V + 1, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         this->vert2face_cnt.ptr, this->vert2face_offset.ptr,
+         V + 1, stream
+@@ -91,7 +92,7 @@ void CuMesh::get_vertex_face_adjacency() {
+         this->vert2face_offset.ptr,
+         this->vert2face_cnt.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+@@ -121,23 +122,23 @@ static __global__ void expand_edges_kernel(
+ 
+ 
+ void CuMesh::get_edges() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     size_t F = this->faces.size;
+     this->edges.resize(F * 3);
+     expand_edges_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(this->faces.ptr, F, this->edges.ptr);
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // sort edges
+     this->temp_storage.resize(F * 3 * sizeof(uint64_t));
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortKeys(
+         nullptr, temp_storage_bytes,
+         this->edges.ptr,
+         reinterpret_cast<uint64_t*>(this->temp_storage.ptr),
+         F * 3, 0, sizeof(uint64_t) * 8, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortKeys(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         this->edges.ptr,
+         reinterpret_cast<uint64_t*>(this->temp_storage.ptr),
+@@ -146,23 +147,23 @@ void CuMesh::get_edges() {
+ 
+     // unique edges
+     int* num_edges;
+-    CUDA_CHECK(cudaMalloc(&num_edges, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&num_edges, sizeof(int)));
+     this->edge2face_cnt.resize(F * 3);
+-    CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
++    CUDA_CHECK(hipcub::DeviceRunLengthEncode::Encode(
+         nullptr, temp_storage_bytes,
+         reinterpret_cast<uint64_t*>(this->temp_storage.ptr), this->edges.ptr, this->edge2face_cnt.ptr, num_edges,
+         F * 3, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
++    CUDA_CHECK(hipcub::DeviceRunLengthEncode::Encode(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         reinterpret_cast<uint64_t*>(this->temp_storage.ptr), this->edges.ptr, this->edge2face_cnt.ptr, num_edges,
+         F * 3, stream
+     ));
+-    CUDA_CHECK(cudaMemcpyAsync(&this->edges.size, num_edges, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(hipMemcpyAsync(&this->edges.size, num_edges, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
+     this->edge2face_cnt.size = this->edges.size;
+-    CUDA_CHECK(cudaFree(num_edges));
++    CUDA_CHECK(hipFree(num_edges));
+ }
+ 
+ 
+@@ -221,7 +222,7 @@ static __global__ void get_edge_face_adjacency_kernel(
+ 
+ 
+ void CuMesh::get_edge_face_adjacency() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->edges.is_empty() || this->edge2face_cnt.is_empty()) {
+         this->get_edges();
+     }
+@@ -234,13 +235,13 @@ void CuMesh::get_edge_face_adjacency() {
+     // allocate memory for edge2face_offset
+     this->edge2face_offset.resize(E + 1);
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         this->edge2face_cnt.ptr, this->edge2face_offset.ptr,
+         E + 1, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         this->edge2face_cnt.ptr, this->edge2face_offset.ptr,
+         E + 1, stream
+@@ -248,8 +249,8 @@ void CuMesh::get_edge_face_adjacency() {
+ 
+     // allocate memory for edge2face
+     int total_edge_face_cnt;
+-    CUDA_CHECK(cudaMemcpyAsync(&total_edge_face_cnt, &this->edge2face_offset.ptr[E], sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(hipMemcpyAsync(&total_edge_face_cnt, &this->edge2face_offset.ptr[E], sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
+     this->edge2face.resize(total_edge_face_cnt);
+ 
+     // allocate memory for face2edge
+@@ -267,7 +268,7 @@ void CuMesh::get_edge_face_adjacency() {
+         this->edge2face.ptr,
+         this->face2edge.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+@@ -328,7 +329,7 @@ static __global__ void get_vertex_edge_adjacency_kernel(
+ 
+ 
+ void CuMesh::get_vertex_edge_adjacency() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->edges.is_empty()) {
+         this->get_edges();
+     }
+@@ -341,18 +342,18 @@ void CuMesh::get_vertex_edge_adjacency() {
+     get_vertex_edge_cnt_kernel<<<(E+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         this->edges.ptr, E, this->vert2edge_cnt.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // allocate memory for vert2edge_offset
+     this->vert2edge_offset.resize(V + 1);
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         this->vert2edge_cnt.ptr, this->vert2edge_offset.ptr,
+         V + 1, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         this->vert2edge_cnt.ptr, this->vert2edge_offset.ptr,
+         V + 1, stream
+@@ -367,7 +368,7 @@ void CuMesh::get_vertex_edge_adjacency() {
+         this->vert2edge_offset.ptr,
+         this->vert2edge_cnt.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+@@ -415,7 +416,7 @@ struct is_boundary_edge {
+ 
+ 
+ void CuMesh::get_boundary_info() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->edges.is_empty() || this->edge2face_cnt.is_empty()) {
+         this->get_edges();
+     }
+@@ -424,12 +425,12 @@ void CuMesh::get_boundary_info() {
+     // Select boundary edges
+     size_t temp_storage_bytes = 0;
+     int *cu_num_boundary, *cu_edge_idx;
+-    CUDA_CHECK(cudaMalloc(&cu_num_boundary, sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_edge_idx, E * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_num_boundary, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_edge_idx, E * sizeof(int)));
+     this->boundaries.resize(E);
+     arange_kernel<<<(E+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(cu_edge_idx, E);
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cub::DeviceSelect::If(
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipcub::DeviceSelect::If(
+         nullptr, temp_storage_bytes,
+         cu_edge_idx, this->boundaries.ptr, cu_num_boundary,
+         E,
+@@ -437,17 +438,17 @@ void CuMesh::get_boundary_info() {
+         stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSelect::If(
++    CUDA_CHECK(hipcub::DeviceSelect::If(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_edge_idx, this->boundaries.ptr, cu_num_boundary,
+         E,
+         is_boundary_edge{this->edge2face_cnt.ptr},
+         stream
+     ));
+-    CUDA_CHECK(cudaMemcpyAsync(&this->boundaries.size, cu_num_boundary, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_num_boundary));
+-    CUDA_CHECK(cudaFree(cu_edge_idx));
++    CUDA_CHECK(hipMemcpyAsync(&this->boundaries.size, cu_num_boundary, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_num_boundary));
++    CUDA_CHECK(hipFree(cu_edge_idx));
+ 
+     // Set vertex boundary indicator
+     this->vert_is_boundary.resize(this->vertices.size);
+@@ -457,7 +458,7 @@ void CuMesh::get_boundary_info() {
+             this->edges.ptr, this->boundaries.ptr, this->edge2face_cnt.ptr,
+             this->boundaries.size, this->vert_is_boundary.ptr
+         );
+-        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(hipGetLastError());
+     }
+ }
+ 
+@@ -519,7 +520,7 @@ static __global__ void get_vertex_boundary_adjacency_kernel(
+ 
+ 
+ void CuMesh::get_vertex_boundary_adjacency() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->edges.is_empty()) {
+         this->get_edges();
+     }
+@@ -544,18 +545,18 @@ void CuMesh::get_vertex_boundary_adjacency() {
+     get_vertex_boundary_cnt_kernel<<<(B+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         this->edges.ptr, this->boundaries.ptr, B, this->vert2bound_cnt.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // allocate memory for vert2bound_offset
+     this->vert2bound_offset.resize(V + 1);
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         this->vert2bound_cnt.ptr, this->vert2bound_offset.ptr,
+         V + 1, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         this->vert2bound_cnt.ptr, this->vert2bound_offset.ptr,
+         V + 1, stream
+@@ -570,7 +571,7 @@ void CuMesh::get_vertex_boundary_adjacency() {
+         this->vert2bound_offset.ptr,
+         this->vert2bound_cnt.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+@@ -609,7 +610,7 @@ static __global__ void get_vertex_is_manifold_kernel(
+ 
+ 
+ void CuMesh::get_vertex_is_manifold() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->vert2edge.is_empty() || this->vert2edge_offset.is_empty()) {
+         this->get_vertex_edge_adjacency();
+     }
+@@ -627,7 +628,7 @@ void CuMesh::get_vertex_is_manifold() {
+         V,
+         this->vert_is_manifold.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+@@ -674,7 +675,7 @@ struct is_manifold_edge {
+ 
+ 
+ void CuMesh::get_manifold_face_adjacency() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->edge2face.is_empty() || this->edge2face_offset.is_empty()) {
+         this->get_edge_face_adjacency();
+     }
+@@ -683,12 +684,12 @@ void CuMesh::get_manifold_face_adjacency() {
+     // Select manifold edges
+     size_t temp_storage_bytes = 0;
+     int *cu_num_manifold_edges, *cu_edge_idx, *cu_manifold_edge_idx;
+-    CUDA_CHECK(cudaMalloc(&cu_num_manifold_edges, sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_edge_idx, E * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_manifold_edge_idx, E * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_num_manifold_edges, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_edge_idx, E * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_manifold_edge_idx, E * sizeof(int)));
+     arange_kernel<<<(E+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(cu_edge_idx, E);
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cub::DeviceSelect::If(
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipcub::DeviceSelect::If(
+         nullptr, temp_storage_bytes,
+         cu_edge_idx, cu_manifold_edge_idx, cu_num_manifold_edges,
+         E,
+@@ -696,7 +697,7 @@ void CuMesh::get_manifold_face_adjacency() {
+         stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSelect::If(
++    CUDA_CHECK(hipcub::DeviceSelect::If(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_edge_idx, cu_manifold_edge_idx, cu_num_manifold_edges,
+         E,
+@@ -704,10 +705,10 @@ void CuMesh::get_manifold_face_adjacency() {
+         stream
+     ));
+     int manifold_edge_count;
+-    CUDA_CHECK(cudaMemcpyAsync(&manifold_edge_count, cu_num_manifold_edges, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_num_manifold_edges));
+-    CUDA_CHECK(cudaFree(cu_edge_idx));
++    CUDA_CHECK(hipMemcpyAsync(&manifold_edge_count, cu_num_manifold_edges, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_num_manifold_edges));
++    CUDA_CHECK(hipFree(cu_edge_idx));
+ 
+     // set manifold_face_adj
+     this->manifold_face_adj.resize(manifold_edge_count);
+@@ -718,9 +719,9 @@ void CuMesh::get_manifold_face_adjacency() {
+         manifold_edge_count,
+         this->manifold_face_adj.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_manifold_edge_idx));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_manifold_edge_idx));
+ }
+ 
+ 
+@@ -756,7 +757,7 @@ struct is_manifold_boundary_vertex {
+ 
+ 
+ void CuMesh::get_manifold_boundary_adjacency() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->vert2bound.is_empty() || this->vert2bound_offset.is_empty()) {
+         this->get_vertex_boundary_adjacency();
+     }
+@@ -768,12 +769,12 @@ void CuMesh::get_manifold_boundary_adjacency() {
+     // Select manifold boundary vertices
+     size_t temp_storage_bytes = 0;
+     int *cu_num_manifold_boundary_verts, *cu_vert_idx, *cu_manifold_vert_idx;
+-    CUDA_CHECK(cudaMalloc(&cu_num_manifold_boundary_verts, sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_vert_idx, V * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_manifold_vert_idx, V * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_num_manifold_boundary_verts, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_vert_idx, V * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_manifold_vert_idx, V * sizeof(int)));
+     arange_kernel<<<(V+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(cu_vert_idx, V);
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cub::DeviceSelect::If(
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipcub::DeviceSelect::If(
+         nullptr, temp_storage_bytes,
+         cu_vert_idx, cu_manifold_vert_idx, cu_num_manifold_boundary_verts,
+         V,
+@@ -781,7 +782,7 @@ void CuMesh::get_manifold_boundary_adjacency() {
+         stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSelect::If(
++    CUDA_CHECK(hipcub::DeviceSelect::If(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_vert_idx, cu_manifold_vert_idx, cu_num_manifold_boundary_verts,
+         V,
+@@ -789,14 +790,14 @@ void CuMesh::get_manifold_boundary_adjacency() {
+         stream
+     ));
+     int manifold_boundary_vert_count;
+-    CUDA_CHECK(cudaMemcpyAsync(&manifold_boundary_vert_count, cu_num_manifold_boundary_verts, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_num_manifold_boundary_verts));
+-    CUDA_CHECK(cudaFree(cu_vert_idx));
++    CUDA_CHECK(hipMemcpyAsync(&manifold_boundary_vert_count, cu_num_manifold_boundary_verts, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_num_manifold_boundary_verts));
++    CUDA_CHECK(hipFree(cu_vert_idx));
+ 
+     // Early return if no manifold boundary vertices
+     if (manifold_boundary_vert_count == 0) {
+-        CUDA_CHECK(cudaFree(cu_manifold_vert_idx));
++        CUDA_CHECK(hipFree(cu_manifold_vert_idx));
+         return;
+     }
+ 
+@@ -809,14 +810,14 @@ void CuMesh::get_manifold_boundary_adjacency() {
+         manifold_boundary_vert_count,
+         this->manifold_bound_adj.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_manifold_vert_idx));
++    CUDA_CHECK(hipGetLastError());
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_manifold_vert_idx));
+ }
+ 
+ 
+ void CuMesh::get_connected_components() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->manifold_face_adj.is_empty()) {
+         this->get_manifold_face_adjacency();
+     }
+@@ -827,13 +828,13 @@ void CuMesh::get_connected_components() {
+     // Iterative Hook and Compress
+     this->conn_comp_ids.resize(F);
+     arange_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(this->conn_comp_ids.ptr, F);
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     int* cu_end_flag; int h_end_flag;
+-    CUDA_CHECK(cudaMalloc(&cu_end_flag, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_end_flag, sizeof(int)));
+     do {
+         h_end_flag = 1;
+-        CUDA_CHECK(cudaMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), cudaMemcpyHostToDevice, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), hipMemcpyHostToDevice, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+ 
+         // Hook
+         hook_edges_kernel<<<(M+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -842,18 +843,18 @@ void CuMesh::get_connected_components() {
+             this->conn_comp_ids.ptr,
+             cu_end_flag
+         );
+-        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(hipGetLastError());
+ 
+         // Compress
+         compress_components_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+             this->conn_comp_ids.ptr,
+             F
+         );
+-        CUDA_CHECK(cudaGetLastError());
+-        CUDA_CHECK(cudaMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipGetLastError());
++        CUDA_CHECK(hipMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), hipMemcpyDeviceToHost, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+     } while (h_end_flag == 0);
+-    CUDA_CHECK(cudaFree(cu_end_flag));
++    CUDA_CHECK(hipFree(cu_end_flag));
+ 
+     // Compresses boundary components
+     this->num_conn_comps = compress_ids(this->conn_comp_ids.ptr, F, this->cub_temp_storage);
+@@ -861,7 +862,7 @@ void CuMesh::get_connected_components() {
+ 
+ 
+ void CuMesh::get_boundary_connected_components() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->manifold_bound_adj.is_empty()) {
+         this->get_manifold_boundary_adjacency();
+     }
+@@ -877,13 +878,13 @@ void CuMesh::get_boundary_connected_components() {
+     // Iterative Hook and Compress
+     this->bound_conn_comp_ids.resize(B);
+     arange_kernel<<<(B+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(this->bound_conn_comp_ids.ptr, B);
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     int* cu_end_flag; int h_end_flag;
+-    CUDA_CHECK(cudaMalloc(&cu_end_flag, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_end_flag, sizeof(int)));
+     do {
+         h_end_flag = 1;
+-        CUDA_CHECK(cudaMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), cudaMemcpyHostToDevice, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipMemcpyAsync(cu_end_flag, &h_end_flag, sizeof(int), hipMemcpyHostToDevice, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+ 
+         // Hook
+         hook_edges_kernel<<<(M+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -892,18 +893,18 @@ void CuMesh::get_boundary_connected_components() {
+             this->bound_conn_comp_ids.ptr,
+             cu_end_flag
+         );
+-        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(hipGetLastError());
+ 
+         // Compress
+         compress_components_kernel<<<(B+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+             this->bound_conn_comp_ids.ptr,
+             B
+         );
+-        CUDA_CHECK(cudaGetLastError());
+-        CUDA_CHECK(cudaMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipGetLastError());
++        CUDA_CHECK(hipMemcpyAsync(&h_end_flag, cu_end_flag, sizeof(int), hipMemcpyDeviceToHost, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+     } while (h_end_flag == 0);
+-    CUDA_CHECK(cudaFree(cu_end_flag));
++    CUDA_CHECK(hipFree(cu_end_flag));
+ 
+     // Compresses boundary components
+     this->num_bound_conn_comps = compress_ids(this->bound_conn_comp_ids.ptr, B, this->cub_temp_storage);
+@@ -957,7 +958,7 @@ static __global__ void is_bound_conn_comp_loop_kernel(
+ 
+ 
+ void CuMesh::get_boundary_loops() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     if (this->bound_conn_comp_ids.is_empty()) {
+         this->get_boundary_connected_components();
+     }
+@@ -972,13 +973,13 @@ void CuMesh::get_boundary_loops() {
+ 
+     // Check if boundary components are loops
+     int* cu_is_bound_conn_comp_loop;
+-    CUDA_CHECK(cudaMalloc(&cu_is_bound_conn_comp_loop, this->num_bound_conn_comps * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_is_bound_conn_comp_loop, this->num_bound_conn_comps * sizeof(int)));
+     fill_kernel<<<(this->num_bound_conn_comps+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_is_bound_conn_comp_loop,
+         this->num_bound_conn_comps,
+         1
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     is_bound_conn_comp_loop_kernel<<<(B+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         this->edges.ptr,
+         this->boundaries.ptr,
+@@ -988,44 +989,44 @@ void CuMesh::get_boundary_loops() {
+         B,
+         cu_is_bound_conn_comp_loop
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     int* cu_num_bound_loops;
+-    CUDA_CHECK(cudaMalloc(&cu_num_bound_loops, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_num_bound_loops, sizeof(int)));
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceReduce::Sum(
++    CUDA_CHECK(hipcub::DeviceReduce::Sum(
+         nullptr, temp_storage_bytes,
+         cu_is_bound_conn_comp_loop,
+         cu_num_bound_loops,
+         this->num_bound_conn_comps, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceReduce::Sum(
++    CUDA_CHECK(hipcub::DeviceReduce::Sum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_is_bound_conn_comp_loop,
+         cu_num_bound_loops,
+         this->num_bound_conn_comps, stream
+     ));
+-    CUDA_CHECK(cudaMemcpyAsync(&this->num_bound_loops, cu_num_bound_loops, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_num_bound_loops));
++    CUDA_CHECK(hipMemcpyAsync(&this->num_bound_loops, cu_num_bound_loops, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_num_bound_loops));
+     if (this->num_bound_loops == 0) {
+-        CUDA_CHECK(cudaFree(cu_is_bound_conn_comp_loop));
++        CUDA_CHECK(hipFree(cu_is_bound_conn_comp_loop));
+         return;
+     }
+ 
+     // Sort boundaries by connected component ids
+     int *cu_bound_sorted, *cu_bound_conn_comp_ids_sorted;
+-    CUDA_CHECK(cudaMalloc(&cu_bound_sorted, B * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_bound_conn_comp_ids_sorted, B * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_bound_sorted, B * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_bound_conn_comp_ids_sorted, B * sizeof(int)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         nullptr, temp_storage_bytes,
+         this->bound_conn_comp_ids.ptr, cu_bound_conn_comp_ids_sorted,
+         this->boundaries.ptr, cu_bound_sorted,
+         B, 0, sizeof(int) * 8, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         this->bound_conn_comp_ids.ptr, cu_bound_conn_comp_ids_sorted,
+         this->boundaries.ptr, cu_bound_sorted,
+@@ -1034,87 +1035,87 @@ void CuMesh::get_boundary_loops() {
+ 
+     // Select loops
+     int* cu_bound_is_on_loop;
+-    CUDA_CHECK(cudaMalloc(&cu_bound_is_on_loop, B * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_bound_is_on_loop, B * sizeof(int)));
+     index_kernel<<<(B+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_is_bound_conn_comp_loop,
+         cu_bound_conn_comp_ids_sorted,
+         B,
+         cu_bound_is_on_loop
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     this->loop_boundaries.resize(B);
+     int *cu_loop_bound_conn_comp_ids_sorted, *cu_num_bound_on_loop;
+-    CUDA_CHECK(cudaMalloc(&cu_loop_bound_conn_comp_ids_sorted, B * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_num_bound_on_loop, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_loop_bound_conn_comp_ids_sorted, B * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_num_bound_on_loop, sizeof(int)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         nullptr, temp_storage_bytes,
+         cu_bound_sorted, cu_bound_is_on_loop, this->loop_boundaries.ptr, cu_num_bound_on_loop,
+         B, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_bound_sorted, cu_bound_is_on_loop, this->loop_boundaries.ptr, cu_num_bound_on_loop,
+         B, stream
+     ));
+     int num_bound_on_loop;
+-    CUDA_CHECK(cudaMemcpyAsync(&num_bound_on_loop, cu_num_bound_on_loop, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_is_bound_conn_comp_loop));
+-    CUDA_CHECK(cudaFree(cu_bound_sorted));
++    CUDA_CHECK(hipMemcpyAsync(&num_bound_on_loop, cu_num_bound_on_loop, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_is_bound_conn_comp_loop));
++    CUDA_CHECK(hipFree(cu_bound_sorted));
+     this->loop_boundaries.resize(num_bound_on_loop);
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         nullptr, temp_storage_bytes,
+         cu_bound_conn_comp_ids_sorted, cu_bound_is_on_loop, cu_loop_bound_conn_comp_ids_sorted, cu_num_bound_on_loop,
+         B, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceSelect::Flagged(
++    CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_bound_conn_comp_ids_sorted, cu_bound_is_on_loop, cu_loop_bound_conn_comp_ids_sorted, cu_num_bound_on_loop,
+         B, stream
+     ));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_bound_conn_comp_ids_sorted));
+-    CUDA_CHECK(cudaFree(cu_bound_is_on_loop));
+-    CUDA_CHECK(cudaFree(cu_num_bound_on_loop));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_bound_conn_comp_ids_sorted));
++    CUDA_CHECK(hipFree(cu_bound_is_on_loop));
++    CUDA_CHECK(hipFree(cu_num_bound_on_loop));
+ 
+     // RLE
+     this->loop_boundaries_offset.resize(this->num_bound_loops + 1);
+     this->loop_boundaries_offset.zero();
+     int* cu_rle_unique_out, *cu_rle_num_runs;
+-    CUDA_CHECK(cudaMalloc(&cu_rle_unique_out, this->num_bound_loops * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_rle_num_runs, sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_rle_unique_out, this->num_bound_loops * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_rle_num_runs, sizeof(int)));
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
++    CUDA_CHECK(hipcub::DeviceRunLengthEncode::Encode(
+         nullptr, temp_storage_bytes,
+         cu_loop_bound_conn_comp_ids_sorted,
+         cu_rle_unique_out, this->loop_boundaries_offset.ptr, cu_rle_num_runs,
+         num_bound_on_loop, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
++    CUDA_CHECK(hipcub::DeviceRunLengthEncode::Encode(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         cu_loop_bound_conn_comp_ids_sorted,
+         cu_rle_unique_out, this->loop_boundaries_offset.ptr, cu_rle_num_runs,
+         num_bound_on_loop, stream
+     ));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(cu_loop_bound_conn_comp_ids_sorted));
+-    CUDA_CHECK(cudaFree(cu_rle_unique_out));
+-    CUDA_CHECK(cudaFree(cu_rle_num_runs));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(cu_loop_bound_conn_comp_ids_sorted));
++    CUDA_CHECK(hipFree(cu_rle_unique_out));
++    CUDA_CHECK(hipFree(cu_rle_num_runs));
+ 
+     // Scan loop boundaries offset
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         this->loop_boundaries_offset.ptr,
+         this->num_bound_loops + 1, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+         this->loop_boundaries_offset.ptr,
+         this->num_bound_loops + 1, stream
+diff --git a/src/cumesh.h b/src/cumesh.h
+index 01a073b..9c08e1f 100644
+--- a/src/cumesh.h
++++ b/src/cumesh.h
+@@ -1,7 +1,8 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+-#include <cuda.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ #include <torch/extension.h>
+ 
+ #include "utils.h"
+diff --git a/src/dtypes.cuh b/src/dtypes.cuh
+index bff560c..8af0eaf 100644
+--- a/src/dtypes.cuh
++++ b/src/dtypes.cuh
+@@ -1,7 +1,8 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+-#include <cuda.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ 
+ 
+ namespace cumesh {
+@@ -13,24 +14,24 @@ namespace cumesh {
+ struct __align__(16) Vec3f {
+     float x, y, z;
+ 
+-    __device__ __forceinline__ Vec3f();
+-    __device__ __forceinline__ Vec3f(float x, float y, float z);
+-    __device__ __forceinline__ Vec3f(float3 v);
+-    __device__ __forceinline__ Vec3f operator+(const Vec3f& o) const;
+-    __device__ __forceinline__ Vec3f& operator+=(const Vec3f& o);
+-    __device__ __forceinline__ Vec3f operator-(const Vec3f& o) const;
+-    __device__ __forceinline__ Vec3f& operator-=(const Vec3f& o);
+-    __device__ __forceinline__ Vec3f operator*(float s) const;
+-    __device__ __forceinline__ Vec3f& operator*=(float s);
+-    __device__ __forceinline__ Vec3f operator/(float s) const;
+-    __device__ __forceinline__ Vec3f& operator/=(float s);
++    __host__ __device__ __forceinline__ Vec3f();
++    __host__ __device__ __forceinline__ Vec3f(float x, float y, float z);
++    __host__ __device__ __forceinline__ Vec3f(float3 v);
++    __host__ __device__ __forceinline__ Vec3f operator+(const Vec3f& o) const;
++    __host__ __device__ __forceinline__ Vec3f& operator+=(const Vec3f& o);
++    __host__ __device__ __forceinline__ Vec3f operator-(const Vec3f& o) const;
++    __host__ __device__ __forceinline__ Vec3f& operator-=(const Vec3f& o);
++    __host__ __device__ __forceinline__ Vec3f operator*(float s) const;
++    __host__ __device__ __forceinline__ Vec3f& operator*=(float s);
++    __host__ __device__ __forceinline__ Vec3f operator/(float s) const;
++    __host__ __device__ __forceinline__ Vec3f& operator/=(float s);
+     __device__ __forceinline__ float dot(const Vec3f& o) const;
+     __device__ __forceinline__ float norm() const;
+     __device__ __forceinline__ float norm2() const;
+-    __device__ __forceinline__ Vec3f normalized() const;
++    __host__ __device__ __forceinline__ Vec3f normalized() const;
+     __device__ __forceinline__ void normalize();
+-    __device__ __forceinline__ Vec3f cross(const Vec3f& o) const;
+-    __device__ __forceinline__ Vec3f slerp(const Vec3f& o, float t) const;
++    __host__ __device__ __forceinline__ Vec3f cross(const Vec3f& o) const;
++    __host__ __device__ __forceinline__ Vec3f slerp(const Vec3f& o, float t) const;
+ };
+ 
+ 
+@@ -55,31 +56,31 @@ struct __align__(16) QEM
+ };
+ 
+ 
+-__device__ __forceinline__ Vec3f::Vec3f() {
++__host__ __device__ __forceinline__ Vec3f::Vec3f() {
+     x = 0.0f;
+     y = 0.0f;
+     z = 0.0f;
+ }
+ 
+-__device__ __forceinline__ Vec3f::Vec3f(float x, float y, float z) {
++__host__ __device__ __forceinline__ Vec3f::Vec3f(float x, float y, float z) {
+     this->x = x;
+     this->y = y;
+     this->z = z;
+ }
+ 
+-__device__ __forceinline__ Vec3f::Vec3f(float3 v) {
++__host__ __device__ __forceinline__ Vec3f::Vec3f(float3 v) {
+     x = v.x;
+     y = v.y;
+     z = v.z;
+ }
+ 
+ 
+-__device__ __forceinline__ Vec3f Vec3f::operator+(const Vec3f& o) const {
++__host__ __device__ __forceinline__ Vec3f Vec3f::operator+(const Vec3f& o) const {
+     return Vec3f(x + o.x, y + o.y, z + o.z);
+ }
+ 
+ 
+-__device__ __forceinline__ Vec3f& Vec3f::operator+=(const Vec3f& o) {
++__host__ __device__ __forceinline__ Vec3f& Vec3f::operator+=(const Vec3f& o) {
+     x += o.x;
+     y += o.y;
+     z += o.z;
+@@ -87,12 +88,12 @@ __device__ __forceinline__ Vec3f& Vec3f::operator+=(const Vec3f& o) {
+ }
+ 
+ 
+-__device__ __forceinline__ Vec3f Vec3f::operator-(const Vec3f& o) const {
++__host__ __device__ __forceinline__ Vec3f Vec3f::operator-(const Vec3f& o) const {
+     return Vec3f(x - o.x, y - o.y, z - o.z);
+ }
+ 
+ 
+-__device__ __forceinline__ Vec3f& Vec3f::operator-=(const Vec3f& o) {
++__host__ __device__ __forceinline__ Vec3f& Vec3f::operator-=(const Vec3f& o) {
+     x -= o.x;
+     y -= o.y;
+     z -= o.z;
+@@ -100,12 +101,12 @@ __device__ __forceinline__ Vec3f& Vec3f::operator-=(const Vec3f& o) {
+ }
+ 
+ 
+-__device__ __forceinline__ Vec3f Vec3f::operator*(float s) const {
++__host__ __device__ __forceinline__ Vec3f Vec3f::operator*(float s) const {
+     return Vec3f(x * s, y * s, z * s);
+ }
+ 
+ 
+-__device__ __forceinline__ Vec3f& Vec3f::operator*=(float s) {
++__host__ __device__ __forceinline__ Vec3f& Vec3f::operator*=(float s) {
+     x *= s;
+     y *= s;
+     z *= s;
+@@ -113,12 +114,12 @@ __device__ __forceinline__ Vec3f& Vec3f::operator*=(float s) {
+ }
+ 
+ 
+-__device__ __forceinline__ Vec3f Vec3f::operator/(float s) const {
++__host__ __device__ __forceinline__ Vec3f Vec3f::operator/(float s) const {
+     return Vec3f(x / s, y / s, z / s);
+ }
+ 
+ 
+-__device__ __forceinline__ Vec3f& Vec3f::operator/=(float s) {
++__host__ __device__ __forceinline__ Vec3f& Vec3f::operator/=(float s) {
+     x /= s;
+     y /= s;
+     z /= s;
+@@ -141,7 +142,7 @@ __device__ __forceinline__ float Vec3f::norm2() const {
+ }
+ 
+ 
+-__device__ __forceinline__ Vec3f Vec3f::normalized() const {
++__host__ __device__ __forceinline__ Vec3f Vec3f::normalized() const {
+     float inv_norm = rsqrtf(x * x + y * y + z * z);
+     return Vec3f(x * inv_norm, y * inv_norm, z * inv_norm);
+ }
+@@ -155,12 +156,12 @@ __device__ __forceinline__ void Vec3f::normalize() {
+ }
+ 
+ 
+-__device__ __forceinline__ Vec3f Vec3f::cross(const Vec3f& o) const {
++__host__ __device__ __forceinline__ Vec3f Vec3f::cross(const Vec3f& o) const {
+     return Vec3f(y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x);
+ }
+ 
+ 
+-__device__ __forceinline__ Vec3f Vec3f::slerp(const Vec3f& o, float t) const {
++__host__ __device__ __forceinline__ Vec3f Vec3f::slerp(const Vec3f& o, float t) const {
+     float dot_prod = this->dot(o);
+     dot_prod = fmaxf(fminf(dot_prod, 1.0f), -1.0f); // Clamp to [-1, 1]
+     float theta = acosf(dot_prod) * t;
+diff --git a/src/geometry.cu b/src/geometry.cu
+index 45b8492..f019e42 100644
+--- a/src/geometry.cu
++++ b/src/geometry.cu
+@@ -1,7 +1,8 @@
++#include "hip/hip_runtime.h"
+ #include "cumesh.h"
+ #include "dtypes.cuh"
+ #include "shared.h"
+-#include <cub/cub.cuh>
++#include <hipcub/hipcub.hpp>
+ 
+ 
+ namespace cumesh {
+@@ -24,7 +25,7 @@ static __global__ void compute_face_areas_kernel(
+ 
+ 
+ void CuMesh::compute_face_areas() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     size_t F = this->faces.size;
+     this->face_areas.resize(F);
+     compute_face_areas_kernel<<<(F + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -33,7 +34,7 @@ void CuMesh::compute_face_areas() {
+         F,
+         this->face_areas.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+@@ -58,7 +59,7 @@ static __global__ void compute_face_normals_kernel(
+ 
+ 
+ void CuMesh::compute_face_normals() {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     size_t F = this->faces.size;
+     this->face_normals.resize(F);
+     compute_face_normals_kernel<<<(F + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -67,7 +68,7 @@ void CuMesh::compute_face_normals() {
+         F,
+         this->face_normals.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+@@ -115,7 +116,7 @@ void CuMesh::compute_vertex_normals() {
+         this->get_vertex_face_adjacency();
+     }
+ 
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     size_t V = this->vertices.size;
+     this->vertex_normals.resize(V);
+     compute_vertex_normals_kernel<<<(V + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -126,7 +127,7 @@ void CuMesh::compute_vertex_normals() {
+         V,
+         this->vertex_normals.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+diff --git a/src/hash/hash.cu b/src/hash/hash.cu
+index b691096..e76f3be 100644
+--- a/src/hash/hash.cu
++++ b/src/hash/hash.cu
+@@ -1,7 +1,8 @@
++#include "hip/hip_runtime.h"
+ #include <torch/extension.h>
+-#include <cuda.h>
+-#include <cuda_runtime.h>
+-#include <c10/cuda/CUDAStream.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
++#include <c10/hip/HIPStream.h>
+ 
+ #include "api.h"
+ #include "hash.cuh"
+@@ -33,7 +34,7 @@ static void dispatch_hashmap_insert_cuda(
+     const torch::Tensor& keys,
+     const torch::Tensor& values
+ ) {
+-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+     hashmap_insert_cuda_kernel<<<
+         (keys.size(0) + BLOCK_SIZE - 1) / BLOCK_SIZE,
+         BLOCK_SIZE,
+@@ -115,7 +116,7 @@ static void dispatch_hashmap_lookup_cuda(
+     const torch::Tensor& keys,
+     torch::Tensor& values
+ ) {
+-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+     hashmap_lookup_cuda_kernel<<<
+         (keys.size(0) + BLOCK_SIZE - 1) / BLOCK_SIZE,
+         BLOCK_SIZE,
+@@ -212,7 +213,7 @@ static void dispatch_hashmap_insert_3d_cuda(
+     const torch::Tensor& values,
+     int W, int H, int D
+ ) {
+-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+     hashmap_insert_3d_cuda_kernel<<<
+         (coords.size(0) + BLOCK_SIZE - 1) / BLOCK_SIZE,
+         BLOCK_SIZE,
+@@ -313,7 +314,7 @@ static void dispatch_hashmap_lookup_3d_cuda(
+     torch::Tensor& values,
+     int W, int H, int D
+ ) {
+-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+     hashmap_lookup_3d_cuda_kernel<<<
+         (coords.size(0) + BLOCK_SIZE - 1) / BLOCK_SIZE,
+         BLOCK_SIZE,
+@@ -408,7 +409,7 @@ static void dispatch_hashmap_insert_3d_idx_as_val_cuda(
+     const torch::Tensor& coords,
+     int W, int H, int D
+ ) {
+-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+     hashmap_insert_3d_idx_as_val_cuda_kernel<<<
+         (coords.size(0) + BLOCK_SIZE - 1) / BLOCK_SIZE,
+         BLOCK_SIZE,
+diff --git a/src/hash/hash.cuh b/src/hash/hash.cuh
+index b7bcf1b..d8c7630 100644
+--- a/src/hash/hash.cuh
++++ b/src/hash/hash.cuh
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ // 32 bit Murmur3 hash
+ __forceinline__ __device__ size_t hash(uint32_t k, size_t N) {
+     k ^= k >> 16;
+diff --git a/src/io.cu b/src/io.cu
+index 579cf16..9b7f13f 100644
+--- a/src/io.cu
++++ b/src/io.cu
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ #include "cumesh.h"
+ 
+ 
+@@ -85,21 +86,21 @@ static torch::Tensor buffer_to_tensor(const Buffer<T> buffer) {
+ 
+     static constexpr int dst_bytes = Mapping::sizeof_scalar * Mapping::channels;
+     if (sizeof(T) == dst_bytes) {
+-        CUDA_CHECK(cudaMemcpy(
++        CUDA_CHECK(hipMemcpy(
+             tensor.data_ptr(),
+             buffer.ptr,
+             count * sizeof(T),
+-            cudaMemcpyDeviceToDevice
++            hipMemcpyDeviceToDevice
+         ));
+     } else {
+-        CUDA_CHECK(cudaMemcpy2D(
++        CUDA_CHECK(hipMemcpy2D(
+             tensor.data_ptr(),
+             dst_bytes,
+             buffer.ptr,
+             sizeof(T),
+             dst_bytes,
+             count,
+-            cudaMemcpyDeviceToDevice
++            hipMemcpyDeviceToDevice
+         ));
+     }
+ 
+@@ -112,23 +113,23 @@ void CuMesh::init(const torch::Tensor& vertices, const torch::Tensor& faces) {
+     size_t num_faces = faces.size(0);
+     this->vertices.resize(num_vertices);
+     this->faces.resize(num_faces);
+-    CUDA_CHECK(cudaMemcpy2D(
++    CUDA_CHECK(hipMemcpy2D(
+         this->vertices.ptr,
+         sizeof(float3),
+         vertices.data_ptr<float>(),
+         sizeof(float) * 3,
+         sizeof(float) * 3,
+         num_vertices,
+-        cudaMemcpyDeviceToDevice
++        hipMemcpyDeviceToDevice
+     ));
+-    CUDA_CHECK(cudaMemcpy2D(
++    CUDA_CHECK(hipMemcpy2D(
+         this->faces.ptr,
+         sizeof(int3),
+         faces.data_ptr<int>(),
+         sizeof(int) * 3,
+         sizeof(int) * 3,
+         num_faces,
+-        cudaMemcpyDeviceToDevice
++        hipMemcpyDeviceToDevice
+     ));
+ }
+ 
+diff --git a/src/remesh/simple_dual_contour.cu b/src/remesh/simple_dual_contour.cu
+index 1629cd1..48b0b3c 100644
+--- a/src/remesh/simple_dual_contour.cu
++++ b/src/remesh/simple_dual_contour.cu
+@@ -1,7 +1,8 @@
++#include "hip/hip_runtime.h"
+ #include <torch/extension.h>
+-#include <cuda.h>
+-#include <cuda_runtime.h>
+-#include <c10/cuda/CUDAStream.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
++#include <c10/hip/HIPStream.h>
+ #include <vector>
+ 
+ #include "api.h"
+@@ -182,7 +183,7 @@ std::tuple<torch::Tensor, torch::Tensor> cumesh::simple_dual_contour(
+ ) {
+     const size_t M = coords.size(0);
+     const size_t N_vert = hashmap_keys.size(0);
+-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+ 
+     auto vertices = torch::empty({(long)M, 3}, torch::dtype(torch::kFloat32).device(coords.device()));
+     auto intersected = torch::empty({(long)M, 3}, torch::dtype(torch::kInt32).device(coords.device()));
+@@ -220,6 +221,6 @@ std::tuple<torch::Tensor, torch::Tensor> cumesh::simple_dual_contour(
+         TORCH_CHECK(false, "Unsupported hashmap data type");
+     }
+ 
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     return std::make_tuple(vertices, intersected);
+ }
+diff --git a/src/remesh/svox2vert.cu b/src/remesh/svox2vert.cu
+index d6b6511..8f2953c 100644
+--- a/src/remesh/svox2vert.cu
++++ b/src/remesh/svox2vert.cu
+@@ -1,8 +1,9 @@
++#include "hip/hip_runtime.h"
+ #include <torch/extension.h>
+-#include <cuda.h>
+-#include <cuda_runtime.h>
+-#include <cub/cub.cuh>
+-#include <c10/cuda/CUDAStream.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hipcub/hipcub.hpp>
++#include <c10/hip/HIPStream.h>
+ 
+ #include "api.h"
+ #include "../utils.h"
+@@ -148,9 +149,9 @@ torch::Tensor cumesh::get_sparse_voxel_grid_active_vertices(
+ 
+     // Get the number of active vertices for each voxel
+     size_t N = hashmap_keys.size(0);
+-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+     int* num_vertices;
+-    CUDA_CHECK(cudaMalloc(&num_vertices, (M + 1) * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&num_vertices, (M + 1) * sizeof(int)));
+     if (hashmap_keys.dtype() == torch::kUInt32) {
+         get_vertex_num<<<(M + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+             N,
+@@ -178,18 +179,18 @@ torch::Tensor cumesh::get_sparse_voxel_grid_active_vertices(
+     } else {
+         TORCH_CHECK(false, "Unsupported data type");
+     }
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Compute the offset
+     size_t temp_storage_bytes = 0;
+-    cub::DeviceScan::ExclusiveSum(nullptr, temp_storage_bytes, num_vertices, M + 1, stream);
++    hipcub::DeviceScan::ExclusiveSum(nullptr, temp_storage_bytes, num_vertices, M + 1, stream);
+     void* d_temp_storage = nullptr;
+-    CUDA_CHECK(cudaMalloc(&d_temp_storage, temp_storage_bytes));
+-    cub::DeviceScan::ExclusiveSum(d_temp_storage, temp_storage_bytes, num_vertices, M + 1, stream);
++    CUDA_CHECK(hipMalloc(&d_temp_storage, temp_storage_bytes));
++    hipcub::DeviceScan::ExclusiveSum(d_temp_storage, temp_storage_bytes, num_vertices, M + 1, stream);
+     int total_vertices;
+-    CUDA_CHECK(cudaMemcpyAsync(&total_vertices, num_vertices + M, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(d_temp_storage));
++    CUDA_CHECK(hipMemcpyAsync(&total_vertices, num_vertices + M, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(d_temp_storage));
+ 
+     // Set the active vertices for each voxel
+     auto vertices = torch::empty({total_vertices, 3}, torch::dtype(torch::kInt32).device(hashmap_keys.device()));
+@@ -221,11 +222,11 @@ torch::Tensor cumesh::get_sparse_voxel_grid_active_vertices(
+             vertices.data_ptr<int32_t>()
+         );
+     }
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // Free the temporary memory — sync stream first so set_vertex kernel is done
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    CUDA_CHECK(cudaFree(num_vertices));
++    CUDA_CHECK(hipStreamSynchronize(stream));
++    CUDA_CHECK(hipFree(num_vertices));
+ 
+     return vertices;
+ }
+diff --git a/src/shared.cu b/src/shared.cu
+index 39ec761..806e3bc 100644
+--- a/src/shared.cu
++++ b/src/shared.cu
+@@ -1,3 +1,4 @@
++#include "hip/hip_runtime.h"
+ #include "shared.h"
+ 
+ 
+diff --git a/src/shared.h b/src/shared.h
+index 70eda3e..28312c2 100644
+--- a/src/shared.h
++++ b/src/shared.h
+@@ -1,17 +1,18 @@
++#include "hip/hip_runtime.h"
+ #pragma once
+ 
+-#include <cuda.h>
+-#include <cuda_runtime.h>
+-#include <cub/cub.cuh>
+-#include <c10/cuda/CUDAStream.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hipcub/hipcub.hpp>
++#include <c10/hip/HIPStream.h>
+ #include "utils.h"
+ #include "cumesh.h"
+ 
+ 
+ namespace cumesh {
+ 
+-inline cudaStream_t current_stream() {
+-    return at::cuda::getCurrentCUDAStream().stream();
++inline hipStream_t current_stream() {
++    return at::hip::getCurrentHIPStream().stream();
+ }
+ 
+ 
+@@ -163,24 +164,24 @@ __global__ void get_diff_kernel(
+ 
+ template<typename T>
+ int compress_ids(T* ids, size_t N, Buffer<char>& cub_temp_storage, T* inverse=nullptr) {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     int *cu_indices, *cu_indices_argsorted;
+     int *cu_num = nullptr;
+     T *cu_ids_sorted;
+-    CUDA_CHECK(cudaMalloc(&cu_indices, N * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_indices_argsorted, N * sizeof(int)));
+-    CUDA_CHECK(cudaMalloc(&cu_ids_sorted, N * sizeof(T)));
++    CUDA_CHECK(hipMalloc(&cu_indices, N * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_indices_argsorted, N * sizeof(int)));
++    CUDA_CHECK(hipMalloc(&cu_ids_sorted, N * sizeof(T)));
+     arange_kernel<<<(N+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(cu_indices, N);
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         nullptr, temp_storage_bytes,
+         ids, cu_ids_sorted,
+         cu_indices, cu_indices_argsorted,
+         N, 0, sizeof(T) * 8, stream
+     ));
+     cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
++    CUDA_CHECK(hipcub::DeviceRadixSort::SortPairs(
+         cub_temp_storage.ptr, temp_storage_bytes,
+         ids, cu_ids_sorted,
+         cu_indices, cu_indices_argsorted,
+@@ -188,25 +189,25 @@ int compress_ids(T* ids, size_t N, Buffer<char>& cub_temp_storage, T* inverse=nu
+     ));
+     // get diff
+     T* cu_new_ids;
+-    CUDA_CHECK(cudaMalloc(&cu_new_ids, N * sizeof(T)));
++    CUDA_CHECK(hipMalloc(&cu_new_ids, N * sizeof(T)));
+     get_diff_kernel<<<(N+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+         cu_ids_sorted,
+         cu_new_ids,
+         N
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // inverse
+     if (inverse) {
+-        CUDA_CHECK(cudaMalloc(&cu_num, sizeof(int)));
++        CUDA_CHECK(hipMalloc(&cu_num, sizeof(int)));
+         temp_storage_bytes = 0;
+-        CUDA_CHECK(cub::DeviceSelect::Flagged(
++        CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+             nullptr, temp_storage_bytes,
+             cu_ids_sorted, cu_new_ids, inverse, cu_num,
+             N, stream
+         ));
+         cub_temp_storage.resize(temp_storage_bytes);
+-        CUDA_CHECK(cub::DeviceSelect::Flagged(
++        CUDA_CHECK(hipcub::DeviceSelect::Flagged(
+             cub_temp_storage.ptr, temp_storage_bytes,
+             cu_ids_sorted, cu_new_ids, inverse, cu_num,
+             N, stream
+@@ -215,13 +216,13 @@ int compress_ids(T* ids, size_t N, Buffer<char>& cub_temp_storage, T* inverse=nu
+ 
+     // scan diff
+     temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         cu_new_ids,
+         N, stream
+     ));
+     cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         cub_temp_storage.ptr, temp_storage_bytes,
+         cu_new_ids,
+         N, stream
+@@ -234,18 +235,18 @@ int compress_ids(T* ids, size_t N, Buffer<char>& cub_temp_storage, T* inverse=nu
+         N,
+         ids
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     T num_components;
+-    CUDA_CHECK(cudaMemcpyAsync(&num_components, cu_new_ids + N-1, sizeof(T), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(hipMemcpyAsync(&num_components, cu_new_ids + N-1, sizeof(T), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
+     num_components += 1;
+ 
+     // Free all scratch memory — stream is synced, all GPU work is done
+-    CUDA_CHECK(cudaFree(cu_indices));
+-    CUDA_CHECK(cudaFree(cu_ids_sorted));
+-    CUDA_CHECK(cudaFree(cu_new_ids));
+-    CUDA_CHECK(cudaFree(cu_indices_argsorted));
+-    if (cu_num) CUDA_CHECK(cudaFree(cu_num));
++    CUDA_CHECK(hipFree(cu_indices));
++    CUDA_CHECK(hipFree(cu_ids_sorted));
++    CUDA_CHECK(hipFree(cu_new_ids));
++    CUDA_CHECK(hipFree(cu_indices_argsorted));
++    if (cu_num) CUDA_CHECK(hipFree(cu_num));
+ 
+     return static_cast<int>(num_components);
+ }
+@@ -255,38 +256,38 @@ int compress_ids(T* ids, size_t N, Buffer<char>& cub_temp_storage, T* inverse=nu
+ 
+ template <typename T>
+ void print_max_val(T* ptr, size_t size) {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     T* dbg_cu_max_val;
+-    CUDA_CHECK(cudaMalloc(&dbg_cu_max_val, sizeof(T)));
++    CUDA_CHECK(hipMalloc(&dbg_cu_max_val, sizeof(T)));
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceReduce::Max(
++    CUDA_CHECK(hipcub::DeviceReduce::Max(
+         nullptr, temp_storage_bytes,
+         ptr,
+         dbg_cu_max_val,
+         size, stream
+     ));
+     char* temp_storage;
+-    CUDA_CHECK(cudaMalloc(&temp_storage, temp_storage_bytes));
+-    CUDA_CHECK(cub::DeviceReduce::Max(
++    CUDA_CHECK(hipMalloc(&temp_storage, temp_storage_bytes));
++    CUDA_CHECK(hipcub::DeviceReduce::Max(
+         temp_storage, temp_storage_bytes,
+         ptr,
+         dbg_cu_max_val,
+         size, stream
+     ));
+     T h_max_val;
+-    CUDA_CHECK(cudaMemcpyAsync(&h_max_val, dbg_cu_max_val, sizeof(T), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(hipMemcpyAsync(&h_max_val, dbg_cu_max_val, sizeof(T), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
+     std::cout << "Max value: " << h_max_val << std::endl;
+-    CUDA_CHECK(cudaFree(dbg_cu_max_val));
+-    CUDA_CHECK(cudaFree(temp_storage));
++    CUDA_CHECK(hipFree(dbg_cu_max_val));
++    CUDA_CHECK(hipFree(temp_storage));
+ }
+ 
+ template <typename T>
+ void print_val(T* ptr, size_t size) {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     T h_ptr[size];
+-    CUDA_CHECK(cudaMemcpyAsync(h_ptr, ptr, size * sizeof(T), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(hipMemcpyAsync(h_ptr, ptr, size * sizeof(T), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
+     for (size_t i = 0; i < size; i++) {
+         std::cout << h_ptr[i] << " ";
+     }
+diff --git a/src/simplify.cu b/src/simplify.cu
+index b5bbcbb..8e49732 100644
+--- a/src/simplify.cu
++++ b/src/simplify.cu
+@@ -1,7 +1,8 @@
++#include "hip/hip_runtime.h"
+ #include "cumesh.h"
+ #include "dtypes.cuh"
+-#include <cub/cub.cuh>
+-#include <c10/cuda/CUDAStream.h>
++#include <hipcub/hipcub.hpp>
++#include <c10/hip/HIPStream.h>
+ #include "shared.h"
+ 
+ 
+@@ -67,7 +68,7 @@ static __global__ void get_qem_kernel(
+  */
+ void get_qem(
+     CuMesh& ctx,
+-    cudaStream_t stream
++    hipStream_t stream
+ ) {
+     size_t V = ctx.vertices.size;
+     size_t F = ctx.faces.size;
+@@ -80,7 +81,7 @@ void get_qem(
+         V, F,
+         reinterpret_cast<QEM*>(ctx.temp_storage.ptr)
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+@@ -232,7 +233,7 @@ void get_edge_collapse_cost(
+     CuMesh& ctx,
+     float lambda_edge_length,
+     float lambda_skinny,
+-    cudaStream_t stream
++    hipStream_t stream
+ ) {
+     size_t V = ctx.vertices.size;
+     size_t F = ctx.faces.size;
+@@ -250,7 +251,7 @@ void get_edge_collapse_cost(
+         lambda_edge_length, lambda_skinny,
+         ctx.edge_collapse_costs.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+@@ -301,7 +302,7 @@ static __global__ void propagate_cost_kernel(
+  */
+ void propagate_cost(
+     CuMesh& ctx,
+-    cudaStream_t stream
++    hipStream_t stream
+ ) {
+     size_t V = ctx.vertices.size;
+     size_t F = ctx.faces.size;
+@@ -316,7 +317,7 @@ void propagate_cost(
+         V, F, E,
+         ctx.propagated_costs.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ }
+ 
+ 
+@@ -449,7 +450,7 @@ static __global__ void compress_faces_kernel(
+ void collapse_edges(
+     CuMesh& ctx,
+     float collapse_thresh,
+-    cudaStream_t stream
++    hipStream_t stream
+ ) {
+     size_t V = ctx.vertices.size;
+     size_t F = ctx.faces.size;
+@@ -472,23 +473,23 @@ void collapse_edges(
+         ctx.vertices_map.ptr,
+         ctx.faces_map.ptr
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+ 
+     // update vertices buffer
+     // get vertices map
+     size_t temp_storage_bytes = 0;
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         ctx.vertices_map.ptr, V+1, stream
+     ));
+     ctx.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         ctx.cub_temp_storage.ptr, temp_storage_bytes,
+         ctx.vertices_map.ptr, V+1, stream
+     ));
+     int new_num_vertices;
+-    CUDA_CHECK(cudaMemcpyAsync(&new_num_vertices, ctx.vertices_map.ptr + V, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(hipMemcpyAsync(&new_num_vertices, ctx.vertices_map.ptr + V, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
+     // compress vertices
+     ctx.temp_storage.resize(new_num_vertices * sizeof(float3));
+     compress_vertices_kernel<<<(V+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -497,23 +498,23 @@ void collapse_edges(
+         V,
+         reinterpret_cast<float3*>(ctx.temp_storage.ptr)
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     swap_buffers(ctx.temp_storage, ctx.vertices);
+ 
+     // update faces buffer
+     // get faces map
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         nullptr, temp_storage_bytes,
+         ctx.faces_map.ptr, F+1, stream
+     ));
+     ctx.cub_temp_storage.resize(temp_storage_bytes);
+-    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(
++    CUDA_CHECK(hipcub::DeviceScan::ExclusiveSum(
+         ctx.cub_temp_storage.ptr, temp_storage_bytes,
+         ctx.faces_map.ptr, F+1, stream
+     ));
+     int new_num_faces;
+-    CUDA_CHECK(cudaMemcpyAsync(&new_num_faces, ctx.faces_map.ptr + F, sizeof(int), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(hipMemcpyAsync(&new_num_faces, ctx.faces_map.ptr + F, sizeof(int), hipMemcpyDeviceToHost, stream));
++    CUDA_CHECK(hipStreamSynchronize(stream));
+     // compress faces
+     ctx.temp_storage.resize(new_num_faces * sizeof(int3));
+     compress_faces_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+@@ -523,19 +524,19 @@ void collapse_edges(
+         F,
+         reinterpret_cast<int3*>(ctx.temp_storage.ptr)
+     );
+-    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(hipGetLastError());
+     swap_buffers(ctx.temp_storage, ctx.faces);
+ }
+ 
+ 
+ std::tuple<int, int> CuMesh::simplify_step(float lambda_edge_length, float lambda_skinny, float threshold, bool timing) {
+-    cudaStream_t stream = current_stream();
++    hipStream_t stream = current_stream();
+     std::chrono::high_resolution_clock::time_point start, end;
+ 
+     if (timing) start = std::chrono::high_resolution_clock::now();
+     this->get_vertex_face_adjacency();
+     if (timing) {
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+         end = std::chrono::high_resolution_clock::now();
+         std::cout << "get_vertex_face_adjacency: " << std::chrono::duration_cast<std::chrono::microseconds>(end - start).count() << " us" << std::endl;
+     }
+@@ -544,7 +545,7 @@ std::tuple<int, int> CuMesh::simplify_step(float lambda_edge_length, float lambd
+     this->get_edges();
+     this->get_boundary_info();
+     if (timing) {
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+         end = std::chrono::high_resolution_clock::now();
+         std::cout << "get_edges: " << std::chrono::duration_cast<std::chrono::microseconds>(end - start).count() << " us" << std::endl;
+     }
+@@ -552,7 +553,7 @@ std::tuple<int, int> CuMesh::simplify_step(float lambda_edge_length, float lambd
+     if (timing) start = std::chrono::high_resolution_clock::now();
+     get_qem(*this, stream);
+     if (timing) {
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+         end = std::chrono::high_resolution_clock::now();
+         std::cout << "get_qem: " << std::chrono::duration_cast<std::chrono::microseconds>(end - start).count() << " us" << std::endl;
+     }
+@@ -560,7 +561,7 @@ std::tuple<int, int> CuMesh::simplify_step(float lambda_edge_length, float lambd
+     if (timing) start = std::chrono::high_resolution_clock::now();
+     get_edge_collapse_cost(*this, lambda_edge_length, lambda_skinny, stream);
+     if (timing) {
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+         end = std::chrono::high_resolution_clock::now();
+         std::cout << "get_edge_collapse_cost: " << std::chrono::duration_cast<std::chrono::microseconds>(end - start).count() << " us" << std::endl;
+     }
+@@ -568,7 +569,7 @@ std::tuple<int, int> CuMesh::simplify_step(float lambda_edge_length, float lambd
+     if (timing) start = std::chrono::high_resolution_clock::now();
+     propagate_cost(*this, stream);
+     if (timing) {
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+         end = std::chrono::high_resolution_clock::now();
+         std::cout << "propagate_cost: " << std::chrono::duration_cast<std::chrono::microseconds>(end - start).count() << " us" << std::endl;
+     }
+@@ -576,7 +577,7 @@ std::tuple<int, int> CuMesh::simplify_step(float lambda_edge_length, float lambd
+     if (timing) start = std::chrono::high_resolution_clock::now();
+     collapse_edges(*this, threshold, stream);
+     if (timing) {
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+         end = std::chrono::high_resolution_clock::now();
+         std::cout << "collapse_edges: " << std::chrono::duration_cast<std::chrono::microseconds>(end - start).count() << " us" << std::endl;
+     }
+diff --git a/src/utils.h b/src/utils.h
+index aeaf2d8..e778a49 100644
+--- a/src/utils.h
++++ b/src/utils.h
+@@ -1,22 +1,22 @@
+ #pragma once
+ 
+ #include <vector>
+-#include <cuda.h>
+-#include <cuda_runtime.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_runtime.h>
+ #include <torch/extension.h>
+-#include <c10/cuda/CUDAStream.h>
++#include <c10/hip/HIPStream.h>
+ 
+ #define CUDA_CHECK(call)                                \
+ do {                                                    \
+-    const cudaError_t error_code = call;                \
+-    if (error_code != cudaSuccess) {                    \
++    const hipError_t error_code = call;                \
++    if (error_code != hipSuccess) {                    \
+         TORCH_CHECK(false,                              \
+             "[CuMesh] CUDA error:\n",                   \
+             "    File:       ", __FILE__, "\n",         \
+             "    Line:       ", __LINE__, "\n",         \
+             "    Error code: ", error_code, "\n",       \
+             "    Error text: ",                         \
+-            cudaGetErrorString(error_code), "\n");      \
++            hipGetErrorString(error_code), "\n");      \
+     }                                                   \
+ } while (0)
+ 
+@@ -40,14 +40,14 @@ struct Buffer {
+ 
+     void init(size_t capacity) {
+         this->capacity = capacity;
+-        CUDA_CHECK(cudaMalloc(&ptr, capacity * sizeof(T)));
++        CUDA_CHECK(hipMalloc(&ptr, capacity * sizeof(T)));
+     }
+ 
+     void free() {
+         if (ptr != nullptr) {
+-            cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+-            CUDA_CHECK(cudaStreamSynchronize(stream));
+-            CUDA_CHECK(cudaFree(ptr));
++            hipStream_t stream = at::hip::getCurrentHIPStream().stream();
++            CUDA_CHECK(hipStreamSynchronize(stream));
++            CUDA_CHECK(hipFree(ptr));
+         }
+         ptr = nullptr;
+         size = 0;
+@@ -66,11 +66,11 @@ struct Buffer {
+         size_t new_size = size + this->size;
+         if (new_size > capacity) {
+             T* new_ptr;
+-            CUDA_CHECK(cudaMalloc(&new_ptr, new_size * sizeof(T)));
+-            cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+-            CUDA_CHECK(cudaMemcpyAsync(new_ptr, ptr, this->size * sizeof(T), cudaMemcpyDeviceToDevice, stream));
+-            CUDA_CHECK(cudaStreamSynchronize(stream));
+-            CUDA_CHECK(cudaFree(ptr));
++            CUDA_CHECK(hipMalloc(&new_ptr, new_size * sizeof(T)));
++            hipStream_t stream = at::hip::getCurrentHIPStream().stream();
++            CUDA_CHECK(hipMemcpyAsync(new_ptr, ptr, this->size * sizeof(T), hipMemcpyDeviceToDevice, stream));
++            CUDA_CHECK(hipStreamSynchronize(stream));
++            CUDA_CHECK(hipFree(ptr));
+             ptr = new_ptr;
+             this->capacity = new_size;
+         }
+@@ -78,15 +78,15 @@ struct Buffer {
+     }
+ 
+     void zero() {
+-        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+-        CUDA_CHECK(cudaMemsetAsync(ptr, 0, size * sizeof(T), stream));
++        hipStream_t stream = at::hip::getCurrentHIPStream().stream();
++        CUDA_CHECK(hipMemsetAsync(ptr, 0, size * sizeof(T), stream));
+     }
+ 
+     void fill(T val) {
+-        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++        hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+         std::vector<T> tmp(size, val);
+-        CUDA_CHECK(cudaMemcpyAsync(ptr, tmp.data(), size * sizeof(T), cudaMemcpyHostToDevice, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++        CUDA_CHECK(hipMemcpyAsync(ptr, tmp.data(), size * sizeof(T), hipMemcpyHostToDevice, stream));
++        CUDA_CHECK(hipStreamSynchronize(stream));
+     }
+ };
+ 
