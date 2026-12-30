@@ -877,6 +877,15 @@ plain `image_url` part with an instruction (rendered as Gemma turns, the picture
 
 - **Seeds.** A chat request with no `seed` (or -1) samples with a new random seed, logged on its start line; the library's default is 0
   (an internal chat such as the prompt expansion passes its own seed).
+- **Model sampling.** A GGUF may carry its own sampling defaults (`general.sampling.temp`, `top_k`, `top_p`, `min_p`); `model_info`
+  reads them (a value of another type is logged and left out) and GET /v1/models lists them as a chat model's `sampling`. Per key,
+  the request's value wins, else the model's, else the library's default (`merge_sampling`). `sampling_fallback` (an array of
+  names) makes the request's value a fallback that the model's own value overrides. Raw completions get the same merge.
+- **Loop guard.** A chat reply that repeats one stretch of text for ever is caught by `ROCm::Inference::LoopGuard` (text based, fed the
+  pieces as the splitter gives them; a prose period needs 24 repeats over 400 characters, or 8 repeats of a 200-character period; code
+  and tool calls need 12000 characters). A loop in the reasoning is closed as an exhausted budget is, once; a loop in the content or a
+  tool call ends the reply with `STOP_REPEAT` (finish_reason `length`, `finish_detail` with the repetition, no tool call). On by default
+  for chat requests: `loop_guard` in the request, `--no-loop-guard` for the server. `t/17-loop-guard.t`.
 - **Thinking levels.** `reasoning_effort` reaches the template as one of the template's own levels (`thinking_levels` in
   ROCm::Inference, cached per template; the start line's `template_effort`): qwen4 takes low, high and xhigh (medium goes to high, max
   to xhigh), Qwen3.8 low, medium and xhigh, DeepSeek V4 high and max; Qwen3, Qwen3.5, Qwen3.6 and Gemma 4 read only `enable_thinking`.

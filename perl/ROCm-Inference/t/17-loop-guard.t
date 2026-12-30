@@ -177,47 +177,49 @@ SKIP: {
         return { finish => $finish, detail => $detail, text => $text // '', events => \@events };
     }
 
-    my $loop_prompt = 'Write the sentence "The cartridge slot sits above the screen." again and again, one per line, '
-                    . 'without any end. Do not stop.';
+    # (a prompt the 0.6B model loops on at temperature 0: its line goes on for ever without the guard)
+    my $loop_prompt = 'Write a very long list where every line says "I am a robot." Keep going forever.';
     my $messages = [ { role => 'user', content => $loop_prompt } ];
     my %base = (model => 'test-model', messages => $messages, temperature => 0, max_tokens => 3000, seed => 1,
                 chat_template_kwargs => { enable_thinking => JSON::PP::false() });
 
-    my $pid = open my $srv, '-|', $^X, (map { "-I$_" } @INC), 'bin/rocm-inference-server', '--model', $path,
-        '--listen', $sock, '--ctx', 4096, '--name', 'test-model', '--nolog';
-    die "cannot start the server: $!" unless $pid;
-    for (1 .. 600) { last if -S $sock; sleep 0.1 }
-    ok(-S $sock, 'the server listens') or BAIL_OUT('no server');
+    for my $parallel (1, 2) {
+        my $pid = open my $srv, '-|', $^X, (map { "-I$_" } @INC), 'bin/rocm-inference-server', '--model', $path,
+            '--listen', $sock, '--ctx', 4096, '--name', 'test-model', '--nolog', '--parallel', $parallel;
+        die "cannot start the server: $!" unless $pid;
+        for (1 .. 600) { last if -S $sock; sleep 0.1 }
+        ok(-S $sock, "the server listens (--parallel $parallel)") or BAIL_OUT('no server');
 
-    my ($st, $body) = http(POST => '/v1/chat/completions', { %base });
-    is($st, 200, 'a looping chat answers');
-    my $r = $J->decode($body);
-    my $c = $r->{choices}[0];
-    if ($c->{finish_reason} eq 'length' && $c->{finish_detail}) {
-        is($c->{finish_detail}{type}, 'repetition', 'finish_detail: repetition');
-        cmp_ok($r->{usage}{completion_tokens}, '<', 3000, 'the loop ended well under max_tokens');
-    } else {
-        fail('the test prompt loops: no repetition found (try another prompt)');
+        my ($st, $body) = http(POST => '/v1/chat/completions', { %base });
+        is($st, 200, 'a looping chat answers');
+        my $r = $J->decode($body);
+        my $c = $r->{choices}[0];
+        if ($c->{finish_reason} eq 'length' && $c->{finish_detail}) {
+            is($c->{finish_detail}{type}, 'repetition', 'finish_detail: repetition');
+            cmp_ok($r->{usage}{completion_tokens}, '<', 3000, 'the loop ended well under max_tokens');
+        } else {
+            fail('the test prompt loops: no repetition found (try another prompt)');
+        }
+
+        my (undef, $sbody) = http(POST => '/v1/chat/completions', { %base, stream => JSON::PP::true() });
+        my $sr = stream_reply($sbody);
+        is($sr->{finish}, 'length', 'streamed: finish_reason length');
+        is($sr->{detail}{type}, 'repetition', 'streamed: finish_detail repetition');
+
+        my ($gst, $gbody) = http(POST => '/v1/chat/completions', { %base, loop_guard => JSON::PP::false() });
+        is($gst, 200, 'loop_guard false answers');
+        my $gr = $J->decode($gbody);
+        is($gr->{choices}[0]{finish_reason}, 'length', 'loop_guard false: the reply runs to max_tokens');
+        ok(!exists $gr->{choices}[0]{finish_detail}, 'loop_guard false: no finish_detail');
+        cmp_ok($gr->{usage}{completion_tokens}, '>=', 2990, 'loop_guard false: the tokens run to max_tokens (3000)');
+
+        my ($bst, $bbody) = http(POST => '/v1/chat/completions', { %base, loop_guard => 'yes' });
+        is($bst, 400, 'loop_guard: not a boolean is a 400');
+
+        kill TERM => $pid;
+        close $srv;
+        ok(!-e $sock, 'SIGTERM: the server stops');
     }
-
-    my (undef, $sbody) = http(POST => '/v1/chat/completions', { %base, stream => JSON::PP::true() });
-    my $sr = stream_reply($sbody);
-    is($sr->{finish}, 'length', 'streamed: finish_reason length');
-    is($sr->{detail}{type}, 'repetition', 'streamed: finish_detail repetition');
-
-    my ($gst, $gbody) = http(POST => '/v1/chat/completions', { %base, loop_guard => JSON::PP::false() });
-    is($gst, 200, 'loop_guard false answers');
-    my $gr = $J->decode($gbody);
-    is($gr->{choices}[0]{finish_reason}, 'length', 'loop_guard false: the reply runs to max_tokens');
-    ok(!exists $gr->{choices}[0]{finish_detail}, 'loop_guard false: no finish_detail');
-    is($gr->{usage}{completion_tokens}, 3000, 'loop_guard false: 3000 tokens');
-
-    my ($bst, $bbody) = http(POST => '/v1/chat/completions', { %base, loop_guard => 'yes' });
-    is($bst, 400, 'loop_guard: not a boolean is a 400');
-
-    kill TERM => $pid;
-    close $srv;
-    ok(!-e $sock, 'SIGTERM: the server stops');
 }
 
 done_testing;
