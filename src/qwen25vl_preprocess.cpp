@@ -22,12 +22,12 @@ const double RESCALE = 0.00392156862745098;  /* the rescale factor of preprocess
 const int PATCH = 14, TEMPORAL = 2, MERGE = 2, ROW = 3 * TEMPORAL * PATCH * PATCH;
 
 /* smart_resize (transformers' image_processing_qwen2_vl.py) */
-bool smart_resize(int height, int width, int& h_bar, int& w_bar) {
+bool smart_resize(int height, int width, double max_pixels, int& h_bar, int& w_bar) {
     if (std::max(height, width) > 200 * std::min(height, width)) return false;
     h_bar = (int)std::nearbyint((double)height / FACTOR) * FACTOR;
     w_bar = (int)std::nearbyint((double)width / FACTOR) * FACTOR;
-    if ((double)h_bar * w_bar > MAX_PIXELS) {
-        const double beta = std::sqrt((double)height * width / MAX_PIXELS);
+    if ((double)h_bar * w_bar > max_pixels) {
+        const double beta = std::sqrt((double)height * width / max_pixels);
         h_bar = std::max(FACTOR, (int)std::floor(height / beta / FACTOR) * FACTOR);
         w_bar = std::max(FACTOR, (int)std::floor(width / beta / FACTOR) * FACTOR);
     } else if ((double)h_bar * w_bar < MIN_PIXELS) {
@@ -40,9 +40,11 @@ bool smart_resize(int height, int width, int& h_bar, int& w_bar) {
 
 }  // namespace
 
-bool preprocess_image(const unsigned char* rgba, int w, int h, std::vector<float>& pixels, int& gh, int& gw) {
+bool preprocess_image(const unsigned char* rgba, int w, int h, std::vector<float>& pixels, int& gh, int& gw,
+                      int max_patches) {
+    const double max_pixels = max_patches > 0 ? std::min(MAX_PIXELS, (double)max_patches * PATCH * PATCH) : MAX_PIXELS;
     int H = 0, W = 0;
-    if (!rgba || w < 1 || h < 1 || !smart_resize(h, w, H, W)) return false;
+    if (!rgba || w < 1 || h < 1 || !smart_resize(h, w, max_pixels, H, W)) return false;
     gh = H / PATCH;
     gw = W / PATCH;
     /* the RGB picture (the alpha dropped), resized in 8 bits: torch's uint8 resize runs Pillow's fixed-point bicubic (trellis::resize_pillow8)

@@ -12,6 +12,7 @@
 #include "zimage_dit.h"
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -28,7 +29,7 @@ std::string g_error;  /* the last error of the calls that return one (ocr_last_e
 
 /* the special tokens of the chat template (the tokenizer's added tokens: their ids are given, not encoded) */
 const int IM_START = 151644, IM_END = 151645, VISION_START = 151652, VISION_END = 151653;
-/* the processor's limit of the vision tower's grid: patches (the attention of the tower is over all of them) */
+/* the limit of the vision tower's grid: patches (the attention of the tower is over all of them); a larger picture is made smaller */
 const int MAX_PATCHES = 8192;
 /* the prompt of the oracle (tools/ocr_qwen25vl_oracle.py) */
 const char* OCR_PROMPT = "Read all the text in this picture exactly as written, line by line. Output only the text.";
@@ -88,6 +89,14 @@ bool build_ids(tokenizer_t* tok, int M, const std::string& prompt, std::vector<i
     return true;
 }
 
+/* the token of the highest logit. Logits that are not numbers are an error: they would read as token 0 ("!") from there to the end
+ * of the answer. Seen when another process uses the GPU during the decode (PLAN.md) */
+int best_token(const std::vector<float>& logits) {
+    for (float v : logits)
+        if (!std::isfinite(v)) throw std::runtime_error("the GPU gave no valid numbers (another program may be using it): try again");
+    return (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+}
+
 /* the transcription itself (throws std::runtime_error on a failure; the cancel flag is checked after each token) */
 std::string transcribe(qwen25vl::Ocr* o, const unsigned char* picture, size_t n, const std::string& prompt, int max_new,
                        const std::atomic<bool>& cancel) {
@@ -97,7 +106,7 @@ std::string transcribe(qwen25vl::Ocr* o, const unsigned char* picture, size_t n,
     if (image_decode_rgba(picture, n, &rgba, &w, &h, &alpha) != 0) throw std::runtime_error("the picture does not decode");
     std::vector<float> pixels;
     int gh = 0, gw = 0;
-    const bool processed = qwen25vl::preprocess_image(rgba, w, h, pixels, gh, gw);
+    const bool processed = qwen25vl::preprocess_image(rgba, w, h, pixels, gh, gw, MAX_PATCHES);
     image_free(rgba);
     if (!processed) throw std::runtime_error("the picture's size or aspect ratio is outside the processor's limits");
     if (gh * gw > MAX_PATCHES) throw std::runtime_error("the picture is too large for the vision tower's grid");
@@ -117,7 +126,7 @@ std::string transcribe(qwen25vl::Ocr* o, const unsigned char* picture, size_t n,
     if (!o->lm->prefill(emb.data(), T, pos, logits.data())) throw std::runtime_error("the prompt does not fit the cache");
     /* the greedy answer, until the end token or max_new tokens */
     std::vector<int> out_ids;
-    int next = (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    int next = best_token(logits);
     int p = *std::max_element(pos.begin(), pos.end()) + 1;
     for (int k = 0; k < max_new && next != qwen25vl::EOS; ++k) {
         if (cancel) throw std::runtime_error("cancelled");
@@ -126,7 +135,7 @@ std::string transcribe(qwen25vl::Ocr* o, const unsigned char* picture, size_t n,
         const int p3[3] = {p, p, p};
         ++p;
         if (!o->lm->step(row.data(), p3, logits.data())) throw std::runtime_error("the cache is full");
-        next = (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        next = best_token(logits);
     }
     std::vector<char> buf(out_ids.size() * 16 + 64);
     int len = tokenizer_decode(o->tok, out_ids.data(), (int)out_ids.size(), buf.data(), (int)buf.size());

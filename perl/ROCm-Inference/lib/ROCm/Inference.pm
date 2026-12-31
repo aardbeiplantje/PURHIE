@@ -2649,8 +2649,9 @@ package ROCm::Inference::OCR;
 # prompt (the OCR prompt by default). DIR: the checkpoint's directory (the two safetensors files and tokenizer.json). One job at a time:
 # start($picture, prompt => TEXT, max_tokens => N) returns 1 when the job started and 0 while another runs; poll: 0 running, 1 done, -1
 # failed, 2 none; take: the finished job's text (dies on a failure); cancel: the running job stops after its current token. The language
-# model's cache holds the prompt and the answer: 2560 rows.
-my $ROWS = 2560;
+# model's cache holds the prompt and the answer: 5120 rows (a picture's 2048 at most, a long prompt's 1000 and the answer's 2048; 3 GB).
+my $ROWS = 5120;
+sub cache_bytes { return $ROWS * 2048 * 4 * 2 * 36 }  # keys and values (float32, 2048 a row) of the 36 layers
 
 sub files {
     my ($class, $dir) = @_;

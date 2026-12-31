@@ -182,7 +182,13 @@ The patches are our HIP ports of the CUDA code, which exist nowhere else: `tools
     the local chat models writing the code; (b) cadrille on the engine; (c) CAD-Recode.
 
 20. **OCR (Nanonets-OCR2-3B): served** at `POST /v1/ocr` and `/v1/ocr/jobs` (`OCR_DIR`, by default `Nanonets-OCR2-3B` in the models directory);
-    aicli's `ocr` tool still uses Tesseract (offered: the model when the server has it); decode closed at 55 ms a token (the user's decision).
+    aicli's `ocr` tool reads with it (Tesseract when the server has no OCR model, or with `engine` `tesseract`); decode closed at 55 ms a token
+    (the user's decision). **Open: another process on the GPU breaks the decode** (found 2026-12-31): with two processes decoding at once
+    every read got logits that are not numbers after 5 to 100 characters, with the 2560-row cache too; alone 8 of 8 reads were right, and
+    beside a chat in the same server 2 of 2. Not the wait (OCR launches on the default stream); suspected: the driver's context switch
+    between processes. The job now fails with "the GPU gave no valid numbers" instead of a text of `!`. To find: which one-row kernel
+    (`qi21_gemv1_bf16u`, `qi21_attn_row`), and whether the chat decode is hit too when stl-slicer runs. An answer cut at `max_tokens`
+    is not marked as cut.
     Open: JPEG pixel rows differ from the oracle's in 0.24% of values (up to 2 levels, the resize), so the describe answers are close but
     not identical; not re-checked since libjpeg is used everywhere.
 

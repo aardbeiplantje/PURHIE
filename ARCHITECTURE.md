@@ -844,8 +844,10 @@ not LiveKit (the user's choice).
 
 Nanonets-OCR2-3B (Qwen2.5-VL, 3B) runs whole on the engine: the processor, the vision tower, the language model with M-RoPE (temporal
 positions as transformers 5.5.1), the C job (`ocr_start`, `ocr_poll`, `ocr_take`, `ocr_cancel`), the Perl binding and the routes
-`POST /v1/ocr` and `/v1/ocr/jobs` (`--ocr DIR`; section 13). Pictures are rotated by their EXIF orientation and capped at 8192 patches
-(about 2048 merged tokens; the cache holds 2560 rows, prompt and answer together). JPEG decodes with libjpeg-turbo, as PIL does. The
+`POST /v1/ocr` and `/v1/ocr/jobs` (`--ocr DIR`; section 13). Pictures are rotated by their EXIF orientation; one of more than 8192 patches
+(1.6 megapixels, 2048 merged tokens), such as a scan at 300 dpi, is made smaller to fit (transformers' own `smart_resize` with that
+limit). The cache holds 5120 rows (3 GB), prompt and answer together (an answer has 2048 tokens at most). Logits
+that are not numbers end the job with an error, not with a text of `!`. JPEG decodes with libjpeg-turbo, as PIL does. The
 checkpoint's tensors are 8-byte aligned, so most decoder rows miss the 16-byte GEMV: `qi21_gemv1_bf16u` reads them 16 bytes a lane with
 2-byte head and tail reads (`tests/ocr_gemv_skew_verify`). Decode is 55 ms a token. Checked against transformers 5.5.1
 (`tools/ocr_qwen25vl_oracle.py`) on six pictures and a 382-token answer through the server (`t/76-ocr.t`).

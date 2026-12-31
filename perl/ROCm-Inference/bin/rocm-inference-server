@@ -734,7 +734,7 @@ die "--ocr $o{ocr}: not a directory\n" if $o{ocr} && !-d $o{ocr};
 if (my $dir = $o{ocr}) {
     my $f = eval { ROCm::Inference::OCR->files($dir) } or die "--ocr $dir: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n";
     $AUX{ocr} = { id => 'nanonets-ocr2-3b', aux => 'ocr', path => $dir, info => { bytes => $f->{bytes} }, dir => 1, m => undef,
-                  used => 0, queue => [], running => [] };
+                  cache_bytes => ROCm::Inference::OCR->cache_bytes, used => 0, queue => [], running => [] };
 }
 
 my $kv_type = $o{'kv-type'} // 'auto';
@@ -901,7 +901,7 @@ sub mmproj_of {
 # What a model takes while loaded: its files (pinned) and its KV caches (estimated from model_info)
 sub footprint {
     my ($r) = @_;
-    return $r->{info}{bytes} if $r->{aux};  # (a speech or image model: its files)
+    return $r->{info}{bytes} + ($r->{cache_bytes} // 0) if $r->{aux};  # (a speech or image model: its files; the OCR model's cache)
     my ($ctx, $kvt) = settings($r);
     # the files, the KV caches, and the vision tower (its file, read as the model's pages are: counted the same way)
     my $tower = $r->{m} ? ($r->{tower_bytes} // 0) : do { my $p = mmproj_of($r); defined $p ? (-s $p // 0) : 0 };
