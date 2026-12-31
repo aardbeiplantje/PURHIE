@@ -194,18 +194,9 @@ The patches are our HIP ports of the CUDA code, which exist nowhere else: `tools
     **Other OCR models (the user asked for DeepSeek-OCR, 2026-12-31; from the cards):** olmOCR-bench as each card gives it
     (different harnesses): DeepSeek-OCR 75.4 (in Chandra's table), Surya 2.5 83.7, Chandra 2 85.8 (Dutch 88.6% in its own language test);
     Nanonets-OCR2 has no figure on its card. To do, in this order:
-    (a) **Serve Surya 2.5 (0.7B), then perhaps Chandra 2 (4B), beside Nanonets** (aicli's settings offer the choice once the server lists
-    two models with the capability `ocr`). Both are `qwen3_5` with its vision tower, which the engine serves already (chat with
-    pictures). Read on 2026-12-31 with the llama.cpp CPU oracle (Q8 and Q6_K, temperature 0), wrong words:
-    | page | Nanonets (served) | Surya 2.5 | Chandra 2 |
-    |---|---|---|---|
-    | cookbook photo, upright (301 words) | 2 (turned upright by the tool) | 0 | 1 |
-    | the same, on its side | not run in this set | 4 | 12 |
-    | A4 page, 50 lines of numbers (700 words) | 0 | 1 number wrong, 1 line read twice | 0 |
-    So: no clear winner; Surya for running text and speed, not for numbers. Chandra thinks before it answers with its chat template:
-    turn that off or drop it. Prompts: Surya "OCR this image to HTML. Each block is a div with data-label and data-bbox (x0 y0 x1 y1,
-    normalized 0-1000)."; its block labels are special tokens (`<|Text|>` and four coordinates) to take out; both answer in HTML. The
-    files are in `/data/health/ocr/cmp` (scratch). Licence: OpenRAIL-M, free for personal use. OCRia-1 (4B) is a third candidate.
+    (a) Surya 2.5 (0.7B) is served beside Nanonets, which stays the default (ARCHITECTURE.md section 15). Open: **Chandra 2 (4B)** as a
+    third (`qwen3_5` with its vision tower, as Surya): it read about as well (cookbook page 1 word wrong, on its side 12, A4 page 0) and is
+    larger; it thinks before it answers with its chat template: turn that off or drop it. OCRia-1 (4B) is another candidate.
     (b) **DeepSeek-OCR** (MIT, 6.7 GB BF16; DeepSeek-OCR-2, Apache-2.0, has the same decoder): new engine work: the vision side is SAM ViT-B
     then CLIP-L with a 16x compressor, the decoder a 12-layer DeepSeek-V2 MoE (hidden 1280, 64 experts, 6 a token, no MLA). Its strength is
     few picture tokens a page (speed), not accuracy: only if (a) does not do, or for speed.

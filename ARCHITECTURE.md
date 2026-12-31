@@ -840,7 +840,7 @@ not LiveKit (the user's choice).
   LibriSpeech clips of the reference (`tools/`; WER 5.3% offline and at R=3, 152 words), `t/78-nemotron-stream.t` and
   `t/79-nemotron-server.t`.
 
-## 15. OCR (Nanonets-OCR2-3B)
+## 15. OCR (Nanonets-OCR2-3B, Surya 2.5)
 
 Nanonets-OCR2-3B (Qwen2.5-VL, 3B) runs whole on the engine: the processor, the vision tower, the language model with M-RoPE (temporal
 positions as transformers 5.5.1), the C job (`ocr_start`, `ocr_poll`, `ocr_take`, `ocr_cancel`), the Perl binding and the routes
@@ -851,6 +851,17 @@ that are not numbers end the job with an error, not with a text of `!`. JPEG dec
 checkpoint's tensors are 8-byte aligned, so most decoder rows miss the 16-byte GEMV: `qi21_gemv1_bf16u` reads them 16 bytes a lane with
 2-byte head and tail reads (`tests/ocr_gemv_skew_verify`). Decode is 55 ms a token. Checked against transformers 5.5.1
 (`tools/ocr_qwen25vl_oracle.py`) on six pictures and a 382-token answer through the server (`t/76-ocr.t`).
+
+**Several OCR models** (`--models-dir`). Surya 2.5 is served beside Nanonets: a GGUF of architecture `qwen35` with the character
+vocabulary (`tokenizer.ggml.model` = `char`) and `NAME.mmproj.gguf` beside it is an OCR model (`scan`, `ocr_scan`; its record is
+`%AUX{"ocr:ID"}`, `surya => 1`), never a chat model. Nanonets is `%AUX{ocr}` (`--ocr`, key `ocr`). `ocr_models` lists them, Nanonets
+first; `ocr_record` takes a request's `model` (unknown: 400 naming the choices). The aux dispatch loads Surya with
+`ROCm::Inference::OCRChat` (`aux_load`), the rest as before. A record's `ocr_max` is its max_tokens at most
+(Nanonets 2048; Surya 8192) and the value when a request has none; `to_text` says the answer is Surya's HTML as plain text. The memory policy is the aux one: the
+record's `info.bytes` (both files) and `cache_bytes` (`OCRChat->cache_bytes`) in `footprint`, `make_room`, `held_back`, `room_for`
+and the LRU unload. One OCR job or synchronous transcription runs at a time across the models (`%OCR` keeps the record's key). Checked
+with stand-in GGUFs (`t/76-ocr-models.t`), and Surya on the GPU (2026-12-31) on three pictures: 0 of 301 words wrong on a photographed
+cookbook page (5.8 s), 0 of 700 on an A4 page at 300 dpi (18.8 s), 13 of 13 lines of a scanned list (1.8 s).
 
 ## 16. Gemma 4 vision
 

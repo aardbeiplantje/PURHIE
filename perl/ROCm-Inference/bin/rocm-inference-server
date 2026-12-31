@@ -258,6 +258,7 @@ sub aux_load {
           : $kind eq 'trellis2-turbo' ? ROCm::Inference::Trellis2->new($a->{path}, comfyui => $o{zimage}, turbo => 1)
           : $kind eq 'qwenimage21' ? ROCm::Inference::QwenImage21->new($a->{path})
           : $kind eq 'qwenimage1' ? ROCm::Inference::QwenImage1->new($a->{path})
+          : $kind =~ /\Aocr:/ ? ROCm::Inference::OCRChat->new($a->{path})  # (Surya: the GGUF with its tower)
           : $kind eq 'ocr' ? ROCm::Inference::OCR->new($a->{path})
           : $kind eq 'flux2-4b' ? ROCm::Inference::Flux2->new($a->{path})
           : $kind =~ /\Aflux2-9b/ ? flux2_9b($a, $kind eq 'flux2-9b')
@@ -733,8 +734,18 @@ for my $dir (grep { defined } $o{'qwen-image'} // $o{zimage}) {
 die "--ocr $o{ocr}: not a directory\n" if $o{ocr} && !-d $o{ocr};
 if (my $dir = $o{ocr}) {
     my $f = eval { ROCm::Inference::OCR->files($dir) } or die "--ocr $dir: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n";
-    $AUX{ocr} = { id => 'nanonets-ocr2-3b', aux => 'ocr', path => $dir, info => { bytes => $f->{bytes} }, dir => 1, m => undef,
-                  cache_bytes => ROCm::Inference::OCR->cache_bytes, used => 0, queue => [], running => [] };
+    $AUX{ocr} = { id => 'nanonets-ocr2-3b', key => 'ocr', aux => 'ocr', path => $dir, info => { bytes => $f->{bytes} }, dir => 1, m => undef,
+                  cache_bytes => ROCm::Inference::OCR->cache_bytes, used => 0, queue => [], running => [],
+                  ocr_max => 2048, to_text => 0 };
+}
+# Surya (--models-dir, a GGUF of architecture qwen35 with the character vocabulary and NAME.mmproj.gguf beside it): an OCR model, never a
+# chat model. Its record is made by scan() under the key 'ocr:ID'; ROCm::Inference::OCRChat loads it.
+sub gguf_tokenizer {  # the GGUF's tokenizer.ggml.model ('' when it has none); the header only
+    my ($path) = @_;
+    require ROCm::Inference::GGUF;
+    my $g = eval { ROCm::Inference::GGUF::gguf_read($path) } or return '';
+    my $i = $g->{kv_index}{'tokenizer.ggml.model'};
+    return defined $i ? ($g->{kv}[$i][2] // '') : '';
 }
 
 my $kv_type = $o{'kv-type'} // 'auto';
@@ -778,7 +789,7 @@ sub scan {
     scan_qwenimage1();
     my $dir = $o{'models-dir'} or return;
     opendir my $dh, $dir or return;
-    my (%seen, @drafts);
+    my (%seen, @drafts, %seen_ocr);
     for my $f (sort readdir $dh) {
         next unless $f =~ /\.gguf\z/ && $f !~ /^mmproj/i && $f !~ /\.mmproj\.gguf\z/;  # (a sidecar vision tower: mmproj_of)
         next if $f =~ /-(\d{5})-of-\d{5}\.gguf\z/ && $1 != 1;
@@ -789,6 +800,8 @@ sub scan {
         $scanned{$path} = [ $st[9], $st[7], $info ];
         next unless $info;
         if ($info->{kind} eq 'draft') { push @drafts, [ $path, $info->{arch} ]; next }
+        $info->{tokenizer} = gguf_tokenizer($path) if $info->{kind} eq 'chat' && !defined $info->{tokenizer};
+        if ($info->{kind} eq 'chat' && $info->{tokenizer} eq 'char') { ocr_scan($path, \%seen_ocr); next }  # (Surya: an OCR model)
         next unless $info->{kind} eq 'chat' || $info->{kind} eq 'embedding';
         my $id = model_id($f);
         next if $M{$id} && !$M{$id}{dir};  # --model's name wins
@@ -797,8 +810,26 @@ sub scan {
         @$r{qw(path info)} = ($path, $info) unless $r->{m};
     }
     for my $id (grep { $M{$_}{dir} && !$seen{$_} && !$M{$_}{m} } keys %M) { delete $M{$id} }  # gone from the dir
+    for my $k (grep { $AUX{$_}{surya} && !$seen_ocr{$_} && !$AUX{$_}{m} } keys %AUX) { delete $AUX{$k} }  # gone from the dir
     %dir_drafts = ();
     push @{ $dir_drafts{ $_->[1] } }, $_->[0] for @drafts;
+}
+
+# An OCR model in --models-dir (Surya): its record under 'ocr:ID', its files and the cache it takes (see OCRChat)
+sub ocr_scan {
+    my ($path, $seen) = @_;
+    my $id = model_id($path);
+    my $bytes = eval { ROCm::Inference::OCRChat->files($path)->{bytes} };
+    if (!defined $bytes) {
+        $LOG->warn_(model => $id, event => 'ocr', msg => 'not an OCR model: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
+        return;
+    }
+    my $key = "ocr:$id";
+    $seen->{$key} = 1;
+    my $r = $AUX{$key} //= { id => $id, key => $key, aux => 'ocr', surya => 1, dir => 1, m => undef, used => 0, queue => [], running => [],
+                             cache_bytes => ROCm::Inference::OCRChat->cache_bytes, ocr_max => $ROCm::Inference::OCRChat::MAX_ANSWER, to_text => 1, info => {} };
+    $r->{path} = $path;
+    $r->{info}{bytes} = $bytes;
 }
 
 # MemAvailable in GB, for the log (the memory a load can count on)
@@ -1463,7 +1494,8 @@ sub aux_entry {
     return { id => $a->{id}, object => 'model', created => $created, owned_by => 'rocm-inference',
              status => { value => $a->{m} ? 'loaded' : $a->{pending} ? 'loading' : 'unloaded',
                          $a->{pending} && !$a->{m} ? (progress => 0 + sprintf('%.3f', $a->{pending}->progress)) : () },
-             kind => $kind, arch => undef, endpoints => $ENDPOINTS{$kind}, capabilities => $a->{caps} // [$kind], limits => model_limits($kind),
+             kind => $kind, arch => undef, endpoints => $ENDPOINTS{$kind}, capabilities => $a->{caps} // [$kind],
+             limits => $a->{ocr_max} ? { max_tokens_max => $a->{ocr_max}, max_tokens_default => $a->{ocr_max} } : model_limits($kind),
              context_length => undef, n_ctx_train => undef, bytes => $a->{info}{bytes}, (defined $loras ? (loras => $loras) : ()) };
 }
 # What each image model is for and how to call it (GET /v1/models lists these with the model; GET /v1/models?kind=image
@@ -1683,7 +1715,7 @@ route::get '/v1/version' => sub {
             image_jobs      => ($AUX{qwenimage21} || $AUX{qwenimage1} || $ZIMAGE || $MINIMAX || $AUX{sd} || grep { $_->{aux} =~ /\Aflux2-/ } values %AUX)
                                ? JSON::PP::true : JSON::PP::false, # POST /v1/images/jobs (qwen-image-2.1, qwen-image-1, and the staged models)
             audio_jobs      => $AUDIOLDM2 ? JSON::PP::true : JSON::PP::false, # POST /v1/audio/jobs (AudioLDM 2)
-            ocr_jobs        => $AUX{ocr} ? JSON::PP::true : JSON::PP::false, # POST /v1/ocr/jobs (Nanonets-OCR2-3B, --ocr)
+            ocr_jobs        => (grep { $_->{aux} eq 'ocr' } values %AUX) ? JSON::PP::true : JSON::PP::false, # POST /v1/ocr/jobs (the OCR models)
             audio_streams   => $AUX{nemotron} ? JSON::PP::true : JSON::PP::false, # POST /v1/audio/streams (live speech, --nemotron)
         },
         limits   => {
@@ -4498,27 +4530,42 @@ route::get '/v1/audio/jobs/:id/content' => sub {
     return img_content($req, img_of($req, 1));
 };
 
-# ---- OCR: one transcription at a time on the model's background thread; the request's answer is a pull response that waits for it (the
-# loop keeps serving the others). %OCR: running, gone (its client left: the answer is dropped when it is done), t0.
-sub ocr_reap {  # a transcription whose client left: taken and dropped when it is done, so the next one can start
-    return unless $OCR{running} && $OCR{gone};
-    my $O = $AUX{ocr} && $AUX{ocr}{m} or return;
-    return if $O->poll == 0;
-    eval { $O->take };
-    %OCR = ();
-    $AUX{ocr}{busy} = 0;
+# ---- OCR: one transcription at a time, on the thread of its model. The OCR models are the %AUX records of kind ocr: Nanonets-OCR2-3B
+# (--ocr DIR, key 'ocr') and each Surya GGUF in --models-dir (key 'ocr:ID'); Nanonets is the default, the others follow by id. A record:
+# id, key, path, info (bytes), m (the loaded model), busy, used, cache_bytes, ocr_max (max_tokens at most), to_text (the answer
+# is ROCm::Inference::OCRChat's to_text). The request's answer is a pull response that waits for the transcription (the loop keeps
+# serving the others). %OCR: running, rec (the record's key), gone (its client left: the answer is dropped when it is done), t0, job.
+sub ocr_models {  # the OCR models: Nanonets first, then the others by id
+    scan();
+    return sort { ($a->{key} eq 'ocr' ? 0 : 1) <=> ($b->{key} eq 'ocr' ? 0 : 1) || $a->{id} cmp $b->{id} }
+           grep { $_->{aux} eq 'ocr' } values %AUX;
 }
-
-# POST /v1/ocr: the transcription of a picture by nanonets-ocr2-3b (--ocr DIR): a JSON body with the picture in base64 (PNG or JPEG, or a
-# data URL), the optional prompt (the OCR prompt by default) and max_tokens (512 by default, 2048 at most). The answer is
-# {object: "ocr", model, text}. One at a time: 429 while one is made, 503 while an image or a 3D job holds the device. The OCR jobs
-# (POST /v1/ocr/jobs, below) take the same options and share the model's thread.
-sub ocr_options {  # the request's JSON body checked: {image (the picture's bytes), prompt, max (max_tokens)}
+sub ocr_record {  # the model a request names (none: the default); a name that is not one of them is 400, with the names
+    my ($name) = @_;
+    my @all = ocr_models();
+    error(503, 'no OCR model: start the server with --ocr DIR, or put a Surya model (NAME.gguf with NAME.mmproj.gguf) in --models-dir',
+          'server_error') unless @all;
+    return $all[0] unless defined $name;
+    my ($r) = grep { $_->{id} eq $name } @all;
+    error(400, "ocr: no model '$name'; the OCR models are " . join(', ', map { $_->{id} } @all), 'invalid_request_error') unless $r;
+    return $r;
+}
+sub ocr_text {  # the answer as the model's clients get it: Surya's HTML as plain text, Nanonets's text as it is
+    my ($r, $raw) = @_;
+    return $r->{to_text} ? ROCm::Inference::OCRChat::to_text($raw) : $raw;
+}
+# max_tokens of a request, for its model: the model's limit when it has none (a reading ends by itself), else 1 to that limit
+sub ocr_max_tokens {
+    my ($r, $max) = @_;
+    return $r->{ocr_max} unless defined $max;
+    error(400, "max_tokens: a whole number from 1 to $r->{ocr_max}") unless !ref $max && $max =~ /\A\d+\z/ && $max >= 1 && $max <= $r->{ocr_max};
+    return $max;
+}
+sub ocr_options {  # the request's JSON body checked: {image (the picture's bytes), prompt, max (max_tokens), rec (the model's record)}
     my ($p) = @_;
     ref $p eq 'HASH' or error(400, 'expected a JSON object (Content-Type: application/json)');
-    error(503, 'no OCR model: start the server with --ocr DIR', 'server_error') unless $AUX{ocr};
-    my $model = $p->{model} // $AUX{ocr}{id};
-    error(400, "ocr: the model is $AUX{ocr}{id}, not '$model'") unless $model eq $AUX{ocr}{id};
+    error(400, 'model: a string') if defined $p->{model} && ref $p->{model};
+    my $rec = ocr_record($p->{model});
     my $b64 = $p->{image};
     error(400, "'image' is required: the picture in base64 (PNG or JPEG) or a data URL") unless defined $b64 && !ref $b64 && length $b64;
     $b64 =~ s/\Adata:[^,]*,//;
@@ -4528,14 +4575,27 @@ sub ocr_options {  # the request's JSON body checked: {image (the picture's byte
     my $prompt = $p->{prompt};
     error(400, 'prompt: a string') if defined $prompt && ref $prompt;
     error(400, 'prompt: at most 1000 characters') if defined $prompt && length $prompt > 1000;
-    my $max = $p->{max_tokens} // 512;
-    error(400, 'max_tokens: a whole number from 1 to 2048') unless $max =~ /\A\d+\z/ && $max >= 1 && $max <= 2048;
-    return { image => $image, prompt => $prompt, max => $max };
+    my $max = ocr_max_tokens($rec, $p->{max_tokens});
+    return { image => $image, prompt => $prompt, max => $max, rec => $rec };
 }
+sub ocr_reap {  # a transcription whose client left: taken and dropped when it is done, so the next one can start
+    return unless $OCR{running} && $OCR{gone};
+    my $r = $AUX{ $OCR{rec} // '' };
+    my $O = $r && $r->{m} or do { %OCR = (); return };
+    return if $O->poll == 0;
+    eval { $O->take };
+    %OCR = ();
+    $r->{busy} = 0;
+}
+
+# POST /v1/ocr: the transcription of a picture (a JSON body with the picture in base64: PNG or JPEG, or a data URL; the optional model
+# (the default: nanonets-ocr2-3b), prompt (the model's own by default) and max_tokens). The answer is {object: "ocr", model, text}. One at
+# a time: 429 while one is made, 503 while an image or a 3D job holds the device. The OCR jobs (POST /v1/ocr/jobs, below) take the same
+# options and share the thread.
 route::post '/v1/ocr' => sub {
     my ($req) = @_;
     my $o = ocr_options($req->{json});
-    my ($image, $prompt, $max) = @$o{qw(image prompt max)};
+    my ($image, $prompt, $max, $rec) = @$o{qw(image prompt max rec)};
     job3d_reap();
     error(503, 'the device is busy with a 3D generation' . job3d_running_note($req) . ': try again when it completes', 'server_error')
         if defined $JOB3D_RUN;
@@ -4543,14 +4603,14 @@ route::post '/v1/ocr' => sub {
     error(503, qi_busy_text(), 'server_error') if $QI21{running};
     ocr_reap();
     error(429, 'a transcription is being made: try again when it is done', 'rate_limit_error') if $OCR{running};
-    my $O = eval { aux_get('ocr') } or error(500, 'nanonets-ocr2-3b: ' . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
+    my $O = eval { aux_get($rec->{key}) } or error(500, "$rec->{id}: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r), 'server_error');
     my $started = eval { $O->start($image, prompt => $prompt, max_tokens => $max) };
     error(400, ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) =~ s/\AROCm::Inference: ocr_start: //r) unless defined $started;
     error(429, 'a transcription is being made: try again when it is done', 'rate_limit_error') unless $started;
-    %OCR = (running => 1, t0 => Time::HiRes::time());
-    $AUX{ocr}{busy} = 1;
-    $AUX{ocr}{used} = ++$stamp;
-    $LOG->info('request', event => 'ocr', msg => sprintf('nanonets-ocr2-3b: started, %d bytes of picture, %d tokens at most', length $image, $max));
+    %OCR = (running => 1, t0 => Time::HiRes::time(), rec => $rec->{key});
+    $rec->{busy} = 1;
+    $rec->{used} = ++$stamp;
+    $LOG->info('request', event => 'ocr', msg => sprintf('%s: started, %d bytes of picture, %d tokens at most', $rec->{id}, length $image, $max));
     my $done = 0;
     return pull(200, ['Content-Type' => 'application/json'], sub {
         return undef if $done;
@@ -4560,28 +4620,29 @@ route::post '/v1/ocr' => sub {
         my $why = $@;
         my $secs = Time::HiRes::time() - $OCR{t0};
         %OCR = ();
-        $AUX{ocr}{busy} = 0;
-        $AUX{ocr}{used} = ++$stamp;
+        $rec->{busy} = 0;
+        $rec->{used} = ++$stamp;
         if (!defined $text) {  # (the status was sent: the error comes as the body)
             $why =~ s/ at \S+ line \d+\.?\n?\z//;
-            $LOG->error(event => 'ocr', msg => "nanonets-ocr2-3b: $why");
+            $LOG->error(event => 'ocr', msg => "$rec->{id}: $why");
             return \($J->encode({ error => { message => $why, type => 'server_error' } }));
         }
-        $LOG->info('request', event => 'ocr', msg => sprintf('nanonets-ocr2-3b: %.1f s, %d characters', $secs, length $text));
-        return \($J->encode({ object => 'ocr', model => $AUX{ocr}{id}, created => time, text => $text }));
+        $text = ocr_text($rec, $text);
+        $LOG->info('request', event => 'ocr', msg => sprintf('%s: %.1f s, %d characters', $rec->{id}, $secs, length $text));
+        return \($J->encode({ object => 'ocr', model => $rec->{id}, created => time, text => $text }));
     }, on_close => sub {  # the client left: nobody wants the transcription, so the job is cancelled
         return unless $OCR{running};
         $OCR{gone} = 1;
         $O->cancel;
-        $LOG->info('request', event => 'ocr', msg => 'nanonets-ocr2-3b: the client left: cancelled');
+        $LOG->info('request', event => 'ocr', msg => "$rec->{id}: the client left: cancelled");
     });
 };
 
 # ---- OCR jobs: POST /v1/ocr/jobs queues a picture (the body of POST /v1/ocr) and answers 202 with the job's state, at once; GET
 # /v1/ocr/jobs/ID/content is the answer ({object: "ocr", model, created, text}) once the state is completed. GET /v1/ocr/jobs lists the
 # user's jobs, GET /v1/ocr/jobs/ID is a job's state and DELETE /v1/ocr/jobs/ID cancels it (a queued one at once, a running one after its
-# current token). The jobs and the synchronous route share the model's thread: one transcription at a time, and a job waits for the
-# device as the image jobs do (ocr_job_drive, in the tick).
+# current token). The jobs and the synchronous route share the thread: one transcription at a time, and a job waits for the device as
+# the image jobs do (ocr_job_drive, in the tick).
 my (%OCRJOB, @OCRJOB_ORDER, $OCRJOB_SEQ);
 my $OCRJOB_OPEN_MAX = 8;  # queued and running at once
 my $OCRJOB_KEEP = 32;     # finished jobs kept (their answers with them)
@@ -4619,11 +4680,13 @@ sub ocr_job_queue {  # the job of an OCR request's options: its picture waits un
     my $open = grep { $OCRJOB{$_}{status} =~ /\A(?:queued|in_progress)\z/ } @OCRJOB_ORDER;
     error(429, "$open OCR jobs are queued or running (at most $OCRJOB_OPEN_MAX): try again when one is done", 'rate_limit_error')
         if $open >= $OCRJOB_OPEN_MAX;
+    my $rec = $o->{rec};
     my $id = sprintf 'ocr_%x_%d', time, ++$OCRJOB_SEQ;
-    my $j = $OCRJOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $AUX{ocr}{id},
+    my $j = $OCRJOB{$id} = { id => $id, user => img_user($req), status => 'queued', created => time, model => $rec->{id}, key => $rec->{key},
                              picture => $o->{image}, prompt => $o->{prompt}, max => $o->{max}, options => { max_tokens => $o->{max} } };
     push @OCRJOB_ORDER, $id;
-    $LOG->info('request', event => 'ocr', msg => sprintf('%s: queued (%d bytes of picture, %d tokens at most)', $id, length $o->{image}, $o->{max}));
+    $LOG->info('request', event => 'ocr', msg => sprintf('%s: queued on %s (%d bytes of picture, %d tokens at most)',
+                                                         $id, $rec->{id}, length $o->{image}, $o->{max}));
     ocr_job_drive();
     ocr_job_prune();
     return $j;
@@ -4634,20 +4697,22 @@ sub ocr_job_drive {  # the OCR jobs, once a round (the tick) and when one is que
     if (defined $OCR{job}) {
         my $j = $OCRJOB{ $OCR{job} };
         act("job:$OCR{job}", job_act_text($j ? $j->{model} : 'ocr', undef, 0)) if $j;
-        my $O = $AUX{ocr} && $AUX{ocr}{m};
+        my $r = $AUX{ $OCR{rec} // '' };
+        my $O = $r && $r->{m};
         return if !$O || $O->poll == 0;
         my $text = eval { $O->take };
         my $why = $@;
         act("job:$OCR{job}", undef);
         %OCR = ();
-        $AUX{ocr}{busy} = 0;
-        $AUX{ocr}{used} = ++$stamp;
+        $r->{busy} = 0;
+        $r->{used} = ++$stamp;
         if ($j) {
             $j->{ended} = Time::HiRes::time();
             if ($j->{cancel}) {
                 @$j{qw(status error)} = ('cancelled', 'cancelled');
                 $LOG->info('request', event => 'ocr', msg => "$j->{id}: cancelled");
             } elsif (defined $text) {
+                $text = ocr_text($r, $text);
                 @$j{qw(status text)} = ('completed', $text);
                 $LOG->info('request', event => 'ocr', msg => sprintf('%s: %.1f s, %d characters', $j->{id}, $j->{ended} - $j->{t0}, length $text));
             } else {
@@ -4661,7 +4726,8 @@ sub ocr_job_drive {  # the OCR jobs, once a round (the tick) and when one is que
     my ($next) = grep { $OCRJOB{$_}{status} eq 'queued' } @OCRJOB_ORDER;
     return unless defined $next;
     my $j = $OCRJOB{$next};
-    my $O = eval { aux_get('ocr') };
+    my $r = $AUX{ $j->{key} };
+    my $O = eval { $r ? aux_get($j->{key}) : die "the model is not served\n" };
     my $started = $O && eval { $O->start($j->{picture}, prompt => $j->{prompt}, max_tokens => $j->{max}) };
     my $why = $@;
     delete $j->{picture};  # (the thread has its copy, or the job fails here)
@@ -4672,10 +4738,10 @@ sub ocr_job_drive {  # the OCR jobs, once a round (the tick) and when one is que
         return;
     }
     @$j{qw(status t0)} = ('in_progress', Time::HiRes::time());
-    %OCR = (running => 1, t0 => $j->{t0}, job => $next);
-    $AUX{ocr}{busy} = 1;
-    $AUX{ocr}{used} = ++$stamp;
-    $LOG->info('request', event => 'ocr', msg => sprintf('%s: nanonets-ocr2-3b started, %d tokens at most', $next, $j->{max}));
+    %OCR = (running => 1, t0 => $j->{t0}, job => $next, rec => $j->{key});
+    $r->{busy} = 1;
+    $r->{used} = ++$stamp;
+    $LOG->info('request', event => 'ocr', msg => sprintf('%s: %s started, %d tokens at most', $next, $j->{model}, $j->{max}));
 }
 
 sub ocr_job_cancel {  # DELETE: a queued job at once; a running one stops after its current token (it ends as cancelled)
@@ -4689,7 +4755,8 @@ sub ocr_job_cancel {  # DELETE: a queued job at once; a running one stops after 
     error(409, "OCR job '$j->{id}' is $j->{status}: only a queued or running one is cancelled", 'invalid_request_error')
         unless $j->{status} eq 'in_progress';
     $j->{cancel} = 1;
-    my $O = $AUX{ocr} && $AUX{ocr}{m};
+    my $r = defined $OCR{rec} ? $AUX{ $OCR{rec} } : undef;
+    my $O = $r && $r->{m};
     $O->cancel if $O && defined $OCR{job} && $OCR{job} eq $j->{id};
     $LOG->info('request', event => 'ocr', msg => "$j->{id}: cancel requested");
     return ocr_job_entry($j);
@@ -5895,7 +5962,7 @@ pages, so loading one unloads the other when it is idle.
 =item --ocr F<dir>
 
 Nanonets-OCR2-3B (Qwen2.5-VL, 3B), for C<POST /v1/ocr>: a picture (base64 in the JSON body: PNG or JPEG, or a data URL) to its
-transcription, with the checkpoint's chat template and the prompt (the OCR prompt by default; C<max_tokens>, 512 by default). F<dir>
+transcription, with the checkpoint's chat template and the prompt (the OCR prompt by default; C<max_tokens>, 2048 by default and at most). F<dir>
 holds the checkpoint's two safetensors files and F<tokenizer.json>. The answer is C<{object: "ocr", model, text}>. Loaded by its first
 request (about 7 GB of files, a unit of the memory policy); one transcription at a time (429 while one runs; 503 while an image or a 3D job
 holds the device). Greedy decoding; a picture with more than 8192 patches of 14 x 14 (about 4000 merged tokens) is refused.
@@ -5904,6 +5971,28 @@ C<GET /v1/ocr/jobs> lists the user's OCR jobs, C<GET /v1/ocr/jobs/ID> is a job's
 job at once and a running one after its current token (state C<cancelled>), and C<GET /v1/ocr/jobs/ID/content> is the answer
 (C<{object: "ocr", model, created, text}>) once the state is C<completed>. The jobs run one at a time, when the device is free (an
 image or a 3D job holds it first), and at most 8 are open at once (429); 32 finished jobs are kept in memory.
+
+=back
+
+=head2 OCR models: the C<model> field, the limits and the default
+
+The OCR models are the models of kind C<ocr> in C<GET /v1/models> (capability C<ocr>; never chat models). Two kinds are served:
+Nanonets-OCR2-3B (C<--ocr DIR>, id C<nanonets-ocr2-3b>, the default) and Surya 2.5 (a GGUF in C<--models-dir>, id the file's name
+without C<.gguf>, e.g. C<surya-ocr-2.5>). C<POST /v1/ocr> and C<POST /v1/ocr/jobs> take C<model> (a string): with none, the default
+(Nanonets; without C<--ocr>, the first of the others by name). A name that is not one of them is a 400 that names the choices. A chat
+request for an OCR model is refused with a 400 that names the endpoint.
+
+Surya (Qwen3.5 with a character vocabulary, C<ROCm::Inference::OCRChat>): a GGUF of architecture C<qwen35> whose tokenizer is C<char>,
+with C<NAME.mmproj.gguf> beside it (its vision tower). Its answer is HTML (a block per label, with its box), and the text the server
+returns is that HTML as plain text (C<ROCm::Inference::OCRChat::to_text>): paragraphs, lists, tables kept as HTML. The context is 20480
+tokens (a larger picture is made smaller, never refused). Its memory (the files, and the cache of its 6 full-attention layers) is
+counted as the other models' are.
+
+max_tokens is per model: Nanonets at most 2048, Surya at most 8192 (a character is a token, so a page of text takes thousands). With
+none given it is the model's limit: a reading ends by itself. A value out of range is a 400 that names the limit. GET /v1/models lists
+each model's C<limits.max_tokens_max> and C<limits.max_tokens_default>.
+
+=over
 
 =item --health I<dir>
 

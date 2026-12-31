@@ -20,6 +20,11 @@
 // U+2581 (a space prefix first if add_space_prefix), the text is split into UTF-8 characters and the bigram that is
 // the highest-scoring token (tokenizer.ggml.scores; leftmost on ties) is merged until none is left; a final piece
 // that is no token is split back along its merges, down to <0xXX> byte tokens. add_eos_token appends EOS.
+//
+// tokenizer.ggml.model = "char" is a character vocabulary (Surya's tokenizer.json: WordLevel, one token per Unicode
+// code point, Split on [\s\S] Isolated, Fuse decoder): the tokens are raw UTF-8 and stage 2 is one token per code
+// point (a code point that is no token is the unknown token); stage 3 is skipped, and decoding is the token text
+// as it is. The special tokens are matched first, as in the other kinds.
 
 #include "inference_log.h"
 #include "tokenizer.h"
@@ -135,7 +140,7 @@ uint32_t ascii_lower(uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
 
 // ---------------------------------------------------------------- pre-tokenizers
 
-enum PreType { PRE_QWEN2, PRE_QWEN35, PRE_GEMMA4, PRE_LLAMA3, PRE_SPM, PRE_GPT2 };
+enum PreType { PRE_QWEN2, PRE_QWEN35, PRE_GEMMA4, PRE_LLAMA3, PRE_SPM, PRE_GPT2, PRE_CHAR };
 
 // Word lengths (in codepoints) for GPT-2's regex (RoBERTa's too):
 //   's|'t|'re|'ve|'m|'ll|'d | ?\p{L}+ | ?\p{N}+ | ?[^\s\p{L}\p{N}]+ | \s+(?!\S) | \s+
@@ -287,6 +292,7 @@ struct tokenizer {
     std::unordered_map<std::string, int> vocab_map;    // token text -> id
     std::unordered_map<std::string, int> merge_rank;   // "left right" -> rank (lower merges first)
     std::vector<int> specials;                         // CONTROL/USER_DEFINED/UNKNOWN ids, longest text first
+    std::vector<uint8_t> normalized_added;             // id -> 1 for an added token matched after the others (PRE_CHAR)
     PreType pre = PRE_QWEN2;
     int bos_id = -1, eos_id = -1, pad_id = -1, unk_id = -1;
     bool add_bos = false, add_eos = false, add_space_prefix = false;
@@ -479,6 +485,16 @@ struct tokenizer {
     // Pre-tokenize + byte-encode + BPE one span of plain text
     void encode_text(const std::string& text, std::vector<int>& out) const {
         if (pre == PRE_GEMMA4) { encode_text_gemma4(text, out); return; }
+        if (pre == PRE_CHAR) {  // one token per code point; a code point that is no token is the unknown token
+            for (uint32_t c : utf8_to_cpts(text)) {
+                std::string one;
+                append_utf8(one, c);
+                const int id = lookup(one);
+                if (id >= 0) out.push_back(id);
+                else if (unk_id >= 0) out.push_back(unk_id);
+            }
+            return;
+        }
         if (pre == PRE_SPM) {
             std::string esc;
             for (char c : text) {
@@ -504,11 +520,56 @@ struct tokenizer {
         }
     }
 
+    struct Frag { int id; size_t off, len; };  // id >= 0: special token; else text[off, off + len)
+
+    // (PRE_CHAR) the added tokens as Hugging Face splits them (its AddedVocabulary): first the tokens that are not
+    // normalized (the specials, and the added text that is not normalized), then the normalized ones in the plain text
+    // that is left. Each pass takes the leftmost match, the longest at a position ("all" is taken from "Hallo" before
+    // "Ha", as HF does; "<|im_end|>" before ").<").
+    std::vector<Frag> split_char_specials(const std::string& text) const {
+        std::vector<Frag> frags = {{-1, 0, text.size()}};
+        for (int late = 0; late <= 1; ++late) {
+            std::unordered_map<std::string, int> of_len;
+            std::vector<size_t> lens;
+            for (int id : specials) {
+                if (vocab[id].empty() || (late != 0) != (normalized_added[id] != 0)) continue;
+                of_len.emplace(vocab[id], id);
+                if (std::find(lens.begin(), lens.end(), vocab[id].size()) == lens.end()) lens.push_back(vocab[id].size());
+            }
+            std::sort(lens.begin(), lens.end(), std::greater<size_t>());
+            if (of_len.empty()) continue;
+            std::vector<Frag> next;
+            for (const Frag& f : frags) {
+                if (f.id >= 0) { next.push_back(f); continue; }
+                const size_t end = f.off + f.len;
+                size_t plain = f.off;
+                for (size_t i = f.off; i < end;) {
+                    int hit = -1;
+                    size_t hit_len = 0;
+                    for (size_t len : lens) {
+                        if (i + len > end) continue;
+                        auto it = of_len.find(text.substr(i, len));
+                        if (it != of_len.end()) { hit = it->second; hit_len = len; break; }
+                    }
+                    if (hit < 0) { ++i; continue; }
+                    if (i > plain) next.push_back({-1, plain, i - plain});
+                    next.push_back({hit, i, hit_len});
+                    i += hit_len;
+                    plain = i;
+                }
+                if (plain < end) next.push_back({-1, plain, end - plain});
+            }
+            frags.swap(next);
+        }
+        return frags;
+    }
+
     // Split on special tokens (longest first, as llama.cpp's tokenizer_st_partition), BPE the rest
     void encode(const std::string& text, std::vector<int>& out) const {
-        struct Frag { int id; size_t off, len; };  // id >= 0: special token; else text[off, off + len)
         std::vector<Frag> frags = {{-1, 0, text.size()}};
-        for (int sid : specials) {
+        if (pre == PRE_CHAR) frags = split_char_specials(text);
+        static const std::vector<int> none;  // (PRE_CHAR is split above)
+        for (int sid : (pre == PRE_CHAR ? none : specials)) {
             const std::string& st = vocab[sid];
             if (st.empty()) continue;
             std::vector<Frag> next;
@@ -546,7 +607,10 @@ struct tokenizer {
     void piece(int id, std::string& out) const {
         if (id < 0 || id >= (int)vocab.size()) return;
         const std::string& t = vocab[id];
-        if (type[id] == TT_CONTROL || type[id] == TT_USER_DEFINED || type[id] == TT_UNKNOWN) { out += t; return; }
+        if (type[id] == TT_CONTROL || type[id] == TT_USER_DEFINED || type[id] == TT_UNKNOWN || pre == PRE_CHAR) {
+            out += t;
+            return;
+        }
         if (pre == PRE_GEMMA4 || pre == PRE_SPM) {
             if (type[id] == TT_BYTE && t.size() == 6 && t.compare(0, 3, "<0x") == 0) {
                 out += (char)std::stoi(t.substr(3, 2), nullptr, 16);
@@ -685,14 +749,16 @@ tokenizer_t* tokenizer_load_from_gguf(void* gguf_model) {
 
     const char* model = gguf_tokenizer_type(m);
     const bool gemma4 = model && strcmp(model, "gemma4") == 0, spm = model && strcmp(model, "llama") == 0;
-    if (!model || (strcmp(model, "gpt2") != 0 && !gemma4 && !spm)) {
-        INFER_LOG("[tokenizer] unsupported tokenizer.ggml.model '%s' (gpt2 BPE, gemma4, llama SPM)\n", model ? model : "");
+    const bool chr = model && strcmp(model, "char") == 0;
+    if (!model || (strcmp(model, "gpt2") != 0 && !gemma4 && !spm && !chr)) {
+        INFER_LOG("[tokenizer] unsupported tokenizer.ggml.model '%s' (gpt2 BPE, gemma4, llama SPM, char)\n", model ? model : "");
         return nullptr;
     }
     const char* pre = gguf_pre_type(m);
     PreType pt;
     if (gemma4) pt = PRE_GEMMA4;
     else if (spm) pt = PRE_SPM;
+    else if (chr) pt = PRE_CHAR;
     else if (pre && strcmp(pre, "qwen35") == 0) pt = PRE_QWEN35;
     else if (pre && strcmp(pre, "qwen2") == 0) pt = PRE_QWEN2;
     else if (pre && (!strcmp(pre, "llama3") || !strcmp(pre, "llama-v3") || !strcmp(pre, "llama-bpe") ||
@@ -724,6 +790,19 @@ tokenizer_t* tokenizer_load_from_gguf(void* gguf_model) {
             int32_t v;
             memcpy(&v, (const char*)types + i * 4, 4);
             t->type[i] = v;
+        }
+    }
+    if (chr) {  // the added tokens that HF matches after the others (normalized: true in tokenizer.json)
+        int32_t nt = -1;
+        const void* nd = nullptr;
+        size_t n_nd = 0;
+        t->normalized_added.assign(n_vocab, 0);
+        if (gguf_kv_get_array(m, "tokenizer.ggml.added_normalized", &nt, &nd, &n_nd) == 0 && (nt == 5 || nt == 4)) {
+            for (size_t i = 0; i < n_nd; ++i) {
+                int32_t v;
+                memcpy(&v, (const char*)nd + i * 4, 4);
+                if (v >= 0 && (size_t)v < n_vocab) t->normalized_added[v] = 1;
+            }
         }
     }
     t->bos_id = (int)kv_int(m, "tokenizer.ggml.bos_token_id", -1);

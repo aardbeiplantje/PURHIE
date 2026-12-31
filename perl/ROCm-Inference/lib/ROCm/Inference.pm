@@ -1009,13 +1009,13 @@ sub gemma3_encode { my ($v, $bytes) = @_; return ROCm::Inference::_g3v_encode($v
 sub gemma3_n_soft { $_[0]{info}[1] }
 
 # the image processor: ($rows, $grid_h, $grid_w) for an image file's bytes. The pixel bounds: at least 65536 pixels (a smaller
-# picture is enlarged); no maximum unless max_pixels is given, so a bigger picture keeps its size (the processor's 16 MP
-# default is not applied: 2026-12-04). 1e18 is the C side's "no maximum".
+# picture is enlarged); no maximum unless max_pixels is given (or the tower's own, set by its owner: OCRChat), so a bigger
+# picture keeps its size (the processor's 16 MP default is not applied: 2026-12-04). 1e18 is the C side's "no maximum".
 sub pixels {
     my ($v, $bytes, %o) = @_;
     my ($n_out, $merge, $patch, $temporal, $mean, $sd) = @{ $v->{info} };
-    return ROCm::Inference::_image_pixels($bytes, $patch, $merge, $temporal, $mean, $sd, $o{min_pixels} // 65536,
-                                          $o{max_pixels} // 1e18);
+    return ROCm::Inference::_image_pixels($bytes, $patch, $merge, $temporal, $mean, $sd, $o{min_pixels} // $v->{min_pixels} // 65536,
+                                          $o{max_pixels} // $v->{max_pixels} // 1e18);
 }
 
 sub encode {
@@ -2682,6 +2682,256 @@ sub poll { ROCm::Inference::_ocr_poll($_[0]{h}) }
 sub take { ROCm::Inference::_ocr_take($_[0]{h}) }
 sub cancel { ROCm::Inference::_ocr_cancel($_[0]{h}) }
 sub DESTROY { ROCm::Inference::_ocr_close($_[0]{h}) if $_[0]{h} }
+
+package ROCm::Inference::OCRChat;
+
+# Surya 2.5 (Qwen3.5 with a character vocabulary; NAME.mmproj.gguf beside it) on the engine's chat path: a picture to its
+# transcription, the default prompt's HTML (each block a <|Label|><|x0|><|y0|><|x1|><|y1|> header and its tags), as the text
+# the server returns (to_text). The picture goes to the tower as the chat's image. A picture too large for the context is
+# made smaller (the tower's max_pixels), never refused. start / poll / take / cancel as ROCm::Inference::OCR's: poll runs the
+# stream for about $SLICE seconds at most and returns 0 while it goes on, so the server answers in between. Greedy (temperature
+# 0), no thinking (the template has none), the loop guard on: a loop ends the answer with the text so far.
+our $CTX = 20480;        # the context: the picture's tokens, the prompt and the answer
+our $MAX_ANSWER = 8192;  # max_tokens's limit: a whole A4 page at 300 dpi is some 6000 characters' tokens
+our $PROMPT = 'OCR this image to HTML. Each block is a div with data-label and data-bbox (x0 y0 x1 y1, normalized 0-1000).';
+our $SLICE = 0.04;
+
+sub files {
+    my ($class, $gguf) = @_;
+    (my $mm = $gguf) =~ s/\.gguf\z/.mmproj.gguf/ or die "ocr: $gguf is not a .gguf file\n";
+    for ($gguf, $mm) { die "ocr: no file $_\n" unless -f $_ }
+    return { model => $gguf, mmproj => $mm, bytes => (-s $gguf) + (-s $mm) };
+}
+
+# the context's keys and values: 6 full-attention layers (every 4th of 24), 2 KV heads of 256, 2 bytes an element
+sub cache_bytes { return $CTX * 6 * 2 * 2 * 256 * 2 }
+
+sub new {
+    my ($class, $gguf) = @_;
+    my $f = $class->files($gguf);
+    my $m = ROCm::Inference::load_model($f->{model});
+    ROCm::Inference::set_kv_type($m, 'f16');  # (the server's choice for a context under 32768)
+    ROCm::Inference::kv_cache_init($m, $CTX);
+    my $v = ROCm::Inference::vision_load($f->{mmproj});
+    my ($n_out, $merge, $patch) = $v->info;
+    die "ocr: the tower's output ($n_out) is not the model's width\n" unless $n_out == ROCm::Inference::hidden_size($m);
+    # the picture's tokens: (patch * merge)^2 pixels each; the answer and a margin for the prompt come out of the context
+    $v->{max_pixels} = ($CTX - $MAX_ANSWER - 512) * ($patch * $merge) ** 2;
+    return bless { m => $m, v => $v, files => $f, state => 'none', text => '' }, $class;
+}
+
+sub start {
+    my ($o, $picture, %opt) = @_;
+    return 0 if $o->{state} eq 'running';
+    die "ocr: the picture is empty\n" unless defined $picture && length $picture;
+    my $max = $opt{max_tokens} // $MAX_ANSWER;
+    die "ocr: max_tokens: 1 to $MAX_ANSWER, not '$max'\n" unless $max =~ /\A\d+\z/ && $max >= 1 && $max <= $MAX_ANSWER;
+    my $msg = [{ role => 'user', content => [{ type => 'image' }, { type => 'text', text => $opt{prompt} // $PROMPT }] }];
+    my $c = ROCm::Inference::chat_start($o->{m}, $msg, {
+        images => [$picture], vision => $o->{v}, max_new_tokens => $max, temperature => 0, loop_guard => 1,
+        reuse_prefix => 0,
+    });
+    @$o{qw(c state text error)} = ($c, 'running', '', undef);
+    return 1;
+}
+
+sub poll {
+    my ($o) = @_;
+    $o->_slice if $o->{state} eq 'running';
+    return $o->{state} eq 'done' ? 1 : $o->{state} eq 'failed' ? -1 : $o->{state} eq 'running' ? 0 : 2;
+}
+
+# one slice of the stream: steps until it ends or $SLICE seconds have gone; 1 when the job is still running
+sub _slice {
+    my ($o) = @_;
+    my $t0 = Time::HiRes::time();
+    my $ok = eval {
+        while (1) {
+            my (undef, $going) = $o->{c}->step;
+            if (!$going) {
+                my ($content, $why) = $o->{c}->result;
+                @$o{qw(state text)} = ('done', $content // '');
+                $o->{stats} = { prompt => $o->{c}->prompt_tokens, tokens => $o->{c}->tokens, reason => $why };
+                last;
+            }
+            last if Time::HiRes::time() - $t0 >= $SLICE;
+        }
+        1;
+    };
+    unless ($ok) {
+        my $why = $@ || 'the stream failed';
+        @$o{qw(state error)} = ('failed', $why);
+        delete $o->{c};
+    }
+    return $o->{state} eq 'running' ? 1 : 0;
+}
+
+# the last job's counts: the prompt's tokens (the picture's included), the answer's tokens, the stop reason
+sub stats { $_[0]{stats} }
+
+sub take {
+    my ($o) = @_;
+    die "ocr: no finished job\n" unless $o->{state} eq 'done' || $o->{state} eq 'failed';
+    my ($state, $text, $error) = @$o{qw(state text error)};
+    @$o{qw(state text error c)} = ('none', '', undef, undef);
+    die "ocr: " . ($error =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n" if $state eq 'failed';
+    return $text;
+}
+
+sub cancel {
+    my ($o) = @_;
+    return 0 unless $o->{state} eq 'running';
+    $o->{c}{stream}->free if $o->{c} && $o->{c}{stream};
+    @$o{qw(state error)} = ('failed', 'cancelled');
+    delete $o->{c};
+    return 1;
+}
+
+# to_text($raw): the transcription's plain text, as Nanonets's OCR gives it. Each block (its header and the tags up to the
+# next header) becomes paragraphs: p, h1..h6 and div are paragraphs separated by an empty line, br a newline, li a "- " line
+# (numbered in an ol), b i u span small big off, sup and sub keep their content, math is $...$, a table stays HTML (its
+# closing tags added, data-cs / data-rs as colspan / rowspan, data-kind dropped). Entities are decoded. Image, Figure and
+# Picture blocks without text are dropped; the other labels' text is kept. Pure Perl: no model.
+sub to_text {
+    my ($raw) = @_;
+    return '' unless defined $raw;
+    my @heads;  # [start, end, label] of each header
+    while ($raw =~ /<\|([A-Za-z][\w\- ]*)\|>(?:<\|\d+\|>){0,4}/g) {
+        push @heads, [ $-[0], $+[0], $1 ];
+    }
+    my @blocks;
+    my $first = @heads ? substr($raw, 0, $heads[0][0]) : $raw;
+    push @blocks, [ '', $first ] if $first =~ /\S/;
+    for my $i (0 .. $#heads) {
+        my $end = $i < $#heads ? $heads[$i + 1][0] : length $raw;
+        push @blocks, [ $heads[$i][2], substr($raw, $heads[$i][1], $end - $heads[$i][1]) ];
+    }
+    my @paras;
+    for my $b (@blocks) {
+        my ($label, $body) = @$b;
+        $body =~ s/<\|\d+\|>//g;
+        my @p = _html_paragraphs($body);
+        next if !@p && $label =~ /\A(?:Image|Figure|Picture)\z/i;
+        push @paras, @p;
+    }
+    return join "\n\n", @paras;
+}
+
+my %ENT = (amp => '&', lt => '<', gt => '>', quot => '"', apos => "'", nbsp => ' ');
+sub _entities {
+    my ($t) = @_;
+    $t =~ s/&(amp|lt|gt|quot|apos|nbsp);/$ENT{$1}/g;
+    $t =~ s/&#[xX]([0-9a-fA-F]+);/_chr_or_space(hex $1)/ge;
+    $t =~ s/&#(\d+);/_chr_or_space($1)/ge;
+    $t =~ s/&amp;/&/g;
+    return $t;
+}
+sub _chr_or_space { my ($n) = @_; return $n > 0x10FFFF ? ' ' : chr $n }
+
+sub _attrs {  # the attributes of a table cell as written (name, value pairs), the converted ones
+    my ($attrs, %drop) = @_;
+    my @out;
+    while ($attrs =~ /([\w:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)/g) {
+        my ($name, $val) = (lc $1, $2);
+        $val =~ s/\A["']|["']\z//g;
+        next if $name eq 'data-kind';
+        if ($name eq 'data-cs') { push @out, "colspan=\"$val\"" if $val =~ /\A\d+\z/ && $val > 1; next }
+        if ($name eq 'data-rs') { push @out, "rowspan=\"$val\"" if $val =~ /\A\d+\z/ && $val > 1; next }
+        push @out, "$name=\"$val\"";
+    }
+    return @out ? ' ' . join(' ', @out) : '';
+}
+
+# a table's HTML: <table>, <tr> and <td>/<th> with their closing tags, however the model left them out
+sub _table {
+    my ($t) = @_;
+    my ($o, $td, $tr, $tbl) = ('', '', 0, 0);
+    my $close_cell = sub { if ($td) { $o .= "</$td>"; $td = '' } };
+    my $close_row = sub { $close_cell->(); if ($tr) { $o .= '</tr>'; $tr = 0 } };
+    pos($t) = 0;
+    while (pos($t) < length $t) {
+        if ($t =~ /\G([^<]+)/gc) { $o .= $1 }
+        elsif ($t =~ /\G<(\/?)([A-Za-z][\w:-]*)([^>]*)>/gc) {
+            my ($close, $name, $attrs) = ($1, lc $2, $3);
+            if ($name eq 'table') {
+                if ($close) { $close_row->(); $o .= '</table>' if $tbl; $tbl = 0 }
+                else { $o .= '<table>'; $tbl = 1 }
+            } elsif ($name eq 'tr') {
+                if ($close) { $close_row->() }
+                else { $close_row->(); $o .= '<tr>'; $tr = 1 }
+            } elsif ($name eq 'td' || $name eq 'th') {
+                if ($close) { $close_cell->() }
+                else { $close_cell->(); $o .= '<tr>' unless $tr; $tr = 1; $o .= "<$name" . _attrs($attrs) . '>'; $td = $name }
+            } else {
+                $o .= $close ? "</$name>" : "<$name" . _attrs($attrs) . '>';
+            }
+        } elsif ($t =~ /\G</gc) { $o .= '&lt;' }
+    }
+    $close_row->();
+    $o .= '</table>' if $tbl;
+    return $o;
+}
+
+sub _html_paragraphs {
+    my ($html) = @_;
+    my @out;
+    my $cur = '';
+    my @lists;  # the ol / ul open: [name, counter]
+    my $pend;   # the marker of the open li ("2. " or "- "), written with the item's first text (an ol item that has its number in the text keeps its own)
+    my $flush = sub {
+        my $t = $cur;
+        $cur = '';
+        $t =~ s/[ \t]+/ /g;
+        $t =~ s/ *\n */\n/g;
+        $t =~ s/\A\s+|\s+\z//g;
+        push @out, $t if length $t;
+    };
+    my %block = map { $_ => 1 } qw(p h1 h2 h3 h4 h5 h6 div);
+    pos($html) = 0;
+    while (pos($html) < length $html) {
+        if ($html =~ /\G([^<]+)/gc) {
+            (my $t = _entities($1)) =~ s/\s+/ /g;
+            if (defined $pend && $t =~ /\S/) {  # the item's first text: its marker, unless the text has the ol's number already
+                $cur .= $pend unless $pend =~ /\A\d/ && $t =~ /\A\s*\d+[.)](?:\s|\z)/;
+                $pend = undef;
+            }
+            $cur .= $t;
+        } elsif ($html =~ /\G<table\b[^>]*>.*?(?:<\/table\s*>|\z)/gcis) {
+            my $raw = $&;
+            $flush->();
+            push @out, _table($raw);
+        } elsif ($html =~ /\G<math\b[^>]*>(.*?)(?:<\/math\s*>|\z)/gcis) {
+            my $inner = $1;
+            $inner =~ s/<[^>]*>//g;
+            $cur .= '$' . _entities($inner) . '$';
+        } elsif ($html =~ /\G<(\/?)([A-Za-z][\w:-]*)([^>]*)>/gc) {
+            my ($close, $name) = ($1, lc $2);
+            if ($block{$name}) {
+                $flush->();
+            } elsif ($name eq 'br') {
+                $cur .= "\n" unless $close;
+            } elsif ($name eq 'li') {  # the items of a list are lines of one paragraph
+                if (!$close) {
+                    $cur .= $pend if defined $pend;  # (the item before had no text: its marker goes)
+                    $cur .= "\n" if length $cur && $cur !~ /\n\z/;
+                    $pend = @lists && $lists[-1][0] eq 'ol' ? ++$lists[-1][1] . '. ' : '- ';
+                }
+            } elsif ($name eq 'ol' || $name eq 'ul') {
+                $cur .= $pend if defined $pend;
+                $pend = undef;
+                $flush->();
+                if ($close) { pop @lists } else { push @lists, [ $name, 0 ] }
+            }
+            # (other tags: b i u span small big sup sub and the rest keep their text)
+        } elsif ($html =~ /\G</gc) {
+            $cur .= '<';
+        } else {
+            last;
+        }
+    }
+    $flush->();
+    return @out;
+}
 
 package ROCm::Inference::Trellis2;
 

@@ -663,6 +663,60 @@ sub vocab_gpt2 {
     $self->special_vocab($n, merges => 1, extra => $opt{special});
 }
 
+# A character vocabulary (tokenizer.json's WordLevel with the Split [\s\S] pre-tokenizer, as Surya's): one token per Unicode
+# code point, the tokens raw UTF-8 (tokenizer.ggml.model "char", read by src/tokenizer.cpp's PRE_CHAR). Written as vocab_gpt2
+# writes the vocabulary: by id, the gaps [PADi], CONTROL for the special added tokens, USER_DEFINED for the other added
+# ones, NORMAL otherwise. The unknown token's id is written; no merges. Refused: a normalizer or another pre-tokenizer.
+sub vocab_char {
+    my ($self, %opt) = @_;
+    my $tj = $self->{tokenizer} //= json_file(File::Spec->catfile($self->{dir}, 'tokenizer.json'))
+        or croak "$self->{dir}: no tokenizer.json";
+    my $pt = $tj->{pre_tokenizer} // {};
+    croak 'tokenizer.json: a character vocabulary needs the Split [\s\S] pre-tokenizer'
+        unless ref $pt eq 'HASH' && ($pt->{type} // '') eq 'Split' && ($pt->{pattern}{Regex} // '') eq '[\s\S]';
+    croak 'tokenizer.json: a character vocabulary has no normalizer' if $tj->{normalizer};
+    my $m = $tj->{model};
+    my $vocab = $m->{vocab} or croak 'tokenizer.json: no model.vocab';
+    my %rev;
+    $rev{$vocab->{$_}} = $_ for keys %$vocab;
+    my %added;
+    for my $a ($self->added_tokens) {
+        croak "tokenizer.json: id $a->{id} is '$rev{$a->{id}}' and the added token '$a->{content}'"
+            if exists $rev{$a->{id}} && $rev{$a->{id}} ne $a->{content};
+        $rev{$a->{id}} = $a->{content};
+        $added{$a->{id}} = $a;
+    }
+    my $max = 0;
+    $max < $_ and $max = $_ for keys %rev;
+    my $n = $opt{n} // $self->find('vocab_size') // $max + 1;
+    croak "tokenizer.json has id $max past vocab_size $n" unless $max < $n;
+    my (@tok, @type);
+    for my $i (0 .. $n - 1) {
+        if (!exists $rev{$i}) {
+            push @tok, "[PAD$i]";
+            push @type, TOK_UNUSED;
+            next;
+        }
+        push @tok, $rev{$i};
+        if (my $a = $added{$i}) {
+            push @type, $a->{special} ? TOK_CONTROL : TOK_USER_DEFINED;
+        } else {
+            push @type, TOK_NORMAL;
+        }
+    }
+    $self->kv('tokenizer.ggml.model', STR, 'char');
+    $self->kv('tokenizer.ggml.tokens', ARR, [STR, \@tok]);
+    $self->kv('tokenizer.ggml.token_type', ARR, [I32, \@type]);
+    # the added tokens HF matches after the others (normalized: true): the engine's second pass (src/tokenizer.cpp)
+    my @late = map { $_->{id} } grep { !$_->{special} && $_->{normalized} } $self->added_tokens;
+    $self->kv('tokenizer.ggml.added_normalized', ARR, [I32, \@late]) if @late;
+    my $unk = $m->{unk_token};
+    if (defined $unk && exists $vocab->{$unk}) {
+        $self->kv('tokenizer.ggml.unknown_token_id', U32, $vocab->{$unk});
+    }
+    $self->special_vocab($n, merges => 0, extra => $opt{special});
+}
+
 # The added tokens as transformers loads them: tokenizer.json's, and tokenizer_config.json's added_tokens_decoder
 # for ids tokenizer.json lacks
 sub added_tokens {
@@ -1437,7 +1491,20 @@ sub computed {
     }};
 }
 
-sub vocab { $_[0]->vocab_gpt2 }
+# A checkpoint whose tokenizer.json is a character vocabulary (WordLevel with the Split [\s\S] pre-tokenizer): vocab_char
+sub is_char_vocab {
+    my ($self) = @_;
+    my $tj = $self->{tokenizer} //= json_file(File::Spec->catfile($self->{dir}, 'tokenizer.json')) // return 0;
+    my $pt = $tj->{pre_tokenizer} // {};
+    return ($tj->{model}{type} // '') eq 'WordLevel' && ref $pt eq 'HASH' && ($pt->{type} // '') eq 'Split'
+        && ($pt->{pattern}{Regex} // '') eq '[\\s\\S]';
+}
+
+sub vocab {
+    my ($self, %opt) = @_;
+    return $self->vocab_char(%opt) if $self->is_char_vocab;
+    return $self->vocab_gpt2(%opt);
+}
 sub skipped { undef }  # a regex of checkpoint tensors the architecture leaves out on purpose
 sub ref_ftype { 32 }  # convert_hf_to_gguf.py --outtype bf16's general.file_type
 sub params { }
