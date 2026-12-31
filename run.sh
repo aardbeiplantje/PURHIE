@@ -100,6 +100,27 @@ if [ -n "${ROCM_JOBS_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --jobs "* ]]; then
     ROCM_ARGS="${ROCM_ARGS:-} --jobs /jobs"
 fi
 
+# The health records (the machine's temperatures, power, load and memory, five times a second; see ARCHITECTURE.md) are kept in the
+# named volume rocm-health, mounted at /health, so that they outlive a container and a machine crash. HEALTH_DIR (a host directory,
+# made as this user, as ROCM_JOBS_DIR's is) takes its place; HEALTH_DIR=off turns the saving off (the sampler then runs in memory only).
+# The server gets --health /health unless ROCM_ARGS has --health or --no-health.
+HEALTH_VOLUME=
+if [ "${HEALTH_DIR:-}" = off ]; then
+    HEALTH_DIR=
+elif [ -n "${HEALTH_DIR:-}" ]; then
+    if [ "${DRY_RUN:-0}" != 1 ] && ! mkdir -p "$HEALTH_DIR"; then
+        echo "run.sh: HEALTH_DIR=$HEALTH_DIR cannot be made: the health records are not saved" >&2
+        HEALTH_DIR=
+    else
+        HEALTH_VOLUME="$HEALTH_DIR:/health:rw"
+    fi
+else
+    HEALTH_VOLUME=rocm-health:/health:rw
+fi
+if [ -n "$HEALTH_VOLUME" ] && [[ " ${ROCM_ARGS:-} " != *" --health "* ]] && [[ " ${ROCM_ARGS:-} " != *" --no-health "* ]]; then
+    ROCM_ARGS="${ROCM_ARGS:-} --health /health"
+fi
+
 # NEMOTRON_FILE set: the live speech model (a nemotron_asr GGUF on the host) is mounted at /nemotron.gguf and the server gets
 # --nemotron /nemotron.gguf (unless ROCM_ARGS has one). A path that is not a file is said and left out: docker would make a
 # directory of it, and the server would not start
@@ -112,9 +133,10 @@ fi
 # DRY_RUN=1: print what this run would use and stop before touching the container
 if [ "${DRY_RUN:-0}" = 1 ]; then
     echo "DRY_RUN: the directories and server options this run would use (MODELS_DIR=${MODELS_DIR:-unset}); nothing is stopped or started"
-    for v in ZIMAGE_DIR AUDIOLDM2_DIR TRELLIS2_DIR MINIMAX_DIR OCR_DIR NEMOTRON_FILE ROCM_JOBS_DIR ROCM_STORE_DIR; do
+    for v in ZIMAGE_DIR AUDIOLDM2_DIR TRELLIS2_DIR MINIMAX_DIR OCR_DIR NEMOTRON_FILE ROCM_JOBS_DIR ROCM_STORE_DIR HEALTH_DIR; do
         echo "  $v=${!v:-(none)}"
     done
+    echo "  health volume=${HEALTH_VOLUME:-(none)}"
     echo "  ROCM_ARGS=${ROCM_ARGS:-}"
     exit 0
 fi
@@ -157,6 +179,7 @@ CID=$(docker run \
     $([ -n "$OCR_DIR" ] && echo "-v $OCR_DIR:/ocr:ro") \
     $([ -n "$NEMOTRON_FILE" ] && [ -f "$NEMOTRON_FILE" ] && echo "-v $NEMOTRON_FILE:/nemotron.gguf:ro") \
     $([ -n "$ROCM_JOBS_DIR" ] && echo "-v $ROCM_JOBS_DIR:/jobs:rw") \
+    $([ -n "$HEALTH_VOLUME" ] && echo "-v $HEALTH_VOLUME") \
     -e TZ=$HOST_TZ \
     -e XDG_CACHE_HOME=${XDG_CACHE_HOME:-/dev/shm} \
     -e HF_HOME=${HF_HOME:-/hf} \

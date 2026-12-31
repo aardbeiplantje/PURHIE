@@ -21,7 +21,7 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 5. **Live speech** (item 22): the browser checks and the `/voice` fallback against a live FLM. Both need the user's browser or host.
 6. **Jobs over a restart** (item 23): a job goes on at its step instead of starting again, if the lost minutes prove to matter.
 7. **Health monitoring in the server** (item 31): temperatures, power, load and memory five times a second, on disk, in the API and in
-   aicli. Planned; the user to say go.
+   aicli. The server part is in; the panel is being built.
 
 `/data` and `/models` are one disk with 11 GB free (2026-12-30): a new checkpoint needs room made first.
 
@@ -240,7 +240,8 @@ The patches are our HIP ports of the CUDA code, which exist nowhere else: `tools
     checkpoints, licences) and which of them fit the engine's rules (gfx1151, zero copy, a device path checked against a reference).
 
 31. **Health monitoring in the server** (the user's idea, 2026-12-31, after the machine reset itself at 12:47 with no log left; `/var/log` on
-    the host is a tmpfs). Planned, not started. `lib/temps.pl` (started by `app.sh`) is the stopgap and goes when this is served.
+    the host is a tmpfs). The sampler, the API and the volume are in (2026-12-31, ARCHITECTURE.md section 18); the aicli panel is being built, the kernel
+    messages (stage 4) are open. The text below is the plan.
     - **Measured (5 reads a second):** all sources below together take under 1 ms a round and 0.6% of one core (in Perl). The GPU driver's
       `gpu_metrics` (v3.0, 264 bytes) has a new value at every read (0.6 ms): temperatures, power of the socket, clocks, activity,
       and by the driver's header the throttle counters; which field is which is still to be checked. `power1_average` and

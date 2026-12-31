@@ -52,7 +52,7 @@ GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'k
            'name=s', 'draft=s', 'store=s', 'max_tokens=i', 'swa-ring=i', 'stage=s', 'recache', 'readahead!', 'load-step-ms=f', 'share-step-ms=f', 'kv-type=s',
            'parallel=i', 'prefill-chunk=i', 'prefill-chunk-live=i', 'embedding-model=s', 'embedding-name=s', 'thinking!', 'preserve-thinking!', 'log!', 'log-level=s', 'log-format=s', 'log-color=s',
            'thinking-low=i', 'thinking-medium=i', 'thinking-high=i',
-           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'nemotron=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'flux2-9b-nvfp4=s', 'flux2-9b=s', 'flux2-9b-text=s', 'flux2-dev=s', 'flux2-dev-text=s', 'flux2-dev-tokenizer=s', 'flux2-dev-lora=s@', 'flux2-vae=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'image-queue-wait=i', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'minimax-fast!', 'loop-guard!', 'help')
+           'store-max=f', 'store-snapshots=s', 'store-snapshot-every=i', 'debug-stream!', 'mmproj=s', 'whisper=s', 'nemotron=s', 'tts=s', 'tts-codec=s', 'voices=s', 'sd=s', 'minimax=s', 'zimage=s', 'qwen-image=s', 'flux2=s', 'flux2-9b-nvfp4=s', 'flux2-9b=s', 'flux2-9b-text=s', 'flux2-dev=s', 'flux2-dev-text=s', 'flux2-dev-tokenizer=s', 'flux2-dev-lora=s@', 'flux2-vae=s', 'ocr=s', 'audioldm2=s', 'trellis2=s', 'ffmpeg=s', 'files=s', 'jobs=s', 'image-queue-wait=i', 'expander=s', 'expander-prompts=s', 'expander-thinking=i', 'minimax-fast!', 'loop-guard!', 'health=s', 'no-health!', 'help')
     or pod2usage(2);
 # The log: --nolog is level none; --log-level, --log-format, --log-color are checked by the formatter
 our $LOG = eval { ROCm::Inference::Log->new(level => ($o{log} // 1) ? ($o{'log-level'} // 'info') : 'none',
@@ -110,6 +110,8 @@ die "--sd: no file $o{sd}\n" if $o{sd} && !-f $o{sd};
 my (%AUX, %AUX_FLAG);  # kind (whisper, tts, sd) -> its record; the kinds given by flags
 my %QI21;  # the image of qwen-image-2.1 or qwen-image-1 being made (see qi21_request): model (its name), aux (its kind), running, gone, t0
 my %OCR;   # the transcription being made (see ocr_request)
+my (%ACT, $HEALTH_UP);    # what the server runs now (see act), and whether the health sampler runs (health_boot)
+my $ACT_TEXT = '';       # the text of %ACT that the sampler has
 # The kinds of the models in GET /v1/models and the endpoints each one is served at (the client routes by these)
 my %ENDPOINTS = (chat => ["/v1/chat/completions", "/v1/completions"], embedding => ["/v1/embeddings"],
                  transcription => ["/v1/audio/transcriptions"], speech => ["/v1/audio/speech", "/v1/audio/voices"],
@@ -1188,16 +1190,19 @@ sub load {
     # A load whose weights cannot be locked in memory fails with "registration" in its message (weights_pin.h): the least recently
     # used idle model is unloaded and the load tries again, until none is left to unload
     my $m;
+    act("load:$r->{id}", "$r->{id} load");
     while (1) {
         $m = eval { $ahead && $ahead->{load} ? $ahead->{load}->finish : load_model($r->{path}, { stage => $o{stage} }) };
         last if $m;
         my $why = ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) || last_error();
         my $victim = $why =~ /regist/ ? lru_idle_model($r) : undef;
+        act("load:$r->{id}", undef);
         die "cannot load $r->{path}: $why\n" unless $victim;
         $LOG->info('model', model => $r->{id}, event => 'unload', msg => "$victim->{id}: memory for this model ($why)");
         unload($victim);
         $ahead = undef;  # (the read-in load is spent: the next try loads the file itself)
     }
+    act("load:$r->{id}", undef);
     my $pages = stage_info($m);
     my $mem = $pages =~ /(\d+) of (\d+) MB on 2 MB pages/ ? "$1 of $2 MB on 2 MB pages" : '';
     $r->{resident} = $pages =~ /(\d+) of (\d+) MB/ ? $2 * 2**20 : undef;  # (what is pinned: resident)
@@ -2033,7 +2038,10 @@ route::post '/v1/embeddings' => sub {
         my $ids = ref $x ? [ map { int } @$x ] : tokenize($E, $x);
         @$ids <= $ctx or error(400, "input $i is " . @$ids . " tokens, more than the context ($ctx)");
         @$ids or error(400, "input $i is empty");
-        my $e = eval { embed($E, $ids, 1) } or error(500, $@ =~ s/ at \S+ line \d+\.?\n?\z//r, 'server_error');
+        act("embed:$r->{id}", "$r->{id} embedding");
+        my $e = eval { embed($E, $ids, 1) };
+        act("embed:$r->{id}", undef);
+        $e or error(500, $@ =~ s/ at \S+ line \d+\.?\n?\z//r, 'server_error');
         if ($want < $dim) {  # Matryoshka: the leading values, back to length 1
             $e = [ @$e[ 0 .. $want - 1 ] ];
             my $n = 0;
@@ -2182,10 +2190,112 @@ sub metrics_text {
     for my $x (@gpu) {
         $metric->($x->[1], 'gauge', $x->[2], ['', $g->{$x->[0]}]) if defined $g->{$x->[0]};
     }
+    health_metrics($metric);
     my $rss = process_rss();
     $metric->('inference_process_resident_bytes', 'gauge', 'resident memory of the server process', ['', $rss]) if defined $rss;
     return $out;
 }
+# ---- health: the machine's sampler (libinference's thread: ROCm::Inference::health_*; ARCHITECTURE.md, the health section).
+# The activity text says what the server runs now: one entry per thing that runs (a chat model's step, a load, an embedding,
+# a speech piece, a job), joined with " + " (at most 120 bytes). It is set before the blocking call it describes and cleared when
+# that ends, and the library is told only when the text changes (so it costs nothing per token).
+sub act {  # act(KEY, TEXT): TEXT undef clears KEY
+    my ($key, $text) = @_;
+    local $@;  # (a caller's eval keeps its error)
+    if (defined $text) {
+        return if defined $ACT{$key} && $ACT{$key} eq $text;
+        $ACT{$key} = $text;
+    }
+    else {
+        return unless exists $ACT{$key};
+        delete $ACT{$key};
+    }
+    my $s = join ' + ', map { $ACT{$_} } sort keys %ACT;
+    $s = substr($s, 0, 120) if length $s > 120;
+    return if $s eq $ACT_TEXT;
+    $ACT_TEXT = $s;
+    eval { ROCm::Inference::health_activity($s); 1 } or $LOG->warn_(event => 'health', msg => "activity: $@");
+}
+# a job's activity: "MODEL job", with the step it runs ("step 7/28") when it has steps
+sub job_act_text {
+    my ($model, $step, $total) = @_;
+    return "$model job" unless ($total // 0) > 0;
+    my $n = ($step // 0) + 1;
+    $n = $total if $n > $total;
+    return "$model job step $n/$total";
+}
+sub health_boot {  # the sampler starts once the server listens (not with --no-health); a start that fails is logged, and the server goes on
+    return if $o{'no-health'};
+    my $dir = $o{health};
+    if (eval { ROCm::Inference::health_start($dir); 1 }) {
+        $HEALTH_UP = 1;
+        $LOG->info('model', event => 'health', msg => "the machine's health sampler runs, 5 readings a second: "
+                   . (defined $dir ? "saved in $dir" : 'in memory only'));
+    }
+    else {
+        my $why = ($@ =~ s/ at \S+ line \d+\.?\n?\z//r);
+        $LOG->error(event => 'health', msg => "the health sampler did not start: $why (the server goes on without it)");
+    }
+}
+sub health_now_row {  # the last sample as a hash (field => value, undef when unreadable); undef when the sampler does not run
+    return undef unless $HEALTH_UP;
+    my $json = eval { ROCm::Inference::health_now() } // return undef;
+    my $d = eval { ROCm::Inference::json_decode($json) } // return undef;
+    my %h;
+    @h{ @{ $d->{fields} // [] } } = @{ $d->{now} // [] };
+    return \%h;
+}
+sub health_device {  # the temperatures and the power for GET /v1/status's device (null when they cannot be read)
+    my $h = health_now_row();
+    return map { ($_ => $h ? $h->{$_} : undef) } qw(cpu_c gpu_c soc_c power_w gpu_w cores_w);
+}
+sub health_metrics {  # the sample's gauges in /metrics (a value that cannot be read is no sample)
+    my ($metric) = @_;
+    my $h = health_now_row() or return;
+    my @g = ([cpu_c => 'inference_health_cpu_temperature_celsius', 'CPU temperature (k10temp)'],
+             [gpu_c => 'inference_health_gpu_temperature_celsius', 'GPU temperature (amdgpu)'],
+             [soc_c => 'inference_health_soc_temperature_celsius', 'SoC temperature'],
+             [power_w => 'inference_health_power_watts', 'power of the socket'],
+             [gpu_w => 'inference_health_gpu_power_watts', 'GPU power'],
+             [cores_w => 'inference_health_cores_power_watts', 'CPU cores power'],
+             [gpu_mhz => 'inference_health_gpu_clock_mhz', 'GPU clock'],
+             [mem_mhz => 'inference_health_memory_clock_mhz', 'memory clock'],
+             [cpu_busy => 'inference_health_cpu_busy_percent', 'CPU busy, percent of all cores'],
+             [mem_avail => 'inference_health_memory_available_bytes', 'memory available (MemAvailable)']);
+    for my $x (@g) {
+        $metric->($x->[1], 'gauge', $x->[2], ['', $h->{$x->[0]}]) if defined $h->{$x->[0]};
+    }
+}
+# GET /v1/health/now, /v1/health/history, /v1/health/crashes: the sampler's JSON as the library writes it (passed on, not decoded).
+# light: answered while a generation runs. A picture's step can delay an answer; the samples do not wait for it.
+sub health_answer {
+    my ($json) = @_;
+    error(503, 'the health sampler does not run (the server log says why)', 'server_error') unless defined $json;
+    return [ 200, [ 'Content-Type' => 'application/json; charset=utf-8' ], $json ];
+}
+route::get '/v1/health/now' => sub { health_answer(eval { ROCm::Inference::health_now() }) }, light => 1;
+route::get '/v1/health/history' => sub {
+    my ($req) = @_;
+    my $a = $req->{args} // {};
+    my $num = sub {  # a number argument, its default when absent; another value is a 400
+        my ($k, $def) = @_;
+        my $v = $a->{$k};
+        return $def unless defined $v;
+        error(400, "$k: a number, not " . (ref $v ? 'a list' : "'$v'")) if ref $v || $v !~ /\A\d+(?:\.\d+)?\z/;
+        return 0 + $v;
+    };
+    my $now = Time::HiRes::time();
+    my $since = $num->('since', $now - 600);
+    my $until = $num->('until', $now);
+    error(400, 'since: not after until') if $since > $until;
+    my $step = $num->('step', 0);
+    my $max = $num->('max', 3000);
+    error(400, 'max: a whole number, at least 1') unless $max >= 1 && $max == int $max;
+    $max = 3000 if $max > 3000;  # (the limit of the rows)
+    return health_answer(eval { ROCm::Inference::health_history($since, $until, $step, int $max) });
+}, light => 1;
+route::get '/v1/health/crashes' => sub { health_answer(eval { ROCm::Inference::health_crashes() }) }, light => 1;
+
 # GET /v1/status: what the server does now: each model, whether it is loaded and busy, and the request it runs (its phase:
 # the prompt's prefill with its progress, then the reply, from its first token); the GPU; the process's memory
 sub request_view {
@@ -2211,7 +2321,7 @@ sub status_view {
                         busy => $q ? JSON::PP::true : JSON::PP::false,
                         ($q ? (request => request_view($q)) : ()) };
     }
-    return { object => 'status', models => \@models, device => gpu_stats(), process => { resident_bytes => process_rss() } };
+    return { object => 'status', models => \@models, device => { %{ gpu_stats() }, health_device() }, process => { resident_bytes => process_rss() } };
 }
 
 sub done_line {
@@ -2434,6 +2544,7 @@ route::post '/v1/audio/transcriptions' => sub {
         $WHISPER_RUN = $t;
         $AUX{whisper}{busy} = 1;
         $AUX{whisper}{used} = ++$stamp;
+        act('transcription', "$AUX{whisper}{id} transcription");
         return Web::Route::defer();
     }
     if ($t->{W}->poll == 0) {  # running: the answer waits for the thread
@@ -2444,6 +2555,7 @@ route::post '/v1/audio/transcriptions' => sub {
         return Web::Route::defer();
     }
     $WHISPER_RUN = undef;
+    act('transcription', undef);
     $AUX{whisper}{busy} = 0;
     $AUX{whisper}{used} = ++$stamp;
     my ($text) = eval { $t->{W}->take };
@@ -2733,10 +2845,12 @@ sub speech_step {
     if ($job->{next} < @{ $job->{pieces} }) {
         my $i = $job->{next}++;
         my $pause = $i ? pack('f<', 0) x int($SPEECH_PAUSE * 24000) : '';
+        act('speech', "$AUX{tts}{id} speech");
         my ($samples, $frames) = eval {
             $job->{tts}->speak($job->{pieces}[$i], voice => $job->{v}, language => $job->{lang}, %{ $job->{smp} },
                         seed => $job->{smp}{seed} + $i);
         };
+        act('speech', undef);
         if ($@) {
             $LOG->error(event => 'speech', msg => 'piece ' . ($i + 1) . ' of ' . @{ $job->{pieces} } . ' failed: '
                         . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r));
@@ -3357,12 +3471,14 @@ sub job3d_reap {  # the running job's state; a finished job's model (or error) i
     my $j = $JOB3D{$JOB3D_RUN};
     my $a = $j ? $AUX{ $j->{aux} } : undef;  # the record of the job's own model
     if (!$j || !$a || !$a->{m}) {
+        act("job:$JOB3D_RUN", undef);
         undef $JOB3D_RUN;
         $_->{busy} = 0 for grep { defined } @AUX{qw(trellis2 trellis2-turbo)};  # (the busy flag of the job's model, whichever it was)
         return;
     }
     my $p = $a->{m}->poll;
     @$j{qw(stage step steps seconds)} = @$p{qw(stage step steps seconds)};
+    act("job:$JOB3D_RUN", job_act_text($a->{id}, $p->{step}, $p->{steps}) . ($p->{stage} ? " ($p->{stage})" : ''));
     # the progress in the log: the stage and its step every 30 s while it runs, and how long the stage has stood at this step (a
     # stall shows as a growing number there)
     my $now = Time::HiRes::time();
@@ -3404,6 +3520,7 @@ sub job3d_reap {  # the running job's state; a finished job's model (or error) i
     $LOG->info('request', event => '3d', msg => sprintf('%s: %s, %.1f s%s', $j->{id}, $j->{status}, $j->{seconds} // 0,
         $j->{status} eq 'completed' ? ", $j->{bytes} bytes of " . uc($j->{options}{format} // 'glb') : ": $j->{error}"));
     job3d_save($j);
+    act("job:$JOB3D_RUN", undef);
     undef $JOB3D_RUN;
     $a->{busy} = 0;
     $a->{used} = ++$stamp;
@@ -3595,6 +3712,7 @@ sub img_unkeep {  # the job's files of these endings go (one that is not there i
     }
 }
 sub img_save {  # the job's record; the picture of a job that has ended goes
+    act("job:$_[0]{id}", $_[0]{status} eq 'in_progress' ? job_act_text($_[0]{model}, $_[0]{step}, $_[0]{steps_total}) : undef);
     my ($j) = @_;
     return if !$JOBSIMG || $j->{sync};
     my %rec = map { $_ => $j->{$_} } grep { defined $j->{$_} }
@@ -3908,6 +4026,8 @@ sub img_drive {
     img_expire();
     qi21_reap();  # (a synchronous image whose client left: cancelled, and taken here when it has ended)
     my $run_j = defined $QI21{job} ? $IMG_JOB{ $QI21{job} } : undef;
+    act("job:$run_j->{id}", job_act_text($run_j->{model}, $run_j->{step}, $run_j->{steps_total}))
+        if $run_j && $run_j->{status} eq 'in_progress';
     if ($run_j && $run_j->{staged}) {  # a staged run (FLUX.2, Z-Image-Turbo): one step on its turn (stage_drive); once it has ended, the next job may start
         return unless $may_step;
         my ($t0, $dev) = (Time::HiRes::time(), img_staged());  # (MiniMax's step polls its thread: not the share's time)
@@ -4511,10 +4631,12 @@ sub ocr_job_drive {  # the OCR jobs, once a round (the tick) and when one is que
     # kept), then the next queued one starts when the device is free (no image, 3D or synchronous transcription holds it)
     if (defined $OCR{job}) {
         my $j = $OCRJOB{ $OCR{job} };
+        act("job:$OCR{job}", job_act_text($j ? $j->{model} : 'ocr', undef, 0)) if $j;
         my $O = $AUX{ocr} && $AUX{ocr}{m};
         return if !$O || $O->poll == 0;
         my $text = eval { $O->take };
         my $why = $@;
+        act("job:$OCR{job}", undef);
         %OCR = ();
         $AUX{ocr}{busy} = 0;
         $AUX{ocr}{used} = ++$stamp;
@@ -5426,11 +5548,14 @@ sub step_model {
     my $at = 0;
     $at -= $_->{q}{prefill_at} // 0 for @pf;
     my $t0 = Time::HiRes::time();
+    my $act = "$r->{id} " . (@pf ? 'prefill' : 'decode');
+    act("chat:$r->{id}", $act);
     my @res = eval { step_chats(map { $_->{chat} } @jobs) };
     my $err = $@;
     $at += $_->{q}{prefill_at} // 0 for @pf;
     $SHARE->charge($r, 1000 * (Time::HiRes::time() - $t0), $at, $chunk);
     if (!@res) {
+        act("chat:$r->{id}", undef);
         job_error($_, $err) for @jobs;
         return;
     }
@@ -5445,6 +5570,7 @@ sub step_model {
         }
         job_output($job, $deltas);
     }
+    act("chat:$r->{id}", @{ $r->{running} } ? $act : undef);
 }
 
 # The staged image run whose steps are the device's work in the tick (FLUX.2, Z-Image-Turbo, sd-turbo: a sampler step, about
@@ -5514,7 +5640,7 @@ if ($JOBS3D) {
 job3d_load() if $JOBS3D && $AUX{trellis2};
 img_load();
 run(listen => $o{listen}, log => $LOG->enabled('info') ? \&access_line : 0, defined $o{mode} ? (mode => oct $o{mode}) : (),
-    (tick => \&tick, wake => \&ahead_handles, max_body => 64 << 20));  # (a tick is a no-op for a model with no queued job; max_body: a chat with pictures)
+    (tick => \&tick, wake => \&ahead_handles, max_body => 64 << 20, on_start => \&health_boot));  # (a tick is a no-op for a model with no queued job; max_body: a chat with pictures)
 # the server stops: a load in steps not finished is dropped (its mapping and its file closed)
 delete $_->{ahead} for values %M;
 # the server stops: an image being made is cancelled (its model closes after its current step, not after the whole image; its
@@ -5533,6 +5659,10 @@ if ($o{store}) {
         eval { store_close($r->{m}); 1 } or $LOG->warn_(model => $r->{id}, event => 'store', msg => "close failed: $@");
         $LOG->info('store', model => $r->{id}, event => 'close', msg => "KV store closed (snapshots: $saved written, $held held)");
     }
+}
+# the sampler's clean stop (its stop line is the record of a clean exit: without it the next start reports a crash)
+if ($HEALTH_UP) {
+    eval { ROCm::Inference::health_stop(); $HEALTH_UP = 0; 1 } or $LOG->error(event => 'health', msg => "stop failed: $@");
 }
 
 
@@ -5772,6 +5902,18 @@ C<GET /v1/ocr/jobs> lists the user's OCR jobs, C<GET /v1/ocr/jobs/ID> is a job's
 job at once and a running one after its current token (state C<cancelled>), and C<GET /v1/ocr/jobs/ID/content> is the answer
 (C<{object: "ocr", model, created, text}>) once the state is C<completed>. The jobs run one at a time, when the device is free (an
 image or a 3D job holds it first), and at most 8 are open at once (429); 32 finished jobs are kept in memory.
+
+=item --health I<dir>
+
+The machine's health records: the temperatures, power, GPU and CPU load and memory, five readings a second, with
+the activity of the server (what runs, the model and its phase, a job's step), saved in I<dir> as text lines (synced
+while the GPU works, once a second when idle, so they outlive a crash of the machine). The sampler is the library's
+thread (ARCHITECTURE.md, the health section), started once the server listens. run.sh gives it the volume C<rocm-health>
+at F</health>. A start that fails is logged and the server goes on.
+
+=item --no-health
+
+No sampler at all. Without it, and without I<--health>, the sampler still runs, in memory only (the last ten minutes).
 
 =item --minimax-fast, --no-minimax-fast
 
@@ -6156,6 +6298,18 @@ generators answer 503 meanwhile (the job holds the device layer); chat, embeddin
 
 C<GET /v1/models> lists every model; C<GET /v1/models?kind=image> lists the image models alone. An image (or 3D) model's entry has its
 C<description>, a C<usage> example and its C<parameters> (type, default, limits), and C<GET /v1/models/{id}> gives the same.
+
+=head1 HEALTH
+
+C<GET /v1/health/now> is the last sample: C<{object: "health", fields, now, rate_hz, saving, saving_note, boot, since}>,
+the row C<now> with the names in C<fields> (a value that cannot be read is C<null>). C<GET /v1/health/history?since=T&until=T&step=S&max=N>
+gives the rows from C<since> to C<until> (Unix seconds; the last ten minutes by default): the raw samples when C<step>
+is 0, else the means per C<step> seconds with C<min> and C<max>, at most C<max> rows (3000 at most; the server raises
+C<step> to fit, and the answer says which it used). C<GET /v1/health/crashes> lists the crashes, newest first: a
+machine that started with another boot ID and no clean stop (kind C<machine>), or a server that stopped so (C<server>),
+with the last ten seconds before it. A bad number is a 400; the sampler not running is a 503. C<GET /metrics> has the
+gauges C<inference_health_*> (temperatures, power, clocks, CPU busy, memory available), and C<GET /v1/status> gives the
+temperatures and the power in C<device>.
 
 =head1 NGINX
 

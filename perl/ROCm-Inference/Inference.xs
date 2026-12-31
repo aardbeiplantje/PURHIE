@@ -3789,3 +3789,73 @@ _f2_generate_png(h, prompt, seed, width, height, steps)
     sd_free_png(png);
   OUTPUT:
     RETVAL
+
+int
+health_start(dir = &PL_sv_undef)
+    SV* dir
+  CODE:
+    /* the sampler's thread: the records saved in DIR (undef: memory only); croaks with the library's reason when it cannot start */
+    char err[512] = "";
+    const char* d = SvOK(dir) ? SvPVbyte_nolen(dir) : NULL;
+    if (inference_health_start(d, err, sizeof err) != 0)
+        croak("health_start: %s", err[0] ? err : "failed");
+    RETVAL = 1;
+  OUTPUT:
+    RETVAL
+
+void
+health_stop()
+  CODE:
+    /* a clean stop: the sampler writes its stop line and joins */
+    inference_health_stop();
+
+void
+health_activity(text)
+    SV* text
+  CODE:
+    /* what the server does now (at most 120 bytes; the library cuts it); "" when idle. Cheap: callable any time */
+    STRLEN len;
+    const char* p = SvPVbyte(text, len);
+    char* buf = (char*)malloc(len + 1);
+    if (!buf) croak("health_activity: out of memory");
+    memcpy(buf, p, len);
+    buf[len] = 0;
+    inference_health_activity(buf);
+    free(buf);
+
+SV*
+health_now()
+  CODE:
+    /* the last sample and the sampler's state (GET /v1/health/now), as JSON bytes; undef when it cannot be read */
+    char* s = inference_health_now_json();
+    if (!s) XSRETURN_UNDEF;
+    RETVAL = newSVpv(s, 0);
+    inference_health_free(s);
+  OUTPUT:
+    RETVAL
+
+SV*
+health_history(since, until, step, max)
+    double since
+    double until
+    double step
+    int max
+  CODE:
+    /* the records from SINCE to UNTIL (GET /v1/health/history): raw when STEP is 0, else buckets of STEP seconds, at most MAX rows */
+    char* s = inference_health_history_json(since, until, step, max);
+    if (!s) XSRETURN_UNDEF;
+    RETVAL = newSVpv(s, 0);
+    inference_health_free(s);
+  OUTPUT:
+    RETVAL
+
+SV*
+health_crashes()
+  CODE:
+    /* the crashes kept, newest first (GET /v1/health/crashes), as JSON bytes */
+    char* s = inference_health_crashes_json();
+    if (!s) XSRETURN_UNDEF;
+    RETVAL = newSVpv(s, 0);
+    inference_health_free(s);
+  OUTPUT:
+    RETVAL

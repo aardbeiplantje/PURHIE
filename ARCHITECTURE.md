@@ -926,3 +926,39 @@ plain `image_url` part with an instruction (rendered as Gemma turns, the picture
   `/models`): `list`, `fetch` (resumable curl, sizes and the hub's SHA-256 checked, gated repositories reported), `build`
   (`rocm-convert`, `--mmproj` for a tower; the tower source reads the visual tensors by byte range) and `compare` (size, `--sha`,
   `tests/mmproj_verify.py`). The Qwen towers rebuild byte-identical to `/models`.
+
+## 18. Health records (the machine's sampler)
+
+**What it is.** A thread in `libinference` (`src/health.cpp`, no HIP in it) reads the machine's sensors five times a second:
+the CPU and GPU temperature (`k10temp`, the amdgpu hwmon), the SoC, the socket and core power, the GPU's busy percent and
+clock, the memory clock, the CPU busy percent (from `/proc/stat` deltas), `MemAvailable`, the GTT in use, the throttle counters
+(a bit per counter that grew since the last sample) and, every 10 s, the hottest NVMe. The fields, in this order, are the
+contract's (`t, cpu_c, gpu_c, soc_c, power_w, gpu_w, cores_w, gpu_busy, gpu_mhz, mem_mhz, cpu_busy, mem_avail, mem_total,
+gtt_used, throttle, ssd_c, read_ms, activity`). A value that cannot be read is `null` (JSON) or `-` (file), never 0.
+`read_ms` is how long the round's reads took: a driver that hangs holds a read, and the gap shows.
+
+**The activity.** `activity` says what the server runs: one entry per thing that runs (a chat model's step and its phase,
+`gemma-4-26B decode`; a load; an embedding; a speech piece; an image, audio, 3D or OCR job and its step, `flux2-dev job step 7/28`),
+joined with ` + ` (at most 120 bytes), `""` when idle. The server sets it before the blocking call it describes and clears it
+when that ends (the server's side: `act()` in `bin/rocm-inference-server`); the library is told only when the text changes, so
+it costs nothing per token. A crash is therefore tied to what ran when the machine died.
+
+**Memory and files.** The last ten minutes are kept in a ring in memory. With a directory (`rocm-inference-server --health DIR`,
+which run.sh gives the docker volume `rocm-health` at `/health`; `HEALTH_DIR` on the host instead, `HEALTH_DIR=off` for none)
+each sample is a text line in the contract's field order, synced each time while the GPU works and once a second when idle. The
+volume's files are kept whole for seven days, then minimum, mean and maximum per 10 s for 90 days (the estimate is about 50 MB a
+day, about 120 MB for the old part). A start after a crash logs the last ten seconds before it. A disk that is full is said in the
+log, and the sampler goes on in memory. A clean stop writes its stop line: a start that finds a different boot ID and no stop line
+(`kind: machine`) or the same boot and no stop line (`kind: server`) records a crash, listed by `GET /v1/health/crashes`.
+
+**The API.** `GET /v1/health/now` is the last sample and the sampler's state. `GET /v1/health/history?since=&until=&step=&max=`
+gives the raw samples (`step` 0, from the memory ring or the files) or the means per `step` seconds with `min` and `max`; empty
+buckets are left out, so a gap is a gap, and the answer says the step it used when the rows would be more than `max` (3000 at most).
+`GET /v1/health/crashes` lists the crashes, newest first. All three are `light`: an answer can wait for a picture's step, the
+samples do not, so `since` fills in what was missed. `/metrics` has the gauges `inference_health_*`; `/v1/status` `device` has the
+temperatures and the power.
+
+**What a gap means.** Samples come at five a second, so a gap of a second or more in the files is a stall of the sampler or the
+machine. Before a crash the records end where the machine stopped: a `server` crash is a server that died with the machine up,
+and its last rows show whether the GPU was busy and hot. A gap with no crash after it is a clean stop, or a sampler that was not
+running (the server's log says when it did not start).

@@ -28,6 +28,8 @@
 #                   model is nemotron-speech-streaming-en-0.6b.f32.gguf in /mnt/data3/rocm-work/nemotron-asr, set it to use that one;
 #                   empty turns it off)
 #   OCR_DIR         the OCR model on the host, mounted at /ocr (run.sh passes it as --ocr; default MODELS_DIR/Nanonets-OCR2-3B; empty turns it off)
+#   HEALTH_DIR      the health records (temperatures, power, load, memory, five times a second) on the host, a folder (run.sh mounts
+#                   it at /health and passes --health); default: the named docker volume rocm-health; off turns the saving off
 #   RETRY           seconds before running again when image-watch fails (default 30)
 # The body is one function: bash reads all of it before it runs anything, so editing this file while a run is
 # waiting on the watcher cannot corrupt that run (the run ends with exec of this file, which reads the new version).

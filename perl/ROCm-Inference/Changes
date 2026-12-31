@@ -1,6 +1,12 @@
 Revision history for ROCm-Inference
 
 0.01  unreleased
+    - the machine's health records: ROCm::Inference::health_start, health_stop, health_activity, health_now, health_history,
+      health_crashes (libinference's sampler, five readings a second; t/06-health.t). rocm-inference-server --health DIR
+      (saved there; run.sh's volume rocm-health at /health), --no-health; GET /v1/health/now, /v1/health/history,
+      /v1/health/crashes; the temperatures, power and memory in GET /metrics (inference_health_*) and GET /v1/status device.
+      The activity (what runs now: the chat step and its phase, loads, embeddings, speech, the image, audio, 3D and OCR
+      jobs and their steps) is set on change, before the call it describes.
     - POST /v1/audio/speech (rocm-inference-server --tts TALKER.gguf --tts-codec CODEC.gguf --voices DIR): the text in a
       voice (a directory: tools/qwen3tts_voice.py), sampled as qwen-tts's default (top_k 50, temperature 0.9, repetition
       penalty 1.05), the WAV (16-bit, 24 kHz); ROCm::Inference::speech_load, speech_voice, speech_wav16.

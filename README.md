@@ -54,6 +54,12 @@ git submodule update --init perl-minijinja-xs
 cd perl-minijinja-xs && bash scripts/setup-minijinja.sh && perl Makefile.PL && make && make install
 ```
 
+The container (`run.sh`, `serve.sh`) keeps the machine's health records (temperatures, power, load and memory, five times
+a second; ARCHITECTURE.md section 18) in the named docker volume `rocm-health`, mounted at `/health`. `HEALTH_DIR=/some/dir`
+keeps them in a host folder instead (made by run.sh, as ROCM_JOBS_DIR's is), and `HEALTH_DIR=off` turns the saving off; the
+sampler then runs in memory only. `run.sh` passes `--health /health` to the server unless `ROCM_ARGS` has `--health` or `--no-health`.
+`GET /v1/health/now`, `/v1/health/history` and `/v1/health/crashes` answer from it.
+
 The tests compare with llama.cpp as a reference oracle (`make ref_dump`, CPU build in `llama.cpp/build-cpu`);
 see ARCHITECTURE.md section 9.
 

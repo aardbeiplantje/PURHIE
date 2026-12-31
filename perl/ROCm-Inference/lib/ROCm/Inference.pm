@@ -18,6 +18,7 @@ BEGIN {  # at compile time: the constants below call into the XS
 
 # The C library (libinference.so) mapped one function per C call; plus the plain-Perl chat helpers below
 our @EXPORT_OK = qw(
+    health_start health_stop health_activity health_now health_history health_crashes
     model_info quantize quant_row_size quant_can_encode load_model load_begin prefetch_begin free_model kv_cache_init set_lm_head_q8 set_draft_model set_draft_tokens set_prefill_batch set_event_handler
     set_swa_ring swa_ring stage_info set_kv_type
     seq_new seq_select seq_current seq_free stream_begin chat_start step_streams step_chats
@@ -2949,6 +2950,38 @@ with it.
 
 JSON (UTF-8 bytes) as Perl data, for the converter's F<config.json> and F<tokenizer.json> (which take JSON::PP
 minutes): objects as hash references, arrays as array references, booleans as Perl's true and false.
+
+=item health_start($dir)
+
+Starts the machine's health sampler (libinference's thread, see ARCHITECTURE.md): five readings a second of the
+temperatures, power, load and memory, kept in memory (the last ten minutes) and, with C<$dir>, saved there (a text
+line a sample, synced; a start after a crash logs the last ten seconds before it). C<$dir> undef: memory only.
+Returns 1; croaks with the library's reason when it cannot start (the server logs that and goes on without it).
+
+=item health_stop()
+
+The sampler's clean stop: its stop line is written and its thread joined. Only a clean stop is taken as one: a
+process that dies without it leaves a crash for C<health_crashes>.
+
+=item health_activity($text)
+
+What the server does now, for the records: a short text (at most 120 bytes; C<""> when nothing runs), set when it
+changes. Cheap, and callable before C<health_start>.
+
+=item health_now()
+
+The last sample and the sampler's state as JSON bytes (C<GET /v1/health/now>); undef when the sampler is not
+running. The fields are in the order the records give them.
+
+=item health_history($since, $until, $step, $max)
+
+The records from C<$since> to C<$until> (Unix seconds) as JSON bytes (C<GET /v1/health/history>): the raw samples
+when C<$step> is 0, else the means per C<$step> seconds with the minimum and maximum, at most C<$max> rows.
+
+=item health_crashes()
+
+The crashes kept, newest first, as JSON bytes (C<GET /v1/health/crashes>): a machine that restarted with no clean
+stop before it, or a server that stopped so. Undef when the sampler is not running.
 
 =item exp_neg_f32($bytes)
 

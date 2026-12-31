@@ -23,6 +23,7 @@ lib/ROCm/Inference/Store.pm
 t/00-load.t
 t/03-share.t
 t/05-log.t
+t/06-health.t
 t/10-generate.t
 t/12-scratch-private.t
 t/13-load-steps.t
