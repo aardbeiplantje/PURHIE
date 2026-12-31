@@ -191,6 +191,16 @@ The patches are our HIP ports of the CUDA code, which exist nowhere else: `tools
     is not marked as cut.
     Open: JPEG pixel rows differ from the oracle's in 0.24% of values (up to 2 levels, the resize), so the describe answers are close but
     not identical; not re-checked since libjpeg is used everywhere.
+    **Other OCR models (the user asked for DeepSeek-OCR, 2026-12-31; cards read, nothing run here):** olmOCR-bench as each card gives it
+    (different harnesses): DeepSeek-OCR 75.4 (in Chandra's table), Surya 2.5 83.7, Chandra 2 85.8 (Dutch 88.6% in its own language test);
+    Nanonets-OCR2 has no figure on its card. To do, in this order:
+    (a) **Chandra 2 (4B) and Surya 2.5 (0.7B) as they are**: both are `qwen3_5` with its vision tower, which the engine serves already
+    (chat with pictures); GGUFs with an mmproj exist (Surya's own; Chandra's by others). Read the user's cookbook photo (sideways and
+    upright), the A4 page and the test page with each and with Nanonets: errors a page and seconds a page. Licence: OpenRAIL-M, free for
+    personal use. The better one becomes `/v1/ocr`'s model, through the chat path. OCRia-1 (4B) is the same architecture: a third candidate.
+    (b) **DeepSeek-OCR** (MIT, 6.7 GB BF16; DeepSeek-OCR-2, Apache-2.0, has the same decoder): new engine work: the vision side is SAM ViT-B
+    then CLIP-L with a 16x compressor, the decoder a 12-layer DeepSeek-V2 MoE (hidden 1280, 64 experts, 6 a token, no MLA). Its strength is
+    few picture tokens a page (speed), not accuracy: only if (a) does not do, or for speed.
 
 21. **`tools/models/rebuild-models.pl`** (rebuilds `/models` from its manifest under `--stage`). Open: the chat GGUFs have `none`
     sources (their conversion recipes are not recorded, and the ROCmFP4 chat files are not the default recipe); the embeddinggemma file is
