@@ -2479,6 +2479,8 @@ sub access_line {
     return if ($req->{method} // '') eq 'GET' && $status == 200 && ($req->{path} // '') =~ m{\A/v1/3d/generations/[^/]+\z};
     # a live stream's piece that was taken is not logged either: a piece every 80 ms to 640 ms while the mic is on; the stream's
     # close line counts them (its pieces and seconds of audio)
+    # nor the health figures: aicli asks once a second while a page shows them
+    return if ($req->{method} // '') eq 'GET' && $status == 200 && ($req->{path} // '') =~ m{\A/v1/health/(?:now|history|crashes)\z};
     return if ($req->{method} // '') eq 'POST' && $status == 200 && ($req->{path} // '') =~ m{\A/v1/audio/streams/[^/]+/audio\z};
     my %h = %{ $req->{headers} // {} };
     $LOG->info('request', user => $h{'x-remote-user'}, ip => $req->{remote}, event => 'access',
