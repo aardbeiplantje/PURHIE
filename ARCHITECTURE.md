@@ -308,7 +308,7 @@ DeltaNet (`ssm_alpha`); MoE (`ffn_gate_inp`) or dense FFN.
 | `llama` | Llama-3.2-1B | plain attention, no q / k norm, RoPE on adjacent pairs (`rope_norm`) with Llama 3's `rope_freqs` dividing each pair's frequency, dense SwiGLU, tied LM head |
 | `qwen3` | Qwen3-0.6B | plain attention only (head_dim 128, no output gate), dense SwiGLU; no recurrent state |
 | `qwen3moe` | Qwen3-30B-A3B | Qwen3's attention, a 128-expert top-8 MoE with no shared expert |
-| `qwen35` | Qwen3.5-0.8B, Qwen3.5-4B | 3 DeltaNet : 1 gated attention (head_dim 256), dense SwiGLU, RMSNorm residual |
+| `qwen35` | Qwen3.5-0.8B, 4B, 9B, 27B, Qwen3.8-27B | 3 DeltaNet : 1 gated attention (head_dim 256), dense SwiGLU, RMSNorm residual |
 | `qwen35moe` | Qwen3.6-35B-A3B, Qwen3.5-122B-A10B | the same with a 256-expert top-8 MoE + gated shared expert |
 | `qwen4exp` | Qwen3.8-Flash-Next (177B), Qwen4-35B-A3B | + hyper-connections, PLE, 512 experts top-10 (Flash), sigmoid DeltaNet gate, MTP draft head; Qwen4-35B-A3B's trunk attention is sparse (QSA, `src/qsa.hip`) |
 | `gemma4` | Gemma 4 26B-A4B, MedGemma 2 26B-A4B | MoE beside a dense MLP, sliding-window and global attention, a vision tower (section 16) |
@@ -316,6 +316,39 @@ DeltaNet (`ssm_alpha`); MoE (`ffn_gate_inp`) or dense FFN.
 | `gemma-embedding` | EmbeddingGemma 300M | embeddings |
 | `nemotron_h_moe` | Nemotron-3 | Mamba-2, attention and MoE layers by a hybrid pattern |
 | `glm5-next` | GLM-5.3-Flash | KDA / MLA + indexer, mHC, MoE; experts paged from disk (section 3) |
+
+### Served here, and supported but not served (2026-12-31)
+
+What the deployed server lists (`GET /v1/models`: the files in `MODELS_DIR`, and the options `run.sh` gives it), and what the engine runs
+beside it. A chat GGUF of a supported architecture needs no option: put in `MODELS_DIR`, it is found.
+
+**Served:**
+
+| Kind | Models |
+|---|---|
+| Chat | Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-4B and 0.8B, Qwen3-0.6B, OpenSCAD-Code-Qwen3.5-9B, Gemma 4 26B-A4B, MedGemma 2 26B-A4B, TranslateGemma 27B and 4B |
+| Embeddings | EmbeddingGemma 300M |
+| Images | FLUX.2 dev, klein 9B (BF16 and NVFP4), klein 4B; Qwen-Image 2.1 and 1; Z-Image-Turbo; MiniMax-H3-Image |
+| 3D | TRELLIS.2-4B and TRELLIS.2-Turbo (with DINOv3 and BiRefNet) |
+| Speech and audio | Whisper tiny, Nemotron 3.5 streaming ASR 0.6B, Qwen3-TTS, AudioLDM 2 |
+| OCR | Nanonets-OCR2-3B |
+
+**Supported, not served:**
+
+| Model | Architecture / option | Why not, and what it needs |
+|---|---|---|
+| GLM-5.3-Flash | `glm5-next` | the 171 GB GGUF was deleted (2026-12-05); a new conversion and the disk space. Larger than the memory: its experts are paged from disk; no batched sequences and no drafts |
+| Nemotron-3 (chat) | `nemotron_h_moe` | no GGUF here; its reply format is not checked against its template |
+| Qwen3.5-122B-A10B | `qwen35moe` | no GGUF here (77 GB); two registration failures are open (PLAN.md item 13) |
+| Qwen3-30B-A3B | `qwen3moe` | a test file (Q8_0, 32 GB) in `/data/hf/qwen-gguf`, not in `MODELS_DIR` |
+| Qwen2.5-0.5B, 7B | `qwen2` | test files (Q8_0) in `/data/hf/qwen-gguf` |
+| Llama-3.2-1B | `llama` | a test file (Q8_0) in `/data/hf/llama-gguf`; other sizes are not tested |
+| Nemotron streaming ASR 0.6B, English | `nemotron_asr`, `--nemotron` | the 40-locale successor is served in its place (`NEMOTRON_FILE` picks one) |
+| sd-turbo | `--sd` | the first image model, superseded; its file is in `MODELS_DIR/combined-test`, and `run.sh` gives no `--sd` |
+
+**In part, cannot be served:** Alpamayo 2 Super (driving): the action expert, the vision tower and the backbone's first layer run and are checked;
+no pipeline (PLAN.md item 8). **Not supported:** gpt-oss, deepseek2, glm4, phi3, gemma2 and Mistral as chat models (tabled). Mistral Small 3.1 and Qwen3-8B
+run only as the text encoders of FLUX.2.
 
 Attention kernels are compiled for head_dim 64, 128, 256 and 512 (`attn_*_64` ...); `attn_gated` (from `attn_q`'s
 shape) selects the [Q | gate] layout and the output gate. Flash attention (prefill) has variants for every query /
