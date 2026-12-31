@@ -5675,6 +5675,8 @@ sub tick {
     $n += grep { nemo_pending($_) } values %STREAMS;
     # a staged run is work too, so the loop does not wait for the next round
     $n++ if img_staged();
+    # a Surya transcription runs in the rounds (a slice each poll), not on a thread of its own as Nanonets's
+    $n++ if $OCR{running} && ($AUX{ $OCR{rec} // '' } // {})->{surya};
     $n += $expanding;
     # a model's files being read in steps: the pieces done taken and the next sent (or, without io_uring, read here: a short
     # step while the round has other work); its request is held, and runs after the round in which the read ends
