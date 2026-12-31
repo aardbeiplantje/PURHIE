@@ -20,6 +20,8 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 4. **Vision model** (item 25): the user's choice of aicli's default; qwen4 is proposed.
 5. **Live speech** (item 22): the browser checks and the `/voice` fallback against a live FLM. Both need the user's browser or host.
 6. **Jobs over a restart** (item 23): a job goes on at its step instead of starting again, if the lost minutes prove to matter.
+7. **Health monitoring in the server** (item 31): temperatures, power, load and memory five times a second, on disk, in the API and in
+   aicli. Planned; the user to say go.
 
 `/data` and `/models` are one disk with 11 GB free (2026-12-30): a new checkpoint needs room made first.
 
@@ -235,6 +237,33 @@ The patches are our HIP ports of the CUDA code, which exist nowhere else: `tools
     Open: the other models with the tools, a print.
 30. **NVIDIA PhysicsNeMo (requested 2026-12-28, not started).** The user asked for it on the to-do list. Open: what it contains (models,
     checkpoints, licences) and which of them fit the engine's rules (gfx1151, zero copy, a device path checked against a reference).
+
+31. **Health monitoring in the server** (the user's idea, 2026-12-31, after the machine reset itself at 12:47 with no log left; `/var/log` on
+    the host is a tmpfs). Planned, not started. `lib/temps.pl` (started by `app.sh`) is the stopgap and goes when this is served.
+    - **Measured (5 reads a second):** all sources below together take under 1 ms a round and 0.6% of one core (in Perl). The GPU driver's
+      `gpu_metrics` (v3.0, 264 bytes) has a new value at every read (0.6 ms): temperatures, power of the socket, clocks, activity,
+      and by the driver's header the throttle counters; which field is which is still to be checked. `power1_average` and
+      `freq1_input` are also new each time; `gpu_busy_percent` changed in 6 of 60 reads (idle), the temperatures in 11 to 18 of 60.
+      An SSD's temperature takes 12 ms (a command to the drive): every 10 s only. A sync to `/data` takes 5.4 ms. CPU energy (RAPL) is not readable here.
+    - **Sampler:** one C++ thread in `libinference` (`src/health.cpp`), not Perl: the server's loop stands still during a picture's step
+      or a model load. It keeps the last 10 minutes in a ring in memory. A record: time, CPU and GPU temperature, power, GPU load and clock, CPU load, free memory,
+      GTT, throttling, and what the server does (model and phase, set by the server), so a crash can be tied to the work.
+      A driver that hangs can hold a read: the thread notes the time of each read, and the gap shows.
+    - **Disk:** `/health` in the container, a docker volume of its own (`run.sh`; `HEALTH_DIR` for a host folder). A text line per sample, synced
+      each time while the GPU works, once a second when idle. About 50 MB a day (estimate): 7 days whole, then
+      minimum, mean and maximum per 10 s for 90 days (about 120 MB). A start after a crash (another boot ID, no clean stop) logs the last 10 s before it.
+      The volume's disk full: it says so and goes on in memory.
+    - **API:** C and XS: `health_start`, `health_stop`, `health_now`, `health_since`. HTTP, all `light`: `GET /v1/health/now`, `GET /v1/health/history?since=&step=`,
+      `GET /v1/health/crashes`; the same figures in `/metrics` and `/v1/status`. `GET /health` stays as it is. An answer can wait for a
+      picture's step; the samples do not, so `since` fills the gap.
+    - **aicli:** a health panel from the menu: the figures now, and lines for temperature, power, GPU and CPU load and memory over 10 minutes, a day, a week; the
+      models that ran below them; a mark at each crash. The page's server asks once for all pages, once a second while a panel is open, not at all otherwise. A `/health` command and a tool
+      for the model can follow.
+    - **Kernel messages** (the GPU driver's resets, memory errors) in the same volume, if the server's container may read them: to check.
+    - **Stages, each with its check:** (1) sampler, file, C API: the samples keep their 200 ms during a picture and a model load, a killed process loses at most one line, tokens a second
+      unchanged; (2) XS, HTTP, volume, `temps.pl` out: deploy; (3) the aicli panel, at 360 and 1280 px in both themes: deploy; (4) kernel messages.
+    - **To decide by the user:** who sees the panel in aicli (proposed: every logged-in account sees the machine's figures, the model
+      names only the operator).
 
 ## Audio, vision and image: what is open per feature
 
