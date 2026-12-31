@@ -559,6 +559,19 @@ tokenizer_t* inference_get_tokenizer(const inference_model_t* model);
 // Error handling: returns last error message (thread-local static buffer), or NULL if none.
 const char* inference_get_last_error(void);
 
+// Health sampler (src/health.cpp; the fields and the JSON are in the contract): the machine's temperatures, power, load
+// and memory, five times a second, in memory (10 minutes) and in dir (samples-YYYYMMDD.tsv, rollup-YYYYMM.tsv,
+// crash-<t>.tsv, lock). dir NULL: memory only. start returns 0 when started (even when dir cannot be used: then the
+// now JSON says "saving": false and why); -1 with err (errlen bytes) when it cannot start at all. Nothing in it aborts.
+// The JSON strings come from malloc: free them with inference_health_free. NULL: out of memory or not started.
+int inference_health_start(const char* dir, char* err, size_t errlen);
+void inference_health_stop(void);                                    // a clean stop: writes the stop line, joins
+void inference_health_activity(const char* text);                    // what the server does now (120 bytes); any time
+char* inference_health_now_json(void);
+char* inference_health_history_json(double since, double until, double step, int max_rows);
+char* inference_health_crashes_json(void);
+void inference_health_free(char* p);
+
 #ifdef __cplusplus
 }
 #endif

@@ -87,6 +87,7 @@ TOKENIZER_GGUF_VERIFY = $(BINDIR)/tokenizer_gguf_verify
 # tokenizer.json (Hugging Face) against the tokenizers library's ids (tests/data/mistral_small31_tokenizer.tsv from tools/gen_tokenizer_hf_ref.py)
 TOKENIZER_HF_VERIFY = $(BINDIR)/tokenizer_hf_verify
 SAMPLER_VERIFY = $(BINDIR)/sampler_verify
+HEALTH_VERIFY = $(BINDIR)/health_verify
 # Engine generation API on a real model; run from build/co
 GENERATE_VERIFY = $(BINDIR)/generate_verify
 EVENTS_TEST = $(BINDIR)/events_test
@@ -409,16 +410,28 @@ $(TOKENIZER_HF_VERIFY): $(TESTSDIR)/tokenizer_hf_verify.cpp $(SRCDIR)/tokenizer.
 $(SAMPLER_VERIFY): $(TESTSDIR)/sampler_verify.cpp $(SRCDIR)/sampler.cpp $(SRCDIR)/sampler.h
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/sampler_verify.cpp $(SRCDIR)/sampler.cpp -o $@
 
+# health sampler checks: CPU only, no HIP link (tests/health_verify.cpp)
+$(HEALTH_VERIFY): $(TESTSDIR)/health_verify.cpp $(SRCDIR)/health.cpp $(SRCDIR)/health.h $(SRCDIR)/inference.h
+	$(CLANG) $(CXXFLAGS) -pthread -I. $(TESTSDIR)/health_verify.cpp $(SRCDIR)/health.cpp -pthread -o $@
+
+.PHONY: health_verify
+health_verify: $(HEALTH_VERIFY)
+	$(HEALTH_VERIFY)
+
 # Phase 3 verify: full attention block chain; loads layernorm/gemm_act_fp4/rope_embedding/kv_cache_store/fp16_gemm/softmax_masked .co files
 $(ATTN_VERIFY): $(TESTSDIR)/attn_verify.cpp $(SRCDIR)/kv_cache.cpp $(SRCDIR)/kv_cache.h $(CODIR)/kv_cache_store.co $(CODIR)/gemm_act_fp4.co $(CODIR)/fp16_gemm.co $(CODIR)/layernorm.co $(CODIR)/rope_embedding.co $(CODIR)/softmax_masked.co
 	$(CLANG) $(CXXFLAGS) -I. $(TESTSDIR)/attn_verify.cpp $(SRCDIR)/kv_cache.cpp $(LDFLAGS) -o $@
 
 # Phase 4: Inference engine static library
 # its objects, one rule each (make -j builds them side by side)
-INFERENCE_OBJS = $(OBJDIR)/inference.o $(OBJDIR)/expert_pager.o $(OBJDIR)/gguf_mmap.o $(OBJDIR)/quant_types.o $(OBJDIR)/quantize.o $(OBJDIR)/quantize_iq.o $(OBJDIR)/kv_cache.o $(OBJDIR)/tokenizer.o $(OBJDIR)/tokenizer_hf.o $(OBJDIR)/sampler.o $(OBJDIR)/sha256.o $(OBJDIR)/model_stage.o
+INFERENCE_OBJS = $(OBJDIR)/health.o $(OBJDIR)/inference.o $(OBJDIR)/expert_pager.o $(OBJDIR)/gguf_mmap.o $(OBJDIR)/quant_types.o $(OBJDIR)/quantize.o $(OBJDIR)/quantize_iq.o $(OBJDIR)/kv_cache.o $(OBJDIR)/tokenizer.o $(OBJDIR)/tokenizer_hf.o $(OBJDIR)/sampler.o $(OBJDIR)/sha256.o $(OBJDIR)/model_stage.o
 $(INFERENCE_LIB): $(SRCDIR)/inference.cpp $(SRCDIR)/inference.h $(SRCDIR)/gguf_mmap.cpp $(SRCDIR)/gguf_mmap.h $(SRCDIR)/quant_types.cpp $(SRCDIR)/quant_types.h $(SRCDIR)/quantize.cpp $(SRCDIR)/quantize.h $(SRCDIR)/quantize_iq.cpp $(SRCDIR)/quantize_iq.h $(SRCDIR)/iq_grids.h $(SRCDIR)/iq_kgrids.h $(SRCDIR)/kv_cache.cpp $(SRCDIR)/kv_cache.h $(SRCDIR)/tokenizer.cpp $(SRCDIR)/tokenizer.h $(SRCDIR)/tokenizer_hf.cpp $(SRCDIR)/unicode_flags.inc $(SRCDIR)/sampler.cpp $(SRCDIR)/sampler.h $(SRCDIR)/qwen_model.h $(SRCDIR)/sha256.cpp $(SRCDIR)/sha256.h $(SRCDIR)/inference_internal.h $(SRCDIR)/model_stage.cpp $(SRCDIR)/model_stage.h $(SRCDIR)/expert_pager.cpp $(SRCDIR)/expert_pager.h $(INFERENCE_OBJS)
 	rm -f $@
-	ar rcs $@ $(OBJDIR)/inference.o $(OBJDIR)/gguf_mmap.o $(OBJDIR)/quant_types.o $(OBJDIR)/quantize.o $(OBJDIR)/quantize_iq.o $(OBJDIR)/kv_cache.o $(OBJDIR)/tokenizer.o $(OBJDIR)/tokenizer_hf.o $(OBJDIR)/sampler.o $(OBJDIR)/sha256.o $(OBJDIR)/model_stage.o $(OBJDIR)/expert_pager.o
+	ar rcs $@ $(OBJDIR)/health.o $(OBJDIR)/inference.o $(OBJDIR)/gguf_mmap.o $(OBJDIR)/quant_types.o $(OBJDIR)/quantize.o $(OBJDIR)/quantize_iq.o $(OBJDIR)/kv_cache.o $(OBJDIR)/tokenizer.o $(OBJDIR)/tokenizer_hf.o $(OBJDIR)/sampler.o $(OBJDIR)/sha256.o $(OBJDIR)/model_stage.o $(OBJDIR)/expert_pager.o
+
+# The health sampler: CPU only (no HIP), so its own test builds without the device stack.
+$(OBJDIR)/health.o: $(SRCDIR)/health.cpp $(SRCDIR)/health.h $(SRCDIR)/inference.h
+	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/health.cpp -o $(OBJDIR)/health.o
 
 $(OBJDIR)/inference.o: $(SRCDIR)/inference.cpp $(LIB_HDRS)
 	$(CLANG) $(CXXFLAGS) -I. -fPIC -c $(SRCDIR)/inference.cpp -o $(OBJDIR)/inference.o
