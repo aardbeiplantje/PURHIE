@@ -71,7 +71,15 @@ serve_nginx() {
     /usr/sbin/nginx -c /nginx.conf -g "daemon off;" &
     { set +x; } 2>/dev/null
     local nginx=$! rc=0 who= name how stopping=
-    trap 'stopping=1; kill -TERM $nginx $ROCM_PID 2>/dev/null' TERM INT
+    # the temperatures and the power, in the log and (with /jobs) in a file that outlives a crash of the machine; the container
+    # does not depend on it
+    local temps=/app/lib/temps.pl temps_file='' temps_pid=''
+    [ -d /jobs ] && [ -w /jobs ] && temps_file=/jobs/temps.log
+    if [ -f "$temps" ]; then
+        perl "$temps" ${temps_file:+--file "$temps_file"} &
+        temps_pid=$!
+    fi
+    trap 'stopping=1; kill -TERM $nginx $ROCM_PID $temps_pid 2>/dev/null' TERM INT
     while [ -z "$who" ]; do  # (a signal ends a wait early, with no process in who)
         wait -n -p who "$nginx" "$ROCM_PID"; rc=$?
         [ "$rc" -eq 127 ] && break  # (neither is left)
@@ -88,7 +96,7 @@ serve_nginx() {
         echo "app.sh: $(date '+%F %T') $name (pid $who) ended by itself: $how; the container stops, for docker to start it again" >&2
         [ "$rc" -eq 0 ] && rc=1
     fi
-    kill -TERM "$nginx" "$ROCM_PID" 2>/dev/null
+    kill -TERM "$nginx" "$ROCM_PID" $temps_pid 2>/dev/null
     while [ -n "$(jobs -pr)" ]; do wait; done
     exit $rc
 }
