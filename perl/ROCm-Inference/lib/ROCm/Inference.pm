@@ -2727,6 +2727,7 @@ sub start {
     my $max = $opt{max_tokens} // $MAX_ANSWER;
     die "ocr: max_tokens: 1 to $MAX_ANSWER, not '$max'\n" unless $max =~ /\A\d+\z/ && $max >= 1 && $max <= $MAX_ANSWER;
     my $msg = [{ role => 'user', content => [{ type => 'image' }, { type => 'text', text => $opt{prompt} // $PROMPT }] }];
+    ROCm::Inference::reset($o->{m});  # each picture on an empty sequence (reuse_prefix 0 appends to what is there)
     my $c = ROCm::Inference::chat_start($o->{m}, $msg, {
         images => [$picture], vision => $o->{v}, max_new_tokens => $max, temperature => 0, loop_guard => 1,
         reuse_prefix => 0,
