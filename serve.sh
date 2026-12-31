@@ -27,6 +27,7 @@
 #                   default MODELS_DIR/nemotron-asr/nemotron-3.5-asr-streaming-0.6b.f32.gguf, the 40-locale successor; the English
 #                   model is nemotron-speech-streaming-en-0.6b.f32.gguf in /mnt/data3/rocm-work/nemotron-asr, set it to use that one;
 #                   empty turns it off)
+#   OCR_DIR         the OCR model on the host, mounted at /ocr (run.sh passes it as --ocr; default MODELS_DIR/Nanonets-OCR2-3B; empty turns it off)
 #   RETRY           seconds before running again when image-watch fails (default 30)
 # The body is one function: bash reads all of it before it runs anything, so editing this file while a run is
 # waiting on the watcher cannot corrupt that run (the run ends with exec of this file, which reads the new version).
@@ -43,6 +44,7 @@ main() {
     export MODELS_DIR=${MODELS_DIR:-/mnt/data3/models}
     export ZIMAGE_DIR=${ZIMAGE_DIR-/mnt/data1/comfyui-data/models}
     export NEMOTRON_FILE=${NEMOTRON_FILE-$MODELS_DIR/nemotron-asr/nemotron-3.5-asr-streaming-0.6b.f32.gguf}
+    export OCR_DIR=${OCR_DIR-$MODELS_DIR/Nanonets-OCR2-3B}
     # the MiniMax prompt expansion (--expander): the chat model EXPANDER, with the release's prompts in MODELS_DIR/expander-prompts
     # (the server reads them from /models there); off without the prompts, so that the server starts either way
     EXPANDER=${EXPANDER-Qwen3.5-4B-ROCMFP4}

@@ -181,7 +181,8 @@ The patches are our HIP ports of the CUDA code, which exist nowhere else: `tools
     meshes BlenderLLM, LL3M, blender-mcp (needs a sandbox). Options: (a) `cad` and `blender` tools in aicli (the user's to approve) with
     the local chat models writing the code; (b) cadrille on the engine; (c) CAD-Recode.
 
-20. **OCR (Nanonets-OCR2-3B): served** at `POST /v1/ocr` and `/v1/ocr/jobs`; decode closed at 55 ms a token (the user's decision).
+20. **OCR (Nanonets-OCR2-3B): served** at `POST /v1/ocr` and `/v1/ocr/jobs` (`OCR_DIR`, by default `Nanonets-OCR2-3B` in the models directory);
+    aicli's `ocr` tool still uses Tesseract (offered: the model when the server has it); decode closed at 55 ms a token (the user's decision).
     Open: JPEG pixel rows differ from the oracle's in 0.24% of values (up to 2 levels, the resize), so the describe answers are close but
     not identical; not re-checked since libjpeg is used everywhere.
 

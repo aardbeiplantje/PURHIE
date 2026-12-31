@@ -33,6 +33,7 @@ HOST_TZ=${HOST_TZ:-UTC}
 #   flux2-klein-4b/, FLUX.2-klein-9b-nvfp4/ and FLUX.2-klein-9b/  FLUX.2 klein (4B, 9B NVFP4, 9B BF16): the server finds them here, no
 #                    flag; the 9B pair reads Qwen3-8B/ from here, and the 4B's and 9B's VAE and text encoder are links into the ComfyUI tree
 #   minimax-h3/      MiniMax-H3-Image (--minimax)
+#   Nanonets-OCR2-3B/  the OCR model (--ocr)
 # A chat model's vision tower is NAME.mmproj.gguf beside NAME.gguf in MODELS_DIR: the server finds it at each load (no flag).
 default_dir() {  # default_dir VAR SUBDIR [FILE...]: VAR as set; else $MODELS_DIR/SUBDIR when it is a directory holding each FILE
     local var=$1 sub=$2 dir f
@@ -50,6 +51,7 @@ if [ -n "${ZIMAGE_DIR:-}" ]; then
     default_dir TRELLIS2_DIR trellis2 TRELLIS.2-4B
 fi
 default_dir MINIMAX_DIR minimax-h3 dit-bf16.gguf text-encoder-bf16.gguf pdd-heads.gguf vae-decoder-f32.gguf
+default_dir OCR_DIR Nanonets-OCR2-3B tokenizer.json model-00001-of-00002.safetensors model-00002-of-00002.safetensors
 
 # Now run
 # ZIMAGE_DIR set: the ComfyUI tree is mounted at /zimage (and at /comfyui, see below) and the server gets --zimage /zimage (unless
@@ -76,6 +78,17 @@ fi
 if [ -n "${MINIMAX_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --minimax "* ]]; then
     ROCM_ARGS="${ROCM_ARGS:-} --minimax /minimax"
 fi
+# OCR_DIR set: the OCR model's directory (Nanonets-OCR2-3B) is mounted at /ocr and the server gets --ocr /ocr (unless ROCM_ARGS has one).
+# Without the model's files there it is said and left out: the server would not start
+for f in tokenizer.json model-00001-of-00002.safetensors model-00002-of-00002.safetensors; do
+    if [ -n "${OCR_DIR:-}" ] && [ ! -f "$OCR_DIR/$f" ]; then
+        echo "run.sh: OCR_DIR=$OCR_DIR has no $f: the OCR model is left out" >&2
+        OCR_DIR=
+    fi
+done
+if [ -n "${OCR_DIR:-}" ] && [[ " ${ROCM_ARGS:-} " != *" --ocr "* ]]; then
+    ROCM_ARGS="${ROCM_ARGS:-} --ocr /ocr"
+fi
 # ROCM_JOBS_DIR set: the state of the image, audio and 3D jobs (records, input images, answers, stage outputs) is kept there, mounted at /jobs, so that
 # a job survives a restart of the container (the server gets --jobs /jobs unless ROCM_ARGS has one)
 # The directory is made here, as this user: docker would make it as root, and the server (uid 1000) could not write in it
@@ -99,7 +112,7 @@ fi
 # DRY_RUN=1: print what this run would use and stop before touching the container
 if [ "${DRY_RUN:-0}" = 1 ]; then
     echo "DRY_RUN: the directories and server options this run would use (MODELS_DIR=${MODELS_DIR:-unset}); nothing is stopped or started"
-    for v in ZIMAGE_DIR AUDIOLDM2_DIR TRELLIS2_DIR MINIMAX_DIR NEMOTRON_FILE ROCM_JOBS_DIR ROCM_STORE_DIR; do
+    for v in ZIMAGE_DIR AUDIOLDM2_DIR TRELLIS2_DIR MINIMAX_DIR OCR_DIR NEMOTRON_FILE ROCM_JOBS_DIR ROCM_STORE_DIR; do
         echo "  $v=${!v:-(none)}"
     done
     echo "  ROCM_ARGS=${ROCM_ARGS:-}"
@@ -141,6 +154,7 @@ CID=$(docker run \
     $([ -n "$AUDIOLDM2_DIR" ] && echo "-v $AUDIOLDM2_DIR:/audioldm2:ro") \
     $([ -n "$TRELLIS2_DIR" ] && echo "-v $TRELLIS2_DIR:/trellis2:ro") \
     $([ -n "$MINIMAX_DIR" ] && echo "-v $MINIMAX_DIR:/minimax:ro") \
+    $([ -n "$OCR_DIR" ] && echo "-v $OCR_DIR:/ocr:ro") \
     $([ -n "$NEMOTRON_FILE" ] && [ -f "$NEMOTRON_FILE" ] && echo "-v $NEMOTRON_FILE:/nemotron.gguf:ro") \
     $([ -n "$ROCM_JOBS_DIR" ] && echo "-v $ROCM_JOBS_DIR:/jobs:rw") \
     -e TZ=$HOST_TZ \
