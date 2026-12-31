@@ -987,7 +987,7 @@ sub gemma_encode { my ($v, $rows, $pos, $n_soft) = @_; return ROCm::Inference::_
 # image_key($bytes): what the image's rows are known by in the KV cache and the block store (32 bytes): the hash of the
 # file's bytes and of what turns them into rows: the tower (its file's size and first 4 MB, as the store knows a model) and
 # the processor (IMAGE_ROWS: to be raised when a change to either gives other rows for the same file)
-use constant IMAGE_ROWS => 'image rows v1';
+use constant IMAGE_ROWS => 'image rows v2';
 sub image_key {
     my ($v, $bytes) = @_;
     $v->{id} //= do {

@@ -61,6 +61,11 @@ sub fresh { ROCm::Inference::reset($m); return ask(@_) }
 my $r1 = fresh(\@one, [ $red ]);
 is($r1->{stats}[0], 0, "the first turn is prefilled whole ($r1->{stats}[1] tokens): $r1->{text}");
 is($r1->{read}, 1, 'the tower read the picture');
+# (Qwen: the rows take the picture's M-RoPE positions, so the text goes on before the token count: a delta of 0 means they got lost)
+SKIP: {
+    skip 'no M-RoPE positions for this tower', 1 if $v->{kind} ne 'qwen';
+    cmp_ok(ROCm::Inference::mm_rope_delta($m), '<', 0, "the picture's positions reached the engine");
+}
 my @two = (@one, { role => 'assistant', content => $r1->{text} }, { role => 'user', content => 'And the bottom half? One sentence.' });
 my $r2 = ask(\@two, [ $red ]);
 cmp_ok($r2->{stats}[0], '>', $r1->{stats}[1] - 40, "the next turn reuses $r2->{stats}[0] tokens, $r2->{stats}[1] prefilled: $r2->{text}");

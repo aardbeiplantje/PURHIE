@@ -427,6 +427,10 @@ static SV* jsn_value(pTHX_ jsn_t* j, int depth) {
     return NULL;
 }
 
+/* an optional argument: given or undef. Its magic is fetched first: substr(...), $1 or a tied value as the argument is
+ * undefined to SvOK until then (the pictures' M-RoPE positions were dropped that way, 2026-12-25 to 2026-12-31) */
+#define SV_GIVEN(sv) (SvGETMAGIC(sv), SvOK(sv))
+
 MODULE = ROCm::Inference    PACKAGE = ROCm::Inference
 
 PROTOTYPES: DISABLE
@@ -746,7 +750,7 @@ set_draft_model(h, path)
     SV* h
     SV* path
   CODE:
-    RETVAL = inference_set_draft_model(handle_ptr(aTHX_ h, 0), SvOK(path) ? SvPV_nolen(path) : NULL);
+    RETVAL = inference_set_draft_model(handle_ptr(aTHX_ h, 0), SV_GIVEN(path) ? SvPV_nolen(path) : NULL);
     if (RETVAL < 0) croak_last(aTHX_ "set_draft_model", RETVAL);
   OUTPUT:
     RETVAL
@@ -1636,7 +1640,7 @@ set_mm(h, base, n, emb, use, pos3)
     STRLEN el, ul, pl = 0;
     const char* ep = SvPV(emb, el);
     const char* up = SvPV(use, ul);
-    const char* pp = SvOK(pos3) ? SvPV(pos3, pl) : NULL;
+    const char* pp = SV_GIVEN(pos3) ? SvPV(pos3, pl) : NULL;
     if (n <= 0 || ul != (STRLEN)n || el % ((size_t)n * sizeof(float)) != 0 || (pp && pl != (STRLEN)n * 3 * sizeof(int64_t)))
         croak("ROCm::Inference: set_mm: %d rows, %lu embedding bytes, %lu use bytes", n, (unsigned long)el, (unsigned long)ul);
     if (inference_set_mm(m, base, n, (const float*)ep, (const unsigned char*)up, pp ? (const int64_t*)pp : NULL) != 0)
@@ -1656,7 +1660,7 @@ set_mm_rows(h, base, n, rows, use, pos3)
     STRLEN rl, ul, pl = 0;
     const char* rp = SvPV(rows, rl);
     const char* up = SvPV(use, ul);
-    const char* pp = SvOK(pos3) ? SvPV(pos3, pl) : NULL;
+    const char* pp = SV_GIVEN(pos3) ? SvPV(pos3, pl) : NULL;
     const STRLEN rb = (STRLEN)inference_hidden_size(m) * sizeof(float);
     if (n <= 0 || ul != (STRLEN)n || rb == 0 || rl % rb != 0 || (pp && pl != (STRLEN)n * 3 * sizeof(int64_t)))
         croak("ROCm::Inference: set_mm_rows: %d positions, %lu row bytes, %lu use bytes, %lu position bytes", n,
@@ -1763,7 +1767,7 @@ _aud_generate(h, prompt, negative, seconds, steps, guidance, seed)
     /* the waveform of the prompt as float32 samples (16 kHz, mono): the Perl side writes the WAV */
     float* wav = NULL;
     size_t n = 0;
-    if (aud_generate(INT2PTR(aud_pipe_t*, h), SvPV_nolen(prompt), SvOK(negative) ? SvPV_nolen(negative) : "", (float)seconds, steps,
+    if (aud_generate(INT2PTR(aud_pipe_t*, h), SvPV_nolen(prompt), SV_GIVEN(negative) ? SvPV_nolen(negative) : "", (float)seconds, steps,
                      (float)guidance, (unsigned long long)seed, &wav, &n) != 0)
         croak("ROCm::Inference: aud_generate: %s", aud_last_error());
     RETVAL = newSVpvn((const char*)wav, (STRLEN)(n * sizeof(float)));
@@ -1785,7 +1789,7 @@ _aud_gen_begin(h, prompt, negative, seconds, steps, guidance, seed)
     UV seed
   CODE:
     /* a generator by stages (audioldm2_api.h): NULL is an error */
-    aud_gen_t* g = aud_gen_begin(INT2PTR(aud_pipe_t*, h), SvPV_nolen(prompt), SvOK(negative) ? SvPV_nolen(negative) : "", (float)seconds,
+    aud_gen_t* g = aud_gen_begin(INT2PTR(aud_pipe_t*, h), SvPV_nolen(prompt), SV_GIVEN(negative) ? SvPV_nolen(negative) : "", (float)seconds,
                                  steps, (float)guidance, (unsigned long long)seed);
     if (!g) croak("ROCm::Inference: aud_gen_begin: %s", aud_last_error());
     RETVAL = PTR2IV(g);
@@ -1949,8 +1953,8 @@ _whisper_transcribe(wm, wav, language, task)
     /* the text: long-form clips are joined from their windows; a buffer of 64 KiB holds an hour of speech's text */
     char* text = (char*)malloc(65536);
     if (!text) { whisper_free_samples(samples); croak("ROCm::Inference: out of memory"); }
-    const char* lang = SvOK(language) ? SvPV_nolen(language) : NULL;
-    const char* tsk = SvOK(task) ? SvPV_nolen(task) : NULL;
+    const char* lang = SV_GIVEN(language) ? SvPV_nolen(language) : NULL;
+    const char* tsk = SV_GIVEN(task) ? SvPV_nolen(task) : NULL;
     const int k = whisper_transcribe_task(INT2PTR(whisper_model_t*, wm), samples, n, lang, tsk, text, 65536);
     whisper_free_samples(samples);
     if (k < 0) { free(text); croak("ROCm::Inference: whisper_transcribe: %s", whisper_last_error()); }
@@ -1971,8 +1975,8 @@ _whisper_start(wm, wav, language, task)
     /* the transcription on the model's background thread (the WAV is copied and decoded there): 0 started, 1 one is running */
     STRLEN len = 0;
     const unsigned char* data = (const unsigned char*)SvPV(wav, len);
-    const char* lang = SvOK(language) ? SvPV_nolen(language) : NULL;
-    const char* tsk = SvOK(task) ? SvPV_nolen(task) : NULL;
+    const char* lang = SV_GIVEN(language) ? SvPV_nolen(language) : NULL;
+    const char* tsk = SV_GIVEN(task) ? SvPV_nolen(task) : NULL;
     const int r = whisper_start(INT2PTR(whisper_model_t*, wm), data, (size_t)len, lang, tsk);
     if (r < 0) croak("ROCm::Inference: %s", whisper_last_error());
     RETVAL = r;
@@ -2809,7 +2813,7 @@ _qi1_start(h, prompt, negative, height, width, steps, cfg, seed)
     UV seed
   CODE:
     /* an image on a background thread: 0 started, 1 an image is being made; an error croaks (an option). negative: undef for " " */
-    const char* neg = SvOK(negative) ? SvPV_nolen(negative) : NULL;
+    const char* neg = SV_GIVEN(negative) ? SvPV_nolen(negative) : NULL;
     int r = qi1_start(INT2PTR(qi1_pipe_t*, h), SvPV_nolen(prompt), neg, height, width, steps, (float)cfg, (unsigned long long)seed);
     if (r < 0) croak("ROCm::Inference: qi1_start: %s", qi1_last_error());
     RETVAL = r;
@@ -2902,7 +2906,7 @@ _ocr_start(h, picture, prompt, max_new)
   CODE:
     STRLEN n;
     const char* p = SvPV(picture, n);
-    const char* pr = SvOK(prompt) ? SvPV_nolen(prompt) : NULL;
+    const char* pr = SV_GIVEN(prompt) ? SvPV_nolen(prompt) : NULL;
     int r = ocr_start(INT2PTR(ocr_model_t*, h), (const unsigned char*)p, (size_t)n, pr, (int)max_new);
     if (r < 0) croak("ROCm::Inference: ocr_start: %s", ocr_last_error());
     RETVAL = r;
@@ -3200,7 +3204,7 @@ _t2_open(dir, ss_dec, dinov3, birefnet)
     SV* birefnet
   CODE:
     /* TRELLIS.2 (trellis2_api.h): the models opened and registered for the device; birefnet: a path, or undef / '' for none */
-    const char* bf = SvOK(birefnet) ? SvPV_nolen(birefnet) : NULL;
+    const char* bf = SV_GIVEN(birefnet) ? SvPV_nolen(birefnet) : NULL;
     t2_pipe_t* p = t2_open(dir, ss_dec, dinov3, bf && *bf ? bf : NULL);
     if (!p) croak("ROCm::Inference: t2_open: %s", t2_last_error());
     RETVAL = PTR2IV(p);
@@ -3227,7 +3231,7 @@ _t2_set_cache_dir(h, dir)
     SV* dir
   CODE:
     /* the stage outputs' directory for the jobs started after this; undef or '': none */
-    t2_set_cache_dir(INT2PTR(t2_pipe_t*, h), SvOK(dir) ? SvPV_nolen(dir) : NULL);
+    t2_set_cache_dir(INT2PTR(t2_pipe_t*, h), SV_GIVEN(dir) ? SvPV_nolen(dir) : NULL);
 
 int
 _t2_start(h, image, resolution, seed, faces, texture_size, remove_background, format, stl_size_mm, hollow_mm, drain_mm)
@@ -3453,7 +3457,7 @@ _f2dev_job_start(h, recipe, lora, prompt, seed, width, height, steps, guidance)
   CODE:
     /* a FLUX.2 dev job started on a thread (f2dev_job_start): the LoRA's load (recipe 1 or 2) and the text stage there; poll it,
      * then take the job. lora: the LoRA's file, or undef for recipe 0 */
-    f2dev_start_t* t = f2dev_job_start(INT2PTR(f2dev_t*, h), recipe, SvOK(lora) ? SvPV_nolen(lora) : NULL, SvPV_nolen(prompt),
+    f2dev_start_t* t = f2dev_job_start(INT2PTR(f2dev_t*, h), recipe, SV_GIVEN(lora) ? SvPV_nolen(lora) : NULL, SvPV_nolen(prompt),
                                        height, width, steps, (float)guidance, (unsigned long long)seed);
     if (!t) croak("ROCm::Inference: f2dev_job_start: %s", f2dev_last_error());
     RETVAL = PTR2IV(t);
@@ -3796,7 +3800,7 @@ health_start(dir = &PL_sv_undef)
   CODE:
     /* the sampler's thread: the records saved in DIR (undef: memory only); croaks with the library's reason when it cannot start */
     char err[512] = "";
-    const char* d = SvOK(dir) ? SvPVbyte_nolen(dir) : NULL;
+    const char* d = SV_GIVEN(dir) ? SvPVbyte_nolen(dir) : NULL;
     if (inference_health_start(d, err, sizeof err) != 0)
         croak("health_start: %s", err[0] ? err : "failed");
     RETVAL = 1;
