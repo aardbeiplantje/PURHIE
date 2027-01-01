@@ -22,6 +22,14 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
    (the user checks this) until the server or its nginx asks for a key.
 7. **The wait for a model in its parts** (asked for 2027-01-01; the page side is in `aicli.git/PLAN.md`, "Open: web interface"). Here: the
    `prompt_progress` chunks get a `cached` count, and a model stays `loading` until it is loaded (`model_entry` says `unloaded` after the file read).
+8. **The reason of a long prefill in the log** (asked for 2027-01-01, to investigate). Today `done` says `reused 3072, prefilled 224849` and not why. The
+   engine knows more (`plan_prompt`, `store_lookup` in `src/inference.cpp`) and drops it: the length of the common prefix with each live
+   sequence, how far the store's blocks reach, and the deepest snapshot at or before that. To log when much is prefilled: the cause, one of
+   no earlier prompt known / the text differs from token N / the text is the same but the sequence was taken by another conversation, or its
+   blocks or snapshot were evicted / cancelled; and where token N is: the system prompt, which tool, or which message (from the rendered
+   prompt), by name and number, no text of the chat. Open: how to hand it up (an event with a cause code, beside `inference_last_prompt_stats`), the
+   tokens of a conversation whose sequence is gone (only the store's hashes are left), and a counter per cause in `/metrics`. Test: one case
+   of each cause. The case that started it is in `aicli.git/PLAN.md`, "Open: web interface".
 
 `/data` and `/models` are one disk with 11 GB free (2026-12-30): a new checkpoint needs room made first.
 
