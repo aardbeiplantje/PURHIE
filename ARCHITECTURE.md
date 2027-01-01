@@ -65,6 +65,30 @@ The `/dev/shm` files of the scratch, the recurrent state and the GLM-5.3 state a
 `src/qwen_model.cpp`), private to their process: under a shared name
 two processes loading at the same moment would write into each other's activations (`t/12-scratch-private.t`).
 
+### Sharing the GPU with another program
+
+Two processes can use the GPU at the same time: each gives the same results as alone, only slower, as long as the memory holds both
+(the server cannot unload for a program it does not know). A process is limited to a part of the GPU with `HSA_CU_MASK` in its
+environment, set before it starts (ROCm's own variable, no code needed): `0:0-7` is GPU 0, compute units 0 to 7 of the 40 (20%). Units go in pairs,
+so use an even count from an even number. The limit holds for the whole process, for as long as it runs. Measured 2027-01-01, Qwen3.5-4B
+decode (tokens a second):
+
+| First program | Second program | First | Second |
+|---|---|---|---|
+| no limit | not running | 61 | - |
+| `0:0-19` (50%) | not running | 52 | - |
+| `0:0-7` (20%) | not running | 28 | - |
+| no limit | no limit | 35 | 35 |
+| no limit | `0:0-7` (20%) | 54 | 28 |
+| `0:8-39` (80%) | `0:0-7` (20%) | 51 | 28 |
+
+So limit the less important program and leave the server without a limit. The chat decode mostly waits for memory, which is why 20% of the units
+give 46% of its speed; work that computes more (pictures) is expected to slow down more (not measured). The mask shares the compute units only,
+not the memory bandwidth or the memory.
+
+A kernel must not count on its waves running together: beside another program one wave can be held up for long. Shared memory (`__shared__`) that every
+thread reads and one thread then writes needs a `__syncthreads()` between the two (`qi21_attn_row` lacked it: right alone, wrong beside a chat).
+
 ### The memory policy: every model that fits on its own works next to the others
 
 The goal: on the 128 GB box, any model that fits in memory by itself works, through the aicli harness, next to whatever else
