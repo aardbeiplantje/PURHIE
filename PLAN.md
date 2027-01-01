@@ -14,13 +14,11 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 
 1. **Direct3D detail stage** (item 15 k): the user said to build it. The reference dumps are made and the port is planned; no engine
    code yet. Next is the loader and the embedders.
-2. **A picture in a chat holds the server for 1.6 to 2.6 s** (item 9): the request body goes through a pure-Perl JSON decoder once. A
-   faster reader is offered to the user, not started.
-3. **NVIDIA PhysicsNeMo** (item 30): find out what it holds and what fits the engine.
-4. **Vision model** (item 25): the user's choice of aicli's default; qwen4 is proposed.
-5. **Live speech** (item 22): the browser checks and the `/voice` fallback against a live FLM. Both need the user's browser or host.
-6. **Jobs over a restart** (item 23): a job goes on at its step instead of starting again, if the lost minutes prove to matter.
-7. **Health monitoring in the server** (item 31): temperatures, power, load and memory five times a second, on disk, in the API and in
+2. **NVIDIA PhysicsNeMo** (item 30): find out what it holds and what fits the engine.
+3. **Vision model** (item 25): the user's choice of aicli's default; qwen4 is proposed.
+4. **Live speech** (item 22): the browser checks and the `/voice` fallback against a live FLM. Both need the user's browser or host.
+5. **Jobs over a restart** (item 23): a job goes on at its step instead of starting again, if the lost minutes prove to matter.
+6. **Health monitoring in the server** (item 31): temperatures, power, load and memory five times a second, on disk, in the API and in
    aicli. In, but for the kernel messages (stage 4).
 
 `/data` and `/models` are one disk with 11 GB free (2026-12-30): a new checkpoint needs room made first.
@@ -103,8 +101,6 @@ The patches are our HIP ports of the CUDA code, which exist nowhere else: `tools
    - A model paged from disk holds the device for its whole step. A request to an idle small model more than 2 s after its last waits up
      to one large step (0.69 s for the 27B). Fairness and queue limits per user. The rest of a load (0.3 s for the 27B) runs on the
      server's thread. A cold Qwen4-35B read ran at 1.3 GB/s against the 27B's 6.6 GB/s from the same disk: not understood.
-   - A chat request with a picture holds the server's loop once while its body is decoded (`Web::Route::_read_request`, JSON::PP: about
-     1.6 s for a 2 MB picture, up to 2.6 s measured 2026-12-29). JSON::XS is in the image and would do it; not started.
    - Watch on the deployment: the store's resume (the `kv` line), `--store-max` 32 or more; the 10 identical resends in opencode's log.
 
 10. **Server identity and logging.** With `--parallel`, the done line's store counters are the model's over the request, so another

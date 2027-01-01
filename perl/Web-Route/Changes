@@ -1,6 +1,8 @@
 Revision history for Web-Route
 
 0.01  unreleased
+    - JSON request bodies are read with JSON::XS when it is installed (a picture of 2 MB: 3 ms, JSON::PP 1.5 s, in which
+      nobody else is served); $Web::Route::JSON_READER names the one in use (t/22-json-reader.t)
     - run: wake => sub { handles } (the program's own, a child's pipe say): one that turns readable ends the round's wait,
       so a request deferred until a child ends is answered as it ends, not a tick_every later (t/41-wake.t)
     - run: SIGINT / SIGTERM that the caller holds blocked (so that threads its libraries start never run Perl's handler)

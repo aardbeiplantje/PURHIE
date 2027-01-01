@@ -58,6 +58,8 @@ GetOptions(\%o, 'model=s', 'models-dir=s', 'models-max=i', 'models-margin=f', 'k
 our $LOG = eval { ROCm::Inference::Log->new(level => ($o{log} // 1) ? ($o{'log-level'} // 'info') : 'none',
                                               format => $o{'log-format'} // 'text', color => $o{'log-color'} // 'auto') }
     or die "--log-level, --log-format, --log-color: " . ($@ =~ s/ at \S+ line \d+\.?\n?\z//r) . "\n";
+$LOG->warn_(event => 'start', msg => 'JSON::XS is not installed: request bodies are read by JSON::PP, and a chat with a picture holds the server for seconds')
+    if $Web::Route::JSON_READER ne 'JSON::XS';
 pod2usage(-verbose => 2, -exitval => 0) if $o{help};
 die "--share-step-ms: more than 0, not $o{'share-step-ms'}\n" unless $o{'share-step-ms'} > 0;
 # The device shared by time among the models with work and the staged image run (tick): each round the one that has had the

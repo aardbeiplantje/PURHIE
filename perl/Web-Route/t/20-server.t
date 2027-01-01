@@ -153,7 +153,7 @@ if (!$pid) {
 for (1 .. 100) { last if -s "$dir/port"; sleep 0.05 }
 $port = do { open my $p, '<', "$dir/port"; <$p> };
 require HTTP::Tiny;
-my $res = HTTP::Tiny->new->get("http://127.0.0.1:$port/hello/tcp?x=1");
+my $res = HTTP::Tiny->new(proxy => undef, http_proxy => undef)->get("http://127.0.0.1:$port/hello/tcp?x=1");
 is($res->{content}, 'hello tcp 1', 'TCP with HTTP::Tiny');
 kill TERM => $pid;
 waitpid $pid, 0;

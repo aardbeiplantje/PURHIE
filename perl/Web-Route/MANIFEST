@@ -7,6 +7,7 @@ README
 lib/Web/Route.pm
 t/10-dispatch.t
 t/20-server.t
+t/22-json-reader.t
 t/30-pull.t
 t/31-pull-last.t
 t/35-stall.t

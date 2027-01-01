@@ -24,6 +24,10 @@ my @ROUTES;
 our $PUMP;
 
 my $JSON = JSON::PP->new->utf8->canonical->allow_nonref->allow_blessed->convert_blessed;
+# Request bodies are read with JSON::XS when it is installed: JSON::PP goes through a string a character at a time (1.5 s
+# for a picture of 2 MB, in which run's loop serves nobody), JSON::XS takes 3 ms. Both give the same data and booleans.
+our $JSON_READER = eval { require JSON::XS; 1 } ? 'JSON::XS' : 'JSON::PP';
+my $READ_JSON = $JSON_READER->new->utf8->allow_nonref;
 
 my %REASON = (
     200 => 'OK', 201 => 'Created', 202 => 'Accepted', 204 => 'No Content', 301 => 'Moved Permanently',
@@ -236,7 +240,7 @@ sub _read_request {
                body => substr($buf, 0, $len), remote => $h{'x-real-ip'} // $h{'x-forwarded-for'});
     $req{args} = _args($req{query});
     if (length $req{body} && ($h{'content-type'} // '') =~ m{^application/(?:[\w.+-]+\+)?json}i) {
-        $req{json} = eval { $JSON->decode($req{body}) };
+        $req{json} = eval { $READ_JSON->decode($req{body}) };
         return (undef, 400, 'invalid JSON body') if $@;
     }
     return (\%req);
@@ -564,8 +568,9 @@ The table as C<[method, pattern]> pairs (C<*> for any method) / empty it.
 The handler gets a hash: C<method>, C<path> (as sent), C<query> (the raw query string), C<args> (the query
 decoded: a key given more than once becomes an array reference), C<params> (from the pattern), C<headers>
 (names lower-cased; repeated headers joined with C<, >), C<body> (the raw bytes), C<json> (the body decoded,
-for a JSON content type; invalid JSON gets 400 before the handler runs), C<protocol> and C<remote> (nginx's
-C<X-Real-IP> or C<X-Forwarded-For>). From C<run>, also C<accepted> (when the loop read the request) and
+for a JSON content type, read by L<JSON::XS> when it is installed, else by L<JSON::PP>, which needs seconds for
+a body of megabytes: C<$Web::Route::JSON_READER> names the one in use; invalid JSON gets 400 before the handler
+runs), C<protocol> and C<remote> (nginx's C<X-Real-IP> or C<X-Forwarded-For>). From C<run>, also C<accepted> (when the loop read the request) and
 C<client_gone>: a code reference, true once the client has closed its end, so a long handler that writes nothing
 (a plain JSON reply) can stop early. It does not block; nginx closes its upstream connection when its client
 leaves (unless C<proxy_ignore_client_abort>).
@@ -652,7 +657,7 @@ The response to a request hash: what C<run> does after parsing, for tests withou
 
 =head1 SEE ALSO
 
-L<ROCm::Inference> (whose OpenAI-compatible server uses it), L<IO::Socket::UNIX>, L<JSON::PP>.
+L<ROCm::Inference> (whose OpenAI-compatible server uses it), L<IO::Socket::UNIX>, L<JSON::PP>, L<JSON::XS>.
 
 =head1 AUTHOR
 

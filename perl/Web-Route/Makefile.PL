@@ -17,7 +17,10 @@ WriteMakefile(
     TEST_REQUIRES      => { 'Test::More' => '0.88', 'File::Temp' => 0, 'HTTP::Tiny' => 0, 'POSIX' => 0 },
     META_MERGE         => {
         'meta-spec' => { version => 2 },
-        prereqs     => { develop => { requires => { 'Test::Pod' => '1.22', 'Test::Pod::Coverage' => '1.08' } } },
+        prereqs     => {
+            runtime => { recommends => { 'JSON::XS' => 0 } },  # reads large request bodies fast
+            develop => { requires => { 'Test::Pod' => '1.22', 'Test::Pod::Coverage' => '1.08' } },
+        },
         resources   => {
             license    => ['https://unlicense.org/'],
             repository => {
