@@ -18,6 +18,8 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 3. **Vision model** (item 25): the user's choice of aicli's default; qwen4 is proposed.
 4. **Live speech** (item 22): the browser checks and the `/voice` fallback against a live FLM. Both need the user's browser or host.
 5. **Jobs over a restart** (item 23): a job goes on at its step instead of starting again, if the lost minutes prove to matter.
+6. **A key for the inference server** (aicli's security list, step 3): port 8000 has no login, so the host's firewall must keep it inside
+   (the user checks this) until the server or its nginx asks for a key.
 
 `/data` and `/models` are one disk with 11 GB free (2026-12-30): a new checkpoint needs room made first.
 
@@ -35,13 +37,11 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 - **Surfaces:** the C API (`libinference.so`), the Perl XS module ROCm::Inference, `rocm-inference-server` (OpenAI-compatible; one
   process for every model kind, LRU eviction under the memory check), `bin/rocm-convert`, and the AI harness (`./aicli.git`) with a
   tool per generator.
-- **Deployment:** the image is built from GitHub `main` (`.build-trigger`, `build-watch.log`). Last build 2026-12-30 11:34 (exit 0)
-  from `70dafae`; aicli last deployed 2026-12-30 11:33 (its helpers, chats of their own on the agents, are planned and tracked in
-  `aicli.git/PLAN.md`).
-- **Tests:** the whole rocm-hip suite (`prove -I lib -I blib/arch`) last passed on 2026-12-07; later runs are per area and named in the
-  commits. `t/13-load-steps.t` check 17 (io_uring with 20 ms pieces: progress 0.000 after the step that takes the piece) fails, with or
-  without the huge-page watch. In this container aicli's `t/100`, `t/102` and `t/166` do not run, and `t/160_highlight` and `t/95_cli`
-  test 35 fail (old failures).
+- **Deployment:** the image is built from GitHub `main` (`.build-trigger`, `build-watch.log`). Last build 2027-01-01 16:53 (exit 0),
+  with the GPU share (`POST /v1/gpu/share`) and the OCR barrier fix; aicli last deployed 2027-01-01 17:52, with the GPU share slider and
+  step 4 of its security list (nginx and the cookie). Its open security steps, and Cloudflare Tunnel and Access in front (step 5,
+  planned, not built), are in `aicli.git/PLAN.md`.
+- **Tests:** the whole rocm-hip suite (`prove -I lib -I blib/arch`, 72 files, 1751 tests) and the whole aicli suite passed on 2027-01-01.
 
 ## Reference code (not needed for building: download when needed)
 

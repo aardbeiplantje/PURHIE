@@ -7,14 +7,14 @@ only: it is git-ignored and not part of the repository.
 
 See `ARCHITECTURE.md` for how it is built. See `PLAN.md` for current status and roadmap. **On any request involving progress, next steps, or work planning, read `PLAN.md` first** to understand what is done and what remains. Do not read it for git maintenance or one-off code changes that don't affect the project trajectory.
 
-## State (2026-12-30)
+## State (2027-01-01)
 
 - **One server for every model kind:** chat (text and pictures), embeddings, speech in and out, images, audio, OCR and image to 3D.
   Images, audio, OCR and 3D run as jobs, in steps, so that the server answers in between (ARCHITECTURE.md section 13). The image and
   audio jobs are kept over a restart; the one that ran starts again once, from step 1.
 - **The chat model in use** is Qwen4-35B-A3B (`qwen4exp`, served as `qwen4-35b-a3b`): sparse trunk attention (QSA, `src/qsa.hip`), its
   MTP block as the draft head.
-- **The harness** (`aicli.git`) is how the user works with all of it. It has its own `PLAN.md` (agents, helpers).
+- **The harness** (`aicli.git`) is how the user works with all of it. It has its own `PLAN.md` (agents, helpers, the security list).
 - **Being built:** Direct3D-V3 1.1 as a detail stage after TRELLIS.2 (PLAN.md item 15 k).
 - **Open work, decisions and measured dead ends** are in `PLAN.md`: start at `▶ Next`.
 
