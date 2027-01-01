@@ -20,6 +20,8 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 5. **Jobs over a restart** (item 23): a job goes on at its step instead of starting again, if the lost minutes prove to matter.
 6. **A key for the inference server** (aicli's security list, step 3): port 8000 has no login, so the host's firewall must keep it inside
    (the user checks this) until the server or its nginx asks for a key.
+7. **The wait for a model in its parts** (asked for 2027-01-01; the page side is in `aicli.git/PLAN.md`, "Open: web interface"). Here: the
+   `prompt_progress` chunks get a `cached` count, and a model stays `loading` until it is loaded (`model_entry` says `unloaded` after the file read).
 
 `/data` and `/models` are one disk with 11 GB free (2026-12-30): a new checkpoint needs room made first.
 
