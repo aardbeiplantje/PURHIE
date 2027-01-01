@@ -791,16 +791,17 @@ sub chat {
         $g{reuse_prefix} = 0;
     }
     my $msg = $split->{finish}->();
-    $msg = _repeat_msg($msg, $repeat) if $repeat;
+    $msg = _repeat_msg($msg, $repeat, $looped) if $repeat;
     return wantarray ? ($msg->{content}, $reason, $msg) : $msg->{content};
 }
 
 # A reply the loop guard ended (STOP_REPEAT): the message with its repetition, and no tool call when the loop was in
-# one (a half-written call must never run)
+# one (a half-written call must never run). $looped: the reasoning had looped before and was closed (after_reasoning)
 sub _repeat_msg {
-    my ($msg, $lp) = @_;
+    my ($msg, $lp, $looped) = @_;
     delete @$msg{qw(tool_calls invalid_tool_calls)} if $lp->{kind} eq 'tool_call';
-    $msg->{repetition} = { period => $lp->{period}, repeats => $lp->{repeats}, kind => $lp->{kind} };
+    $msg->{repetition} = { period => $lp->{period}, repeats => $lp->{repeats}, kind => $lp->{kind},
+                           ($looped ? (after_reasoning => 1) : ()) };
     return $msg;
 }
 
@@ -1459,7 +1460,7 @@ sub _took {
         # a loop in the content or a tool call, or a second one in the reasoning: the reply ends (STOP_REPEAT)
         $c->{done} = 1;
         $c->{stream}->free;
-        $c->{msg} = ROCm::Inference::_repeat_msg($c->{split}{finish}->(), $lp);
+        $c->{msg} = ROCm::Inference::_repeat_msg($c->{split}{finish}->(), $lp, $c->{looped});
         $c->{reason} = ROCm::Inference::STOP_REPEAT();
     } elsif (!$going) {
         $c->{done} = 1;
@@ -3384,7 +3385,7 @@ the templates trim them, so the deltas of a kind add up to the message's field) 
 C<loop_guard> (true: the loop guard, C<ROCm::Inference::LoopGuard>, is on; off by default) stops a reply that
 repeats one stretch of text for ever. A loop in the reasoning is closed as an exhausted budget is, once (the
 answer goes on; the budget is not needed for it); a second one, or a loop in the content or a tool call, ends the
-reply: its reason is C<STOP_REPEAT>, and the message has C<repetition> ({ period, repeats, kind }) and no tool
+reply: its reason is C<STOP_REPEAT>, and the message has C<repetition> ({ period, repeats, kind }, and after_reasoning when the reasoning had looped first) and no tool
 calls when the loop was in one. C<on_loop> (C<< sub { my ($loop) = @_ } >>) is called when a loop is found, with
 C<period>, C<repeats>, C<kind> and C<tokens> (the reply's tokens so far).
 

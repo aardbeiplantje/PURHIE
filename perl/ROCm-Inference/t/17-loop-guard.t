@@ -174,6 +174,19 @@ sub write_gguf {
     ok(!$msg->{repetition}, '  and is no repetition');
 
     @begun = ();
+    $c = $mk->('reasoning');
+    $run->($c, "Wait, I will write the file now.\n", 200);
+    @begun = ();
+    $run->($c, "The file is written by me now.\n", 200);
+    (undef, $why, $msg) = $c->result;
+    is($why, ROCm::Inference::STOP_REPEAT(), 'an answer that loops after the reasoning did: the reply ends');
+    is($msg->{repetition}{kind}, 'content', '  as a repetition in the answer');
+    ok($msg->{repetition}{after_reasoning}, '  and says the reasoning had looped first');
+    $c = $mk->('content');
+    $run->($c, "The file is written by me now.\n", 200);
+    ok(!($c->result)[2]{repetition}{after_reasoning}, 'an answer that loops by itself does not say so');
+
+    @begun = ();
     $c = $mk->('content');
     $c->_took(1, "<tool_call>\n<function=write>\n<parameter=content>\n", 1, 0);
     $n = $run->($c, "(I will use write to create the file).\n", 2000);
