@@ -20,10 +20,12 @@ void ocr_close(ocr_model_t* m);
 int ocr_transcribe(ocr_model_t* m, const unsigned char* picture, size_t n, const char* prompt, int max_new, char** text);
 /* The background job (the server's): ocr_start the same (0 started, 1 a job is running, -1 an error); ocr_poll: 0 running, 1 done, -1
  * failed, 2 none; ocr_take: the finished job's text (*text malloc'ed: ocr_free), 0, or -1 (ocr_last_error: its error; the job is cleared;
- * also when no job is finished); ocr_cancel: the running job stops after its current token (failed, "cancelled"). */
+ * also when no job is finished); ocr_cut: 1 when the last finished job's answer stopped at max_new tokens, before its end, else 0 (until the
+ * next ocr_start); ocr_cancel: the running job stops after its current token (failed, "cancelled"). */
 int ocr_start(ocr_model_t* m, const unsigned char* picture, size_t n, const char* prompt, int max_new);
 int ocr_poll(ocr_model_t* m);
 int ocr_take(ocr_model_t* m, char** text);
+int ocr_cut(ocr_model_t* m);
 void ocr_cancel(ocr_model_t* m);
 const char* ocr_last_error(void);
 void ocr_free(void* p);

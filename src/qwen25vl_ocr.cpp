@@ -48,6 +48,7 @@ struct Ocr {
     std::thread th;
     int status = 2;  /* 0 running, 1 done, -1 failed, 2 none */
     std::string text, error;
+    bool cut = false;  /* the answer stopped at max_new tokens, before its end */
     std::atomic<bool> cancel{false};
     Ocr(const std::string& a, const std::string& b) : first(a), second(b) {}
     ~Ocr() {
@@ -97,9 +98,10 @@ int best_token(const std::vector<float>& logits) {
     return (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
 }
 
-/* the transcription itself (throws std::runtime_error on a failure; the cancel flag is checked after each token) */
+/* the transcription itself (throws std::runtime_error on a failure; the cancel flag is checked after each token;
+ * cut: whether the answer stopped at max_new tokens, before its end) */
 std::string transcribe(qwen25vl::Ocr* o, const unsigned char* picture, size_t n, const std::string& prompt, int max_new,
-                       const std::atomic<bool>& cancel) {
+                       const std::atomic<bool>& cancel, bool& cut) {
     /* the picture: its RGBA (the alpha dropped by the processor), the pixel rows */
     unsigned char* rgba = nullptr;
     int w = 0, h = 0, alpha = 0;
@@ -137,6 +139,7 @@ std::string transcribe(qwen25vl::Ocr* o, const unsigned char* picture, size_t n,
         if (!o->lm->step(row.data(), p3, logits.data())) throw std::runtime_error("the cache is full");
         next = best_token(logits);
     }
+    cut = next != qwen25vl::EOS;
     std::vector<char> buf(out_ids.size() * 16 + 64);
     int len = tokenizer_decode(o->tok, out_ids.data(), (int)out_ids.size(), buf.data(), (int)buf.size());
     if (len < 0) throw std::runtime_error("the answer does not decode");
@@ -150,9 +153,10 @@ std::string transcribe(qwen25vl::Ocr* o, const unsigned char* picture, size_t n,
 /* the job's thread: the transcription into the job's text or error, then its status */
 void run_job(qwen25vl::Ocr* o, std::vector<unsigned char> picture, std::string prompt, int max_new) {
     std::string text, error;
+    bool cut = false;
     int status = 1;
     try {
-        text = transcribe(o, picture.data(), picture.size(), prompt, max_new, o->cancel);
+        text = transcribe(o, picture.data(), picture.size(), prompt, max_new, o->cancel, cut);
     } catch (const std::exception& e) {
         error = e.what();
         status = -1;
@@ -160,6 +164,7 @@ void run_job(qwen25vl::Ocr* o, std::vector<unsigned char> picture, std::string p
     std::lock_guard<std::mutex> lock(o->mu);
     o->text = std::move(text);
     o->error = std::move(error);
+    o->cut = cut;
     o->status = status;
 }
 
@@ -205,7 +210,8 @@ int ocr_transcribe(ocr_model_t* m, const unsigned char* picture, size_t n, const
     auto* o = reinterpret_cast<qwen25vl::Ocr*>(m);
     try {
         const std::atomic<bool> never{false};
-        const std::string out = transcribe(o, picture, n, prompt ? prompt : "", max_new, never);
+        bool cut = false;
+        const std::string out = transcribe(o, picture, n, prompt ? prompt : "", max_new, never, cut);
         *text = static_cast<char*>(std::malloc(out.size() + 1));
         if (!*text) throw std::runtime_error("out of memory");
         std::memcpy(*text, out.data(), out.size());
@@ -229,6 +235,7 @@ int ocr_start(ocr_model_t* m, const unsigned char* picture, size_t n, const char
     o->status = 0;
     o->text.clear();
     o->error.clear();
+    o->cut = false;
     o->cancel = false;
     std::vector<unsigned char> bytes(picture, picture + n);
     o->th = std::thread(run_job, o, std::move(bytes), std::string(prompt ? prompt : ""), max_new);
@@ -266,6 +273,13 @@ int ocr_take(ocr_model_t* m, char** text) {
     }
     g_error = "ocr: no finished job";
     return -1;
+}
+
+int ocr_cut(ocr_model_t* m) {
+    if (!m) return 0;
+    auto* o = reinterpret_cast<qwen25vl::Ocr*>(m);
+    std::lock_guard<std::mutex> lock(o->mu);
+    return o->cut ? 1 : 0;
 }
 
 void ocr_cancel(ocr_model_t* m) {

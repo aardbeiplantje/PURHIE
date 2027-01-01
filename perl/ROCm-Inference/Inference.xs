@@ -2933,6 +2933,14 @@ _ocr_take(h)
   OUTPUT:
     RETVAL
 
+int
+_ocr_cut(h)
+    IV h
+  CODE:
+    RETVAL = ocr_cut(INT2PTR(ocr_model_t*, h));
+  OUTPUT:
+    RETVAL
+
 void
 _ocr_cancel(h)
     IV h

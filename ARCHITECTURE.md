@@ -843,7 +843,7 @@ not LiveKit (the user's choice).
 ## 15. OCR (Nanonets-OCR2-3B, Surya 2.5)
 
 Nanonets-OCR2-3B (Qwen2.5-VL, 3B) runs whole on the engine: the processor, the vision tower, the language model with M-RoPE (temporal
-positions as transformers 5.5.1), the C job (`ocr_start`, `ocr_poll`, `ocr_take`, `ocr_cancel`), the Perl binding and the routes
+positions as transformers 5.5.1), the C job (`ocr_start`, `ocr_poll`, `ocr_take`, `ocr_cut`, `ocr_cancel`), the Perl binding and the routes
 `POST /v1/ocr` and `/v1/ocr/jobs` (`--ocr DIR`; section 13). Pictures are rotated by their EXIF orientation; one of more than 8192 patches
 (1.6 megapixels, 2048 merged tokens), such as a scan at 300 dpi, is made smaller to fit (transformers' own `smart_resize` with that
 limit). The cache holds 5120 rows (3 GB), prompt and answer together (an answer has 2048 tokens at most). Logits
@@ -855,7 +855,8 @@ checkpoint's tensors are 8-byte aligned, so most decoder rows miss the 16-byte G
 **Several OCR models** (`--models-dir`). Surya 2.5 is served beside Nanonets: a GGUF of architecture `qwen35` with the character
 vocabulary (`tokenizer.ggml.model` = `char`) and `NAME.mmproj.gguf` beside it is an OCR model (`scan`, `ocr_scan`; its record is
 `%AUX{"ocr:ID"}`, `surya => 1`), never a chat model. Nanonets is `%AUX{ocr}` (`--ocr`, key `ocr`). `ocr_models` lists them, Nanonets
-first; `ocr_record` takes a request's `model` (unknown: 400 naming the choices). The aux dispatch loads Surya with
+first; `ocr_record` takes a request's `model` (unknown: 400 naming the choices). An answer's `finish_reason` is `stop`, `length` (cut at
+max_tokens) or `repeat` (Surya's loop guard): each model's `finish`; aicli ends such a text with a line that says so. The aux dispatch loads Surya with
 `ROCm::Inference::OCRChat` (`aux_load`), the rest as before. A record's `ocr_max` is its max_tokens at most
 (Nanonets 2048; Surya 8192) and the value when a request has none; `to_text` says the answer is Surya's HTML as plain text. The memory policy is the aux one: the
 record's `info.bytes` (both files) and `cache_bytes` (`OCRChat->cache_bytes`) in `footprint`, `make_room`, `held_back`, `room_for`

@@ -2648,7 +2648,7 @@ package ROCm::Inference::OCR;
 # Nanonets-OCR2-3B (Qwen2.5-VL, 3B) on the engine: a picture (PNG or JPEG) to its transcription, with the checkpoint's chat template and the
 # prompt (the OCR prompt by default). DIR: the checkpoint's directory (the two safetensors files and tokenizer.json). One job at a time:
 # start($picture, prompt => TEXT, max_tokens => N) returns 1 when the job started and 0 while another runs; poll: 0 running, 1 done, -1
-# failed, 2 none; take: the finished job's text (dies on a failure); cancel: the running job stops after its current token. The language
+# failed, 2 none; take: the finished job's text (dies on a failure); finish: why that text ended ('stop', or 'length': cut at max_tokens); cancel: the running job stops after its current token. The language
 # model's cache holds the prompt and the answer: 5120 rows (a picture's 2048 at most, a long prompt's 1000 and the answer's 2048; 3 GB).
 my $ROWS = 5120;
 sub cache_bytes { return $ROWS * 2048 * 4 * 2 * 36 }  # keys and values (float32, 2048 a row) of the 36 layers
@@ -2680,6 +2680,7 @@ sub start {
 
 sub poll { ROCm::Inference::_ocr_poll($_[0]{h}) }
 sub take { ROCm::Inference::_ocr_take($_[0]{h}) }
+sub finish { ROCm::Inference::_ocr_cut($_[0]{h}) ? 'length' : 'stop' }
 sub cancel { ROCm::Inference::_ocr_cancel($_[0]{h}) }
 sub DESTROY { ROCm::Inference::_ocr_close($_[0]{h}) if $_[0]{h} }
 
@@ -2769,6 +2770,14 @@ sub _slice {
 
 # the last job's counts: the prompt's tokens (the picture's included), the answer's tokens, the stop reason
 sub stats { $_[0]{stats} }
+
+# why the last job's text ended: 'stop', 'length' (cut at max_tokens or the end of the context) or 'repeat' (the loop guard's end)
+sub finish {
+    my ($o) = @_;
+    my $why = ($o->{stats} || {})->{reason} // return 'stop';
+    return $why == ROCm::Inference::STOP_REPEAT() ? 'repeat'
+        : $why == ROCm::Inference::STOP_MAX_TOKENS() || $why == ROCm::Inference::STOP_CONTEXT_FULL() ? 'length' : 'stop';
+}
 
 sub take {
     my ($o) = @_;

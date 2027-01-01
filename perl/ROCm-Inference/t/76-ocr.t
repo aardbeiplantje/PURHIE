@@ -81,6 +81,7 @@ is($st1, 200, 'the transcription answers 200') or diag $body1;
 my $ans = eval { $J->decode($body1) } || {};
 is($ans->{object}, 'ocr', 'object: ocr');
 is($ans->{model}, 'nanonets-ocr2-3b', 'the model');
+is($ans->{finish_reason}, 'stop', 'the text is whole');
 is($ans->{text}, $want, 'the text is the oracle\'s answer (294 tokens)') or diag substr($ans->{text} // '', 0, 200);
 diag sprintf('the transcription took %.1f s', time - $t0);
 
@@ -92,6 +93,7 @@ my ($st3, $body3) = http(POST => '/v1/ocr', { model => 'nanonets-ocr2-3b', image
 is($st3, 200, 'a short transcription') or diag $body3;
 my $ans3 = eval { $J->decode($body3) } || {};
 ok(length($ans3->{text} // '') > 0 && length($ans3->{text}) < length($want), 'the answer stops at max_tokens');
+is($ans3->{finish_reason}, 'length', 'and says so');
 
 # a long answer (382 tokens) of a taller picture, with max_tokens 2048 (the most: the cache holds it next to the picture): the whole answer, equal to the oracle's
 {
@@ -124,6 +126,7 @@ my ($cst, $cbody) = http(GET => "/v1/ocr/jobs/$jid/content");
 is($cst, 200, 'its answer: 200') or diag $cbody;
 my $cans = eval { $J->decode($cbody) } || {};
 is($cans->{object}, 'ocr', 'the answer is an ocr object');
+is($cans->{finish_reason}, 'stop', 'the job\'s text is whole');
 is($cans->{text}, $want, 'the job text is the oracle\'s answer (294 tokens)') or diag substr($cans->{text} // '', 0, 200);
 ($cst, $cbody) = http(DELETE => "/v1/ocr/jobs/$jid");
 is($cst, 409, 'a finished job is not cancelled: 409');
