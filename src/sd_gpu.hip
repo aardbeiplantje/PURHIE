@@ -2734,6 +2734,7 @@ qi21_attn_row(const float* __restrict__ q, const float* __restrict__ k, const fl
         __syncthreads();
     }
     const float mx = red[0];
+    __syncthreads();  /* every thread has read red[0] before thread 0 writes its sum there (a wave delayed by another program read the sum) */
     float sum = 0.0f;
     for (int j = tid; j < kmax; j += 256) {
         const float e = expf(sp[j] - mx);
