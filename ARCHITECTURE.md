@@ -86,6 +86,17 @@ So limit the less important program and leave the server without a limit. The ch
 give 46% of its speed; work that computes more (pictures) is expected to slow down more (not measured). The mask shares the compute units only,
 not the memory bandwidth or the memory.
 
+**Changing the share while a program runs.** `libgpushare.so` (`src/gpu_share.cpp`) is a preload for any ROCm program: it catches the queues HIP
+creates and sets their compute units (`hsa_amd_queue_cu_set_mask`) whenever the percentage in the file `GPU_SHARE_FILE` changes. It reads the file 10
+times a second, and a change takes about 0.2 ms, in the middle of a run too, with the same results. Measured with the chat above: 100% 59, 75% 56,
+50% 49, 20% 28, 10% 20, 5% 12 tokens a second.
+
+- **The server:** `app.sh` starts it with the library; `POST /v1/gpu/share {"percent": 20}` sets the share and `GET` tells it. It starts at
+  `GPU_SHARE` (`run.sh`, 100 by default). One share for the whole process: chat and pictures alike.
+- **Another program:** `LD_PRELOAD=/path/libgpushare.so GPU_SHARE_FILE=/path/share program ...`, then `echo 20 > /path/share` at any time.
+  `make gpu_share` builds the library. In a container both files have to be mounted (the share's directory rather than the file).
+- **Both limited:** every limit counts from unit 0, so two limited programs use the same units. Limit one of them.
+
 A kernel must not count on its waves running together: beside another program one wave can be held up for long. Shared memory (`__shared__`) that every
 thread reads and one thread then writes needs a `__syncthreads()` between the two (`qi21_attn_row` lacked it: right alone, wrong beside a chat).
 

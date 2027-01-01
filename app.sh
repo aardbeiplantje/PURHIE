@@ -46,8 +46,14 @@ start_rocm_inference() {
     # /rocm-files/). Without a writable /scratch the server keeps its own directory in /dev/shm
     local files=${ROCM_FILES:-/scratch}
     [ -d "$files" ] && [ -w "$files" ] || files=
+    # the server's share of the GPU, in percent: POST /v1/gpu/share writes it here, libgpushare.so follows it. Starts at GPU_SHARE
+    local share=(GPU_SHARE_FILE=/dev/shm/gpu-share LD_PRELOAD="$ROCM_HIP/lib/libgpushare.so")
+    if [ ! -f "$ROCM_HIP/lib/libgpushare.so" ] || ! echo "${GPU_SHARE:-100}" > /dev/shm/gpu-share; then
+        echo "app.sh: no GPU share setting (libgpushare.so or /dev/shm/gpu-share)" >&2
+        share=()
+    fi
     # never with the kernel-serializing debug switches
-    env -u HIP_LAUNCH_BLOCKING -u AMD_SERIALIZE_KERNEL \
+    env -u HIP_LAUNCH_BLOCKING -u AMD_SERIALIZE_KERNEL "${share[@]}" \
         PERL5LIB="$ROCM_HIP/perl5/lib/perl5${PERL5LIB:+:$PERL5LIB}" \
         perl "$ROCM_HIP/perl5/bin/rocm-inference-server" \
             "${which[@]}" \

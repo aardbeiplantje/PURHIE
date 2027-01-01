@@ -2331,6 +2331,40 @@ route::get '/v1/health/history' => sub {
 }, light => 1;
 route::get '/v1/health/crashes' => sub { health_answer(eval { ROCm::Inference::health_crashes() }) }, light => 1;
 
+# GET, POST /v1/gpu/share: the percentage of the GPU's compute units this server may use ({"percent": 1..100}), for the whole process,
+# from about 0.1 s later on, in the middle of a generation too. The library preloaded with the server (src/gpu_share.cpp) reads it from
+# GPU_SHARE_FILE; without the library a 503, so that a setting that does nothing is not taken for one that works.
+sub gpu_share_file {
+    my $f = $ENV{GPU_SHARE_FILE} // '';
+    my $maps = '';
+    if (open my $h, '<', '/proc/self/maps') { local $/; $maps = <$h> // ''; close $h }
+    error(503, 'the GPU share cannot be set: the server was not started with libgpushare.so and GPU_SHARE_FILE', 'server_error')
+        unless length $f && $maps =~ m{/libgpushare\.so$}m;
+    return $f;
+}
+sub gpu_share_view {
+    my ($f) = @_;
+    open my $h, '<', $f or error(503, "the GPU share's file $f: $!", 'server_error');
+    my $v = <$h> // '';
+    close $h;
+    return { object => 'gpu.share', percent => $v =~ /\A(\d+)\s*\z/ && $1 >= 1 && $1 <= 100 ? 0 + $1 : undef };
+}
+route::get '/v1/gpu/share' => sub { gpu_share_view(gpu_share_file()) }, light => 1;
+route::post '/v1/gpu/share' => sub {
+    my ($req) = @_;
+    my $p = $req->{json};
+    my $v = ref $p eq 'HASH' ? $p->{percent} : undef;
+    error(400, 'percent: a whole number from 1 to 100') unless defined $v && !ref $v && $v =~ /\A\d{1,3}\z/ && $v >= 1 && $v <= 100;
+    my $f = gpu_share_file();
+    my $part = "$f.part";
+    my $w;
+    my $ok = open($w, ">", $part) && print({$w} 0 + $v, "\n") && close($w) && rename($part, $f);
+    error(503, "the GPU share's file $f: $!", 'server_error') unless $ok;
+    my %h = %{ $req->{headers} // {} };
+    $LOG->info('gpu', user => $h{'x-remote-user'}, ip => $req->{remote}, event => 'share', msg => "the server may use $v% of the GPU");
+    return gpu_share_view($f);
+}, light => 1;
+
 # GET /v1/status: what the server does now: each model, whether it is loaded and busy, and the request it runs (its phase:
 # the prompt's prefill with its progress, then the reply, from its first token); the GPU; the process's memory
 sub request_view {
@@ -6417,6 +6451,14 @@ machine that started with another boot ID and no clean stop (kind C<machine>), o
 with the last ten seconds before it. A bad number is a 400; the sampler not running is a 503. C<GET /metrics> has the
 gauges C<inference_health_*> (temperatures, power, clocks, CPU busy, memory available), and C<GET /v1/status> gives the
 temperatures and the power in C<device>.
+
+=head1 GPU SHARE
+
+C<POST /v1/gpu/share {"percent": 20}> limits this server to that percentage of the GPU's compute units (1 to 100, rounded to
+pairs of units), C<GET /v1/gpu/share> tells it. It holds for the whole process, from about a tenth of a second later, in the middle
+of a generation too, until it is changed or the server starts again. The results stay the same. The server must be started
+with C<LD_PRELOAD=.../libgpushare.so> and C<GPU_SHARE_FILE=FILE> (the container's app.sh does; its C<GPU_SHARE> is the percentage at the
+start); otherwise the answer is a 503.
 
 =head1 NGINX
 

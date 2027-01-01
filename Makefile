@@ -480,6 +480,14 @@ $(INFERENCE_SO): $(INFERENCE_SO_1)
 	ln -sf libinference.so.1.0 $@
 	ln -sf libinference.so.1 $(BUILDDIR)/libinference.so
 
+# The share of the GPU a process may use, changed while it runs (a preload for any ROCm program: src/gpu_share.cpp). Not
+# linked with the HSA runtime on purpose
+GPU_SHARE_SO = $(BUILDDIR)/libgpushare.so
+$(GPU_SHARE_SO): $(SRCDIR)/gpu_share.cpp
+	$(CLANG) -O2 -Wall -fPIC -shared -I/opt/rocm/include -Wl,-soname,libgpushare.so $< -ldl -lpthread -o $@
+.PHONY: gpu_share
+gpu_share: $(GPU_SHARE_SO)
+
 # log-probabilities of the emitted tokens, against the reference of each position (run logprobs_verify <model>)
 LOGPROBS_VERIFY = $(BINDIR)/logprobs_verify
 $(LOGPROBS_VERIFY): $(TESTSDIR)/logprobs_verify.cpp $(QWEN_MODEL_LIB) $(INFERENCE_LIB)
@@ -519,16 +527,16 @@ INSTALL_LIBDIR = $(PREFIX)/lib
 INSTALL_INCDIR = $(PREFIX)/include/rocm_inference
 INSTALL_PKGCONFIGDIR = $(PREFIX)/lib/pkgconfig
 
-install: $(INFERENCE_SO) $(INFERENCE_LIB) $(PKGCONFIG)
+install: $(INFERENCE_SO) $(INFERENCE_LIB) $(PKGCONFIG) $(GPU_SHARE_SO)
 	install -d $(DESTDIR)$(INSTALL_LIBDIR) $(DESTDIR)$(INSTALL_INCDIR) $(DESTDIR)$(INSTALL_PKGCONFIGDIR)
-	cp -f $(INFERENCE_SO_1) $(DESTDIR)$(INSTALL_LIBDIR)/
+	cp -f $(INFERENCE_SO_1) $(GPU_SHARE_SO) $(DESTDIR)$(INSTALL_LIBDIR)/
 	ln -sf libinference.so.1.0 $(DESTDIR)$(INSTALL_LIBDIR)/libinference.so.1
 	ln -sf libinference.so.1 $(DESTDIR)$(INSTALL_LIBDIR)/libinference.so
 	cp -f $(SRCDIR)/inference.h $(SRCDIR)/sampler.h $(SRCDIR)/tokenizer.h $(SRCDIR)/vision.h $(SRCDIR)/image.h $(SRCDIR)/mrope.h $(SRCDIR)/whisper.h $(SRCDIR)/nemotron_asr.h $(SRCDIR)/mel.h $(SRCDIR)/audio.h $(SRCDIR)/qwen3tts.h $(SRCDIR)/qwen3tts_codec.h $(SRCDIR)/qwen3tts_speech.h $(SRCDIR)/sd.h $(SRCDIR)/minimax_pipe.h $(SRCDIR)/zimage_pipe.h $(SRCDIR)/audioldm2_api.h $(SRCDIR)/trellis2_api.h $(SRCDIR)/qwenimage21_pipe.h $(SRCDIR)/qwenimage1_pipe.h $(SRCDIR)/qwen25vl_ocr.h $(SRCDIR)/flux2_api.h $(SRCDIR)/flux2_dev_api.h $(SRCDIR)/gemma4_vision.h $(SRCDIR)/gemma3_vision.h $(SRCDIR)/gemma4_preprocess.h $(DESTDIR)$(INSTALL_INCDIR)/
 	sed 's|^prefix=.*|prefix=$(PREFIX)|' $(PKGCONFIG) > $(DESTDIR)$(INSTALL_PKGCONFIGDIR)/rocm-inference.pc
 
 uninstall:
-	rm -f $(INSTALL_LIBDIR)/libinference.so $(INSTALL_LIBDIR)/libinference.so.1 $(INSTALL_LIBDIR)/libinference.so.1.0
+	rm -f $(INSTALL_LIBDIR)/libgpushare.so $(INSTALL_LIBDIR)/libinference.so $(INSTALL_LIBDIR)/libinference.so.1 $(INSTALL_LIBDIR)/libinference.so.1.0
 	rm -f $(INSTALL_INCDIR)/inference.h $(INSTALL_INCDIR)/sampler.h $(INSTALL_INCDIR)/tokenizer.h $(INSTALL_INCDIR)/vision.h $(INSTALL_INCDIR)/image.h $(INSTALL_INCDIR)/mrope.h $(INSTALL_INCDIR)/whisper.h $(INSTALL_INCDIR)/nemotron_asr.h $(INSTALL_INCDIR)/mel.h $(INSTALL_INCDIR)/audio.h $(INSTALL_INCDIR)/qwen3tts.h $(INSTALL_INCDIR)/qwen3tts_codec.h $(INSTALL_INCDIR)/qwen3tts_speech.h $(INSTALL_INCDIR)/sd.h $(INSTALL_INCDIR)/minimax_pipe.h $(INSTALL_INCDIR)/zimage_pipe.h $(INSTALL_INCDIR)/audioldm2_api.h $(INSTALL_INCDIR)/trellis2_api.h $(INSTALL_INCDIR)/qwenimage21_pipe.h $(INSTALL_INCDIR)/qwenimage1_pipe.h $(INSTALL_INCDIR)/qwen25vl_ocr.h $(INSTALL_INCDIR)/flux2_api.h $(INSTALL_INCDIR)/flux2_dev_api.h $(INSTALL_INCDIR)/gemma4_vision.h $(INSTALL_INCDIR)/gemma3_vision.h $(INSTALL_INCDIR)/gemma4_preprocess.h
 	rm -f $(INSTALL_PKGCONFIGDIR)/rocm-inference.pc
 
