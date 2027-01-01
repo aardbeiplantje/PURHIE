@@ -18,8 +18,6 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
 3. **Vision model** (item 25): the user's choice of aicli's default; qwen4 is proposed.
 4. **Live speech** (item 22): the browser checks and the `/voice` fallback against a live FLM. Both need the user's browser or host.
 5. **Jobs over a restart** (item 23): a job goes on at its step instead of starting again, if the lost minutes prove to matter.
-6. **Health monitoring in the server** (item 31): temperatures, power, load and memory five times a second, on disk, in the API and in
-   aicli. In, but for the kernel messages (stage 4).
 
 `/data` and `/models` are one disk with 11 GB free (2026-12-30): a new checkpoint needs room made first.
 
@@ -183,8 +181,7 @@ The patches are our HIP ports of the CUDA code, which exist nowhere else: `tools
     every read got logits that are not numbers after 5 to 100 characters, with the 2560-row cache too; alone 8 of 8 reads were right, and
     beside a chat in the same server 2 of 2. Not the wait (OCR launches on the default stream); suspected: the driver's context switch
     between processes. The job now fails with "the GPU gave no valid numbers" instead of a text of `!`. To find: which one-row kernel
-    (`qi21_gemv1_bf16u`, `qi21_attn_row`), and whether the chat decode is hit too when stl-slicer runs. An answer cut at `max_tokens`
-    is not marked as cut.
+    (`qi21_gemv1_bf16u`, `qi21_attn_row`), and whether the chat decode is hit too when stl-slicer runs.
     Open: JPEG pixel rows differ from the oracle's in 0.24% of values (up to 2 levels, the resize), so the describe answers are close but
     not identical; not re-checked since libjpeg is used everywhere.
     **Other OCR models (the user asked for DeepSeek-OCR, 2026-12-31; from the cards):** olmOCR-bench as each card gives it
@@ -251,7 +248,7 @@ The patches are our HIP ports of the CUDA code, which exist nowhere else: `tools
     checkpoints, licences) and which of them fit the engine's rules (gfx1151, zero copy, a device path checked against a reference).
 
 31. **Health monitoring in the server** (the user's idea, 2026-12-31, after the machine reset itself at 12:47 with no log left; `/var/log` on
-    the host is a tmpfs). The sampler, the API, the volume (ARCHITECTURE.md section 18) and the aicli panel are in (2026-12-31). Open: the kernel messages (stage 4), a `/health`
+    the host is a tmpfs). The sampler, the API, the volume (ARCHITECTURE.md section 18) and the aicli panel are in (2026-12-31). Open: a `/health`
     command and a tool for the model, a look on a real phone. The text below is the plan.
     - **Measured (5 reads a second):** all sources below together take under 1 ms a round and 0.6% of one core (in Perl). The GPU driver's
       `gpu_metrics` (v3.0, 264 bytes) has a new value at every read (0.6 ms): temperatures, power of the socket, clocks, activity,
@@ -272,9 +269,9 @@ The patches are our HIP ports of the CUDA code, which exist nowhere else: `tools
     - **aicli:** a health panel from the menu: the figures now, and lines for temperature, power, GPU and CPU load and memory over 10 minutes, a day, a week; the
       models that ran below them; a mark at each crash. The page's server asks once for all pages, once a second while a panel is open, not at all otherwise. A `/health` command and a tool
       for the model can follow.
-    - **Kernel messages** (the GPU driver's resets, memory errors) in the same volume, if the server's container may read them: to check.
+    - **Kernel messages** (the GPU driver's resets, memory errors) in the same volume: not done (the user's decision, 2027-01-01).
     - **Stages, each with its check:** (1) sampler, file, C API: the samples keep their 200 ms during a picture and a model load, a killed process loses at most one line, tokens a second
-      unchanged; (2) XS, HTTP, volume, `temps.pl` out: deploy; (3) the aicli panel, at 360 and 1280 px in both themes: deploy; (4) kernel messages.
+      unchanged; (2) XS, HTTP, volume, `temps.pl` out: deploy; (3) the aicli panel, at 360 and 1280 px in both themes: deploy.
     - **Decided (2026-12-31):** every login sees the machine's figures, the model names only the role `aicli-operator`.
 
 ## Audio, vision and image: what is open per feature
