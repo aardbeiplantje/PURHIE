@@ -30,6 +30,14 @@ machine, and the agent's own test servers are stopped (by PID) before the user t
    prompt), by name and number, no text of the chat. Open: how to hand it up (an event with a cause code, beside `inference_last_prompt_stats`), the
    tokens of a conversation whose sequence is gone (only the store's hashes are left), and a counter per cause in `/metrics`. Test: one case
    of each cause. The case that started it is in `aicli.git/PLAN.md`, "Open: web interface".
+9. **Tool calls the model writes a little wrong** (the user, 2027-01-02: qwen4 often gives `bash` as raw text; to build). The tag form is read
+   (`_parse_tool_call`, `tool_stream_feed`), but only when it is complete. Lost today: the text right inside `<function=bash>` with no `<parameter=...>`,
+   JSON inside the function tag, and a parameter that is not closed, all of which become `{}` with no word; and raw text in `<tool_call>`, which goes to
+   `invalid_tool_calls`, which the server never sends or logs. To do: repair it where it is clear, with the tool's schema: an object of JSON
+   with the tool's own names is the arguments; raw text is the one required parameter when the tool has just one, of type string (`bash`, `perl`); an
+   unclosed parameter ends at `</function>` of a reply that ended by itself (never of one cut by the token limit: half a command must not run).
+   Else the call goes out as it is, and a log line says what was wrong (kind, tool, sizes; no text). Both paths must agree, streamed and whole.
+   aicli's side is in `aicli.git/PLAN.md`. Tests: `t/16-reply.t`, each form, streamed in pieces of every size.
 
 `/data` and `/models` are one disk with 11 GB free (2026-12-30): a new checkpoint needs room made first.
 
